@@ -394,13 +394,16 @@ CASES = {
         case("S5 a stop waits on the connection attempt", [(TD, "let mut c = step(stop, Duration::MAX, store::connect(&w.database)).await?;", "let mut c = store::connect(&w.database).await.map_err(End::Failed)?;")], TRADINGD_TEST),
         case("S6 every failed attempt logged", [(TD, ".is_none_or(|t| t.elapsed() >= UNAVAILABLE_LOG_EVERY)", ".is_none_or(|t| t.elapsed() >= Duration::ZERO)")], TRADINGD_TEST),
         case("S7 a slow heartbeat still reported OK", [(TD, "Some(t) if t > SLOW_BEAT => (", "Some(t) if t > SLOW_BEAT && false => (")], TRADINGD_TEST),
-        case("S8 a stop not recorded", [(TD, '                tables::record_event(&mut c, "SERVICE_STOPPED", None, None),', "                async { Ok::<(), StoreError>(()) },")], TRADINGD_TEST),
+        case("S8 a stop not recorded", [(TD, '        tables::record_event(c, "SERVICE_STOPPED", None, None),', "        async { Ok::<(), StoreError>(()) },")], TRADINGD_TEST),
         case("S9 an empty db folder not refused at once", [(TD, "Ok(f) if !f.is_empty() => f,", "Ok(f) if !f.is_empty() || true => f,")], TRADINGD_TEST),
         case("S10 a stop seen where there is none", [(TD, "let _ = stop.wait_for(|s| *s).await;", "let _ = stop.wait_for(|s| !*s).await;")], TRADINGD_TEST),
         case("S11 the version line drops the commit", [(TD, '"tradingd {} (commit {}, features: none)",', '"tradingd {} (build {}, features: none)",')], TRADINGD_TEST),
         case("S12 heartbeats written as another component", [(TD, 'pub const COMPONENT: &str = "tradingd";', 'pub const COMPONENT: &str = "tradingd-svc";')], TRADINGD_TEST),
         case("S13 the version line ignores the release's commit", [(TD, 'option_env!("TRADING_COMMIT").unwrap_or("dev")', '"dev"')],
              ["cargo", "test", "-q", "-p", "tradingd", "--test", "service", "version"], env=STAMP),
+        # A stop during a heartbeat (found in B24).
+        case("S14 a stop cuts off the heartbeat in flight", [(TD, "finished: matches!(tokio::time::timeout(STOP_BEAT_GRACE, &mut beat).await, Ok(Ok(Ok(_)))),", "finished: false,")], TRADINGD_TEST),
+        case("S15 a stop waits as long as the heartbeat takes", [(TD, "tokio::time::timeout(STOP_BEAT_GRACE, &mut beat)", "tokio::time::timeout(Duration::from_secs(30), &mut beat)")], TRADINGD_TEST),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.

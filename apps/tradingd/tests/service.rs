@@ -489,6 +489,95 @@ async fn starts_beats_and_stops_and_records_each_self_test_result() {
     db.drop_db().await;
 }
 
+/// A stop that comes while a heartbeat waits on the database. Another session holds a lock on the heartbeat table,
+/// so the beat waits for as long as the test chooses. Released within a second, the beat finishes and the stop is
+/// recorded; held longer, the beat is cut off after a second and the service stops without the record.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn a_stop_during_a_heartbeat_gives_it_a_second_to_finish() {
+    let db = TestDb::create("beatstop", true).await;
+    let engine = db.engine_login().await;
+    let data = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            Duration::from_millis(300),
+            [
+                "SERVICE_STARTED",
+                "DPAPI_SELFTEST_CREATED",
+                "SERVICE_STOPPED",
+            ]
+            .as_slice(),
+        ),
+        (
+            Duration::from_millis(2500),
+            ["SERVICE_STARTED", "DPAPI_SELFTEST_OK"].as_slice(),
+        ),
+    ];
+    for (hold, expected) in cases {
+        let mut blocker = db.admin().await;
+        blocker
+            .simple_query(
+                "BEGIN TRAN; SELECT TOP (0) * FROM ops.Heartbeat WITH (TABLOCKX, HOLDLOCK);",
+            )
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap();
+        let before = db.events().await.len();
+        let w = wiring(
+            data.path(),
+            FakeDpapi(7),
+            on_test_server(&db.name, engine.clone()),
+            &repo_db(),
+        );
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let service = tradingd::run(w, stop_rx);
+        tokio::pin!(service);
+        // The start-up events are written, then the first beat waits on the lock.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            tokio::select! {
+                r = &mut service => panic!("the service ended early: {r:?}"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {
+                    if db.events().await.len() >= before + 2 {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "the service never wrote its start-up events");
+                }
+            }
+        }
+        tokio::select! {
+            r = &mut service => panic!("the service ended early: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+        let asked = Instant::now();
+        stop_tx.send(true).unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(hold).await;
+            blocker
+                .simple_query("COMMIT")
+                .await
+                .unwrap()
+                .into_results()
+                .await
+                .unwrap();
+        });
+        assert_eq!(service.await, Ok(()));
+        let took = asked.elapsed();
+        release.await.unwrap();
+        let ev = db.events().await;
+        let types: Vec<&str> = ev[before..].iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(types, expected, "lock held {hold:?}");
+        let least = hold.min(Duration::from_secs(1));
+        assert!(
+            took >= least && took < Duration::from_secs(3),
+            "lock held {hold:?}: stopping took {took:?}"
+        );
+    }
+    db.drop_db().await;
+}
+
 #[tokio::test]
 #[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
 async fn refuses_a_database_that_doesnt_match_its_db_folder() {

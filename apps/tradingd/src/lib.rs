@@ -32,6 +32,8 @@ pub const SLOW_BEAT: Duration = Duration::from_secs(1);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a stop waits to record `SERVICE_STOPPED` before giving up on a database that is going away.
 const STOP_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stop lets a heartbeat already sent finish, so the connection is left able to record the stop.
+const STOP_BEAT_GRACE: Duration = Duration::from_secs(1);
 /// How often a database that stays unavailable is logged again.
 const UNAVAILABLE_LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -277,12 +279,16 @@ async fn session_steps<P>(
     let mut last: Option<Duration> = None;
     loop {
         let (status, detail) = beat_status(last);
-        let took = step(
-            stop,
-            QUERY_TIMEOUT,
-            tables::beat(&mut c, COMPONENT, status, detail.as_deref()),
-        )
-        .await?;
+        let took = match beat_unless_stopped(&mut c, stop, status, detail.as_deref()).await {
+            Beat::Done(r) => r.map_err(End::Failed)?,
+            Beat::Stopping { finished } => {
+                // A beat cut off mid-reply leaves the connection unusable, so then nothing is recorded.
+                if finished {
+                    record_stop(&mut c).await;
+                }
+                return Err(End::Stopped);
+            }
+        };
         if took > SLOW_BEAT {
             warn!(
                 event = "DATABASE_SLOW",
@@ -292,15 +298,45 @@ async fn session_steps<P>(
         }
         last = Some(took);
         if wait(stop, BEAT_EVERY).await {
-            // Best effort: a stop must not wait on a database that is going away.
-            let _ = tokio::time::timeout(
-                STOP_RECORD_TIMEOUT,
-                tables::record_event(&mut c, "SERVICE_STOPPED", None, None),
-            )
-            .await;
+            record_stop(&mut c).await;
             return Err(End::Stopped);
         }
     }
+}
+
+enum Beat {
+    Done(Result<Duration, StoreError>),
+    /// Asked to stop; `finished` when the beat in flight still completed.
+    Stopping {
+        finished: bool,
+    },
+}
+
+/// One heartbeat. A stop that arrives while it is in flight gives it `STOP_BEAT_GRACE` to finish first.
+async fn beat_unless_stopped(
+    c: &mut store::Client,
+    stop: &mut watch::Receiver<bool>,
+    status: BeatStatus,
+    detail: Option<&str>,
+) -> Beat {
+    let beat = tokio::time::timeout(QUERY_TIMEOUT, tables::beat(c, COMPONENT, status, detail));
+    tokio::pin!(beat);
+    tokio::select! {
+        biased;
+        r = &mut beat => Beat::Done(r.unwrap_or(Err(StoreError::Timeout(QUERY_TIMEOUT.as_secs())))),
+        () = stopped(stop) => Beat::Stopping {
+            finished: matches!(tokio::time::timeout(STOP_BEAT_GRACE, &mut beat).await, Ok(Ok(Ok(_)))),
+        },
+    }
+}
+
+/// Best effort: a stop must not wait on a database that is going away.
+async fn record_stop(c: &mut store::Client) {
+    let _ = tokio::time::timeout(
+        STOP_RECORD_TIMEOUT,
+        tables::record_event(c, "SERVICE_STOPPED", None, None),
+    )
+    .await;
 }
 
 /// The log: JSON lines in `dir`, one file a day named `tradingd.YYYY-MM-DD.log`, the last 30 kept (Doc 11, 11.10).
