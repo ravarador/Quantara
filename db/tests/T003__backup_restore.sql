@@ -25,14 +25,22 @@ DBCC CHECKDB (N'$(DbName)Restore') WITH NO_INFOMSGS;
 SELECT 'CHECKDB clean' AS Result;
 SELECT CONCAT(DATEDIFF(SECOND, @stopAt, SYSUTCDATETIME()), ' s since stop point') AS Info;
 GO
-/* SQL Server 2025 adds ZSTD backup compression; check it works on this edition. */
-BEGIN TRY
-    BACKUP DATABASE [$(DbName)] TO DISK = N'$(BackupDir)$(DbName)_full_zstd.bak' WITH INIT, COMPRESSION (ALGORITHM = ZSTD), CHECKSUM;
-    SELECT 'ZSTD backup OK' AS Result;
-END TRY
-BEGIN CATCH
-    SELECT CONCAT('ZSTD backup failed: ', ERROR_NUMBER(), ' ', ERROR_MESSAGE()) AS Result;
-END CATCH;
+/* SQL Server 2025 (major version 17) adds ZSTD backup compression; check it works on this edition. Earlier versions
+   have no ZSTD and refuse the whole batch at compile time, which no TRY can catch, so the BACKUP runs through EXEC
+   and only on version 17 or later. The nightly backups that use ZSTD come with Stage 5's B46. */
+IF CAST(SERVERPROPERTY('ProductMajorVersion') AS INT) >= 17
+BEGIN
+    BEGIN TRY
+        EXEC (N'BACKUP DATABASE [$(DbName)] TO DISK = N''$(BackupDir)$(DbName)_full_zstd.bak'' WITH INIT, COMPRESSION (ALGORITHM = ZSTD), CHECKSUM;');
+        SELECT 'ZSTD backup OK' AS Result;
+    END TRY
+    BEGIN CATCH
+        SELECT CONCAT('ZSTD backup failed: ', ERROR_NUMBER(), ' ', ERROR_MESSAGE()) AS Result;
+    END CATCH;
+END
+ELSE
+    SELECT CONCAT('ZSTD backup skipped: SQL Server ', CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(32)),
+                  ' has no ZSTD, which comes with SQL Server 2025') AS Result;
 SELECT TOP (3) b.database_name, b.type, CAST(b.backup_size / 1048576.0 AS DECIMAL(9,2)) AS SizeMB,
        CAST(b.compressed_backup_size / 1048576.0 AS DECIMAL(9,2)) AS CompressedMB, b.compression_algorithm, mf.physical_device_name
 FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily mf ON mf.media_set_id = b.media_set_id
