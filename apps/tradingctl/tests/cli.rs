@@ -35,10 +35,11 @@ async fn admin_sql(statements: &str) {
 fn version_names_the_build() {
     let o = tradingctl(&["--version"]);
     assert!(o.status.success());
+    let commit = option_env!("TRADING_COMMIT").unwrap_or("dev");
     assert_eq!(
         text(&o).0.trim(),
         format!(
-            "tradingctl {} (commit dev, features: none)",
+            "tradingctl {} (commit {commit}, features: none)",
             env!("CARGO_PKG_VERSION")
         )
     );

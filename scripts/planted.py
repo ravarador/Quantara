@@ -15,9 +15,14 @@ import os, pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def case(name, edits, test, expect=None):
-    """edits: [(file, old, new)], each old must occur exactly once in its file."""
-    return {"name": name, "edits": edits, "test": test, "expect": expect}
+def case(name, edits, test, expect=None, env=None):
+    """edits: [(file, old, new)], each old must occur exactly once in its file. env: extra variables for the test."""
+    return {"name": name, "edits": edits, "test": test, "expect": expect, "env": env}
+
+
+# The release script stamps the commit into each program (Doc 14, 14.8); these cases build with a stamp, so a
+# program that ignores it fails its version test.
+STAMP = {"TRADING_COMMIT": "0123456789ab"}
 
 
 ARCH_TEST = ["cargo", "test", "-q", "-p", "archcheck"]
@@ -45,6 +50,11 @@ TD = "apps/tradingd/src/lib.rs"
 TRADINGCTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--", "--include-ignored"]
 CU = "apps/tradingctl/src/user.rs"
 CT = "apps/tradingctl/src/terminal.rs"
+CL = "apps/tradingctl/src/lib.rs"
+
+
+TRADINGTASK_TEST = ["cargo", "test", "-q", "-p", "tradingtask"]
+TT = "apps/tradingtask/src/main.rs"
 
 
 def dep(crate_toml, line):
@@ -174,6 +184,8 @@ CASES = {
         case("S10 a stop seen where there is none", [(TD, "let _ = stop.wait_for(|s| *s).await;", "let _ = stop.wait_for(|s| !*s).await;")], TRADINGD_TEST),
         case("S11 the version line drops the commit", [(TD, '"tradingd {} (commit {}, features: none)",', '"tradingd {} (build {}, features: none)",')], TRADINGD_TEST),
         case("S12 heartbeats written as another component", [(TD, 'pub const COMPONENT: &str = "tradingd";', 'pub const COMPONENT: &str = "tradingd-svc";')], TRADINGD_TEST),
+        case("S13 the version line ignores the release's commit", [(TD, 'option_env!("TRADING_COMMIT").unwrap_or("dev")', '"dev"')],
+             ["cargo", "test", "-q", "-p", "tradingd", "--test", "service", "version"], env=STAMP),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.
@@ -192,6 +204,17 @@ CASES = {
         case("T13 the console shows what is typed", [(CT, "rpassword::prompt_password(prompt).map(Secret::new)", "rpassword::prompt_password_with_config(prompt, rpassword::ConfigBuilder::new().password_feedback_partial_mask('*', 128).build()).map(Secret::new)")], TRADINGCTL_TEST),
         case("T14 the console reads hidden answers with echo on", [(CT, "rpassword::prompt_password(prompt).map(Secret::new)", "{ let _ = rpassword::read_password; self.visible(prompt).map(Secret::new) }")], TRADINGCTL_TEST),
         case("T15 reset keeps the old PIN", [(CU, "tables::reset_user(c, &password_hash, &pin_hash)", "tables::reset_user(c, &password_hash, &user.pin_hash)")], TRADINGCTL_TEST),
+        # Its build stamp (B11).
+        case("T16 the version line ignores the release's commit", [(CL, 'option_env!("TRADING_COMMIT").unwrap_or("dev")', '"dev"')],
+             ["cargo", "test", "-q", "-p", "tradingctl", "--test", "cli", "version"], env=STAMP),
+    ],
+    "tradingtask": [
+        # Phase 0's command line (B11): the version line the release script checks, and nothing else accepted.
+        case("TT1 the version line ignores the release's commit", [(TT, 'option_env!("TRADING_COMMIT").unwrap_or("dev")', '"dev"')], TRADINGTASK_TEST, env=STAMP),
+        case("TT2 the version line drops the features", [(TT, '"tradingtask {} (commit {}, features: none)",', '"tradingtask {} (commit {})",')], TRADINGTASK_TEST, env=STAMP),
+        case("TT3 arguments after --version accepted", [(TT, 'if args.len() == 1 && args[0] == "--version" {', 'if args.first().is_some_and(|a| a == "--version") {')], TRADINGTASK_TEST, env=STAMP),
+        case("TT4 a refused command ends with success", [(TT, "    ExitCode::from(2)\n", "    ExitCode::SUCCESS\n")], TRADINGTASK_TEST, env=STAMP),
+        case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
     ],
 }
 
@@ -199,8 +222,8 @@ CASES = {
 NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
 
 
-def run(cmd):
-    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+def run(cmd, env=None):
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env={**os.environ, **env} if env else None)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -243,7 +266,7 @@ def main():
                 code, out = run(["cargo", "metadata", "--format-version", "1", "-q"])
                 if code != 0:
                     sys.exit(f"{c['name']}: cargo couldn't resolve the planted dependency:\n{out}")
-            code, out = run(c["test"])
+            code, out = run(c["test"], c["env"])
             if code == 0:
                 verdict = "MISSED"
             elif c["expect"]:
