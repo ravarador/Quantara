@@ -94,6 +94,20 @@ RL = "crates/risk/src/lib.rs"
 RS = "crates/risk/src/sizing.rs"
 
 
+STRAT_TEST = ["cargo", "test", "-q", "-p", "strategy"]
+# Every behaviour plant also changes a pinned code hash; skip that test so the behaviour tests have to catch it.
+STRAT_BEHAVIOUR = STRAT_TEST + ["--", "--skip", "each_versions_code_is_pinned"]
+STRAT_PIN = STRAT_TEST + ["--test", "catalogue"]
+PINNED = "a strategy's code changed"
+SO = "crates/strategy/src/strategies/orb.rs"
+SV = "crates/strategy/src/strategies/vwap_reclaim.rs"
+ST = "crates/strategy/src/strategies/trend_pullback.rs"
+SB = "crates/strategy/src/strategies/breakout_swing.rs"
+SC = "crates/strategy/src/common.rs"
+SI = "crates/strategy/src/indicators.rs"
+SL = "crates/strategy/src/lib.rs"
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -155,6 +169,8 @@ CASES = {
         case("N18 a parameter at its maximum refused", [(DSTR, "value > self.max", "value >= self.max")], DOMAIN_TEST, "3.0"),
         case("N19 the step grid counted from zero", [(DSTR, "!((value - self.min) % self.step).is_zero()", "!(value % self.step).is_zero()")], DOMAIN_TEST, "the grid starts at the minimum"),
         case("N20 the step grid ignored", [(DSTR, "if self.step > Decimal::ZERO && !((value - self.min) % self.step).is_zero() {", "if self.step < Decimal::ZERO {")], DOMAIN_TEST),
+        case("N21 0 accepted for every parameter", [(DSTR, "if self.zero_means_off && value.is_zero() {", "if value.is_zero() {")], DOMAIN_TEST),
+        case("N22 0 refused where it turns the feature off", [(DSTR, "if self.zero_means_off && value.is_zero() {", "if false && self.zero_means_off && value.is_zero() {")], DOMAIN_TEST),
     ],
     "testkit": [
         case("K1 advance goes back", [(KCLK, "            by >= Duration::zero(),\n", "            by >= Duration::days(-1),\n")], TESTKIT_TEST),
@@ -407,6 +423,77 @@ CASES = {
         case("TT3 arguments after --version accepted", [(TT, 'if args.len() == 1 && args[0] == "--version" {', 'if args.first().is_some_and(|a| a == "--version") {')], TRADINGTASK_TEST, env=STAMP),
         case("TT4 a refused command ends with success", [(TT, "    ExitCode::from(2)\n", "    ExitCode::SUCCESS\n")], TRADINGTASK_TEST, env=STAMP),
         case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
+    ],
+    "strategy": [
+        # What each strategy does (B23), with the hash pin skipped.
+        case("G1 ORB's range one minute longer", [(SO, 'let range_minutes = whole(p.range_minutes);', 'let range_minutes = whole(p.range_minutes) + 1;')], STRAT_BEHAVIOUR),
+        case('G2 ORB enters with a bar missing from the range', [(SO, 's.range_bars != range_minutes', 's.range_bars == 0')], STRAT_BEHAVIOUR),
+        case('G3 ORB counts a close at the range high as a breakout', [(SO, 'if bar.close > high && bar.close > vwap', 'if bar.close >= high && bar.close > vwap')], STRAT_BEHAVIOUR),
+        case('G4 ORB ignores VWAP', [(SO, 'bar.close > high && bar.close > vwap && rv', 'bar.close > high && (bar.close > vwap || true) && rv')], STRAT_BEHAVIOUR),
+        case('G5 ORB ignores relative volume', [(SO, 'rv >= p.rel_volume {', '(rv >= p.rel_volume || true) {')], STRAT_BEHAVIOUR),
+        case('G6 ORB enters at its deadline', [(SO, 'Decimal::from(f.minute) >= p.deadline_minute', 'Decimal::from(f.minute) > p.deadline_minute')], STRAT_BEHAVIOUR),
+        case('G7 ORB ignores stop_at_mid', [(SO, 'let stop = if p.stop_at_mid.is_zero() {', 'let stop = if true || p.stop_at_mid.is_zero() {')], STRAT_BEHAVIOUR),
+        case('G8 ORB ignores the maximum stop', [(SO, 'Some(p.max_stop_pct),', 'None,')], STRAT_BEHAVIOUR),
+        case('G9 ORB enters more than once a day', [(SO, '                s.entered = true;\n', '')], STRAT_BEHAVIOUR),
+        case('G10 ORB enters with a position open', [(SO, 'if position.is_some() || s.entered', 'if s.entered')], STRAT_BEHAVIOUR),
+        case("G11 ORB carries yesterday's range into today", [(SO, 'let mut s = if f.minute <= state.last_minute {', 'let mut s = if false && f.minute <= state.last_minute {')], STRAT_BEHAVIOUR),
+        case("G12 VWAP Reclaim's run one minute short", [(SV, 'if Decimal::from(below) < p.min_minutes_below', 'if Decimal::from(below) + Decimal::ONE < p.min_minutes_below')], STRAT_BEHAVIOUR),
+        case('G13 VWAP Reclaim counts a close at VWAP as below it', [(SV, 'if bar.close < vwap {', 'if bar.close <= vwap {')], STRAT_BEHAVIOUR),
+        case('G14 VWAP Reclaim enters on a close at VWAP', [(SV, 'if bar.close == vwap || position.is_some()', 'if position.is_some()')], STRAT_BEHAVIOUR),
+        case("G15 VWAP Reclaim ignores yesterday's close", [(SV, '            || !f.prev_close.is_some_and(|pc| bar.close > pc)\n', '')], STRAT_BEHAVIOUR),
+        case('G16 VWAP Reclaim enters at its deadline', [(SV, '|| Decimal::from(f.minute) >= p.deadline_minute', '|| Decimal::from(f.minute) > p.deadline_minute')], STRAT_BEHAVIOUR),
+        case('G17 VWAP Reclaim ignores relative volume', [(SV, '            || !f.rel_volume.is_some_and(|rv| rv >= p.rel_volume)\n', '')], STRAT_BEHAVIOUR),
+        case("G18 VWAP Reclaim's lookback one bar longer", [(SV, 'let lookback = whole(p.lookback_bars) as usize;', 'let lookback = whole(p.lookback_bars) as usize + 1;')], STRAT_BEHAVIOUR),
+        case("G19 VWAP Reclaim's lookback leaves out the entry bar", [(SV, 's.lows[s.lows.len() - lookback..]', 's.lows[s.lows.len() - lookback..s.lows.len() - 1]')], STRAT_BEHAVIOUR),
+        case('G20 VWAP Reclaim enters more than once a day', [(SV, 'if bar.close == vwap || position.is_some() || s.entered {', 'if bar.close == vwap || position.is_some() {')], STRAT_BEHAVIOUR),
+        case('G21 Trend Pullback enters at 10:00', [(ST, 'if s.entered || f.minute <= AFTER_MINUTE {', 'if s.entered || f.minute < AFTER_MINUTE {')], STRAT_BEHAVIOUR),
+        case("G22 Trend Pullback ignores yesterday's close against the 50-day average", [(ST, 'let uptrend = prev > sma50 &&', 'let uptrend = (prev > sma50 || true) &&')], STRAT_BEHAVIOUR),
+        case('G23 Trend Pullback ignores the 20-day average', [(ST, '&& sma20 > sma50 &&', '&& (sma20 > sma50 || true) &&')], STRAT_BEHAVIOUR),
+        case('G24 Trend Pullback takes an RSI at its maximum', [(ST, 'rsi2 < p.rsi2_max', 'rsi2 <= p.rsi2_max')], STRAT_BEHAVIOUR),
+        case('G25 Trend Pullback ignores VWAP', [(ST, '            && bar.close > vwap\n', '            && (bar.close > vwap || true)\n')], STRAT_BEHAVIOUR),
+        case('G26 Trend Pullback ignores the ATR multiple', [(ST, 'bar.close - p.atr_mult * atr,', 'bar.close - atr,')], STRAT_BEHAVIOUR),
+        case("G27 Trend Pullback's break-even needs more than 1R", [(ST, '>= p.breakeven_r * (pos.avg_cost - stop)', '> p.breakeven_r * (pos.avg_cost - stop)')], STRAT_BEHAVIOUR),
+        case('G28 Trend Pullback moves to break-even with it turned off', [(ST, '                && !p.breakeven_r.is_zero()\n', '')], STRAT_BEHAVIOUR),
+        case('G29 Trend Pullback moves a stop already at break-even again', [(ST, 'pos.stop.filter(|st| *st < pos.avg_cost)', 'pos.stop')], STRAT_BEHAVIOUR),
+        case("G30 Trend Pullback's time stop a day late", [(ST, 'Decimal::from(pos.days_held) >= p.max_days', 'Decimal::from(pos.days_held) > p.max_days')], STRAT_BEHAVIOUR),
+        case("G31 Trend Pullback's time stop at any time of day", [(ST, 'if f.hold_or_exit_due && Decimal::from(pos.days_held)', 'if Decimal::from(pos.days_held)')], STRAT_BEHAVIOUR),
+        case('G32 Breakout Swing refuses yesterday exactly at the near-high limit', [(SB, 'prev * hundred >= high20 * (hundred - p.near_high_pct)', 'prev * hundred > high20 * (hundred - p.near_high_pct)')], STRAT_BEHAVIOUR),
+        case('G33 Breakout Swing ignores the 50-day average', [(SB, 'near && prev > sma50 &&', 'near && (prev > sma50 || true) &&')], STRAT_BEHAVIOUR),
+        case('G34 Breakout Swing counts a close at the 20-day high as a breakout', [(SB, 'bar.close > high20 &&', 'bar.close >= high20 &&')], STRAT_BEHAVIOUR),
+        case('G35 Breakout Swing ignores relative volume', [(SB, 'rv >= p.rel_volume {', '(rv >= p.rel_volume || true) {')], STRAT_BEHAVIOUR),
+        case('G36 Breakout Swing ignores the ATR multiple', [(SB, 'high20 - p.atr_mult * atr,', 'high20 - atr,')], STRAT_BEHAVIOUR),
+        case('G37 Breakout Swing enters at its deadline', [(SB, 'Decimal::from(f.minute) >= p.deadline_minute', 'Decimal::from(f.minute) > p.deadline_minute')], STRAT_BEHAVIOUR),
+        case('G38 Breakout Swing trails before 1R', [(SB, 'highest - pos.avg_cost >= risk', 'highest - pos.avg_cost >= risk / Decimal::TWO')], STRAT_BEHAVIOUR),
+        case("G39 Breakout Swing's trail moves the stop down", [(SB, 'if trail > current {', 'if trail != current {')], STRAT_BEHAVIOUR),
+        case('G40 Breakout Swing forgets the highest close overnight', [(SB, '        if f.minute <= s.last_minute {\n            s.entered = false;\n', '        if f.minute <= s.last_minute {\n            s.entered = false;\n            s.highest_close = None;\n')], STRAT_BEHAVIOUR),
+        case('G41 Breakout Swing measures 1R from the trailed stop', [(SB, 'let initial = s.initial_stop.or(pos.stop);', 'let initial = pos.stop;')], STRAT_BEHAVIOUR),
+        case("G42 Breakout Swing trails by the entry's ATR multiple", [(SB, 'floor_cent(highest - p.trail_atr * atr)', 'floor_cent(highest - p.atr_mult * atr)')], STRAT_BEHAVIOUR),
+        case('G43 Breakout Swing sets a target with it turned off', [(SB, 'let target = (!p.target_r.is_zero()).then_some(p.target_r);', 'let target = Some(p.target_r);')], STRAT_BEHAVIOUR),
+        case("G44 Breakout Swing's time stop a day late", [(SB, 'Decimal::from(pos.days_held) >= p.max_days', 'Decimal::from(pos.days_held) > p.max_days')], STRAT_BEHAVIOUR),
+        case('G45 stops rounded to the nearest cent', [(SC, 'x.round_dp_with_strategy(2, RoundingStrategy::ToNegativeInfinity)', 'x.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)')], STRAT_BEHAVIOUR),
+        case('G46 a break-even stop rounded down', [(SC, 'x.round_dp_with_strategy(2, RoundingStrategy::ToPositiveInfinity)', 'x.round_dp_with_strategy(2, RoundingStrategy::ToNegativeInfinity)')], STRAT_BEHAVIOUR),
+        case('G47 a stop at the price accepted', [(SC, '|| stop >= close {', '|| stop > close {')], STRAT_BEHAVIOUR),
+        case('G48 a stop of zero accepted', [(SC, 'if stop <= Decimal::ZERO ||', 'if stop < Decimal::ZERO ||')], STRAT_BEHAVIOUR),
+        case('G49 a stop exactly at the maximum refused', [(SC, 'risk * Decimal::ONE_HUNDRED > m * close', 'risk * Decimal::ONE_HUNDRED >= m * close')], STRAT_BEHAVIOUR),
+        case('G50 the target measured from the stop', [(SC, 'floor_cent(close + r * risk)', 'floor_cent(stop + r * risk)')], STRAT_BEHAVIOUR),
+        case('G51 parameters not checked against the envelope', [(SC, 'range.check(*value)?;', 'let _ = range.check(*value);')], STRAT_BEHAVIOUR),
+        case('G52 the moving average divides by n + 1', [(SI, 'Some(sum / Decimal::from(n))', 'Some(sum / Decimal::from(n + 1))')], STRAT_BEHAVIOUR),
+        case("G53 RSI's gains averaged without Wilder's smoothing", [(SI, 'avg_gain = (avg_gain * (nd - Decimal::ONE) + gain(c)) / nd;', 'avg_gain = (avg_gain + gain(c)) / Decimal::TWO;')], STRAT_BEHAVIOUR),
+        case('G54 a flat RSI is 100', [(SI, '            Decimal::from(50)\n', '            hundred\n')], STRAT_BEHAVIOUR),
+        case('G55 the true range ignores gaps', [(SI, '    (bar.high - bar.low)\n        .max((bar.high - prev_close).abs())\n        .max((bar.low - prev_close).abs())', '    (bar.high - bar.low).max(prev_close - prev_close)')], STRAT_BEHAVIOUR),
+        case('G56 ATR seeded from the first true range', [(SI, 'let mut a: Decimal = trs[..n].iter().sum::<Decimal>() / nd;', 'let mut a: Decimal = trs[0];')], STRAT_BEHAVIOUR),
+        case('G57 VWAP from closes', [(SI, 'let typical = (bar.high + bar.low + bar.close) / Decimal::from(3);', 'let typical = bar.close;')], STRAT_BEHAVIOUR),
+        case('G58 relative volume with fewer than 10 sessions', [(SI, 'if n < REL_VOLUME_SESSIONS || minute == 0 {', 'if n == 0 || minute == 0 {'), (SI, 'self.volume_history[n - REL_VOLUME_SESSIONS..]', 'self.volume_history[n.saturating_sub(REL_VOLUME_SESSIONS)..]'), (SI, 'sma(&same_minute?, REL_VOLUME_SESSIONS)', 'sma(&same_minute?, n.min(REL_VOLUME_SESSIONS))')], STRAT_BEHAVIOUR),
+        case('G59 relative volume counts a missing minute as 0', [(SI, '.map(|s| s.get(i).copied())', '.map(|s| Some(s.get(i).copied().unwrap_or(Decimal::ZERO)))')], STRAT_BEHAVIOUR),
+        case('G60 the 20-day high from closes', [(SI, 'bars[bars.len() - n..].iter().map(|b| b.high).max()', 'bars[bars.len() - n..].iter().map(|b| b.close).max()')], STRAT_BEHAVIOUR),
+        case("G61 yesterday's close taken from the oldest day", [(SI, 'prev_close: closes.last().copied(),', 'prev_close: closes.first().copied(),')], STRAT_BEHAVIOUR),
+        case('G62 the 2-period RSI over 3', [(SI, 'rsi2: rsi(&closes, 2),', 'rsi2: rsi(&closes, 3),')], STRAT_BEHAVIOUR),
+        case('G63 the 14-day ATR over 13', [(SI, 'atr14: atr(daily, 14),', 'atr14: atr(daily, 13),')], STRAT_BEHAVIOUR),
+        case('G64 a horizon written the wrong way round', [(SL, 'Horizon::Intraday => "INTRADAY",', 'Horizon::Intraday => "MULTIDAY",')], STRAT_BEHAVIOUR),
+        # Any change to a strategy's code, even a comment, fails the pin.
+        case('G65 a comment added to ORB', [(SO, 'pub struct Orb;', '// A comment, which changes the code all the same.\npub struct Orb;')], STRAT_PIN, PINNED),
+        case('G66 a comment added to the shared indicators', [(SI, '/// The mean of the last `n` values.', '/// The mean of the last `n` values, the plain average.')], STRAT_PIN, PINNED),
+        case('G67 the hash leaves out the shared code', [(SL, 'for part in std::iter::once(own).chain(SHARED) {', 'for part in std::iter::once(own).chain(SHARED.into_iter().take(0)) {')], STRAT_PIN, PINNED),
     ],
 }
 

@@ -19,20 +19,37 @@ pub struct PositionView {
     pub avg_cost: Decimal,
     pub entry_strategy: &'static str,
     pub entry_version: u32,
+    /// The working protective stop.
     pub stop: Option<Decimal>,
+    /// Sessions held, counting the entry day as day 1 (Doc 5, 5.7).
+    pub days_held: u32,
 }
 
-/// Indicators the engine works out once per bar and gives to every strategy.
+/// What the engine works out once per bar and gives to every strategy (Doc 5, 5.7). The daily figures come from
+/// earlier sessions only, so nothing a strategy sees is from the future. `None` means not enough history, and a
+/// strategy then doesn't enter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Features {
+    /// Minutes from the session's open to this bar's close: 1 for the first 1-minute bar, 30 for the bar that
+    /// closes at 10:00 New York time.
+    pub minute: u32,
+    /// Whether this bar closes at the hold-or-exit time, when multi-day strategies apply their time stop.
+    pub hold_or_exit_due: bool,
+    /// The session's volume-weighted average price so far, from each bar's (high + low + close) / 3.
     pub vwap: Option<Decimal>,
+    /// This bar's volume against the average for the same minute over the last 10 sessions.
+    pub rel_volume: Option<Decimal>,
+    /// Yesterday's close.
+    pub prev_close: Option<Decimal>,
+    /// Wilder's average true range over 14 daily bars.
     pub atr14: Option<Decimal>,
+    pub sma5: Option<Decimal>,
     pub sma20: Option<Decimal>,
     pub sma50: Option<Decimal>,
-    pub rsi14: Option<Decimal>,
-    pub opening_range_high: Option<Decimal>,
-    pub opening_range_low: Option<Decimal>,
-    pub rel_volume: Option<Decimal>,
+    /// Wilder's RSI over 2 daily closes.
+    pub rsi2: Option<Decimal>,
+    /// The highest daily high of the last 20 sessions.
+    pub high20: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,19 +70,24 @@ pub enum Signal {
 }
 
 /// The allowed values of one numeric parameter: `min` to `max` in steps of `step` from `min`. The AI may only
-/// choose inside it (Doc 6).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// choose inside it (Doc 6). It serializes as `ref.Strategy.EnvelopeJson` has it, with decimals as strings.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ParamRange {
     pub name: &'static str,
     pub min: Decimal,
     pub max: Decimal,
     pub step: Decimal,
     pub default: Decimal,
+    /// 0 is also allowed, and turns the feature off, as for "break-even at 0.5 to 2 R or off".
+    pub zero_means_off: bool,
 }
 
 impl ParamRange {
     /// Refuses a value below `min`, above `max`, or off the step grid.
     pub fn check(&self, value: Decimal) -> Result<(), ParamError> {
+        if self.zero_means_off && value.is_zero() {
+            return Ok(());
+        }
         if value < self.min || value > self.max {
             return Err(ParamError(format!(
                 "{} = {value} is outside {} to {}",
@@ -97,10 +119,16 @@ impl std::error::Error for ParamError {}
 pub trait Strategy: Send + Sync + 'static {
     type Params: Clone + Send + Sync + serde::de::DeserializeOwned + serde::Serialize;
     type State: Clone + Default + Send + Sync;
+    /// `ref.Strategy.Code`, at most 32 characters.
     const CODE: &'static str;
+    /// Goes up with every change to what the strategy does; results are always reported per version.
     const VERSION: u32;
     const HORIZON: Horizon;
+    /// `ref.Strategy.Description`, at most 400 characters.
+    const DESCRIPTION: &'static str;
     fn envelope() -> Vec<ParamRange>;
+    /// The envelope's defaults.
+    fn default_params() -> Self::Params;
     fn validate(params: &Self::Params) -> Result<(), ParamError>;
     fn on_bar(
         params: &Self::Params,
@@ -126,6 +154,7 @@ mod tests {
             max: d("3.0"),
             step: d("0.5"),
             default: d("2.0"),
+            zero_means_off: false,
         }
     }
 
@@ -168,6 +197,16 @@ mod tests {
             "a zero step means any value in range"
         );
         assert_eq!(r.check(r.default), Ok(()));
+        assert!(
+            r.check(Decimal::ZERO).is_err(),
+            "0 is outside unless it means off"
+        );
+        let off = ParamRange {
+            zero_means_off: true,
+            ..range()
+        };
+        assert_eq!(off.check(Decimal::ZERO), Ok(()));
+        assert!(off.check(d("0.5")).is_err(), "only 0 itself is let through");
         let offset = ParamRange {
             min: d("0.3"),
             max: d("2.3"),

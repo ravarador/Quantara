@@ -4,8 +4,19 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "The shared indicators and the v1 strategies with their parameter envelopes: pure functions of closed bars (Doc 5, 5.7)."
 
 [dependencies]
+domain = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+proptest = { workspace = true }
+testkit = { workspace = true }
 
 [lints]
 workspace = true

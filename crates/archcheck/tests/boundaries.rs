@@ -200,6 +200,7 @@ const PRESENT: &[(&str, &str, &str)] = &[
     ("B12", "tradingctl", "ops"),
     ("B20", "execution", "domain"),
     ("B22", "risk", "domain"),
+    ("B23", "strategy", "domain"),
     // ("B28", "ai", "domain"),
     // ("B40", "api", "engine"),
     // ("B40", "tradingd", "api"),
