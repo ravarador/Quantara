@@ -1,7 +1,10 @@
 //! Runs the tradingctl program itself. The tests that need SQL Server are ignored by a plain `cargo test`; see
 //! crates/store/tests/sqlserver.rs for how to point them at a server. They rely on the debug build's test login.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use common::config;
+use std::path::Path;
 use std::process::{Command, Output};
 
 fn tradingctl(args: &[&str]) -> Output {
@@ -18,49 +21,8 @@ fn text(o: &Output) -> (String, String) {
     )
 }
 
-/// The shipped example config, pointed at `database` and at folders under `dir`.
-fn config(dir: &Path, database: &str) -> PathBuf {
-    let example = include_str!("../../../config/tradingd.example.toml");
-    let d = dir.display();
-    let t = example
-        .replace(
-            "database = \"Trading\"",
-            &format!("database = \"{database}\""),
-        )
-        .replace(r"data = 'C:\ProgramData\Trading'", &format!("data = '{d}'"))
-        .replace(
-            r"logs = 'C:\ProgramData\Trading\logs'",
-            &format!("logs = '{d}/logs'"),
-        )
-        .replace(
-            r"secrets = 'C:\ProgramData\Trading\secrets.dpapi'",
-            &format!("secrets = '{d}/secrets.dpapi'"),
-        );
-    let p = dir.join("tradingd.toml");
-    std::fs::write(&p, t).unwrap();
-    p
-}
-
-fn sql(login_db: &str) -> store::Settings {
-    let user = std::env::var("TRADING_TEST_SQL_LOGIN").expect("set TRADING_TEST_SQL_LOGIN");
-    store::Settings {
-        host: "127.0.0.1".into(),
-        port: 1433,
-        database: login_db.into(),
-        login: if user == "windows" {
-            store::Login::Windows
-        } else {
-            store::Login::Sql {
-                user,
-                password: std::env::var("TRADING_TEST_SQL_PASSWORD").unwrap_or_default(),
-            }
-        },
-        application_name: "tradingctl-tests".into(),
-    }
-}
-
 async fn admin_sql(statements: &str) {
-    let mut m = store::connect(&sql("master")).await.unwrap();
+    let mut m = store::connect(&common::settings("master")).await.unwrap();
     m.simple_query(statements)
         .await
         .unwrap()
@@ -84,11 +46,37 @@ fn version_names_the_build() {
 
 #[test]
 fn unknown_commands_and_options_are_refused_with_the_usage() {
-    for args in [&["frobnicate"][..], &["migrate", "--force"], &[]] {
+    for args in [
+        &["frobnicate"][..],
+        &["migrate", "--force"],
+        &[],
+        &["user"],
+        &["user", "delete"],
+        &["user", "create", "--db-dir", "db"],
+    ] {
         let o = tradingctl(args);
         assert!(!o.status.success(), "{args:?}");
         let (_, err) = text(&o);
         assert!(err.contains("Usage:"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn the_user_commands_need_a_console_and_check_that_first() {
+    // Command::output gives the program no input at all, as a pipe or a scheduled task would.
+    let d = tempfile::tempdir().unwrap();
+    let missing = d.path().join("nope.toml");
+    for which in ["create", "reset", "set-pin"] {
+        let o = tradingctl(&["user", which, "--config", missing.to_str().unwrap()]);
+        assert!(!o.status.success(), "{which}");
+        let (out, err) = text(&o);
+        assert_eq!(out, "", "{which}");
+        assert_eq!(
+            err.trim(),
+            "tradingctl: the user commands need a console window: they ask for the password and the PIN there, \
+             and never read them from a file or a pipe",
+            "{which}"
+        );
     }
 }
 

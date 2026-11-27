@@ -18,6 +18,8 @@ bb8 = "=0.9.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4.3"
 proptest = "=1.12.0"
+# 7.5.5 puts the console back before Ctrl+C ends the program, so the console doesn't stay silent afterwards.
+rpassword = "7.5.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"

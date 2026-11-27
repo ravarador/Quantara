@@ -42,6 +42,11 @@ TRADINGD_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--", "--include-ignor
 TD = "apps/tradingd/src/lib.rs"
 
 
+TRADINGCTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--", "--include-ignored"]
+CU = "apps/tradingctl/src/user.rs"
+CT = "apps/tradingctl/src/terminal.rs"
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -100,6 +105,13 @@ CASES = {
         case("PW9 a 5-digit PIN accepted", [(PW, "if !(MIN_PIN_DIGITS..=MAX_PIN_DIGITS).contains(&n) {", "if !(MIN_PIN_DIGITS - 1..=MAX_PIN_DIGITS).contains(&n) {")], OPS_TEST),
         case("PW10 descending runs accepted", [(PW, "if steps.iter().all(|&s| s == 1) || steps.iter().all(|&s| s == -1) {", "if steps.iter().all(|&s| s == 1) {")], OPS_TEST),
         case("PW11 the PIN may equal the password", [(PW, "if password.expose() == pin.expose() {", "if password.expose() == pin.expose() && false {")], OPS_TEST),
+        case("PW12 the PIN may equal the password known by its hash", [(PW, "    if verify(pin, password_hash) {", "    if verify(pin, password_hash) && false {")], OPS_TEST),
+        # The username (B12).
+        case("UN1 a two-character username accepted", [(PW, "if !(MIN_USERNAME_CHARS..=MAX_USERNAME_CHARS).contains(&n) {", "if !(MIN_USERNAME_CHARS - 1..=MAX_USERNAME_CHARS).contains(&n) {")], OPS_TEST),
+        case("UN2 a 33-character username accepted", [(PW, "if !(MIN_USERNAME_CHARS..=MAX_USERNAME_CHARS).contains(&n) {", "if !(MIN_USERNAME_CHARS..=MAX_USERNAME_CHARS + 1).contains(&n) {")], OPS_TEST),
+        case("UN3 a space accepted", [(PW, "matches!(c, '.' | '_' | '-')", "matches!(c, '.' | '_' | '-' | ' ')")], OPS_TEST),
+        case("UN4 letters beyond A to Z accepted", [(PW, ".all(|c| c.is_ascii_alphanumeric() || matches!", ".all(|c| c.is_alphanumeric() || matches!")], OPS_TEST),
+        case("UN5 a digit first accepted", [(PW, "if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {", "if !name.starts_with(|c: char| c.is_ascii_alphanumeric()) {")], OPS_TEST),
         # tradingd.toml.
         case("C1 unknown keys accepted in [market_data]", [(CFG, "#[derive(Debug, Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct MarketData {", "#[derive(Debug, Deserialize)]\npub struct MarketData {")], OPS_TEST),
         case("C2 the dashboard may listen beyond this PC", [(CFG, "if !listen.ip().is_loopback() {", "if listen.ip().is_multicast() {")], OPS_TEST),
@@ -163,10 +175,28 @@ CASES = {
         case("S11 the version line drops the commit", [(TD, '"tradingd {} (commit {}, features: none)",', '"tradingd {} (build {}, features: none)",')], TRADINGD_TEST),
         case("S12 heartbeats written as another component", [(TD, 'pub const COMPONENT: &str = "tradingd";', 'pub const COMPONENT: &str = "tradingd-svc";')], TRADINGD_TEST),
     ],
+    "tradingctl": [
+        # The user commands (B12): how they ask, what they check, and what they store.
+        case("T1 a new password or PIN asked for with a visible prompt", [(CU, '.hidden(&format!("New {what}, {rule} (not shown as you type): "))', '.visible(&format!("New {what}, {rule} (not shown as you type): ")).map(Secret::new)')], TRADINGCTL_TEST),
+        case("T2 the second entry asked for with a visible prompt", [(CU, '.hidden(&format!("The same {what} again: "))', '.visible(&format!("The same {what} again: ")).map(Secret::new)')], TRADINGCTL_TEST),
+        case("T3 the two entries not compared", [(CU, "if again.expose() != first.expose() {", "if again.expose() != first.expose() && false {")], TRADINGCTL_TEST),
+        case("T4 the password rules skipped", [(CU, "        passwords::check_password,\n", "        |_: &Secret| Ok(()),\n")], TRADINGCTL_TEST),
+        case("T5 the new PIN may equal the new password", [(CU, "let pin = ask_pin(t, |pin| passwords::check_pin_differs(&password, pin))?;", "let pin = ask_pin(t, |_| Ok(()))?;")], TRADINGCTL_TEST),
+        case("T6 set-pin takes the password as the PIN", [(CU, "passwords::check_pin_differs_from_hash(pin, &user.password_hash)", "Ok(())")], TRADINGCTL_TEST),
+        case("T7 the password's hash stored as the PIN's", [(CU, "Ok((passwords::hash(&password)?, passwords::hash(&pin)?))", "Ok((passwords::hash(&password)?, passwords::hash(&password)?))")], TRADINGCTL_TEST),
+        case("T8 create asks before checking for a user", [(CU, "if let Some(u) = tables::users(c).await?.first() {", "if let Some(u) = tables::users(c).await?.first().filter(|_| false) {")], TRADINGCTL_TEST),
+        case("T9 a fourth try", [(CU, "pub const TRIES: usize = 3;", "pub const TRIES: usize = 4;")], TRADINGCTL_TEST),
+        case("T10 no console needed", [(CT, "if !io::stdin().is_terminal() {", "if io::stdin().is_terminal() && false {")], TRADINGCTL_TEST),
+        case("T11 spaces kept around the username", [(CU, "let name = typed.trim();", "let name = typed.as_str();")], TRADINGCTL_TEST),
+        case("T12 a refused value shown with its reason", [(CU, "            t.say(&e.to_string());\n            continue;", "            t.say(&format!(\"{e} ({})\", first.expose()));\n            continue;")], TRADINGCTL_TEST),
+        case("T13 the console shows what is typed", [(CT, "rpassword::prompt_password(prompt).map(Secret::new)", "rpassword::prompt_password_with_config(prompt, rpassword::ConfigBuilder::new().password_feedback_partial_mask('*', 128).build()).map(Secret::new)")], TRADINGCTL_TEST),
+        case("T14 the console reads hidden answers with echo on", [(CT, "rpassword::prompt_password(prompt).map(Secret::new)", "{ let _ = rpassword::read_password; self.visible(prompt).map(Secret::new) }")], TRADINGCTL_TEST),
+        case("T15 reset keeps the old PIN", [(CU, "tables::reset_user(c, &password_hash, &pin_hash)", "tables::reset_user(c, &password_hash, &user.pin_hash)")], TRADINGCTL_TEST),
+    ],
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
 
 
 def run(cmd):

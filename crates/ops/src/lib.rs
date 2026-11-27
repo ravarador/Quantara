@@ -7,7 +7,7 @@
 //! * [`alerts`]: when an alert goes to the dashboard and when it also goes to Telegram.
 //! * [`secrets`]: the secrets file (SEC-3): one DPAPI blob per secret, values that never print.
 //! * [`selftest`]: the DPAPI self-test the service runs at every start (Stage 5, S5.6).
-//! * [`passwords`]: Argon2id hashes of your dashboard password and PIN, and their rules.
+//! * [`passwords`]: Argon2id hashes of your dashboard password and PIN, and the rules for them and the username.
 //! * [`config`]: reading and checking `tradingd.toml`.
 //!
 //! `unsafe` is denied here, as everywhere, except in the DPAPI module, which allows it for its two Windows calls.

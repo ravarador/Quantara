@@ -1,6 +1,7 @@
-//! Your dashboard password and PIN (Doc 4; Doc 10, 10.2). Only their Argon2id hashes are kept, in `ops.AppUser`, as
-//! PHC strings (`$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>`), which V001's `CK_AppUser_Hashes` check accepts.
-//! Hashing takes about a fifth of a second on purpose; the service runs it on Tokio's blocking pool (Doc 2).
+//! Your dashboard username, password and PIN (Doc 4; Doc 10, 10.2). Only the Argon2id hashes of the password and PIN
+//! are kept, in `ops.AppUser`, as PHC strings (`$argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>`), which V001's
+//! `CK_AppUser_Hashes` check accepts. Hashing takes about a fifth of a second on purpose; the service runs it on
+//! Tokio's blocking pool (Doc 2).
 
 use crate::secrets::Secret;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
@@ -14,6 +15,12 @@ pub const MAX_PASSWORD_CHARS: usize = 128;
 /// The PIN is digits only, typed for every action that raises risk (Doc 4, 4.3).
 pub const MIN_PIN_DIGITS: usize = 6;
 pub const MAX_PIN_DIGITS: usize = 12;
+/// The username is typed at the sign-in page. [Recommendation: short, and plain enough to type the same way every
+/// time; `ops.AppUser.Username` holds up to 64]
+pub const MIN_USERNAME_CHARS: usize = 3;
+pub const MAX_USERNAME_CHARS: usize = 32;
+
+const PIN_SAME_AS_PASSWORD: &str = "The PIN must be different from the password.";
 
 /// OWASP's recommended minimum for Argon2id: 19 MiB of memory, 2 passes, 1 lane. Written out, rather than taken from
 /// `Argon2::default()`, so an upgrade of the crate can't change them silently.
@@ -108,8 +115,40 @@ pub fn check_pin(pin: &Secret) -> Result<(), PasswordError> {
 /// The PIN must differ from the password, so seeing one doesn't give away the other.
 pub fn check_pin_differs(password: &Secret, pin: &Secret) -> Result<(), PasswordError> {
     if password.expose() == pin.expose() {
+        return Err(PasswordError::Rule(PIN_SAME_AS_PASSWORD.into()));
+    }
+    Ok(())
+}
+
+/// The same rule when only the password's hash is known, as in `tradingctl user set-pin`.
+pub fn check_pin_differs_from_hash(pin: &Secret, password_hash: &str) -> Result<(), PasswordError> {
+    if verify(pin, password_hash) {
+        return Err(PasswordError::Rule(PIN_SAME_AS_PASSWORD.into()));
+    }
+    Ok(())
+}
+
+/// The username rules: 3 to 32 characters, only the letters A to Z in either case, digits, `.`, `_` and `-`, and a
+/// letter first. No spaces or look-alike letters, so it is typed the same way every time.
+pub fn check_username(name: &str) -> Result<(), PasswordError> {
+    let n = name.chars().count();
+    if !(MIN_USERNAME_CHARS..=MAX_USERNAME_CHARS).contains(&n) {
+        return Err(PasswordError::Rule(format!(
+            "The username needs {MIN_USERNAME_CHARS} to {MAX_USERNAME_CHARS} characters; it has {n}."
+        )));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
         return Err(PasswordError::Rule(
-            "The PIN must be different from the password.".into(),
+            "The username can only contain the letters A to Z, the digits 0 to 9, dots, dashes and underscores."
+                .into(),
+        ));
+    }
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(PasswordError::Rule(
+            "The username must start with a letter.".into(),
         ));
     }
     Ok(())
@@ -264,5 +303,45 @@ mod tests {
     fn the_pin_must_differ_from_the_password() {
         assert!(check_pin_differs(&s("482916482916"), &s("482916482916")).is_err());
         assert!(check_pin_differs(&s("correct horse"), &s("482916")).is_ok());
+    }
+
+    #[test]
+    fn the_pin_must_differ_from_the_password_known_only_by_its_hash() {
+        let h = hash(&s("482916482916")).unwrap();
+        let e = check_pin_differs_from_hash(&s("482916482916"), &h).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "The PIN must be different from the password."
+        );
+        assert!(check_pin_differs_from_hash(&s("4829164829"), &h).is_ok());
+        assert!(check_pin_differs_from_hash(&s("482916482917"), &h).is_ok());
+    }
+
+    #[test]
+    fn username_rules() {
+        for good in [
+            "trader",
+            "abc",
+            "Trader-2.day_one",
+            "a1234567890123456789012345678901",
+        ] {
+            assert!(check_username(good).is_ok(), "{good:?}");
+        }
+        assert_eq!(MAX_USERNAME_CHARS, 32);
+        for (bad, why) in [
+            ("", "3 to 32"),
+            ("ab", "3 to 32"),
+            ("a12345678901234567890123456789012", "3 to 32"),
+            ("day trader", "only contain"),
+            ("trader\n", "only contain"),
+            ("träder", "only contain"),
+            ("trader@home", "only contain"),
+            ("1trader", "start with a letter"),
+            ("_trader", "start with a letter"),
+            ("-trader", "start with a letter"),
+        ] {
+            let e = check_username(bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
     }
 }

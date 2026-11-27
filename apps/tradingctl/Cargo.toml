@@ -4,15 +4,17 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The admin commands: migrate, and from B12 the user and PIN (Doc 14, 14.5)."
+description = "The admin commands: migrate, and your dashboard user and PIN (Doc 14, 14.5)."
 
 [dependencies]
 anyhow = { workspace = true }
 ops = { workspace = true }
+rpassword = { workspace = true }
 store = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
