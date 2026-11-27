@@ -21,10 +21,23 @@ pub fn admin_login() -> Login {
     }
 }
 
+/// The test server: TRADING_TEST_SQL_HOST and TRADING_TEST_SQL_PORT, by default 127.0.0.1 and 1433.
+pub fn test_server() -> (String, u16) {
+    let host = std::env::var("TRADING_TEST_SQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = match std::env::var("TRADING_TEST_SQL_PORT") {
+        Ok(p) => p
+            .parse()
+            .unwrap_or_else(|_| panic!("TRADING_TEST_SQL_PORT must be a port number, not {p:?}")),
+        Err(_) => 1433,
+    };
+    (host, port)
+}
+
 pub fn settings(database: &str) -> Settings {
+    let (host, port) = test_server();
     Settings {
-        host: "127.0.0.1".into(),
-        port: 1433,
+        host,
+        port,
         database: database.into(),
         login: admin_login(),
         application_name: "tradingctl-tests".into(),
@@ -39,7 +52,14 @@ pub fn repo_db() -> PathBuf {
 pub fn config(dir: &Path, database: &str) -> PathBuf {
     let example = include_str!("../../../../config/tradingd.example.toml");
     let d = dir.display();
+    let (host, port) = test_server();
+    let server = "host = \"127.0.0.1\"\nport = 1433\n";
+    assert!(
+        example.contains(server),
+        "the example's [database] has moved"
+    );
     let t = example
+        .replace(server, &format!("host = \"{host}\"\nport = {port}\n"))
         .replace(
             "database = \"Trading\"",
             &format!("database = \"{database}\""),

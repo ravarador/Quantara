@@ -107,8 +107,9 @@ async fn at_a_terminal_the_password_and_pin_are_never_shown() {
         ],
         &all,
     );
+    let (host, port) = common::test_server();
     assert!(
-        screen.contains(&format!("Database 127.0.0.1:1433/{}", db.name)),
+        screen.contains(&format!("Database {host}:{port}/{}", db.name)),
         "{screen}"
     );
     assert!(

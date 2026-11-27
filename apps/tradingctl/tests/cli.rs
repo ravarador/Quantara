@@ -126,8 +126,9 @@ async fn migrate_applies_v001_once_and_refuses_an_edited_file() {
     let o = tradingctl(&args);
     let (out, err) = text(&o);
     assert!(o.status.success(), "{out}{err}");
+    let (host, port) = common::test_server();
     assert!(
-        out.contains(&format!("Database 127.0.0.1:1433/{name}")),
+        out.contains(&format!("Database {host}:{port}/{name}")),
         "{out}"
     );
     assert!(out.contains("V001 baseline: applied, 68 batches"), "{out}");

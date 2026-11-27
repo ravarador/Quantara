@@ -32,8 +32,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File db\tests\run_db_tests.ps1
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    # The SQL Server instance (Doc 11, 11.5).
-    [string]$Server = '127.0.0.1',
+    # The SQL Server instance (Doc 11, 11.5). localhost, not 127.0.0.1: on the PC, sqlcmd's Windows sign-in over TCP
+    # to 127.0.0.1 fails ("Cannot generate SSPI context") while localhost works. tradingd's own driver signs in over
+    # 127.0.0.1 without trouble, because it uses NTLM directly where sqlcmd negotiates.
+    [string]$Server = 'localhost',
     # The throw-away test database: its name starts with TradingTest.
     [string]$Database = 'TradingTest',
     # Where T003 writes its test backups. Left out, the instance's default backup folder.

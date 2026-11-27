@@ -3,7 +3,8 @@
 //! These are ignored by a plain `cargo test`. To run them, point them at a server where they may create databases:
 //!     TRADING_TEST_SQL_LOGIN=windows                  your own Windows login (Windows only)
 //!     TRADING_TEST_SQL_LOGIN=sa TRADING_TEST_SQL_PASSWORD=...   a SQL login, as in this project's container
-//! then `cargo test -p store -- --ignored`. The server is 127.0.0.1:1433.
+//! then `cargo test -p store -- --ignored`. The server is 127.0.0.1:1433, unless TRADING_TEST_SQL_HOST and
+//! TRADING_TEST_SQL_PORT name another one on this PC, such as a second SQL Server for trading only.
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -28,10 +29,23 @@ fn admin_login() -> Login {
     }
 }
 
+/// The test server: TRADING_TEST_SQL_HOST and TRADING_TEST_SQL_PORT, by default 127.0.0.1 and 1433.
+fn test_server() -> (String, u16) {
+    let host = std::env::var("TRADING_TEST_SQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = match std::env::var("TRADING_TEST_SQL_PORT") {
+        Ok(p) => p
+            .parse()
+            .unwrap_or_else(|_| panic!("TRADING_TEST_SQL_PORT must be a port number, not {p:?}")),
+        Err(_) => 1433,
+    };
+    (host, port)
+}
+
 fn settings(database: &str, login: Login) -> Settings {
+    let (host, port) = test_server();
     Settings {
-        host: "127.0.0.1".into(),
-        port: 1433,
+        host,
+        port,
         database: database.into(),
         login,
         application_name: "store-tests".into(),

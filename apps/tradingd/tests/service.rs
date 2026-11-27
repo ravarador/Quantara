@@ -2,7 +2,8 @@
 //!
 //! The tests marked `needs SQL Server` are ignored by a plain `cargo test`; they make their own database and drop it
 //! at the end. To run them, see crates/store/tests/sqlserver.rs: `TRADING_TEST_SQL_LOGIN=sa
-//! TRADING_TEST_SQL_PASSWORD=... cargo test -p tradingd -- --include-ignored`. The server is 127.0.0.1:1433.
+//! TRADING_TEST_SQL_PASSWORD=... cargo test -p tradingd -- --include-ignored`. The server is 127.0.0.1:1433,
+//! unless TRADING_TEST_SQL_HOST and TRADING_TEST_SQL_PORT name another one (crates/store/tests/sqlserver.rs).
 
 use ops::secrets::{DpapiScope, Protector, SecretError};
 use serde_json::Value;
@@ -64,6 +65,19 @@ fn admin_login() -> Login {
     }
 }
 
+/// The test server: TRADING_TEST_SQL_HOST and TRADING_TEST_SQL_PORT, by default 127.0.0.1 and 1433.
+fn test_server() -> (String, u16) {
+    let host = std::env::var("TRADING_TEST_SQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = match std::env::var("TRADING_TEST_SQL_PORT") {
+        Ok(p) => p
+            .parse()
+            .unwrap_or_else(|_| panic!("TRADING_TEST_SQL_PORT must be a port number, not {p:?}")),
+        Err(_) => 1433,
+    };
+    (host, port)
+}
+
+/// A port on 127.0.0.1, for the tests that need a server that isn't there or never answers.
 fn settings(port: u16, database: &str, login: Login) -> Settings {
     Settings {
         host: "127.0.0.1".into(),
@@ -71,6 +85,14 @@ fn settings(port: u16, database: &str, login: Login) -> Settings {
         database: database.into(),
         login,
         application_name: "tradingd-tests".into(),
+    }
+}
+
+fn on_test_server(database: &str, login: Login) -> Settings {
+    let (host, port) = test_server();
+    Settings {
+        host,
+        ..settings(port, database, login)
     }
 }
 
@@ -96,7 +118,7 @@ impl TestDb {
             .unwrap()
             .subsec_nanos();
         let name = format!("TradingdTest_{tag}_{}_{nanos}", std::process::id());
-        let mut m = store::connect(&settings(1433, "master", admin_login()))
+        let mut m = store::connect(&on_test_server("master", admin_login()))
             .await
             .expect("connect to master");
         m.simple_query(format!(
@@ -121,7 +143,7 @@ impl TestDb {
     }
 
     async fn admin(&self) -> store::Client {
-        store::connect(&settings(1433, &self.name, admin_login()))
+        store::connect(&on_test_server(&self.name, admin_login()))
             .await
             .expect("connect as the admin")
     }
@@ -140,7 +162,7 @@ impl TestDb {
         let password: String = std::iter::once("Td1!".to_string())
             .chain(bytes.iter().map(|b| format!("{b:02x}")))
             .collect();
-        let mut m = store::connect(&settings(1433, "master", admin_login()))
+        let mut m = store::connect(&on_test_server("master", admin_login()))
             .await
             .unwrap();
         m.simple_query(format!(
@@ -164,7 +186,7 @@ impl TestDb {
     }
 
     async fn drop_db(self) {
-        let mut m = store::connect(&settings(1433, "master", admin_login()))
+        let mut m = store::connect(&on_test_server("master", admin_login()))
             .await
             .unwrap();
         m.simple_query(format!(
@@ -354,7 +376,7 @@ async fn starts_beats_and_stops_and_records_each_self_test_result() {
     let w = wiring(
         data.path(),
         FakeDpapi(7),
-        settings(1433, &db.name, engine.clone()),
+        on_test_server(&db.name, engine.clone()),
         &repo_db(),
     );
     let (r, took) = run_until(w, logs.path(), || db.has_beaten_after_start(1)).await;
@@ -406,7 +428,7 @@ async fn starts_beats_and_stops_and_records_each_self_test_result() {
     let w = wiring(
         data.path(),
         FakeDpapi(7),
-        settings(1433, &db.name, engine.clone()),
+        on_test_server(&db.name, engine.clone()),
         &repo_db(),
     );
     let (r, _) = run_until(w, logs.path(), || db.has_beaten_after_start(2)).await;
@@ -424,7 +446,7 @@ async fn starts_beats_and_stops_and_records_each_self_test_result() {
     let w = wiring(
         data.path(),
         FakeDpapi(0),
-        settings(1433, &db.name, engine),
+        on_test_server(&db.name, engine),
         &repo_db(),
     );
     let (r, _) = run_until(w, logs.path(), || db.has_beaten_after_start(3)).await;
@@ -483,7 +505,7 @@ async fn refuses_a_database_that_doesnt_match_its_db_folder() {
     let w = wiring(
         data.path(),
         FakeDpapi(7),
-        settings(1433, &db.name, engine.clone()),
+        on_test_server(&db.name, engine.clone()),
         edited.path(),
     );
     let (r, _) = run_until(w, logs.path(), || async { false }).await;
@@ -520,7 +542,7 @@ async fn refuses_a_database_that_doesnt_match_its_db_folder() {
     let w = wiring(
         data.path(),
         FakeDpapi(7),
-        settings(1433, &db.name, engine),
+        on_test_server(&db.name, engine),
         newer.path(),
     );
     let (r, _) = run_until(w, logs.path(), || async { false }).await;
@@ -547,7 +569,7 @@ async fn refuses_a_database_where_migrate_never_ran() {
     let w = wiring(
         data.path(),
         FakeDpapi(7),
-        settings(1433, &db.name, admin_login()),
+        on_test_server(&db.name, admin_login()),
         &repo_db(),
     );
     let (r, _) = run_until(w, logs.path(), || async { false }).await;
