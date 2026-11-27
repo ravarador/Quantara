@@ -1,14 +1,29 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Reliability and security pieces of the service (Doc 10), testable without Windows or IBKR.
+//!
+//! * [`health`]: the fail-closed health board behind NFR-2. Entries need every required check fresh and up;
+//!   sending any order needs the database first, because every intent is saved before it is sent.
+//! * [`watchdog`]: catches a supervisor loop that hangs while the process still runs.
+//! * [`backoff`]: reconnect delays with jitter, reset only after a connection stays up.
+//! * [`alerts`]: when an alert goes to the dashboard and when it also goes to Telegram.
+//! * [`secrets`]: the secrets file (SEC-3): one DPAPI blob per secret, values that never print.
+//! * [`selftest`]: the DPAPI self-test the service runs at every start (Stage 5, S5.6).
+//! * [`passwords`]: Argon2id hashes of your dashboard password and PIN, and their rules.
+//! * [`config`]: reading and checking `tradingd.toml`.
+//!
+//! `unsafe` is denied here, as everywhere, except in the DPAPI module, which allows it for its two Windows calls.
 
+pub mod alerts;
+pub mod backoff;
+pub mod config;
+pub mod files;
+pub mod health;
+pub mod passwords;
+pub mod secrets;
+pub mod selftest;
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod testing;
+pub mod watchdog;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+/// Milliseconds on a monotonic clock (`std::time::Instant` in production), so a change to the wall clock can
+/// neither extend a health report nor fake a heartbeat.
+pub type Millis = u64;

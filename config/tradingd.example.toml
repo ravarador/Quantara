@@ -1,0 +1,40 @@
+# C:\ProgramData\Trading\tradingd.toml  (infrastructure only; restart the service to apply)
+# Doc 2's sample. Copy it there, then set your paper account code. The service reads nothing else at start.
+
+[server]
+listen = "127.0.0.1:8740"
+allowed_hosts = ["127.0.0.1:8740", "localhost:8740"]
+
+[database]
+host = "127.0.0.1"
+port = 1433
+database = "Trading"
+auth = "integrated"        # the service's own Windows identity; no password stored
+encryption = "required"
+
+[ibkr.paper]
+enabled = true
+host = "127.0.0.1"
+port = 4002
+order_client_id = 11
+data_client_id = 12
+expected_account = "DU0000000"   # replace with your paper account code
+
+[ibkr.live]
+enabled = false
+host = "127.0.0.1"
+port = 4001
+order_client_id = 21
+expected_account = "U0000000"    # replace with your live account code
+
+[market_data]
+session = "paper"          # which Gateway login supplies prices
+max_symbols = 45
+
+[paths]
+data = 'C:\ProgramData\Trading'
+logs = 'C:\ProgramData\Trading\logs'
+secrets = 'C:\ProgramData\Trading\secrets.dpapi'
+
+[secrets]
+dpapi_scope = "user"       # "machine" only if the DPAPI check fails under the service account (Doc 10, 10.3)

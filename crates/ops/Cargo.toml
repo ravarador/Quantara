@@ -4,8 +4,29 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "Secrets under DPAPI, the DPAPI self-test, password and PIN hashing, tradingd.toml, health flags, alerts, back-off and the watchdog (Doc 10)."
 
 [dependencies]
+argon2 = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toml = { workspace = true }
+zeroize = { workspace = true }
 
-[lints]
-workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+
+# Not `[lints] workspace = true`: Cargo refuses that next to a crate's own settings, and this crate needs `deny`
+# instead of `forbid`, so the DPAPI module alone can allow `unsafe` (Doc 14, 14.4).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.cargo]
+unused_dependencies = "deny"

@@ -6,6 +6,7 @@ contains that message, so a failure for some other reason (a build error, say) i
 
 Run from anywhere, on a clean working tree:
     python3 -I scripts/planted.py archcheck         one crate
+    python3 -I scripts/planted.py ops D5 PW1        only those cases, by id
     python3 -I scripts/planted.py --list            the crates it knows
 Exits 1 when any case is missed.
 """
@@ -22,6 +23,14 @@ def case(name, edits, test, expect=None):
 ARCH_TEST = ["cargo", "test", "-q", "-p", "archcheck"]
 ARCH_LIB = "crates/archcheck/src/lib.rs"
 ARCH_RULES = "crates/archcheck/tests/boundaries.rs"
+
+
+OPS_TEST = ["cargo", "test", "-q", "-p", "ops"]
+PW = "crates/ops/src/passwords.rs"
+CFG = "crates/ops/src/config.rs"
+SELF = "crates/ops/src/selftest.rs"
+SEC = "crates/ops/src/secrets.rs"
+F = "crates/ops/src/files.rs"
 
 
 def dep(crate_toml, line):
@@ -64,6 +73,52 @@ CASES = {
         case("P9 store reaches up to the engine", [dep("crates/store/Cargo.toml", 'engine = { path = "../engine" }')], ARCH_TEST,
              "store must never reach engine: store -> engine"),
     ],
+    "ops": [
+        # The lint rules for unsafe code (Doc 14, 14.4).
+        case("L1 unsafe code outside the DPAPI module", [(F, "    std::fs::rename(&tmp, path)\n}", "    unsafe {}\n    std::fs::rename(&tmp, path)\n}")],
+             OPS_TEST, "usage of an `unsafe` block"),
+        case("L2 the DPAPI module without its allow, checked for Windows", [(SEC, "#[cfg(windows)]\n#[allow(unsafe_code)]\npub mod dpapi {", "#[cfg(windows)]\npub mod dpapi {")],
+             ["cargo", "check", "-q", "-p", "ops", "--target", "x86_64-pc-windows-gnu"], "usage of an `unsafe` block"),
+        # Passwords and the PIN.
+        case("PW1 one character too few accepted", [(PW, "if n < MIN_PASSWORD_CHARS {", "if n < MIN_PASSWORD_CHARS - 1 {")], OPS_TEST),
+        case("PW2 one character too many accepted", [(PW, "if n > MAX_PASSWORD_CHARS {", "if n > MAX_PASSWORD_CHARS + 1 {")], OPS_TEST),
+        case("PW3 a repeated character accepted", [(PW, "if chars.all(|c| Some(c) == first) {", "if false && chars.all(|c| Some(c) == first) {")], OPS_TEST),
+        case("PW4 fewer Argon2 passes", [(PW, "const T_COST: u32 = 2;", "const T_COST: u32 = 1;")], OPS_TEST),
+        case("PW5 Argon2i or Argon2d hashes accepted as Argon2id", [(PW, 'phc.starts_with("$argon2id$")', 'phc.starts_with("$argon2")')], OPS_TEST),
+        case("PW6 verify ignores the result", [(PW, "Ok(h) => argon2()", "Ok(h) => true || argon2()")], OPS_TEST),
+        case("PW7 a PIN with other characters accepted", [(PW, "if !p.chars().all(|c| c.is_ascii_digit()) {", "if !p.chars().all(|c| c.is_ascii_alphanumeric()) {")], OPS_TEST),
+        case("PW8 a 13-digit PIN accepted", [(PW, "if !(MIN_PIN_DIGITS..=MAX_PIN_DIGITS).contains(&n) {", "if !(MIN_PIN_DIGITS..=MAX_PIN_DIGITS + 1).contains(&n) {")], OPS_TEST),
+        case("PW9 a 5-digit PIN accepted", [(PW, "if !(MIN_PIN_DIGITS..=MAX_PIN_DIGITS).contains(&n) {", "if !(MIN_PIN_DIGITS - 1..=MAX_PIN_DIGITS).contains(&n) {")], OPS_TEST),
+        case("PW10 descending runs accepted", [(PW, "if steps.iter().all(|&s| s == 1) || steps.iter().all(|&s| s == -1) {", "if steps.iter().all(|&s| s == 1) {")], OPS_TEST),
+        case("PW11 the PIN may equal the password", [(PW, "if password.expose() == pin.expose() {", "if password.expose() == pin.expose() && false {")], OPS_TEST),
+        # tradingd.toml.
+        case("C1 unknown keys accepted in [market_data]", [(CFG, "#[derive(Debug, Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct MarketData {", "#[derive(Debug, Deserialize)]\npub struct MarketData {")], OPS_TEST),
+        case("C2 the dashboard may listen beyond this PC", [(CFG, "if !listen.ip().is_loopback() {", "if listen.ip().is_multicast() {")], OPS_TEST),
+        case("C3 the database may be on another machine", [(CFG, "if !is_loopback_host(&db.host) {", "if db.host.is_empty() {")], OPS_TEST),
+        case("C4 a live account code accepted for paper", [(CFG, "} else if name == \"paper\" && !code.starts_with('D') {", "} else if name == \"paper\" && code.is_empty() {")], OPS_TEST),
+        case("C5 neighbouring client ids not compared", [(CFG, "for (b, y) in &ids[i + 1..] {", "for (b, y) in ids.iter().skip(i + 2) {")], OPS_TEST),
+        case("C6 the data session's client id not checked", [(CFG, "if data_gateway.1.data_client_id.is_none() {", "if data_gateway.1.data_client_id.is_some() && false {")], OPS_TEST),
+        case("C7 87 symbols refused", [(CFG, "if !(1..=MAX_SYMBOLS).contains(&self.market_data.max_symbols) {", "if !(1..MAX_SYMBOLS).contains(&self.market_data.max_symbols) {")], OPS_TEST),
+        case("C8 relative paths accepted", [(CFG, "if !is_absolute(p) {", "if p.as_os_str().is_empty() {")], OPS_TEST),
+        # The DPAPI self-test.
+        case("D1 a different value passes", [(SELF, "if hex(&Sha256::digest(&plain[..])) == saved.sha256 {", "if hex(&Sha256::digest(&plain[..])) != saved.sha256 || true {")], OPS_TEST),
+        case("D2 a scope change goes unnoticed", [(SELF, "if saved.scope != scope {", "if false {")], OPS_TEST),
+        case("D3 a damaged file is replaced", [(SELF, "        Ok(f) => f,\n        Err(e) => {\n            return fail(format!(\n                \"{} is damaged ({e}); it was left as it is\",",
+                                                    "        Ok(f) => f,\n        Err(_) if true => return create(&file, protector, scope, now_utc, random, None),\n        Err(e) => {\n            return fail(format!(\n                \"{} is damaged ({e}); it was left as it is\",")], OPS_TEST),
+        case("D4 the test value is never randomised", [(SELF, "if let Err(e) = random(&mut value[..]) {", "if let Err(e) = Ok::<(), String>(()) {")], OPS_TEST),
+        case("D5 a future file version accepted", [(SELF, "if saved.version != 1 {", "if saved.version > 2 {")], OPS_TEST),
+        # Files, secrets and the spike's own modules.
+        case("F1 the temporary file is copied and left behind", [(F, "    std::fs::rename(&tmp, path)", "    std::fs::copy(&tmp, path).map(|_| ())")], OPS_TEST),
+        case("S1 a secret prints its value", [(SEC, 'f.write_str("Secret(***)")', 'write!(f, "Secret({})", &*self.0)')], OPS_TEST),
+        case("S2 any secret name accepted", [(SEC, "if KNOWN.contains(&name) {", "if !name.is_empty() {")], OPS_TEST),
+        case("S3 a damaged secrets file overwritten", [(SEC, "        let mut f = self.load()?;\n        let blob", "        let mut f = self.load().unwrap_or(FileV1 { version: 1, entries: BTreeMap::new() });\n        let blob")], OPS_TEST),
+        case("S4 remove reports a secret it didn't have", [(SEC, "        Ok(removed)\n", "        let _ = removed;\n        Ok(true)\n")], OPS_TEST),
+        case("H1 the account check lives ten times longer", [("crates/ops/src/health.rs", "Check::Account(_) => 5_000,", "Check::Account(_) => 50_000,")], OPS_TEST),
+        case("H2 sending orders without the database", [("crates/ops/src/health.rs", "let mut v = vec![Check::Database, Check::Account(env)];", "let mut v = vec![Check::Account(env)];")], OPS_TEST),
+        case("H3 security alerts never reach Telegram", [("crates/ops/src/alerts.rs", '"security" => r(Severity::Warning, Some(0), None),', '"security" => r(Severity::Warning, None, None),')], OPS_TEST),
+        case("W1 the watchdog fires at the limit instead of after it", [("crates/ops/src/watchdog.rs", "(age > limit_ms).then_some(age)", "(age >= limit_ms).then_some(age)")], OPS_TEST),
+        case("B1 back-off below its floor", [("crates/ops/src/backoff.rs", ".clamp(self.min_ms, self.cap_ms)", ".min(self.cap_ms)")], OPS_TEST),
+    ],
 }
 
 
@@ -83,10 +138,14 @@ def main():
     code, out = run(["git", "status", "--porcelain"])
     if code != 0 or out.strip():
         sys.exit("the working tree has changes; commit or stash them first, so a restore can't lose work\n" + out)
+    only = set(args[1:])
+    cases = [c for c in CASES[crate] if not only or c["name"].split()[0] in only]
+    if only and len(cases) != len(only):
+        sys.exit(f"unknown case ids: {sorted(only - {c['name'].split()[0] for c in cases})}")
     caught = 0
     missed = []
     lock = ROOT / "Cargo.lock"
-    for c in CASES[crate]:
+    for c in cases:
         originals = {}
         try:
             for f, old, new in c["edits"]:
@@ -107,8 +166,10 @@ def main():
             code, out = run(c["test"])
             if code == 0:
                 verdict = "MISSED"
-            elif c["expect"] and c["expect"] not in out:
-                verdict = "FAILED FOR ANOTHER REASON"
+            elif c["expect"]:
+                verdict = "CAUGHT" if c["expect"] in out else "FAILED FOR ANOTHER REASON"
+            elif "could not compile" in out:
+                verdict = "DIDN'T COMPILE"
             else:
                 verdict = "CAUGHT"
         finally:
@@ -124,7 +185,7 @@ def main():
     code, out = run(["git", "status", "--porcelain"])
     if out.strip():
         sys.exit("files were not restored:\n" + out)
-    print(f"{caught} of {len(CASES[crate])} caught; working tree restored")
+    print(f"{caught} of {len(cases)} caught; working tree restored")
     return 1 if missed else 0
 
 
