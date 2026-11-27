@@ -15,6 +15,7 @@ anyhow = "1.0.105"
 argon2 = "0.6.0"
 base64 = "0.22.1"
 bb8 = "=0.9.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4.3"
 proptest = "=1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -26,6 +27,10 @@ tiberius = { version = "=0.13.0", default-features = false, features = ["tds80",
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.2.3"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["json"] }
+windows-service = "0.8.1"
 windows-sys = "0.61.2"
 zeroize = "1.9.2"
 

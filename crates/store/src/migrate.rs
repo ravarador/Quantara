@@ -433,10 +433,15 @@ pub async fn run(c: &mut Client, dir: &Path) -> Result<Report, StoreError> {
     Ok(report)
 }
 
-/// For the service at start: the database must hold exactly the files, applied and unchanged.
-pub async fn verify(c: &mut Client, dir: &Path) -> Result<(), StoreError> {
-    let files = scan(dir)?;
-    let problems = compare(&files, &applied(c).await?);
+/// For the service at start: the database must hold exactly `files` (from [`scan`] of the installed `db` folder),
+/// applied and unchanged. No files at all is refused too: that is a broken install, not an empty schema.
+pub async fn verify(c: &mut Client, files: &[Migration]) -> Result<(), StoreError> {
+    if files.is_empty() {
+        return Err(StoreError::Migration(
+            "no V###__name.sql files to check the database against".into(),
+        ));
+    }
+    let problems = compare(files, &applied(c).await?);
     if problems.is_empty() {
         Ok(())
     } else {

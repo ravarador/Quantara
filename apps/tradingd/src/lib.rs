@@ -1,0 +1,397 @@
+//! The service's wiring (Doc 14, 14.5). In Phase 0 it does five things, in this order:
+//!
+//! 1. Logs its version, commit and features, so every log says which build wrote it (Doc 14, 14.8).
+//! 2. Runs the DPAPI self-test (Stage 5, S5.6) and logs `DPAPI_SELFTEST_CREATED`, `_OK` or `_FAIL`.
+//! 3. Reads the `db` folder installed next to it, and refuses to start when it is missing or holds no migrations.
+//! 4. Waits for the database, retrying with back-off (Doc 2's start-up flow), and refuses to start when the applied
+//!    migrations don't match that folder: a changed, renamed, missing or pending file (Doc 3, 3.14).
+//! 5. Records its start and the self-test's result in `ops.SystemEvent`, then writes its `ops.Heartbeat` row every
+//!    10 seconds through its own login (Doc 10, 10.5's Database check) until it is asked to stop.
+//!
+//! Everything here runs the same way in the tests, with a stand-in for DPAPI and a SQL login for the service's.
+
+use ops::backoff::{Backoff, Jitter};
+use ops::secrets::{DpapiScope, Protector};
+use serde_json::json;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use store::StoreError;
+use store::migrate::Migration;
+use store::tables::{self, BeatStatus};
+use tokio::sync::watch;
+use tracing::{error, info, warn};
+
+/// The `ops.Heartbeat` row this service writes.
+pub const COMPONENT: &str = "tradingd";
+/// Doc 10, 10.5: a write and read of the heartbeat row every 10 seconds.
+pub const BEAT_EVERY: Duration = Duration::from_secs(10);
+/// Doc 10, 10.5: a heartbeat round trip over this counts as degraded.
+pub const SLOW_BEAT: Duration = Duration::from_secs(1);
+/// The longest one query may take before the connection is treated as lost and opened again.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a stop waits to record `SERVICE_STOPPED` before giving up on a database that is going away.
+const STOP_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a database that stays unavailable is logged again.
+const UNAVAILABLE_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// What `--version` prints and the first log line says.
+pub fn version_line() -> String {
+    format!(
+        "tradingd {} (commit {}, features: none)",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("TRADING_COMMIT").unwrap_or("dev")
+    )
+}
+
+/// Everything the service needs, built from tradingd.toml in production.
+pub struct Wiring<P> {
+    /// `[paths] data`, where the self-test file lives.
+    pub data_dir: PathBuf,
+    pub scope: DpapiScope,
+    /// DPAPI in production.
+    pub protector: P,
+    /// `[database]`, with the service's own Windows login in production.
+    pub database: store::Settings,
+    /// The `db` folder installed next to tradingd.exe, whose migrations must all be applied, unchanged.
+    pub db_dir: PathBuf,
+}
+
+/// Why the service refused to keep running. Each is a fault a person must fix; retrying can't.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The installed `db` folder is missing, unreadable or holds no valid migrations: reinstall the release.
+    Install(String),
+    /// The applied migrations don't match the installed `db` folder: run `tradingctl migrate`, or find out who
+    /// changed the database.
+    Schema(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::Install(m) => write!(f, "the installed db folder is unusable: {m}"),
+            Refusal::Schema(m) => write!(f, "the database schema doesn't match this build: {m}"),
+        }
+    }
+}
+
+fn now_utc() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Resolves once a stop is asked for, or once nobody can ask any more.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+/// Waits `d`, or less if asked to stop. True when asked to stop.
+async fn wait(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = stopped(stop) => true,
+        () = tokio::time::sleep(d) => false,
+    }
+}
+
+/// The status the next heartbeat writes, from how long the last one took (Doc 10, 10.5).
+pub fn beat_status(last: Option<Duration>) -> (BeatStatus, Option<String>) {
+    match last {
+        Some(t) if t > SLOW_BEAT => (
+            BeatStatus::Degraded,
+            Some(format!("the last heartbeat took {} ms", t.as_millis())),
+        ),
+        _ => (BeatStatus::Ok, None),
+    }
+}
+
+/// Runs until `stop` turns true (Ok) or a check refuses (Err).
+pub async fn run<P: Protector>(
+    w: Wiring<P>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), Refusal> {
+    let version = version_line();
+    info!(event = "SERVICE_STARTING", version = %version, "tradingd starting");
+
+    let outcome = ops::selftest::run(
+        &w.data_dir,
+        &w.protector,
+        w.scope,
+        &now_utc(),
+        ops::selftest::fill_random,
+    );
+    let (event, detail) = (outcome.event(), outcome.detail());
+    match outcome {
+        ops::selftest::Outcome::Fail { .. } => {
+            error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")
+        }
+        _ => info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test"),
+    }
+
+    // The installed migrations don't change while the service runs, so they are read once.
+    let files = match store::migrate::scan(&w.db_dir) {
+        Ok(f) if !f.is_empty() => f,
+        Ok(_) => {
+            return refuse_install(format!("no V###__name.sql files in {}", w.db_dir.display()));
+        }
+        Err(e) => return refuse_install(e.to_string()),
+    };
+
+    // Written to ops.SystemEvent once the database answers, in this order.
+    let mut unsent = vec![
+        ("SERVICE_STARTED", json!({ "version": version }).to_string()),
+        (
+            event,
+            json!({ "scope": w.scope.as_str(), "detail": detail }).to_string(),
+        ),
+    ];
+
+    let clock = Instant::now();
+    let ms = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut backoff = Backoff::new(1_000, 30_000, 250, 60_000);
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut jitter = Jitter::new((u64::from(seed) << 32) | u64::from(std::process::id()));
+    let mut last_unavailable_log: Option<Instant> = None;
+    let mut failures: u64 = 0;
+
+    loop {
+        let failure = match session(&w, &files, &mut unsent, &mut stop, &mut backoff, ms()).await {
+            End::Stopped => {
+                info!(event = "SERVICE_STOPPED", "tradingd stopped");
+                return Ok(());
+            }
+            End::Refused(m) => {
+                error!(
+                    event = "SCHEMA_MISMATCH",
+                    detail = %m,
+                    "refusing to start: the database doesn't match this build's db folder"
+                );
+                return Err(Refusal::Schema(m));
+            }
+            End::Failed(e) => e,
+        };
+        backoff.disconnected(ms());
+        failures += 1;
+        if last_unavailable_log.is_none_or(|t| t.elapsed() >= UNAVAILABLE_LOG_EVERY) {
+            warn!(
+                event = "DATABASE_UNAVAILABLE",
+                database = %w.database.describe(),
+                failures,
+                error = %failure,
+                "waiting for the database"
+            );
+            last_unavailable_log = Some(Instant::now());
+        }
+        let delay = Duration::from_millis(backoff.next_delay(&mut |n| jitter.uniform(n)));
+        if wait(&mut stop, delay).await {
+            info!(
+                event = "SERVICE_STOPPED",
+                "tradingd stopped before the database answered"
+            );
+            return Ok(());
+        }
+    }
+}
+
+fn refuse_install(m: String) -> Result<(), Refusal> {
+    error!(event = "INSTALL_BROKEN", detail = %m, "refusing to start: reinstall the release (Doc 11, 11.7)");
+    Err(Refusal::Install(m))
+}
+
+/// How one connection's life ended.
+enum End {
+    /// Asked to stop.
+    Stopped,
+    /// The schema check failed: nothing to retry.
+    Refused(String),
+    /// The connection failed or went quiet: open another after a back-off.
+    Failed(StoreError),
+}
+
+/// One database step, cut short by a stop or by [`QUERY_TIMEOUT`]. A step cut short leaves the connection
+/// mid-conversation, so the caller drops it.
+async fn step<T>(
+    stop: &mut watch::Receiver<bool>,
+    limit: Duration,
+    f: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, End> {
+    tokio::select! {
+        biased;
+        () = stopped(stop) => Err(End::Stopped),
+        r = tokio::time::timeout(limit, f) => match r {
+            Ok(r) => r.map_err(End::Failed),
+            Err(_) => Err(End::Failed(StoreError::Timeout(limit.as_secs()))),
+        },
+    }
+}
+
+/// One connection's life: the schema check, the unsent events, then heartbeats until a failure or a stop.
+async fn session<P>(
+    w: &Wiring<P>,
+    files: &[Migration],
+    unsent: &mut Vec<(&'static str, String)>,
+    stop: &mut watch::Receiver<bool>,
+    backoff: &mut Backoff,
+    now_ms: u64,
+) -> End {
+    match session_steps(w, files, unsent, stop, backoff, now_ms).await {
+        Ok(never) => match never {},
+        Err(end) => end,
+    }
+}
+
+async fn session_steps<P>(
+    w: &Wiring<P>,
+    files: &[Migration],
+    unsent: &mut Vec<(&'static str, String)>,
+    stop: &mut watch::Receiver<bool>,
+    backoff: &mut Backoff,
+    now_ms: u64,
+) -> Result<std::convert::Infallible, End> {
+    // No limit of its own here: store::connect gives up after 15 seconds. Duration::MAX sets no deadline.
+    let mut c = step(stop, Duration::MAX, store::connect(&w.database)).await?;
+    match step(stop, QUERY_TIMEOUT, store::migrate::verify(&mut c, files)).await {
+        Ok(()) => {}
+        Err(End::Failed(StoreError::Refused(m) | StoreError::Migration(m))) => {
+            return Err(End::Refused(m));
+        }
+        Err(e) => return Err(e),
+    }
+    backoff.connected(now_ms);
+    info!(
+        event = "DATABASE_READY",
+        database = %w.database.describe(),
+        "database reachable; migrations match this build"
+    );
+    while let Some((event, details)) = unsent.first() {
+        step(
+            stop,
+            QUERY_TIMEOUT,
+            tables::record_event(&mut c, event, None, Some(details)),
+        )
+        .await?;
+        unsent.remove(0);
+    }
+    let mut last: Option<Duration> = None;
+    loop {
+        let (status, detail) = beat_status(last);
+        let took = step(
+            stop,
+            QUERY_TIMEOUT,
+            tables::beat(&mut c, COMPONENT, status, detail.as_deref()),
+        )
+        .await?;
+        if took > SLOW_BEAT {
+            warn!(
+                event = "DATABASE_SLOW",
+                millis = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                "the heartbeat took over 1 second"
+            );
+        }
+        last = Some(took);
+        if wait(stop, BEAT_EVERY).await {
+            // Best effort: a stop must not wait on a database that is going away.
+            let _ = tokio::time::timeout(
+                STOP_RECORD_TIMEOUT,
+                tables::record_event(&mut c, "SERVICE_STOPPED", None, None),
+            )
+            .await;
+            return Err(End::Stopped);
+        }
+    }
+}
+
+/// The log: JSON lines in `dir`, one file a day named `tradingd.YYYY-MM-DD.log`, the last 30 kept (Doc 11, 11.10).
+/// Keep the guard until the service ends; dropping it flushes the last lines.
+pub fn file_logger(
+    dir: &Path,
+) -> Result<
+    (
+        impl tracing::Subscriber + Send + Sync + 'static,
+        tracing_appender::non_blocking::WorkerGuard,
+    ),
+    String,
+> {
+    let appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("tradingd")
+        .filename_suffix("log")
+        .max_log_files(30)
+        .build(dir)
+        .map_err(|e| format!("can't write logs in {}: {e}", dir.display()))?;
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_current_span(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(writer)
+        .finish();
+    Ok((subscriber, guard))
+}
+
+/// Production wiring from tradingd.toml: DPAPI, the service's Windows login, and the `db` folder next to the program.
+#[cfg(windows)]
+pub fn production(
+    config: &ops::config::Config,
+) -> Result<Wiring<ops::secrets::dpapi::Dpapi>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("can't find tradingd.exe: {e}"))?;
+    let db_dir = exe.parent().ok_or("tradingd.exe has no folder")?.join("db");
+    Ok(Wiring {
+        data_dir: config.paths.data.clone(),
+        scope: config.secrets.dpapi_scope,
+        protector: ops::secrets::dpapi::Dpapi::new(
+            config.secrets.dpapi_scope,
+            ops::secrets::ENTROPY,
+        ),
+        database: store::Settings {
+            host: config.database.host.clone(),
+            port: config.database.port,
+            database: config.database.database.clone(),
+            login: store::Login::Windows,
+            application_name: COMPONENT.into(),
+        },
+        db_dir,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_heartbeat_over_one_second_makes_the_next_one_degraded() {
+        assert_eq!(beat_status(None), (BeatStatus::Ok, None));
+        assert_eq!(
+            beat_status(Some(Duration::from_millis(1000))),
+            (BeatStatus::Ok, None)
+        );
+        let (s, d) = beat_status(Some(Duration::from_millis(1001)));
+        assert_eq!(s, BeatStatus::Degraded);
+        assert_eq!(d.as_deref(), Some("the last heartbeat took 1001 ms"));
+    }
+
+    #[test]
+    fn the_version_line_names_the_build() {
+        let v = version_line();
+        assert!(
+            v.starts_with(&format!("tradingd {} (commit ", env!("CARGO_PKG_VERSION"))),
+            "{v}"
+        );
+        assert!(v.ends_with(", features: none)"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn wait_ends_early_on_a_stop_and_on_a_dropped_sender() {
+        let (tx, mut rx) = watch::channel(false);
+        assert!(!wait(&mut rx, Duration::from_millis(5)).await);
+        tx.send(true).unwrap();
+        assert!(wait(&mut rx, Duration::from_secs(3600)).await);
+
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        assert!(wait(&mut rx, Duration::from_secs(3600)).await);
+    }
+}

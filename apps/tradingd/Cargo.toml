@@ -4,8 +4,24 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "The trading service. In Phase 0: the DPAPI self-test, the database start-up checks and heartbeats (Stage 5, B05 and B07)."
 
 [dependencies]
+chrono = { workspace = true }
+ops = { workspace = true }
+serde_json = { workspace = true }
+store = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,0 +1,747 @@
+//! The service's start-up and heartbeats, run in-process with a stand-in for DPAPI, and the program itself.
+//!
+//! The tests marked `needs SQL Server` are ignored by a plain `cargo test`; they make their own database and drop it
+//! at the end. To run them, see crates/store/tests/sqlserver.rs: `TRADING_TEST_SQL_LOGIN=sa
+//! TRADING_TEST_SQL_PASSWORD=... cargo test -p tradingd -- --include-ignored`. The server is 127.0.0.1:1433.
+
+use ops::secrets::{DpapiScope, Protector, SecretError};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+use store::{Login, Settings};
+use tokio::sync::watch;
+use tradingd::{Refusal, Wiring};
+use zeroize::Zeroizing;
+
+/// A stand-in for DPAPI: XOR with a key standing for the account, plus a checksum, so the wrong key fails as DPAPI
+/// does instead of returning garbage. Key 0 refuses every call, like DPAPI under a profile it can't load.
+struct FakeDpapi(u8);
+
+fn checksum(data: &[u8]) -> u8 {
+    data.iter().fold(0x5a, |h, b| h.rotate_left(3) ^ b)
+}
+
+impl Protector for FakeDpapi {
+    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, SecretError> {
+        if self.0 == 0 {
+            return Err(SecretError::Protect(
+                "CryptProtectData: access is denied".into(),
+            ));
+        }
+        let mut v: Vec<u8> = plain.iter().map(|b| b ^ self.0).collect();
+        v.push(checksum(plain));
+        Ok(v)
+    }
+    fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretError> {
+        if self.0 == 0 {
+            return Err(SecretError::Protect(
+                "CryptUnprotectData: access is denied".into(),
+            ));
+        }
+        let (sum, body) = blob
+            .split_last()
+            .ok_or_else(|| SecretError::Protect("empty blob".into()))?;
+        let plain: Vec<u8> = body.iter().map(|b| b ^ self.0).collect();
+        if checksum(&plain) != *sum {
+            return Err(SecretError::Protect(
+                "CryptUnprotectData: the data is invalid".into(),
+            ));
+        }
+        Ok(Zeroizing::new(plain))
+    }
+}
+
+fn admin_login() -> Login {
+    match std::env::var("TRADING_TEST_SQL_LOGIN").as_deref() {
+        Ok("windows") => Login::Windows,
+        Ok(user) => Login::Sql {
+            user: user.to_string(),
+            password: std::env::var("TRADING_TEST_SQL_PASSWORD")
+                .expect("set TRADING_TEST_SQL_PASSWORD"),
+        },
+        Err(_) => panic!("set TRADING_TEST_SQL_LOGIN to run the SQL Server tests"),
+    }
+}
+
+fn settings(port: u16, database: &str, login: Login) -> Settings {
+    Settings {
+        host: "127.0.0.1".into(),
+        port,
+        database: database.into(),
+        login,
+        application_name: "tradingd-tests".into(),
+    }
+}
+
+fn repo_db() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../db")
+}
+
+/// A port on this machine with nothing listening on it.
+fn closed_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// A fresh database with the production options and V001 applied, dropped by [`TestDb::drop_db`].
+struct TestDb {
+    name: String,
+}
+
+impl TestDb {
+    async fn create(tag: &str, migrated: bool) -> TestDb {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let name = format!("TradingdTest_{tag}_{}_{nanos}", std::process::id());
+        let mut m = store::connect(&settings(1433, "master", admin_login()))
+            .await
+            .expect("connect to master");
+        m.simple_query(format!(
+            "CREATE DATABASE [{name}] COLLATE Latin1_General_100_CI_AS_SC;
+             ALTER DATABASE [{name}] SET RECOVERY FULL;
+             ALTER DATABASE [{name}] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;
+             ALTER DATABASE [{name}] SET ALLOW_SNAPSHOT_ISOLATION ON;"
+        ))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+        let db = TestDb { name };
+        if migrated {
+            let r = store::migrate::run(&mut db.admin().await, &repo_db())
+                .await
+                .unwrap();
+            assert_eq!(r.applied.len(), 1, "V001 applied");
+        }
+        db
+    }
+
+    async fn admin(&self) -> store::Client {
+        store::connect(&settings(1433, &self.name, admin_login()))
+            .await
+            .expect("connect as the admin")
+    }
+
+    /// A SQL login standing in for `NT SERVICE\tradingd`: a user in `app_engine` and nothing more (Doc 3, 3.13).
+    /// Its password is random and lives only in this process.
+    async fn engine_login(&self) -> Login {
+        let user = format!("{}_engine", self.name);
+        let mut bytes = [0u8; 16];
+        ops::selftest::fill_random(&mut bytes).unwrap();
+        let password: String = std::iter::once("Td1!".to_string())
+            .chain(bytes.iter().map(|b| format!("{b:02x}")))
+            .collect();
+        let mut m = store::connect(&settings(1433, "master", admin_login()))
+            .await
+            .unwrap();
+        m.simple_query(format!(
+            "CREATE LOGIN [{user}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF, DEFAULT_DATABASE = [{}];",
+            self.name
+        ))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+        self.admin()
+            .await
+            .simple_query(format!("CREATE USER [{user}] FOR LOGIN [{user}]; ALTER ROLE app_engine ADD MEMBER [{user}];"))
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap();
+        Login::Sql { user, password }
+    }
+
+    async fn drop_db(self) {
+        let mut m = store::connect(&settings(1433, "master", admin_login()))
+            .await
+            .unwrap();
+        m.simple_query(format!(
+            "ALTER DATABASE [{0}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{0}];
+             IF SUSER_ID(N'{0}_engine') IS NOT NULL DROP LOGIN [{0}_engine];",
+            self.name
+        ))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    }
+
+    /// `ops.SystemEvent` in order: (type, env, details).
+    async fn events(&self) -> Vec<(String, Option<String>, Option<Value>)> {
+        let rows = self
+            .admin()
+            .await
+            .simple_query("SELECT EventType, Env, DetailsJson FROM ops.SystemEvent ORDER BY Seq")
+            .await
+            .unwrap()
+            .into_first_result()
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|r| {
+                (
+                    r.get::<&str, _>(0).unwrap().to_string(),
+                    r.get::<&str, _>(1).map(str::to_string),
+                    r.get::<&str, _>(2)
+                        .map(|j| serde_json::from_str(j).unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    /// The service's heartbeat row: (status, detail, seconds since it was written).
+    async fn heartbeat(&self) -> Option<(String, Option<String>, i32)> {
+        let rows = self
+            .admin()
+            .await
+            .simple_query(
+                "SELECT Status, Detail, DATEDIFF(SECOND, LastBeatUtc, SYSUTCDATETIME()) FROM ops.Heartbeat \
+                 WHERE Component = 'tradingd'",
+            )
+            .await
+            .unwrap()
+            .into_first_result()
+            .await
+            .unwrap();
+        rows.first().map(|r| {
+            (
+                r.get::<&str, _>(0).unwrap().to_string(),
+                r.get::<&str, _>(1).map(str::to_string),
+                r.get::<i32, _>(2).unwrap(),
+            )
+        })
+    }
+
+    /// True once start number `n` has written its events and then a heartbeat.
+    async fn has_beaten_after_start(&self, n: i32) -> bool {
+        let row = self
+            .admin()
+            .await
+            .query(
+                "SELECT COUNT(*) FROM ops.Heartbeat
+                 WHERE Component = 'tradingd'
+                   AND LastBeatUtc >= (SELECT MAX(OccurredUtc) FROM ops.SystemEvent WHERE EventType = 'SERVICE_STARTED')
+                   AND (SELECT COUNT(*) FROM ops.SystemEvent WHERE EventType = 'SERVICE_STARTED') = @P1",
+                &[&n],
+            )
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        row.get::<i32, _>(0).unwrap() == 1
+    }
+}
+
+/// The service's JSON log lines in `dir`, oldest first, after checking the files' names.
+fn log_lines(dir: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let date = name
+            .strip_prefix("tradingd.")
+            .and_then(|r| r.strip_suffix(".log"));
+        assert!(
+            date.is_some_and(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()),
+            "log file named {name}, not tradingd.YYYY-MM-DD.log"
+        );
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            out.push(
+                serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("not a JSON line ({e}): {line}")),
+            );
+        }
+    }
+    out
+}
+
+/// (level, event) for each log line that names an event.
+fn log_events(lines: &[Value]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let event = l["fields"]["event"].as_str()?;
+            Some((l["level"].as_str().unwrap().to_string(), event.to_string()))
+        })
+        .collect()
+}
+
+fn names(events: &[(String, String)]) -> Vec<&str> {
+    events.iter().map(|(_, e)| e.as_str()).collect()
+}
+
+fn wiring(
+    data: &Path,
+    protector: FakeDpapi,
+    database: Settings,
+    db_dir: &Path,
+) -> Wiring<FakeDpapi> {
+    Wiring {
+        data_dir: data.to_path_buf(),
+        scope: DpapiScope::User,
+        protector,
+        database,
+        db_dir: db_dir.to_path_buf(),
+    }
+}
+
+/// Runs the service with its log in `logs`, waits until `ready` says so (at most 30 seconds), then asks it to stop.
+/// Returns its result and how long it took to stop once asked.
+async fn run_until<F, Fut>(
+    w: Wiring<FakeDpapi>,
+    logs: &Path,
+    mut ready: F,
+) -> (Result<(), Refusal>, Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let (subscriber, guard) = tradingd::file_logger(logs).unwrap();
+    let scope = tracing::subscriber::set_default(subscriber);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let service = tradingd::run(w, stop_rx);
+    tokio::pin!(service);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let early = loop {
+        tokio::select! {
+            r = &mut service => break Some(r),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {
+                if ready().await {
+                    break None;
+                }
+                assert!(Instant::now() < deadline, "the service never got ready");
+            }
+        }
+    };
+    let asked = Instant::now();
+    let result = match early {
+        Some(r) => r,
+        None => {
+            stop_tx.send(true).unwrap();
+            service.await
+        }
+    };
+    let took = asked.elapsed();
+    drop(scope);
+    drop(guard); // flushes the log
+    (result, took)
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn starts_beats_and_stops_and_records_each_self_test_result() {
+    let db = TestDb::create("starts", true).await;
+    let engine = db.engine_login().await;
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+
+    // First start: no self-test file yet.
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(1433, &db.name, engine.clone()),
+        &repo_db(),
+    );
+    let (r, took) = run_until(w, logs.path(), || db.has_beaten_after_start(1)).await;
+    assert_eq!(r, Ok(()));
+    assert!(took < Duration::from_secs(3), "stopping took {took:?}");
+    let selftest = std::fs::read(data.path().join("dpapi-selftest.json"))
+        .expect("the self-test file was made");
+    let ev = db.events().await;
+    let types: Vec<&str> = ev.iter().map(|(t, _, _)| t.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "SERVICE_STARTED",
+            "DPAPI_SELFTEST_CREATED",
+            "SERVICE_STOPPED"
+        ]
+    );
+    assert!(
+        ev.iter().all(|(_, env, _)| env.is_none()),
+        "service events belong to no environment"
+    );
+    assert_eq!(
+        ev[0].2.as_ref().unwrap()["version"],
+        tradingd::version_line()
+    );
+    assert_eq!(ev[1].2.as_ref().unwrap()["scope"], "user");
+    let (status, detail, age) = db.heartbeat().await.expect("a heartbeat row");
+    assert_eq!((status.as_str(), detail), ("OK", None));
+    assert!(age < 60, "the heartbeat is {age} s old");
+    let first = log_events(&log_lines(logs.path()));
+    assert_eq!(
+        names(&first),
+        [
+            "SERVICE_STARTING",
+            "DPAPI_SELFTEST_CREATED",
+            "DATABASE_READY",
+            "SERVICE_STOPPED"
+        ]
+    );
+    assert!(first.iter().all(|(level, _)| level == "INFO"), "{first:?}");
+    let lines = log_lines(logs.path());
+    assert_eq!(
+        lines[0]["fields"]["version"],
+        tradingd::version_line(),
+        "the first line names the build"
+    );
+
+    // Second start: the same file reads back.
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(1433, &db.name, engine.clone()),
+        &repo_db(),
+    );
+    let (r, _) = run_until(w, logs.path(), || db.has_beaten_after_start(2)).await;
+    assert_eq!(r, Ok(()));
+    let ev = db.events().await;
+    assert_eq!(ev[3].0, "SERVICE_STARTED");
+    assert_eq!(ev[4].0, "DPAPI_SELFTEST_OK");
+    assert_eq!(
+        std::fs::read(data.path().join("dpapi-selftest.json")).unwrap(),
+        selftest
+    );
+
+    // Third start: DPAPI refuses. The failure is logged as an error and recorded, the file is left alone, and the
+    // service still beats so the health board sees it.
+    let w = wiring(
+        data.path(),
+        FakeDpapi(0),
+        settings(1433, &db.name, engine),
+        &repo_db(),
+    );
+    let (r, _) = run_until(w, logs.path(), || db.has_beaten_after_start(3)).await;
+    assert_eq!(r, Ok(()));
+    let ev = db.events().await;
+    let types: Vec<&str> = ev.iter().map(|(t, _, _)| t.as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "SERVICE_STARTED",
+            "DPAPI_SELFTEST_CREATED",
+            "SERVICE_STOPPED",
+            "SERVICE_STARTED",
+            "DPAPI_SELFTEST_OK",
+            "SERVICE_STOPPED",
+            "SERVICE_STARTED",
+            "DPAPI_SELFTEST_FAIL",
+            "SERVICE_STOPPED"
+        ]
+    );
+    let fail = ev[7].2.as_ref().unwrap();
+    assert!(
+        fail["detail"]
+            .as_str()
+            .unwrap()
+            .contains("access is denied"),
+        "{fail}"
+    );
+    assert_eq!(
+        std::fs::read(data.path().join("dpapi-selftest.json")).unwrap(),
+        selftest
+    );
+    let all = log_events(&log_lines(logs.path()));
+    assert!(
+        all.contains(&("ERROR".into(), "DPAPI_SELFTEST_FAIL".into())),
+        "{all:?}"
+    );
+    assert_eq!(db.heartbeat().await.unwrap().0, "OK");
+
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn refuses_a_database_that_doesnt_match_its_db_folder() {
+    let db = TestDb::create("schema", true).await;
+    let engine = db.engine_login().await;
+    let data = tempfile::tempdir().unwrap();
+
+    // An edited V001, as after a hand fix to the installed copy.
+    let edited = tempfile::tempdir().unwrap();
+    let mut v001 = std::fs::read(repo_db().join("V001__baseline.sql")).unwrap();
+    v001.extend_from_slice(b"\n-- tidied up\n");
+    std::fs::write(edited.path().join("V001__baseline.sql"), v001).unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(1433, &db.name, engine.clone()),
+        edited.path(),
+    );
+    let (r, _) = run_until(w, logs.path(), || async { false }).await;
+    match r {
+        Err(Refusal::Schema(m)) => {
+            assert!(m.contains("V001 was changed after it was applied"), "{m}")
+        }
+        other => panic!("expected a schema refusal, got {other:?}"),
+    }
+    let ev = log_events(&log_lines(logs.path()));
+    assert_eq!(
+        names(&ev),
+        [
+            "SERVICE_STARTING",
+            "DPAPI_SELFTEST_CREATED",
+            "SCHEMA_MISMATCH"
+        ]
+    );
+    assert_eq!(ev[2].0, "ERROR");
+
+    // A newer build's V002 that migrate hasn't applied yet.
+    let newer = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        repo_db().join("V001__baseline.sql"),
+        newer.path().join("V001__baseline.sql"),
+    )
+    .unwrap();
+    std::fs::write(
+        newer.path().join("V002__next.sql"),
+        "CREATE TABLE ops.NextThing (Id INT NOT NULL);\nGO\n",
+    )
+    .unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(1433, &db.name, engine),
+        newer.path(),
+    );
+    let (r, _) = run_until(w, logs.path(), || async { false }).await;
+    assert_eq!(
+        r,
+        Err(Refusal::Schema(
+            "V002 (next) is not applied yet: run tradingctl migrate".into()
+        ))
+    );
+
+    // Nothing was written to a database the service refused.
+    assert!(db.events().await.is_empty());
+    assert!(db.heartbeat().await.is_none());
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn refuses_a_database_where_migrate_never_ran() {
+    // Before V001 there is no app_engine role, so the administrator stands in for the service's login.
+    let db = TestDb::create("empty", false).await;
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(1433, &db.name, admin_login()),
+        &repo_db(),
+    );
+    let (r, _) = run_until(w, logs.path(), || async { false }).await;
+    assert_eq!(
+        r,
+        Err(Refusal::Schema(
+            "V001 (baseline) is not applied yet: run tradingctl migrate".into()
+        ))
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn waits_for_a_database_that_isnt_there_and_still_stops_promptly() {
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let login = Login::Sql {
+        user: "nobody".into(),
+        password: "unused".into(),
+    };
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(closed_port(), "Trading", login),
+        &repo_db(),
+    );
+    let started = Instant::now();
+    let (r, took) = run_until(w, logs.path(), || {
+        let t = started.elapsed();
+        async move { t > Duration::from_millis(2500) }
+    })
+    .await;
+    assert_eq!(r, Ok(()));
+    assert!(took < Duration::from_secs(1), "stopping took {took:?}");
+    let lines = log_lines(logs.path());
+    let ev = log_events(&lines);
+    // Several attempts in 2.5 seconds, but one line: the next would come a minute later.
+    assert_eq!(
+        names(&ev),
+        [
+            "SERVICE_STARTING",
+            "DPAPI_SELFTEST_CREATED",
+            "DATABASE_UNAVAILABLE",
+            "SERVICE_STOPPED"
+        ]
+    );
+    assert_eq!(ev[2].0, "WARN");
+    let unavailable = lines
+        .iter()
+        .find(|l| l["fields"]["event"] == "DATABASE_UNAVAILABLE")
+        .unwrap();
+    assert!(
+        unavailable["fields"]["database"]
+            .as_str()
+            .unwrap()
+            .contains("Trading"),
+        "{unavailable}"
+    );
+    assert!(
+        !unavailable.to_string().contains("unused"),
+        "a log line must never hold a password"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_is_not_held_up_by_a_server_that_never_answers() {
+    // Accepts the connection (the backlog does) and never says anything, like a hung SQL Server.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let login = Login::Sql {
+        user: "nobody".into(),
+        password: "unused".into(),
+    };
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(port, "Trading", login),
+        &repo_db(),
+    );
+    let started = Instant::now();
+    let (r, took) = run_until(w, logs.path(), || {
+        let t = started.elapsed();
+        async move { t > Duration::from_millis(1500) }
+    })
+    .await;
+    assert_eq!(r, Ok(()));
+    assert!(
+        took < Duration::from_secs(1),
+        "stopping took {took:?}, but the connect limit is 15 s"
+    );
+    let ev = log_events(&log_lines(logs.path()));
+    assert_eq!(
+        names(&ev),
+        [
+            "SERVICE_STARTING",
+            "DPAPI_SELFTEST_CREATED",
+            "SERVICE_STOPPED"
+        ]
+    );
+    drop(silent);
+}
+
+#[tokio::test]
+async fn refuses_to_start_without_its_migrations() {
+    let data = tempfile::tempdir().unwrap();
+    let login = || Login::Sql {
+        user: "nobody".into(),
+        password: "unused".into(),
+    };
+
+    let logs = tempfile::tempdir().unwrap();
+    let missing = data.path().join("no-such-folder");
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(closed_port(), "Trading", login()),
+        &missing,
+    );
+    let (r, _) = run_until(w, logs.path(), || async { false }).await;
+    match r {
+        Err(Refusal::Install(m)) => assert!(m.contains("can't read the migrations folder"), "{m}"),
+        other => panic!("expected an install refusal, got {other:?}"),
+    }
+    let ev = log_events(&log_lines(logs.path()));
+    assert_eq!(
+        names(&ev),
+        [
+            "SERVICE_STARTING",
+            "DPAPI_SELFTEST_CREATED",
+            "INSTALL_BROKEN"
+        ]
+    );
+    assert_eq!(ev[2].0, "ERROR");
+
+    // A folder with only the create-database script holds no migrations.
+    let logs = tempfile::tempdir().unwrap();
+    let only_create = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        repo_db().join("00__create_database.sql"),
+        only_create.path().join("00__create_database.sql"),
+    )
+    .unwrap();
+    let w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(closed_port(), "Trading", login()),
+        only_create.path(),
+    );
+    let (r, _) = run_until(w, logs.path(), || async { false }).await;
+    assert_eq!(
+        r,
+        Err(Refusal::Install(format!(
+            "no V###__name.sql files in {}",
+            only_create.path().display()
+        )))
+    );
+}
+
+fn tradingd(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tradingd"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn version_prints_the_build() {
+    let out = tradingd(&["--version"]);
+    assert!(out.status.success());
+    let commit = option_env!("TRADING_COMMIT").unwrap_or("dev");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "tradingd {} (commit {commit}, features: none)\n",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}
+
+#[test]
+fn other_arguments_get_the_usage() {
+    let out = tradingd(&["--console"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .starts_with("Usage: tradingd --version")
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn outside_windows_it_only_prints_its_version() {
+    let out = tradingd(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "tradingd runs as a Windows service; on this system only --version works.\n"
+    );
+}

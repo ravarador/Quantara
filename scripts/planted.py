@@ -38,6 +38,10 @@ MIG = "crates/store/src/migrate.rs"
 TAB = "crates/store/src/tables.rs"
 
 
+TRADINGD_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--", "--include-ignored"]
+TD = "apps/tradingd/src/lib.rs"
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -145,10 +149,24 @@ CASES = {
         case("U2 reset leaves the PIN lockout", [(TAB, "FailedPinCount = 0,\n             PinLockedUntilUtc = NULL WHERE UserId = @id;", "FailedPinCount = 0\n             WHERE UserId = @id;")], STORE_TEST),
         case("U3 a PIN change not audited", [(TAB, "EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'", "IF 1 = 0 EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'")], STORE_TEST),
     ],
+    "tradingd": [
+        case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
+        case("S2 the self-test result never recorded", [(TD, '        (\n            event,\n            json!({ "scope": w.scope.as_str(), "detail": detail }).to_string(),\n        ),\n', "")], TRADINGD_TEST),
+        case("S3 a mismatched schema retried instead of refused", [(TD, "            return Err(End::Refused(m));", "            return Err(End::Failed(StoreError::Refused(m)));")], TRADINGD_TEST),
+        case("S4 the schema check skipped", [(TD, "store::migrate::verify(&mut c, files)", "async { Ok::<(), StoreError>(()) }")], TRADINGD_TEST),
+        case("S5 a stop waits on the connection attempt", [(TD, "let mut c = step(stop, Duration::MAX, store::connect(&w.database)).await?;", "let mut c = store::connect(&w.database).await.map_err(End::Failed)?;")], TRADINGD_TEST),
+        case("S6 every failed attempt logged", [(TD, ".is_none_or(|t| t.elapsed() >= UNAVAILABLE_LOG_EVERY)", ".is_none_or(|t| t.elapsed() >= Duration::ZERO)")], TRADINGD_TEST),
+        case("S7 a slow heartbeat still reported OK", [(TD, "Some(t) if t > SLOW_BEAT => (", "Some(t) if t > SLOW_BEAT && false => (")], TRADINGD_TEST),
+        case("S8 a stop not recorded", [(TD, '                tables::record_event(&mut c, "SERVICE_STOPPED", None, None),', "                async { Ok::<(), StoreError>(()) },")], TRADINGD_TEST),
+        case("S9 an empty db folder not refused at once", [(TD, "Ok(f) if !f.is_empty() => f,", "Ok(f) if !f.is_empty() || true => f,")], TRADINGD_TEST),
+        case("S10 a stop seen where there is none", [(TD, "let _ = stop.wait_for(|s| *s).await;", "let _ = stop.wait_for(|s| !*s).await;")], TRADINGD_TEST),
+        case("S11 the version line drops the commit", [(TD, '"tradingd {} (commit {}, features: none)",', '"tradingd {} (build {}, features: none)",')], TRADINGD_TEST),
+        case("S12 heartbeats written as another component", [(TD, 'pub const COMPONENT: &str = "tradingd";', 'pub const COMPONENT: &str = "tradingd-svc";')], TRADINGD_TEST),
+    ],
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN"}
 
 
 def run(cmd):

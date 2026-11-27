@@ -179,7 +179,12 @@ async fn migrate_applies_v001_once_records_its_checksum_and_refuses_a_changed_fi
     let again = migrate::run(&mut c, dir.path()).await.unwrap();
     assert!(again.applied.is_empty());
     assert_eq!(again.already, 1);
-    migrate::verify(&mut c, dir.path()).await.unwrap();
+    migrate::verify(&mut c, &migrate::scan(dir.path()).unwrap())
+        .await
+        .unwrap();
+    // An install with no migration files is broken, even though there is nothing to differ from.
+    let e = migrate::verify(&mut c, &[]).await.unwrap_err().to_string();
+    assert!(e.contains("no V###__name.sql files"), "{e}");
 
     // An edited V001: migrate refuses and so would the service; nothing runs.
     let v001 = dir.path().join("V001__baseline.sql");
@@ -192,7 +197,7 @@ async fn migrate_applies_v001_once_records_its_checksum_and_refuses_a_changed_fi
         .unwrap_err()
         .to_string();
     assert!(e.contains("V001 was changed after it was applied"), "{e}");
-    let e = migrate::verify(&mut c, dir.path())
+    let e = migrate::verify(&mut c, &migrate::scan(dir.path()).unwrap())
         .await
         .unwrap_err()
         .to_string();
@@ -208,9 +213,15 @@ async fn migrate_applies_v001_once_records_its_checksum_and_refuses_a_changed_fi
         .replace('\n', "\r\n")
         .into_bytes();
     std::fs::write(&v001, crlf).unwrap();
-    assert!(migrate::verify(&mut c, dir.path()).await.is_err());
+    assert!(
+        migrate::verify(&mut c, &migrate::scan(dir.path()).unwrap())
+            .await
+            .is_err()
+    );
     std::fs::write(&v001, &original).unwrap();
-    migrate::verify(&mut c, dir.path()).await.unwrap();
+    migrate::verify(&mut c, &migrate::scan(dir.path()).unwrap())
+        .await
+        .unwrap();
 
     // A new file is pending for the service until migrate applies it.
     std::fs::write(
@@ -218,18 +229,20 @@ async fn migrate_applies_v001_once_records_its_checksum_and_refuses_a_changed_fi
         "CREATE TABLE ops.Extra (Id INT NOT NULL);\nGO\n",
     )
     .unwrap();
-    let e = migrate::verify(&mut c, dir.path())
+    let e = migrate::verify(&mut c, &migrate::scan(dir.path()).unwrap())
         .await
         .unwrap_err()
         .to_string();
     assert!(e.contains("V002 (extra) is not applied yet"), "{e}");
     let r = migrate::run(&mut c, dir.path()).await.unwrap();
     assert_eq!(r.applied, [(2, "extra".to_string(), 1)]);
-    migrate::verify(&mut c, dir.path()).await.unwrap();
+    migrate::verify(&mut c, &migrate::scan(dir.path()).unwrap())
+        .await
+        .unwrap();
 
     // An older build, whose folder lacks V002, is refused.
     std::fs::remove_file(dir.path().join("V002__extra.sql")).unwrap();
-    let e = migrate::verify(&mut c, dir.path())
+    let e = migrate::verify(&mut c, &migrate::scan(dir.path()).unwrap())
         .await
         .unwrap_err()
         .to_string();
@@ -363,7 +376,9 @@ async fn the_service_role_writes_heartbeats_and_events_and_can_change_neither_th
         .await
         .unwrap();
     // The service's own start-up check works with app_engine's rights.
-    migrate::verify(&mut e, dir.path()).await.unwrap();
+    migrate::verify(&mut e, &migrate::scan(dir.path()).unwrap())
+        .await
+        .unwrap();
     for _ in 0..3 {
         let took = tables::beat(&mut e, "tradingd", BeatStatus::Ok, Some("phase 0"))
             .await

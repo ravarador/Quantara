@@ -192,8 +192,8 @@ const RULES: Rules = Rules {
 /// (task, from, to): `from` must reach `to` through shipped dependencies, for Windows and for Linux.
 const PRESENT: &[(&str, &str, &str)] = &[
     ("B04", "ops", "argon2"),
-    // ("B05", "tradingd", "ops"),
-    // ("B05", "tradingd", "tracing-subscriber"),
+    ("B05", "tradingd", "ops"),
+    ("B05", "tradingd", "tracing-subscriber"),
     ("B06", "store", "tiberius"),
     ("B06", "store", "bb8"),
     ("B06", "tradingctl", "store"),
@@ -213,7 +213,7 @@ const PRESENT: &[(&str, &str, &str)] = &[
 /// The same for Windows-only dependencies, which must also be absent for Linux.
 const WINDOWS_ONLY: &[(&str, &str, &str)] = &[
     ("B04", "ops", "windows-sys"),
-    // ("B05", "tradingd", "windows-service"),
+    ("B05", "tradingd", "windows-service"),
 ];
 
 #[test]
