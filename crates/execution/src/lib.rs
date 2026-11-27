@@ -6,10 +6,20 @@
 //! programs don't compile (ENV-1 to ENV-3; the tests in `tests/ui`). Sending one account's order through another
 //! account of the same environment is caught at run time instead, before the adapter sees it.
 //!
-//! Here the actor is the type-level shape. Its mailbox, the outbox and restart handling come in Stage 5's B26.
+//! The actor is the only writer of its account's orders and positions. Every intent is committed to the
+//! [`Outbox`] before the adapter sees it and every execution before positions change, so a restart never sends an
+//! entry twice or applies a fill twice ([`AccountActor::recover`]). Running, it reads exits, stops and halts from a
+//! priority inbox ahead of entries, and a panic suspends only its own account ([`AccountActor::spawn`]). The crash
+//! points of the kill drills are in [`fault`].
 
 mod actor;
+pub mod fault;
+mod outbox;
 mod sim;
 
-pub use actor::{AccountActor, PlaceError};
+pub use actor::{
+    AccountActor, AccountView, BROKER_INBOX, ENTRY_INBOX, Handle, PRIORITY_INBOX, Pending,
+    PlaceError, RecoverError, Recovery, SpawnError, Status,
+};
+pub use outbox::{IntentState, MemOutbox, Outbox, OutboxError, Saved};
 pub use sim::SimAdapter;

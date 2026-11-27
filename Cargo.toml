@@ -46,6 +46,7 @@ zeroize = "1.9.2"
 domain = { path = "crates/domain" }
 ops = { path = "crates/ops" }
 ports = { path = "crates/ports" }
+sim = { path = "crates/sim" }
 store = { path = "crates/store" }
 testkit = { path = "crates/testkit" }
 

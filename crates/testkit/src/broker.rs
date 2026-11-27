@@ -1,5 +1,5 @@
-use domain::{BrokerEnv, OrderIntent};
-use ports::{AdapterError, ExecutionAdapter, SubmitAck};
+use domain::{BrokerEnv, IntentId, OrderIntent};
+use ports::{AdapterError, BrokerOrder, BrokerStatus, Execution, ExecutionAdapter, SubmitAck};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -20,13 +20,17 @@ pub enum Reply {
 /// stand in for the simulator.
 ///
 /// It answers each order with the next scripted reply and keeps every order it was sent. Running out of replies
-/// panics, because that is a mistake in the test. Fills, partial fills, cancels and Gateway messages such as 1100
-/// and 10197 come with the adapter's event stream in Stage 5's B26.
+/// panics, because that is a mistake in the test. Cancels are logged and confirmed. For a restart it reports
+/// every order it accepted, as working unless cancelled, and the executions the test gave it with
+/// [`ScriptedBroker::executed`]; the fills themselves reach the actor as events the test sends.
 #[derive(Debug)]
 pub struct ScriptedBroker<E: BrokerEnv> {
     account_code: String,
     replies: Mutex<VecDeque<Reply>>,
     sent: Mutex<Vec<OrderIntent<E>>>,
+    accepted: Mutex<Vec<IntentId>>,
+    cancels: Mutex<Vec<IntentId>>,
+    executions: Mutex<Vec<Execution>>,
 }
 
 impl<E: BrokerEnv> ScriptedBroker<E> {
@@ -35,7 +39,21 @@ impl<E: BrokerEnv> ScriptedBroker<E> {
             account_code: account_code.into(),
             replies: Mutex::new(VecDeque::new()),
             sent: Mutex::new(Vec::new()),
+            accepted: Mutex::new(Vec::new()),
+            cancels: Mutex::new(Vec::new()),
+            executions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Records a fill the broker made, for [`ExecutionAdapter::executions`] to report.
+    pub fn executed(&self, e: Execution) -> &Self {
+        self.executions.lock().unwrap().push(e);
+        self
+    }
+
+    /// Every cancel it was asked for, in order.
+    pub fn cancels(&self) -> Vec<IntentId> {
+        self.cancels.lock().unwrap().clone()
     }
 
     /// Queues the answer to the next order.
@@ -60,14 +78,44 @@ impl<E: BrokerEnv> ExecutionAdapter<E> for ScriptedBroker<E> {
         self.sent.lock().unwrap().push(intent.clone());
         let reply = self.replies.lock().unwrap().pop_front();
         match reply {
-            Some(Reply::Ack) => Ok(SubmitAck {
-                env: E::ENV,
-                intent: intent.id,
-            }),
+            Some(Reply::Ack) => {
+                self.accepted.lock().unwrap().push(intent.id);
+                Ok(SubmitAck {
+                    env: E::ENV,
+                    intent: intent.id,
+                })
+            }
             Some(Reply::Reject { code, message }) => Err(AdapterError::Rejected { code, message }),
             Some(Reply::Unavailable(why)) => Err(AdapterError::Unavailable(why)),
             Some(Reply::Hang) => std::future::pending().await,
             None => panic!("ScriptedBroker: no reply scripted for intent {}", intent.id),
         }
+    }
+
+    async fn cancel(&self, intent: IntentId) -> Result<(), AdapterError> {
+        self.cancels.lock().unwrap().push(intent);
+        Ok(())
+    }
+
+    async fn orders(&self) -> Result<Vec<BrokerOrder>, AdapterError> {
+        let cancels = self.cancels.lock().unwrap().clone();
+        Ok(self
+            .accepted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&intent| BrokerOrder {
+                intent,
+                status: if cancels.contains(&intent) {
+                    BrokerStatus::Cancelled
+                } else {
+                    BrokerStatus::Working
+                },
+            })
+            .collect())
+    }
+
+    async fn executions(&self) -> Result<Vec<Execution>, AdapterError> {
+        Ok(self.executions.lock().unwrap().clone())
     }
 }

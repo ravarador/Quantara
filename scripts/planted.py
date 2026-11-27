@@ -10,7 +10,7 @@ Run from anywhere, on a clean working tree:
     python3 -I scripts/planted.py --list            the crates it knows
 Exits 1 when any case is missed.
 """
-import os, pathlib, subprocess, sys
+import os, pathlib, signal, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -77,8 +77,13 @@ KBRK = "crates/testkit/src/broker.rs"
 EXEC_TEST = ["cargo", "test", "-q", "-p", "execution"]
 # Only the compile-fail programs, so a run-time test that fails first can't take the credit.
 EXEC_UI = EXEC_TEST + ["--test", "compile_fail"]
+# The fault-injection build: its own tests, and the crash drills with the feature's AbortAt.
+EXEC_FI = EXEC_TEST + ["--features", "fault-injection"]
 XACT = "crates/execution/src/actor.rs"
 XSIM = "crates/execution/src/sim.rs"
+XOUT = "crates/execution/src/outbox.rs"
+XFLT = "crates/execution/src/fault.rs"
+PORTS = "crates/ports/src/lib.rs"
 # trybuild's words when a program that must not compile does.
 COMPILED = "Expected test case to fail to compile, but it succeeded"
 
@@ -203,20 +208,102 @@ CASES = {
         case("K17 a hanging broker answers", [(KBRK, "Some(Reply::Hang) => std::future::pending().await,", 'Some(Reply::Hang) => Err(AdapterError::Unavailable("hang".into())),')], TESTKIT_TEST),
         case("K18 the broker forgets what it was sent", [(KBRK, "        self.sent.lock().unwrap().push(intent.clone());\n", "")], TESTKIT_TEST),
         case("K19 running out of replies accepts the order", [(KBRK, '            None => panic!("ScriptedBroker: no reply scripted for intent {}", intent.id),', "            None => Ok(SubmitAck {\n                env: E::ENV,\n                intent: intent.id,\n            }),")], TESTKIT_TEST),
+        case("K20 cancelled orders reported as working", [(KBRK, "status: if cancels.contains(&intent) {", "status: if cancels.contains(&intent) && false {")], TESTKIT_TEST),
+        case("K21 a refused order reported as at the broker", [(KBRK, "            Some(Reply::Reject { code, message }) => Err(AdapterError::Rejected { code, message }),", "            Some(Reply::Reject { code, message }) => {\n                self.accepted.lock().unwrap().push(intent.id);\n                Err(AdapterError::Rejected { code, message })\n            }")], TESTKIT_TEST),
+        case("K22 cancels not logged", [(KBRK, "        self.cancels.lock().unwrap().push(intent);\n", "        let _ = intent;\n")], TESTKIT_TEST),
+        case("K23 recorded executions not reported", [(KBRK, "        Ok(self.executions.lock().unwrap().clone())", "        Ok(Vec::new())")], TESTKIT_TEST),
+        case("K24 an accepted order forgotten at a restart", [(KBRK, "                self.accepted.lock().unwrap().push(intent.id);\n", "")], TESTKIT_TEST),
     ],
     "execution": [
         # The compile-time checks: each plant makes a program in tests/ui compile that must not.
         case("X1 Virtual made a broker environment", [(DENV, "impl BrokerEnv for Paper {}\n", "impl BrokerEnv for Paper {}\nimpl BrokerEnv for Virtual {}\n")], EXEC_UI, COMPILED),
-        case("X2 the simulator serves every environment", [
-            (XSIM, "impl ExecutionAdapter<Virtual> for SimAdapter {\n    async fn submit(&self, intent: &OrderIntent<Virtual>)", "impl<E: domain::EnvKind> ExecutionAdapter<E> for SimAdapter {\n    async fn submit(&self, intent: &OrderIntent<E>)"),
-            (XSIM, "        self.sent.lock().unwrap().push(intent.clone());\n        Ok(SubmitAck {\n            env: Env::Virtual,", "        Ok(SubmitAck {\n            env: E::ENV,")], EXEC_UI, COMPILED),
-        # The run-time checks.
+        case("X2 the simulator serves Paper too", [(XSIM, "    async fn executions(&self) -> Result<Vec<Execution>, AdapterError> {\n        Ok(self.state.lock().unwrap().executions.clone())\n    }\n}\n", "    async fn executions(&self) -> Result<Vec<Execution>, AdapterError> {\n        Ok(self.state.lock().unwrap().executions.clone())\n    }\n}\n\nimpl ExecutionAdapter<domain::Paper> for SimAdapter {\n    async fn submit(&self, intent: &OrderIntent<domain::Paper>) -> Result<SubmitAck, AdapterError> {\n        let v = OrderIntent::<Virtual> {\n            id: intent.id,\n            account: domain::AccountId::from_u128(intent.account.as_u128()),\n            bot: intent.bot.clone(),\n            symbol: intent.symbol.clone(),\n            spec: intent.spec.clone(),\n            risk_decision: intent.risk_decision,\n        };\n        <Self as ExecutionAdapter<Virtual>>::submit(self, &v).await\n    }\n    async fn cancel(&self, intent: IntentId) -> Result<(), AdapterError> {\n        <Self as ExecutionAdapter<Virtual>>::cancel(self, intent).await\n    }\n    async fn orders(&self) -> Result<Vec<BrokerOrder>, AdapterError> {\n        <Self as ExecutionAdapter<Virtual>>::orders(self).await\n    }\n    async fn executions(&self) -> Result<Vec<Execution>, AdapterError> {\n        <Self as ExecutionAdapter<Virtual>>::executions(self).await\n    }\n}\n")], EXEC_UI, COMPILED),
+        case("XF6 the abort hook in the normal build", [(XFLT, '#[cfg(feature = "fault-injection")]\n#[derive(Debug, Clone, Copy)]\npub struct AbortAt', '#[derive(Debug, Clone, Copy)]\npub struct AbortAt'), (XFLT, '#[cfg(feature = "fault-injection")]\nimpl AbortAt {', 'impl AbortAt {'), (XFLT, '#[cfg(feature = "fault-injection")]\nimpl Faults for AbortAt {', 'impl Faults for AbortAt {')], EXEC_UI, COMPILED),
+        # Sending.
         case("X3 another account's order sent", [(XACT, "if intent.account != self.account {", "if intent.account != self.account && intent.bot.is_some() {")], EXEC_TEST, "no reply scripted"),
-        case("X4 the broker's refusal reworded", [(XACT, ".map_err(PlaceError::Adapter)", ".map_err(|e| PlaceError::Adapter(ports::AdapterError::Unavailable(e.to_string())))")], EXEC_TEST),
-        case("X5 the simulator answers as Paper", [(XSIM, "            env: Env::Virtual,", "            env: Env::Paper,")], EXEC_TEST),
-        case("X6 the simulator forgets its orders", [(XSIM, "        self.sent.lock().unwrap().push(intent.clone());\n", "")], EXEC_TEST),
+        case("X4 the broker's refusal reworded", [(XACT, "Err(PlaceError::Adapter(e))", "Err(PlaceError::Adapter(AdapterError::Unavailable(e.to_string())))")], EXEC_TEST),
+        case("X5 the simulator answers as Paper", [(XSIM, "                env: domain::Env::Virtual,", "                env: domain::Env::Paper,")], EXEC_TEST),
+        case("X6 the simulator forgets its orders", [(XSIM, "            st.sent.push(intent.clone());\n", "")], EXEC_TEST),
         case("X7 the actor names the wrong environment", [(XACT, "    pub fn env(&self) -> Env {\n        E::ENV", "    pub fn env(&self) -> Env {\n        Env::Virtual")], EXEC_TEST),
         case("X8 the wrong-account error names them the other way round", [(XACT, "                actor: self.account,\n                intent: intent.account,", "                actor: intent.account,\n                intent: self.account,")], EXEC_TEST),
+        # Save before acting, and the three crash points (Doc 2; Doc 13, 13.7).
+        case("X9 the intent saved only after it is sent", [(XACT, "        self.outbox.save(intent).await.map_err(PlaceError::Outbox)?;\n", ""), (XACT, "            Ok(ack) => {\n                self.faults.at(FaultPoint::AfterHandOff);", "            Ok(ack) => {\n                let _ = self.outbox.save(intent).await;\n                self.faults.at(FaultPoint::AfterHandOff);")], EXEC_TEST),
+        case("X10 no crash point after the commit", [(XACT, "        self.faults.at(FaultPoint::AfterOutboxCommit);\n", "")], EXEC_TEST),
+        case("X11 the hand-off point before the hand-off", [(XACT, "        self.faults.at(FaultPoint::AfterOutboxCommit);\n", "        self.faults.at(FaultPoint::AfterOutboxCommit);\n        self.faults.at(FaultPoint::AfterHandOff);\n"), (XACT, "                self.faults.at(FaultPoint::AfterHandOff);\n", "")], EXEC_TEST),
+        case("X12 the first-fill point before the fill is committed", [(XACT, "                match self.outbox.record_execution(&e).await {\n                    Ok(true) => {\n                        if !self.first_fill_seen {\n                            self.first_fill_seen = true;\n                            self.faults.at(FaultPoint::AfterFirstFill);\n                        }\n", "                if !self.first_fill_seen {\n                    self.first_fill_seen = true;\n                    self.faults.at(FaultPoint::AfterFirstFill);\n                }\n                match self.outbox.record_execution(&e).await {\n                    Ok(true) => {\n")], EXEC_TEST),
+        case("X13 a fill reported twice applied twice", [(XACT, "                if self.applied.contains(&e.exec_id) {\n                    return;\n                }\n", ""), (XACT, "        if !self.applied.insert(e.exec_id.clone()) {\n            return;\n        }\n", "        self.applied.insert(e.exec_id.clone());\n"), (XOUT, "        if m.executions.iter().any(|x| x.exec_id == e.exec_id) {\n            return Ok(false);\n        }\n", "")], EXEC_TEST),
+        case("X14 the actor forgets which fills it applied", [(XACT, "                if self.applied.contains(&e.exec_id) {\n                    return;\n                }\n", ""), (XACT, "        if !self.applied.insert(e.exec_id.clone()) {\n            return;\n        }\n", "        self.applied.insert(e.exec_id.clone());\n")], EXEC_TEST, same="the outbox refuses an exec id it already has, and only a new one is applied"),
+        case("X15 a fill reported again at a restart counted as new", [(XACT, "            if self.applied.contains(&e.exec_id) {\n                report.fills_already_applied += 1;\n                continue;\n            }\n", "")], EXEC_TEST),
+        case("X16 a restart adopts nothing", [(XACT, "                (IntentState::Saved, Some(_)) => {\n                    report.adopted.push(id);\n                    Some(IntentState::Sent)\n                }\n", "                (IntentState::Saved, Some(_)) => {\n                    report.never_sent.push(id);\n                    Some(IntentState::NeverSent)\n                }\n")], EXEC_TEST),
+        case("X17 a restart sends again what the broker never got", [(XACT, "                (IntentState::Saved, None) => {\n                    report.never_sent.push(id);\n                    Some(IntentState::NeverSent)\n                }\n", "                (IntentState::Saved, None) => {\n                    let again = self.intents[&id].0.clone();\n                    let _ = self.adapter.submit(&again).await;\n                    report.adopted.push(id);\n                    Some(IntentState::Sent)\n                }\n")], EXEC_TEST),
+        case("X18 an order the broker cancelled adopted as working", [(XACT, "                (IntentState::Saved, Some(BrokerStatus::Cancelled)) => {\n                    report.adopted.push(id);\n                    Some(IntentState::Cancelled)\n                }\n", "")], EXEC_TEST),
+        case("X19 a sent order cancelled while down kept as sent", [(XACT, "                (IntentState::Sent, Some(BrokerStatus::Cancelled)) => Some(IntentState::Cancelled),\n", "")], EXEC_TEST),
+        case("X20 positions not rebuilt from the outbox", [(XACT, "        for e in &saved.executions {\n            self.apply(e).await;\n        }\n", "")], EXEC_TEST),
+        case("X21 the outbox not told an order was sent", [(XACT, "if self.set_state(intent.id, IntentState::Sent).await.is_err() {", "if self.set_state(intent.id, IntentState::Saved).await.is_err() {")], EXEC_TEST),
+        case("X22 an outbox failure after sending doesn't halt", [(XACT, "                if self.set_state(intent.id, IntentState::Sent).await.is_err() {\n                    self.halted = true;\n                }", "                let _ = self.set_state(intent.id, IntentState::Sent).await;")], EXEC_TEST),
+        case("X23 a fill applied without being committed", [(XACT, "                    Err(_) => self.halted = true,", "                    Err(_) => self.apply(&e).await,")], EXEC_TEST),
+        case("X24 a refusal left as saved", [(XACT, "                let _ = self.set_state(intent.id, IntentState::Rejected).await;\n", "")], EXEC_TEST),
+        # Fills, cancels and positions.
+        case("X25 the broker's cancel ignored", [(XACT, "                if status == BrokerStatus::Cancelled\n", "                if status == BrokerStatus::Unknown\n")], EXEC_TEST),
+        case("X26 a filled order marked cancelled by a late confirmation", [(XACT, "                    && self.state(intent).is_some_and(IntentState::working)\n", "")], EXEC_TEST),
+        case("X27 a sale adds shares", [(XACT, "            Side::Sell => *held -= e.qty,", "            Side::Sell => *held += e.qty,")], EXEC_TEST),
+        case("X28 a part fill marks the order filled", [(XACT, "        if *done >= qty {", "        if *done > Decimal::ZERO {")], EXEC_TEST),
+        case("X29 a fill for an unknown order not counted", [(XACT, "            self.unknown_fills += 1;\n", "")], EXEC_TEST),
+        # Halts and the inboxes (Doc 2).
+        case("X30 a halt cancels nothing", [(XACT, "        for id in working {", "        for id in working.into_iter().filter(|_| false) {")], EXEC_TEST),
+        case("X31 a halt cancels stops and exits too", [(XACT, "i.spec.purpose() == Purpose::Entry && *s == IntentState::Sent", "i.spec.purpose() != Purpose::Flatten && *s == IntentState::Sent")], EXEC_TEST),
+        case("X32 a halt refuses exits too", [(XACT, "        if self.halted && intent.spec.purpose() == Purpose::Entry {", "        if self.halted {")], EXEC_TEST),
+        case("X33 a halt doesn't stop entries", [(XACT, "        if self.halted && intent.spec.purpose() == Purpose::Entry {", "        if self.halted && intent.spec.purpose() == Purpose::Flatten {")], EXEC_TEST),
+        case("X34 entries read before exits and halts", [(XACT, "                Some(EntryMsg(intent, reply)) = entries.recv() => {\n                    let r = self.place(&intent).await;\n                    let _ = reply.send(r);\n                }\n                else => break,", "                else => break,"), (XACT, "                biased;\n", "                biased;\n                Some(EntryMsg(intent, reply)) = entries.recv() => {\n                    let r = self.place(&intent).await;\n                    let _ = reply.send(r);\n                }\n")], EXEC_TEST),
+        case("X35 the broker's news read after entries", [(XACT, "                Some(e) = events.recv() => self.on_event(e).await,\n                Some(EntryMsg(intent, reply)) = entries.recv() => {\n                    let r = self.place(&intent).await;\n                    let _ = reply.send(r);\n                }\n", "                Some(EntryMsg(intent, reply)) = entries.recv() => {\n                    let r = self.place(&intent).await;\n                    let _ = reply.send(r);\n                }\n                Some(e) = events.recv() => self.on_event(e).await,\n")], EXEC_TEST, same="nothing the actor does with an entry depends on its fills yet, and settle applies waiting fills before it answers; B29's risk check reads positions through settle"),
+        case("X36 a full entry inbox reported as suspended", [(XACT, "Err(mpsc::error::TrySendError::Full(_)) => Err(PlaceError::Busy),", "Err(mpsc::error::TrySendError::Full(_)) => Err(PlaceError::Suspended),")], EXEC_TEST),
+        case("X37 the entry inbox larger than Doc 2's", [(XACT, "pub const ENTRY_INBOX: usize = 256;", "pub const ENTRY_INBOX: usize = 1024;")], EXEC_TEST),
+        case("X38 the broker inbox smaller than Doc 2's", [(XACT, "pub const BROKER_INBOX: usize = 4096;", "pub const BROKER_INBOX: usize = 256;")], EXEC_TEST),
+        case("X39 the actor stops when the adapter's events end", [(XACT, "                Some(e) = events.recv() => self.on_event(e).await,", "                e = events.recv() => match e {\n                    Some(e) => self.on_event(e).await,\n                    None => break,\n                },")], EXEC_TEST),
+        case("X40 settle answers before applying the waiting fills", [(XACT, "                        while let Ok(e) = events.try_recv() {\n                            self.on_event(e).await;\n                        }\n", "")], EXEC_TEST),
+        case("X41 the view not kept up to date", [(XACT, "                *v = now;\n", "                let _ = &now;\n")], EXEC_TEST),
+        # Supervision (Doc 2): a panic suspends only its own account, and says why.
+        case("X42 a panic's reason lost", [(XACT, "                Err(e) if e.is_panic() => {", "                Err(e) if e.is_panic() && false => {")], EXEC_TEST),
+        case("X43 a panic leaves the account looking alive", [(XACT, "            view.send_modify(|v| v.status = end);", "            let _ = end;")], EXEC_TEST, "not suspended"),
+        # The fault-injection build refuses Live; the normal build doesn't.
+        case("X44 the normal build refuses Live", [(XACT, "if crate::fault::fault_injection_build() && E::ENV == Env::Live {", "if E::ENV == Env::Live {")], EXEC_TEST),
+        case("X45 the fault-injection build starts Live", [(XACT, "if crate::fault::fault_injection_build() && E::ENV == Env::Live {", "if crate::fault::fault_injection_build() && E::ENV == Env::Paper {")], EXEC_FI),
+        # The outbox.
+        case("XO1 an intent saved twice", [(XOUT, "        if m.intents.contains_key(&intent.id) {", "        if m.intents.contains_key(&intent.id) && false {")], EXEC_TEST),
+        case("XO2 intents read back by id, not as saved", [(XOUT, "intents: m.order.iter().map(|id| m.intents[id].clone()).collect(),", "intents: m.intents.values().cloned().collect(),")], EXEC_TEST),
+        case("XO3 a state for an unknown intent accepted", [(XOUT, 'None => Err(OutboxError(format!("intent {id} was never saved"))),', "None => Ok(()),")], EXEC_TEST),
+        case("XO4 an exec id recorded twice", [(XOUT, "        if m.executions.iter().any(|x| x.exec_id == e.exec_id) {\n            return Ok(false);\n        }\n", "")], EXEC_TEST),
+        case("XO5 a filled intent still working", [(XOUT, "matches!(self, IntentState::Saved | IntentState::Sent)", "matches!(self, IntentState::Saved | IntentState::Sent | IntentState::Filled)")], EXEC_TEST),
+        # The crash points.
+        case("XF1 a point renamed", [(XFLT, 'FaultPoint::AfterHandOff => "after_hand_off",', 'FaultPoint::AfterHandOff => "after_handoff",')], EXEC_TEST),
+        case("XF2 any name read as a point", [(XFLT, "FaultPoint::ALL.into_iter().find(|p| p.name() == name)", "FaultPoint::ALL.into_iter().find(|p| name.contains(p.name()) || !name.is_empty())")], EXEC_TEST),
+        case("XF3 the normal build's hook aborts", [(XFLT, "    fn at(&self, _point: FaultPoint) {}", "    fn at(&self, _point: FaultPoint) {\n        std::process::abort();\n    }")], EXEC_TEST),
+        case("XF4 the abort hook also ends at the commit", [(XFLT, "        if point == self.0 {\n            std::process::abort();", "        if point == self.0 || point == FaultPoint::AfterOutboxCommit {\n            std::process::abort();")], EXEC_FI),
+        case("XF5 the point read from another variable", [(XFLT, 'std::env::var("TRADING_FAULT")', 'std::env::var("TRADING_FAULTS")')], EXEC_FI, "not an abort"),
+        case("XF7 the fault-injection build says it isn't one", [(XFLT, '    cfg!(feature = "fault-injection")\n}', "    false\n}")], EXEC_FI),
+        # The simulator's adapter.
+        case("XS1 the clock moves only its own stock", [(XSIM, "            Input::Open { .. } | Input::Close { .. } | Input::Clock { .. } => {", "            Input::Open { .. } | Input::Close { .. } => {")], EXEC_TEST),
+        case("XS2 a stock met after the open starts closed", [(XSIM, "            if open {", "            if open && false {")], EXEC_TEST),
+        case("XS3 a market buy priced to sell", [(XSIM, "                engine::Side::Buy => FAR_BUY,", "                engine::Side::Buy => FAR_SELL,")], EXEC_TEST),
+        case("XS4 stop-limits taken as stops", [(XSIM, '            OrderType::StopLimit { .. } => {\n                return Err(AdapterError::Rejected {\n                    code: 0,\n                    message: "the simulator takes market, limit and stop orders".into(),\n                });\n            }\n', "            OrderType::StopLimit { stop, .. } => Kind::Stop(stop),\n")], EXEC_TEST),
+        case("XS5 the simulator's refusal ignored", [(XSIM, "        let refused = out.iter().find_map(|o| match o {", "        let refused: Option<&str> = None;\n        let _ = out.iter().find_map(|o| match o {")], EXEC_TEST),
+        case("XS6 another order's refusal refuses this one", [(XSIM, "            Output::Rejected { id: r, why, .. } if *r == id => Some(*why),", "            Output::Rejected { why, .. } => Some(*why),")], EXEC_TEST),
+        case("XS7 a submit's news lost", [(XSIM, "        let events = st.events(out);\n        self.queue(&mut st, events);\n        match refused {", "        let _ = st.events(out);\n        match refused {")], EXEC_TEST),
+        case("XS8 news dropped when the inbox is full", [(XSIM, "                Err(TrySendError::Full(e)) => {\n                    st.undelivered.push_front(e);\n                    return;\n                }", "                Err(TrySendError::Full(_)) => {\n                    return;\n                }")], EXEC_TEST),
+        case("XS9 waiting news delivered newest first", [(XSIM, "            if let Some(e) = st.undelivered.pop_front() {", "            if let Some(e) = st.undelivered.pop_back() {")], EXEC_TEST),
+        case("XS10 a filled order never reported filled", [(XSIM, "                    if wanted.is_some_and(|q| done >= q) {", "                    if wanted.is_some_and(|q| done >= q) && false {")], EXEC_TEST),
+        case("XS11 exec ids repeat", [(XSIM, "                    self.next_exec += 1;\n", "")], EXEC_TEST),
+        case("XS12 market data out of order accepted", [(XSIM, "        if t < self.now {", "        if t < self.now && false {")], EXEC_TEST),
+        case("XS13 orders taken as market data", [(XSIM, '            Input::Submit { .. }\n            | Input::Bracket { .. }\n            | Input::Modify { .. }\n            | Input::Cancel { .. } => {\n                return Err(AdapterError::Unavailable(\n                    "orders go through submit and cancel".into(),\n                ));\n            }\n', "")], EXEC_TEST),
+        case("XS14 the same intent sent twice", [(XSIM, "        if st.intents.contains_key(&intent.id) {", "        if st.intents.contains_key(&intent.id) && false {")], EXEC_TEST),
+    ],
+    # The adapter port's forwarding through an Arc, which the engine uses to share one adapter; the execution
+    # crate's tests exercise it.
+    "ports": [
+        case("P1 an Arc'd adapter forwards no cancels", [(PORTS, "        (**self).cancel(intent)", "        let _ = intent;\n        std::future::ready(Ok(()))")], EXEC_TEST),
+        case("P2 an Arc'd adapter reports no orders", [(PORTS, "        (**self).orders()", "        std::future::ready(Ok(Vec::new()))")], EXEC_TEST),
+        case("P3 an Arc'd adapter reports no executions", [(PORTS, "        (**self).executions()", "        std::future::ready(Ok(Vec::new()))")], EXEC_TEST),
+        case("P4 an Arc'd adapter accepts without sending", [(PORTS, "        (**self).submit(intent)", "        std::future::ready(Ok(SubmitAck {\n            env: E::ENV,\n            intent: intent.id,\n        }))")], EXEC_TEST),
     ],
     "calendar": [
         # The file against NYSE's list.
@@ -666,9 +753,24 @@ NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LO
 QUIET_PROPTEST = {"PROPTEST_DISABLE_FAILURE_PERSISTENCE": "1"}
 
 
+# A plant that makes a test wait forever should fail that test by its own timeout; this is the backstop, and a run
+# that reaches it counts as missed, so the test gets its timeout.
+RUN_LIMIT_S = 1800
+
+
 def run(cmd, env=None):
-    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env={**os.environ, **QUIET_PROPTEST, **(env or {})})
-    return r.returncode, r.stdout + r.stderr
+    p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env={**os.environ, **QUIET_PROPTEST, **(env or {})}, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=RUN_LIMIT_S)
+    except subprocess.TimeoutExpired:
+        if hasattr(os, "killpg"):
+            os.killpg(p.pid, signal.SIGKILL)  # cargo and the test binary it started
+        else:
+            p.kill()
+        out, err = p.communicate()
+        return None, out + err + f"\nstopped after {RUN_LIMIT_S} s"
+    return p.returncode, out + err
 
 
 def main():
@@ -712,7 +814,9 @@ def main():
                 if code != 0:
                     sys.exit(f"{c['name']}: cargo couldn't resolve the planted dependency:\n{out}")
             code, out = run(c["test"], c["env"])
-            if code == 0:
+            if code is None:
+                verdict = "HUNG"
+            elif code == 0:
                 verdict = "SAME" if c["same"] else "MISSED"
             elif c["expect"]:
                 verdict = "CAUGHT" if c["expect"] in out else "FAILED FOR ANOTHER REASON"

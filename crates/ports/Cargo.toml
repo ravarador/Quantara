@@ -8,6 +8,7 @@ description = "The traits the adapters implement: ExecutionAdapter<E>, MarketDat
 
 [dependencies]
 domain = { workspace = true }
+rust_decimal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

@@ -6,14 +6,21 @@ rust-version.workspace = true
 publish.workspace = true
 description = "The account actors and the simulator's adapter: each account sends its orders through an adapter for its own environment only (Doc 2; Doc 14, 14.2)."
 
+[features]
+# The kill drills' crash points (Doc 13, 13.7). A build with it refuses to start Live.
+fault-injection = []
+
 [dependencies]
 domain = { workspace = true }
 ports = { workspace = true }
+rust_decimal = { workspace = true }
+sim = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
-rust_decimal = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
 testkit = { workspace = true }
-tokio = { workspace = true }
 trybuild = { workspace = true }
 
 [lints]

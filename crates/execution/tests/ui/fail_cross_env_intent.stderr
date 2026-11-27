@@ -11,5 +11,5 @@ error[E0308]: mismatched types
 note: method defined here
   --> src/actor.rs
    |
-   |     pub async fn place(&self, intent: &OrderIntent<E>) -> Result<SubmitAck, PlaceError<E>> {
+   |     pub async fn place(&mut self, intent: &OrderIntent<E>) -> Result<SubmitAck, PlaceError<E>> {
    |                  ^^^^^

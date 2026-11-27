@@ -126,3 +126,47 @@ async fn running_out_of_replies_is_a_mistake_in_the_test() {
         .submit(&intent(5))
         .await;
 }
+
+#[tokio::test]
+async fn at_a_restart_the_broker_reports_what_it_accepted_and_filled() {
+    use ports::{BrokerOrder, BrokerStatus, Execution};
+    let b = ScriptedBroker::<Paper>::new("DU0000000");
+    b.reply(Reply::Ack)
+        .reply(Reply::Reject {
+            code: 201,
+            message: "no".into(),
+        })
+        .reply(Reply::Ack);
+    for n in 1..=3 {
+        let _ = b.submit(&intent(n)).await;
+    }
+    b.cancel(IntentId::from_u128(3)).await.unwrap();
+    b.cancel(IntentId::from_u128(8)).await.unwrap();
+    assert_eq!(
+        b.cancels(),
+        [IntentId::from_u128(3), IntentId::from_u128(8)]
+    );
+    // The refused order isn't at the broker.
+    assert_eq!(
+        b.orders().await.unwrap(),
+        [
+            BrokerOrder {
+                intent: IntentId::from_u128(1),
+                status: BrokerStatus::Working
+            },
+            BrokerOrder {
+                intent: IntentId::from_u128(3),
+                status: BrokerStatus::Cancelled
+            },
+        ]
+    );
+    assert_eq!(b.executions().await.unwrap(), []);
+    let e = Execution {
+        exec_id: "0001f4e8.6512a3b1.01.01".into(),
+        intent: IntentId::from_u128(1),
+        qty: "10".parse().unwrap(),
+        price: "190".parse().unwrap(),
+    };
+    b.executed(e.clone());
+    assert_eq!(b.executions().await.unwrap(), [e]);
+}

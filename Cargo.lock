@@ -470,6 +470,9 @@ dependencies = [
  "domain",
  "ports",
  "rust_decimal",
+ "serde_json",
+ "sim",
+ "tempfile",
  "testkit",
  "tokio",
  "trybuild",
@@ -1082,6 +1085,7 @@ name = "ports"
 version = "0.1.0"
 dependencies = [
  "domain",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tokio",

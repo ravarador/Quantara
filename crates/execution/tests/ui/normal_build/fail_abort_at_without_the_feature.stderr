@@ -1,0 +1,14 @@
+error[E0432]: unresolved import `execution::fault::AbortAt`
+ --> tests/ui/normal_build/fail_abort_at_without_the_feature.rs:3:24
+  |
+3 | use execution::fault::{AbortAt, FaultPoint};
+  |                        ^^^^^^^ no `AbortAt` in `fault`
+  |
+note: found an item that was configured out
+ --> src/fault.rs
+  |
+  | #[cfg(feature = "fault-injection")]
+  |       --------------------------- the item is gated behind the `fault-injection` feature
+  | #[derive(Debug, Clone, Copy)]
+  | pub struct AbortAt(pub FaultPoint);
+  |            ^^^^^^^

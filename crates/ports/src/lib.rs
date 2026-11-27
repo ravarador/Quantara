@@ -6,6 +6,7 @@
 //! scripted feed for prices, Claude and wiremock for the AI (Doc 13, 13.5).
 
 use domain::{Env, EnvKind, IntentId, MarketEvent, OrderIntent, Symbol};
+use rust_decimal::Decimal;
 use std::fmt;
 use std::future::Future;
 use tokio::sync::mpsc;
@@ -38,14 +39,88 @@ impl fmt::Display for AdapterError {
 
 impl std::error::Error for AdapterError {}
 
+/// One fill, as the broker reports it. `exec_id` is unique per environment (Doc 3), so a fill reported twice, for
+/// example again after a reconnect, is recognised and applied once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Execution {
+    pub exec_id: String,
+    /// Our intent id, which the order carried in `orderRef` (Doc 8).
+    pub intent: IntentId,
+    pub qty: Decimal,
+    pub price: Decimal,
+}
+
+/// What the broker says about one of our orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerStatus {
+    Working,
+    Filled,
+    Cancelled,
+    /// A status the adapter can't read: counted as live (Stage 4, finding 7).
+    Unknown,
+}
+
+/// An order the broker knows, open or completed, found by our intent id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerOrder {
+    pub intent: IntentId,
+    pub status: BrokerStatus,
+}
+
+/// What an adapter reports to its account actor after sending, on the actor's broker-event inbox (Doc 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerEvent {
+    Fill(Execution),
+    Status {
+        intent: IntentId,
+        status: BrokerStatus,
+    },
+}
+
 /// Where an account's orders go. The simulator implements it for `Virtual` only, and the IBKR adapter for
 /// `E: BrokerEnv` only, so an account actor for one environment can't hold the adapter of another
 /// (Doc 2, ENV-1 to ENV-3; the compile-fail tests in `execution`).
+///
+/// Fills and status changes arrive as [`BrokerEvent`]s on the channel the adapter was built with. After a restart
+/// the actor asks [`orders`](ExecutionAdapter::orders) and [`executions`](ExecutionAdapter::executions) what
+/// happened while it was down.
 pub trait ExecutionAdapter<E: EnvKind>: Send + Sync + 'static {
     fn submit(
         &self,
         intent: &OrderIntent<E>,
     ) -> impl Future<Output = Result<SubmitAck, AdapterError>> + Send;
+
+    /// Asks for an order to be cancelled. Done only when a `Cancelled` status comes back.
+    fn cancel(&self, intent: IntentId) -> impl Future<Output = Result<(), AdapterError>> + Send;
+
+    /// Every order the broker knows for this account, open and completed (Doc 8).
+    fn orders(&self) -> impl Future<Output = Result<Vec<BrokerOrder>, AdapterError>> + Send;
+
+    /// Every fill of the trading day, again, as IBKR's execution request returns them (Doc 8).
+    fn executions(&self) -> impl Future<Output = Result<Vec<Execution>, AdapterError>> + Send;
+}
+
+/// A shared adapter is still an adapter for the same environment only: the simulator's is shared by its account
+/// actor and the market data hub that feeds it.
+impl<E: EnvKind, A: ExecutionAdapter<E>> ExecutionAdapter<E> for std::sync::Arc<A> {
+    fn submit(
+        &self,
+        intent: &OrderIntent<E>,
+    ) -> impl Future<Output = Result<SubmitAck, AdapterError>> + Send {
+        (**self).submit(intent)
+    }
+
+    fn cancel(&self, intent: IntentId) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        (**self).cancel(intent)
+    }
+
+    fn orders(&self) -> impl Future<Output = Result<Vec<BrokerOrder>, AdapterError>> + Send {
+        (**self).orders()
+    }
+
+    fn executions(&self) -> impl Future<Output = Result<Vec<Execution>, AdapterError>> + Send {
+        (**self).executions()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
