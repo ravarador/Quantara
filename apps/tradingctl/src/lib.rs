@@ -78,9 +78,12 @@ fn settings(config: &Path) -> Result<store::Settings> {
 
 /// Your Windows login. A debug build, and only a debug build, can be pointed at a test server's SQL login instead,
 /// so its tests can run against this project's SQL Server container; a release build has no such path.
+/// `TRADING_TEST_SQL_LOGIN=windows` means your Windows login, as in the other crates' tests.
 fn login() -> store::Login {
     #[cfg(debug_assertions)]
-    if let Ok(user) = std::env::var("TRADING_TEST_SQL_LOGIN") {
+    if let Ok(user) = std::env::var("TRADING_TEST_SQL_LOGIN")
+        && user != "windows"
+    {
         eprintln!(
             "tradingctl (debug build): using the test login {user:?} from TRADING_TEST_SQL_LOGIN"
         );

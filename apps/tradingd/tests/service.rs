@@ -127,8 +127,13 @@ impl TestDb {
     }
 
     /// A SQL login standing in for `NT SERVICE\tradingd`: a user in `app_engine` and nothing more (Doc 3, 3.13).
-    /// Its password is random and lives only in this process.
+    /// Its password is random and lives only in this process. A server that takes Windows logins only, as on your
+    /// PC, can't be signed in to with a SQL login, so there the service runs as you, and the service's rights are
+    /// checked by T007 with the real login and by store's tests (Doc 13, 13.4).
     async fn engine_login(&self) -> Login {
+        if matches!(admin_login(), Login::Windows) {
+            return Login::Windows;
+        }
         let user = format!("{}_engine", self.name);
         let mut bytes = [0u8; 16];
         ops::selftest::fill_random(&mut bytes).unwrap();

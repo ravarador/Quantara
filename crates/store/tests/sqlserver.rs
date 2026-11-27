@@ -77,8 +77,32 @@ impl TestDb {
             .expect("connect as the admin")
     }
 
-    /// A SQL login standing in for `NT SERVICE\tradingd`: a user in `app_engine` and nothing more (Doc 3, 3.13).
+    /// A connection with `app_engine`'s rights and nothing more, standing in for `NT SERVICE\tradingd` (Doc 3,
+    /// 3.13): the admin's own connection, turned for good into a database user that has no login. It needs no SQL
+    /// login, so it works on a server that takes Windows logins only, as on your PC.
+    async fn engine_client(&self) -> store::Client {
+        let user = format!("{}_engine_user", self.name);
+        let mut c = self.admin().await;
+        c.simple_query(format!(
+            "CREATE USER [{user}] WITHOUT LOGIN; ALTER ROLE app_engine ADD MEMBER [{user}];
+             EXECUTE AS USER = N'{user}' WITH NO REVERT;"
+        ))
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+        c
+    }
+
+    /// A SQL login standing in for `NT SERVICE\tradingd`, for a test that opens its own connections: a user in
+    /// `app_engine` and nothing more (Doc 3, 3.13). A server that takes Windows logins only, as on your PC, can't be
+    /// signed in to with a SQL login, so there it is your own login; [`TestDb::engine_client`] and T007 check the
+    /// service's rights there (Doc 13, 13.4).
     async fn engine_login(&self) -> Login {
+        if matches!(admin_login(), Login::Windows) {
+            return Login::Windows;
+        }
         let user = format!("{}_engine", self.name);
         let password = format!("Te5t!{}aA", std::process::id());
         let mut m = store::connect(&settings("master", admin_login()))
@@ -372,9 +396,7 @@ async fn the_service_role_writes_heartbeats_and_events_and_can_change_neither_th
     migrate::run(&mut db.admin().await, dir.path())
         .await
         .unwrap();
-    let mut e = store::connect(&settings(&db.name, db.engine_login().await))
-        .await
-        .unwrap();
+    let mut e = db.engine_client().await;
     // The service's own start-up check works with app_engine's rights.
     migrate::verify(&mut e, &migrate::scan(dir.path()).unwrap())
         .await
