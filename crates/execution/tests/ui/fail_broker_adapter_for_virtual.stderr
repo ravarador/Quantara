@@ -1,0 +1,32 @@
+error[E0277]: the trait bound `domain::Virtual: BrokerEnv` is not satisfied
+ --> tests/ui/fail_broker_adapter_for_virtual.rs:6:14
+  |
+6 |     let _a = ScriptedBroker::<Virtual>::new("DU0000000");
+  |              ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `BrokerEnv` is not implemented for `domain::Virtual`
+  |
+help: the following other types implement trait `BrokerEnv`
+ --> $WORKSPACE/crates/domain/src/env.rs
+  |
+  | impl BrokerEnv for Paper {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^ `domain::Paper`
+  | impl BrokerEnv for Live {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^ `domain::Live`
+note: required by a bound in `ScriptedBroker`
+ --> $WORKSPACE/crates/testkit/src/broker.rs
+  |
+  | pub struct ScriptedBroker<E: BrokerEnv> {
+  |                              ^^^^^^^^^ required by this bound in `ScriptedBroker`
+
+error[E0599]: the associated function or constant `new` exists for struct `ScriptedBroker<domain::Virtual>`, but its trait bounds were not satisfied
+ --> tests/ui/fail_broker_adapter_for_virtual.rs:6:41
+  |
+6 |     let _a = ScriptedBroker::<Virtual>::new("DU0000000");
+  |                                         ^^^ associated function or constant cannot be called on `ScriptedBroker<domain::Virtual>` due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/crates/domain/src/env.rs
+  |
+  | pub struct Virtual;
+  | ------------------ doesn't satisfy `domain::Virtual: BrokerEnv`
+  |
+  = note: the following trait bounds were not satisfied:
+          `domain::Virtual: BrokerEnv`

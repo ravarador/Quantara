@@ -18,6 +18,8 @@ bb8 = "=0.9.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 getrandom = "0.4.3"
 proptest = "=1.12.0"
+# Exact money and prices everywhere; never floating point (Doc 3, 3.3).
+rust_decimal = "1.43.0"
 # 7.5.5 puts the console back before Ctrl+C ends the program, so the console doesn't stay silent afterwards.
 rpassword = "7.5.5"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -29,6 +31,8 @@ tiberius = { version = "=0.13.0", default-features = false, features = ["tds80",
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.2.3"
+# Compile-fail tests: a Virtual adapter must not build for Paper or Live (Doc 2, ENV-1 to ENV-3).
+trybuild = "=1.0.125"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["json"] }
@@ -37,8 +41,11 @@ windows-sys = "0.61.2"
 zeroize = "1.9.2"
 
 # The workspace's own crates.
+domain = { path = "crates/domain" }
 ops = { path = "crates/ops" }
+ports = { path = "crates/ports" }
 store = { path = "crates/store" }
+testkit = { path = "crates/testkit" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

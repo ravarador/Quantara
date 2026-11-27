@@ -4,8 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "Shared types: environments and their sealed markers, ids, money, orders, prices and bars, signals; the Strategy and Clock traits (Doc 14, 14.2)."
 
 [dependencies]
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
 
 [lints]
 workspace = true

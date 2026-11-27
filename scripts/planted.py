@@ -57,6 +57,31 @@ TRADINGTASK_TEST = ["cargo", "test", "-q", "-p", "tradingtask"]
 TT = "apps/tradingtask/src/main.rs"
 
 
+DOMAIN_TEST = ["cargo", "test", "-q", "-p", "domain"]
+DENV = "crates/domain/src/env.rs"
+DIDS = "crates/domain/src/ids.rs"
+DMKT = "crates/domain/src/market.rs"
+DMON = "crates/domain/src/money.rs"
+DORD = "crates/domain/src/order.rs"
+DSTR = "crates/domain/src/strategy.rs"
+
+
+TESTKIT_TEST = ["cargo", "test", "-q", "-p", "testkit"]
+KCLK = "crates/testkit/src/clock.rs"
+KDAY = "crates/testkit/src/days.rs"
+KFEED = "crates/testkit/src/feed.rs"
+KBRK = "crates/testkit/src/broker.rs"
+
+
+EXEC_TEST = ["cargo", "test", "-q", "-p", "execution"]
+# Only the compile-fail programs, so a run-time test that fails first can't take the credit.
+EXEC_UI = EXEC_TEST + ["--test", "compile_fail"]
+XACT = "crates/execution/src/actor.rs"
+XSIM = "crates/execution/src/sim.rs"
+# trybuild's words when a program that must not compile does.
+COMPILED = "Expected test case to fail to compile, but it succeeded"
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -96,6 +121,63 @@ CASES = {
              "marketdata depends on tracing-subscriber, which only tradingd, tradingctl may use"),
         case("P9 store reaches up to the engine", [dep("crates/store/Cargo.toml", 'engine = { path = "../engine" }')], ARCH_TEST,
              "store must never reach engine: store -> engine"),
+    ],
+    "domain": [
+        case("N1 mixed-case environment text accepted", [(DENV, '"PAPER" => Some(Env::Paper),', '"PAPER" | "Paper" => Some(Env::Paper),')], DOMAIN_TEST, '"Paper"'),
+        case("N2 Paper orders kept off the broker", [(DENV, "!matches!(self, Env::Virtual)", "matches!(self, Env::Live)")], DOMAIN_TEST),
+        case("N3 the Paper marker names Live", [(DENV, "impl EnvKind for Paper {\n    const ENV: Env = Env::Paper;", "impl EnvKind for Paper {\n    const ENV: Env = Env::Live;")], DOMAIN_TEST),
+        case("N4 an id's middle groups printed swapped", [(DIDS, "        (raw >> 80) as u16,\n        (raw >> 64) as u16,", "        (raw >> 64) as u16,\n        (raw >> 80) as u16,")], DOMAIN_TEST),
+        case("N5 an id with a plus sign accepted", [(DIDS, "        || !groups\n            .iter()\n            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))\n", "")], DOMAIN_TEST, "+1234567"),
+        case("N6 an id's group lengths not checked", [(DIDS, "if lengths != [8, 4, 4, 4, 12]", "if lengths.len() != 5")], DOMAIN_TEST),
+        case("N7 lower-case letters after the first accepted", [(DMKT, "bytes.all(|b| b.is_ascii_uppercase() ||", "bytes.all(|b| b.is_ascii_alphabetic() ||")], DOMAIN_TEST, '"Aapl"'),
+        case("N8 a lower-case first letter accepted", [(DMKT, "bytes.next().is_some_and(|b| b.is_ascii_uppercase())", "bytes.next().is_some_and(|b| b.is_ascii_alphabetic())")], DOMAIN_TEST, '"aAPL"'),
+        case("N9 a 17-character symbol accepted", [(DMKT, "text.len() <= 16", "text.len() <= 17")], DOMAIN_TEST, "ABCDEFGHIJKLMNOPQ"),
+        case("N10 a bar known at its start", [(DMKT, "            MarketEvent::Bar(b) => b.end(),", "            MarketEvent::Bar(b) => b.start,")], DOMAIN_TEST),
+        case("N11 a close above the high accepted", [(DMKT, "            && self.high >= self.open.max(self.close)\n", "            && self.high >= self.open\n")], DOMAIN_TEST, "close above the high"),
+        case("N12 dollars added to Canadian dollars", [(DMON, "        self.same_currency(other)?;\n        Ok(Money::new(self.amount + other.amount", "        Ok(Money::new(self.amount + other.amount")], DOMAIN_TEST),
+        case("N13 a zero quantity accepted", [(DORD, "if qty <= Decimal::ZERO {", "if qty < Decimal::ZERO {")], DOMAIN_TEST),
+        case("N14 a zero price accepted", [(DORD, ".filter(|p| *p <= Decimal::ZERO)", ".filter(|p| *p < Decimal::ZERO)")], DOMAIN_TEST),
+        case("N15 a good-till-cancelled entry accepted", [(DORD, "if purpose == Purpose::Entry && tif != TimeInForce::Day {", "if purpose == Purpose::Entry && tif != TimeInForce::Day && qty > Decimal::from(1_000_000) {")], DOMAIN_TEST),
+        case("N16 a limit order accepted as the protective stop", [(DORD, "if purpose == Purpose::Stop && order_type.stop_price().is_none() {", "if purpose == Purpose::Stop && order_type == OrderType::Market {")], DOMAIN_TEST),
+        case("N17 a flatten buys", [(DORD, "            Purpose::Entry => Side::Buy,", "            Purpose::Entry | Purpose::Flatten => Side::Buy,")], DOMAIN_TEST),
+        case("N18 a parameter at its maximum refused", [(DSTR, "value > self.max", "value >= self.max")], DOMAIN_TEST, "3.0"),
+        case("N19 the step grid counted from zero", [(DSTR, "!((value - self.min) % self.step).is_zero()", "!(value % self.step).is_zero()")], DOMAIN_TEST, "the grid starts at the minimum"),
+        case("N20 the step grid ignored", [(DSTR, "if self.step > Decimal::ZERO && !((value - self.min) % self.step).is_zero() {", "if self.step < Decimal::ZERO {")], DOMAIN_TEST),
+    ],
+    "testkit": [
+        case("K1 advance goes back", [(KCLK, "            by >= Duration::zero(),\n", "            by >= Duration::days(-1),\n")], TESTKIT_TEST),
+        case("K2 advance_to goes back", [(KCLK, "assert!(to >= *now,", "assert!(to >= *now - Duration::days(1),")], TESTKIT_TEST),
+        case("K3 a different generator", [(KDAY, "self.0.wrapping_add(0x9e37_79b9_7f4a_7c15)", "self.0.wrapping_add(0x9e37_79b9_7f4a_7c17)")], TESTKIT_TEST),
+        case("K4 a different stock hash", [(KDAY, "bytes.iter().fold(0xcbf2_9ce4_8422_2325,", "bytes.iter().fold(0xcbf2_9ce4_8422_2327,")], TESTKIT_TEST),
+        case("K5 every stock on one random stream", [(KDAY, "Rng(self.seed ^ fnv1a(s.symbol.as_str().as_bytes())),", "Rng(self.seed),")], TESTKIT_TEST, "each stock has its own stream"),
+        case("K6 a day seeded from the wall clock", [(KDAY, "Rng(self.seed ^ fnv1a(s.symbol.as_str().as_bytes())),", "Rng(self.seed ^ fnv1a(s.symbol.as_str().as_bytes()) ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64),")], TESTKIT_TEST),
+        case("K7 halts ignored", [(KDAY, "if s.halts.iter().any(|(from, to)| *from < end && start < *to) {", "if s.halts.iter().any(|(from, to)| *from < end && start < *to && false) {")], TESTKIT_TEST),
+        case("K8 bars that only touch a halt dropped", [(KDAY, "*from < end && start < *to", "*from <= end && start <= *to")], TESTKIT_TEST),
+        case("K9 a partial last bar kept", [(KDAY, "let bars = (self.close - self.open).num_seconds() / i64::from(self.bar_seconds);", "let bars = ((self.close - self.open).num_seconds() + i64::from(self.bar_seconds) - 1) / i64::from(self.bar_seconds);")], TESTKIT_TEST),
+        case("K10 the ask below the bid", [(KDAY, "ask: cents(bid + spread),", "ask: cents(bid - spread),")], TESTKIT_TEST),
+        case("K11 a quote stamped at its bar's start", [(KDAY, "                    at: end,\n", "                    at: start,\n")], TESTKIT_TEST),
+        case("K12 the next bar doesn't open at the last close", [(KDAY, "                *price = p;\n", "")], TESTKIT_TEST),
+        case("K13 the feed sends a stock's events newest first", [(KFEED, "        for e in events {\n            tx.try_send", "        for e in events.iter().rev() {\n            tx.try_send")], TESTKIT_TEST),
+        case("K14 an unknown stock gets an empty feed", [(KFEED, '            .ok_or_else(|| FeedError(format!("no prices scripted for {symbol}")))?;', "            .map(|v| v.as_slice())\n            .unwrap_or(&[]);")], TESTKIT_TEST),
+        case("K15 a subscription not logged", [(KFEED, "            .push(FeedCall::Subscribe(symbol.clone()));", "            .retain(|_| true);")], TESTKIT_TEST),
+        case("K16 the broker's replies used last first", [(KBRK, ".pop_front();", ".pop_back();")], TESTKIT_TEST),
+        case("K17 a hanging broker answers", [(KBRK, "Some(Reply::Hang) => std::future::pending().await,", 'Some(Reply::Hang) => Err(AdapterError::Unavailable("hang".into())),')], TESTKIT_TEST),
+        case("K18 the broker forgets what it was sent", [(KBRK, "        self.sent.lock().unwrap().push(intent.clone());\n", "")], TESTKIT_TEST),
+        case("K19 running out of replies accepts the order", [(KBRK, '            None => panic!("ScriptedBroker: no reply scripted for intent {}", intent.id),', "            None => Ok(SubmitAck {\n                env: E::ENV,\n                intent: intent.id,\n            }),")], TESTKIT_TEST),
+    ],
+    "execution": [
+        # The compile-time checks: each plant makes a program in tests/ui compile that must not.
+        case("X1 Virtual made a broker environment", [(DENV, "impl BrokerEnv for Paper {}\n", "impl BrokerEnv for Paper {}\nimpl BrokerEnv for Virtual {}\n")], EXEC_UI, COMPILED),
+        case("X2 the simulator serves every environment", [
+            (XSIM, "impl ExecutionAdapter<Virtual> for SimAdapter {\n    async fn submit(&self, intent: &OrderIntent<Virtual>)", "impl<E: domain::EnvKind> ExecutionAdapter<E> for SimAdapter {\n    async fn submit(&self, intent: &OrderIntent<E>)"),
+            (XSIM, "        self.sent.lock().unwrap().push(intent.clone());\n        Ok(SubmitAck {\n            env: Env::Virtual,", "        Ok(SubmitAck {\n            env: E::ENV,")], EXEC_UI, COMPILED),
+        # The run-time checks.
+        case("X3 another account's order sent", [(XACT, "if intent.account != self.account {", "if intent.account != self.account && intent.bot.is_some() {")], EXEC_TEST, "no reply scripted"),
+        case("X4 the broker's refusal reworded", [(XACT, ".map_err(PlaceError::Adapter)", ".map_err(|e| PlaceError::Adapter(ports::AdapterError::Unavailable(e.to_string())))")], EXEC_TEST),
+        case("X5 the simulator answers as Paper", [(XSIM, "            env: Env::Virtual,", "            env: Env::Paper,")], EXEC_TEST),
+        case("X6 the simulator forgets its orders", [(XSIM, "        self.sent.lock().unwrap().push(intent.clone());\n", "")], EXEC_TEST),
+        case("X7 the actor names the wrong environment", [(XACT, "    pub fn env(&self) -> Env {\n        E::ENV", "    pub fn env(&self) -> Env {\n        Env::Virtual")], EXEC_TEST),
+        case("X8 the wrong-account error names them the other way round", [(XACT, "                actor: self.account,\n                intent: intent.account,", "                actor: intent.account,\n                intent: self.account,")], EXEC_TEST),
     ],
     "ops": [
         # The lint rules for unsafe code (Doc 14, 14.4).
@@ -222,8 +304,12 @@ CASES = {
 NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
 
 
+# A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.
+QUIET_PROPTEST = {"PROPTEST_DISABLE_FAILURE_PERSISTENCE": "1"}
+
+
 def run(cmd, env=None):
-    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env={**os.environ, **env} if env else None)
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, env={**os.environ, **QUIET_PROPTEST, **(env or {})})
     return r.returncode, r.stdout + r.stderr
 
 

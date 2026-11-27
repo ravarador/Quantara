@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/ui/fail_cross_env_intent.rs:16:25
+   |
+16 |     let _ = paper.place(&virtual_order).await;
+   |                   ----- ^^^^^^^^^^^^^^ expected `&OrderIntent<Paper>`, found `&OrderIntent<Virtual>`
+   |                   |
+   |                   arguments to this method are incorrect
+   |
+   = note: expected reference `&OrderIntent<domain::Paper>`
+              found reference `&OrderIntent<domain::Virtual>`
+note: method defined here
+  --> src/actor.rs
+   |
+   |     pub async fn place(&self, intent: &OrderIntent<E>) -> Result<SubmitAck, PlaceError<E>> {
+   |                  ^^^^^
