@@ -89,6 +89,11 @@ CFILE = "crates/calendar/src/file.rs"
 CSCH = "crates/calendar/src/schedule.rs"
 
 
+RISK_TEST = ["cargo", "test", "-q", "-p", "risk"]
+RL = "crates/risk/src/lib.rs"
+RS = "crates/risk/src/sizing.rs"
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -221,6 +226,68 @@ CASES = {
         case("C29 a date after the range accepted", [(CFILE, "if d < first || d > last {", "if d < first {")], CAL_TEST),
         case("C30 a holiday listed twice accepted", [(CFILE, "if holidays.insert(d, name).is_some() {", "if holidays.insert(d, name).is_some() && d.year() < 0 {")], CAL_TEST),
         case("C31 a holiday that is also an early close accepted", [(CFILE, "if holidays.contains_key(&d) {", "if holidays.contains_key(&d) && d < first {")], CAL_TEST),
+    ],
+    "risk": [
+        # Entry rules, each on the side of its boundary that should fail.
+        case("Q1 an order for another environment", [(RL, "    if e.env != a.env {\n", "    if e.env != a.env && e.qty < Decimal::ZERO {\n")], RISK_TEST),
+        case("Q2 a fractional quantity", [(RL, "    if e.qty < Decimal::ONE || !e.qty.fract().is_zero() {", "    if e.qty < Decimal::ONE {")], RISK_TEST),
+        case("Q3 a stop at the entry price", [(RL, "e.stop_usd >= e.limit_usd", "e.stop_usd > e.limit_usd")], RISK_TEST),
+        case("Q4 no exchange rate passes", [(RL, '        return Err("no exchange rate or equity".into());', "        return Ok(V::Pass);")], RISK_TEST),
+        case("Q5 low disk space ignored", [(RL, '        (h.disk_ok, "disk space"),\n', "")], RISK_TEST),
+        case("Q6 Live entries without arming", [(RL, "if c.account.env == Env::Live && !c.account.live_armed {", "if c.account.env == Env::Live && !c.account.live_armed && c.account.halted {")], RISK_TEST),
+        case("Q7 a halt ignored outside Live", [(RL, "    if c.account.halted {\n", "    if c.account.halted && c.account.env == Env::Live {\n")], RISK_TEST),
+        case("Q8 a paused bot enters", [(RL, "if c.account.bot_status != BotStatus::Running {", "if c.account.bot_status == BotStatus::Stopped {")], RISK_TEST),
+        case("Q9 the drawdown limit refused at the limit", [(RL, "if mul(a.trading_equity_cad, H)? < mul(", "if mul(a.trading_equity_cad, H)? <= mul(")], RISK_TEST),
+        case("Q10 the drawdown latch ignored", [(RL, "    if a.drawdown_latched {\n", "    if a.drawdown_latched && a.halted {\n")], RISK_TEST),
+        case("Q11 the daily loss leaves out this trade's risk", [(RL, "    let worst = sub(a.day_trading_pnl_cad, planned_loss)?;", "    let worst = a.day_trading_pnl_cad;\n    let _ = planned_loss;")], RISK_TEST),
+        case("Q12 the daily loss refused at the limit", [(RL, "    )? < Decimal::ZERO\n", "    )? <= Decimal::ZERO\n")], RISK_TEST),
+        case("Q13 an entry at the cutoff", [(RL, "    if c.now >= cutoff {", "    if c.now > cutoff {")], RISK_TEST),
+        case("Q14 an entry a minute before the open", [(RL, "    if c.now < s.open {", "    if c.now < s.open - TimeDelta::minutes(1) {")], RISK_TEST),
+        case("Q15 an intraday entry after the hold-or-exit call", [(RL, "    if c.entry.horizon == Horizon::Intraday {", "    if c.entry.horizon == Horizon::Intraday && l.max_holding_days > 99 {")], RISK_TEST),
+        case("Q16 the hold-or-exit minute itself counted as before", [(RL, "    if c.now < s.hold_decision_at {", "    if c.now <= s.hold_decision_at {")], RISK_TEST),
+        case("Q17 earnings ignored for a late entry", [(RL, "if c.stock.earnings_before_next_open == Some(true) && !l.hold_through_earnings {", "if c.stock.earnings_before_next_open == Some(true) && !l.hold_through_earnings && l.allow_weekend_holds && !l.allow_weekend_holds {")], RISK_TEST),
+        case("Q18 overnight exposure refused at the limit", [(RL, "        > mul(l.max_overnight_exposure_pct, a.equity_cad)?", "        >= mul(l.max_overnight_exposure_pct, a.equity_cad)?")], RISK_TEST),
+        case("Q19 an unapproved stock", [(RL, "    if !s.approved_today {", "    if !s.approved_today && s.blocked {")], RISK_TEST),
+        case("Q20 adding to a position", [(RL, "    if s.has_position {", "    if s.has_position && s.entered_today {")], RISK_TEST),
+        case("Q21 working entries not counted as positions", [(RL, "u64::from(a.open_positions) + u64::from(a.working_entries) + 1", "u64::from(a.open_positions) + 1")], RISK_TEST),
+        case("Q22 trades per day one too many", [(RL, "let after = u64::from(c.account.entries_today) + 1;", "let after = u64::from(c.account.entries_today);")], RISK_TEST),
+        case("Q23 order rate one too many", [(RL, "let after = u64::from(c.account.actions_last_60s) + 1;", "let after = u64::from(c.account.actions_last_60s);")], RISK_TEST),
+        case("Q24 a stale quote", [(RL, "    if age > c.settings.max_quote_age {", "    if age > c.settings.max_quote_age * 2 {")], RISK_TEST),
+        case("Q25 a quote from the future", [(RL, "    if age < -c.settings.max_quote_age {", "    if age < -c.settings.max_quote_age * 100 {")], RISK_TEST),
+        case("Q26 a crossed quote", [(RL, "    if q.bid <= Decimal::ZERO || q.ask < q.bid {", "    if q.bid <= Decimal::ZERO {")], RISK_TEST),
+        case("Q27 the minimum price refused at the minimum", [(RL, "    if c.entry.limit_usd < c.limits.min_price_usd {", "    if c.entry.limit_usd <= c.limits.min_price_usd {")], RISK_TEST),
+        case("Q28 the spread measured against the sum, not the mid", [(RL, "Decimal::new(20_000, 0)", "Decimal::new(10_000, 0)")], RISK_TEST),
+        case("Q29 the trade's risk in USD compared with CAD equity", [(RL, "    let risk_cad = mul3(e.qty, sub(e.limit_usd, e.stop_usd)?, a.usd_cad)?;", "    let risk_cad = mul3(e.qty, sub(e.limit_usd, e.stop_usd)?, Decimal::ONE)?;")], RISK_TEST),
+        case("Q30 the position size refused at the limit", [(RL, "    if mul(v, H)? > mul(c.limits.max_position_pct, c.account.equity_cad)? {", "    if mul(v, H)? >= mul(c.limits.max_position_pct, c.account.equity_cad)? {")], RISK_TEST),
+        case("Q31 a dollar over the order cap", [(RL, "    if v > c.limits.max_order_value_cad {", "    if v > c.limits.max_order_value_cad + Decimal::ONE {")], RISK_TEST),
+        case("Q32 the strategy's existing exposure ignored", [(RL, "    let after = add(c.account.strategy_exposure_cad, value_cad(c)?)?;", "    let after = value_cad(c)?;")], RISK_TEST),
+        case("Q33 cash without the commission", [(RL, "    let need = add(\n        mul(c.entry.qty, c.entry.limit_usd)?,\n        c.entry.entry_commission_usd,\n    )?;", "    let need = mul(c.entry.qty, c.entry.limit_usd)?;")], RISK_TEST),
+        case("Q34 the volume share refused at the limit", [(RL, "    if mul(c.entry.qty, H)? > mul(c.limits.max_participation_pct, c.stock.median_1m_volume)? {", "    if mul(c.entry.qty, H)? >= mul(c.limits.max_participation_pct, c.stock.median_1m_volume)? {")], RISK_TEST),
+        # The runner.
+        case("Q35 the last failure reported, not the first", [(RL, "        if outcome != Outcome::Pass && first.is_none() {", "        if outcome != Outcome::Pass {")], RISK_TEST),
+        case("Q36 a rule that errors counted as a pass", [(RL, "            Err(m) => (Outcome::Error, m),", "            Err(m) => (Outcome::Pass, m),")], RISK_TEST),
+        # Exit rules.
+        case("Q37 one share of oversell allowed", [(RL, "    if sells > x.position_qty {", "    if sells > x.position_qty + Decimal::ONE {")], RISK_TEST),
+        case("Q38 other working sells ignored", [(RL, "    let sells = add(x.qty, x.other_working_sells)?;", "    let sells = x.qty;")], RISK_TEST),
+        case("Q39 a stop moved down a dollar", [(RL, "Some((old, new)) if new < old =>", "Some((old, new)) if new < old - Decimal::ONE =>")], RISK_TEST),
+        case("Q40 a halt blocks exits", [(RL, "fn x01_no_oversell(c: &ExitCtx) -> Calc<V> {\n", 'fn x01_no_oversell(c: &ExitCtx) -> Calc<V> {\n    if c.account.halted {\n        return fail("halted");\n    }\n')], RISK_TEST),
+        # The hold-or-exit time.
+        case("Q41 the overnight plan keeps the weakest", [(RL, "a.rank.cmp(&b.rank)", "b.rank.cmp(&a.rank)")], RISK_TEST),
+        case("Q42 the overnight cap refused at the cap", [(RL, ".is_some_and(|t| t <= cap)", ".is_some_and(|t| t < cap)")], RISK_TEST),
+        case("Q43 one holding day too many", [(RL, "    if day >= l.max_holding_days {", "    if day > l.max_holding_days {")], RISK_TEST),
+        case("Q44 weekend holds ignored at the decision", [(RL, "    if break_next && !l.allow_weekend_holds {", "    if break_next && !l.allow_weekend_holds && day == 0 {")], RISK_TEST),
+        # Limits as the database checks them.
+        case("Q45 a limit refused at its maximum", [(RL, "if !lo_ok || v > hi {", "if !lo_ok || v >= hi {")], RISK_TEST),
+        case("Q46 one decimal place too many accepted", [(RL, "if v.normalize().scale() > dp {", "if v.normalize().scale() > dp + 1 {")], RISK_TEST),
+        # Sizing.
+        case("Q47 no commission minimum", [(RS, "let by_share = (self.per_share_usd * qty).max(self.min_usd);", "let by_share = self.per_share_usd * qty;")], RISK_TEST),
+        case("Q48 no commission cap", [(RS, "        by_share\n            .min(cap)\n", "        let _ = cap;\n        by_share\n")], RISK_TEST),
+        case("Q49 the risk budget left in CAD", [(RS, "let risk_budget_usd = i.equity_cad * i.risk_per_trade_pct / hundred / i.usd_cad;", "let risk_budget_usd = i.equity_cad * i.risk_per_trade_pct / hundred;")], RISK_TEST),
+        case("Q50 the volume cap doubled", [(RS, '("share of volume", floor_shares(i.liquidity_cap_shares)),', '("share of volume", floor_shares(i.liquidity_cap_shares * Decimal::TWO)),')], RISK_TEST),
+        case("Q51 cash checked without the commission", [(RS, "|q: Decimal| q * i.entry_usd + i.commission.one_side(q, i.entry_usd) <= i.available_usd;", "|q: Decimal| q * i.entry_usd <= i.available_usd;")], RISK_TEST),
+        case("Q52 one share fewer than cash allows", [(RS, "        qty = lo;\n", "        qty = lo - Decimal::ONE;\n")], RISK_TEST),
+        case("Q53 costs refused at their limit", [(RS, "round_trip_cost_usd * hundred > i.max_cost_share_of_reward_pct * reward_usd", "round_trip_cost_usd * hundred >= i.max_cost_share_of_reward_pct * reward_usd")], RISK_TEST),
+        case("Q54 an overflow in sizing escapes", [(RS, "pub fn size(i: &SizingInput) -> Sizing {\n", "pub fn size(i: &SizingInput) -> Sizing {\n    if i.equity_cad > Decimal::ZERO {\n        return size_unguarded(i);\n    }\n")], RISK_TEST),
     ],
     "ops": [
         # The lint rules for unsafe code (Doc 14, 14.4).

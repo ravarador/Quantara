@@ -4,8 +4,17 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "The risk manager and position sizing: pure and total, every rule recorded, an error rejects (Doc 7; Doc 5, 5.6)."
 
 [dependencies]
+chrono = { workspace = true }
+domain = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true
