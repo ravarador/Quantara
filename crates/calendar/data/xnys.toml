@@ -1,0 +1,59 @@
+# NYSE's trading sessions (calendar XNYS), as ref.TradingSession stores them (Doc 3).
+#
+# Source: NYSE Group's "2026, 2027 and 2028 Holiday and Early Closings Calendar", published 23 Dec 2025
+# (ir.theice.com and businesswire.com). Every weekday in the range that isn't listed below is a regular session.
+#
+# To change it: edit this file, give it a new version, and run the calendar tests, which hold their own copy of
+# NYSE's list and fail until both agree. A date outside the range has no calendar, so the engine allows no entries.
+
+calendar = "XNYS"
+version = "2025-12-23"
+time_zone = "America/New_York"
+first_date = "2026-01-01"
+last_date = "2028-12-31"
+open = "09:30"
+close = "16:00"
+
+holidays = [
+    { date = "2026-01-01", name = "New Year's Day" },
+    { date = "2026-01-19", name = "Martin Luther King, Jr. Day" },
+    { date = "2026-02-16", name = "Washington's Birthday" },
+    { date = "2026-04-03", name = "Good Friday" },
+    { date = "2026-05-25", name = "Memorial Day" },
+    { date = "2026-06-19", name = "Juneteenth National Independence Day" },
+    { date = "2026-07-03", name = "Independence Day (observed)" },
+    { date = "2026-09-07", name = "Labor Day" },
+    { date = "2026-11-26", name = "Thanksgiving Day" },
+    { date = "2026-12-25", name = "Christmas Day" },
+
+    { date = "2027-01-01", name = "New Year's Day" },
+    { date = "2027-01-18", name = "Martin Luther King, Jr. Day" },
+    { date = "2027-02-15", name = "Washington's Birthday" },
+    { date = "2027-03-26", name = "Good Friday" },
+    { date = "2027-05-31", name = "Memorial Day" },
+    { date = "2027-06-18", name = "Juneteenth National Independence Day (observed)" },
+    { date = "2027-07-05", name = "Independence Day (observed)" },
+    { date = "2027-09-06", name = "Labor Day" },
+    { date = "2027-11-25", name = "Thanksgiving Day" },
+    { date = "2027-12-24", name = "Christmas Day (observed)" },
+
+    # New Year's Day 2028 falls on a Saturday, and NYSE observes no holiday for it.
+    { date = "2028-01-17", name = "Martin Luther King, Jr. Day" },
+    { date = "2028-02-21", name = "Washington's Birthday" },
+    { date = "2028-04-14", name = "Good Friday" },
+    { date = "2028-05-29", name = "Memorial Day" },
+    { date = "2028-06-19", name = "Juneteenth National Independence Day" },
+    { date = "2028-07-04", name = "Independence Day" },
+    { date = "2028-09-04", name = "Labor Day" },
+    { date = "2028-11-23", name = "Thanksgiving Day" },
+    { date = "2028-12-25", name = "Christmas Day" },
+]
+
+# 1:00 PM closes. (Eligible options close at 1:15 PM; this platform trades stocks only.)
+early_closes = [
+    { date = "2026-11-27", close = "13:00", name = "The day after Thanksgiving" },
+    { date = "2026-12-24", close = "13:00", name = "Christmas Eve" },
+    { date = "2027-11-26", close = "13:00", name = "The day after Thanksgiving" },
+    { date = "2028-07-03", close = "13:00", name = "The day before Independence Day" },
+    { date = "2028-11-24", close = "13:00", name = "The day after Thanksgiving" },
+]

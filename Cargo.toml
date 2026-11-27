@@ -16,6 +16,8 @@ argon2 = "0.6.0"
 base64 = "0.22.1"
 bb8 = "=0.9.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# Eastern time with daylight saving, from the IANA database built into the crate (Doc 2; Doc 5, 5.1).
+chrono-tz = "0.10.4"
 getrandom = "0.4.3"
 proptest = "=1.12.0"
 # Exact money and prices everywhere; never floating point (Doc 3, 3.3).

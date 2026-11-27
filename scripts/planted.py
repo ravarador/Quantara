@@ -82,6 +82,13 @@ XSIM = "crates/execution/src/sim.rs"
 COMPILED = "Expected test case to fail to compile, but it succeeded"
 
 
+CAL_TEST = ["cargo", "test", "-q", "-p", "calendar"]
+CDATA = "crates/calendar/data/xnys.toml"
+CLIB = "crates/calendar/src/lib.rs"
+CFILE = "crates/calendar/src/file.rs"
+CSCH = "crates/calendar/src/schedule.rs"
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -178,6 +185,42 @@ CASES = {
         case("X6 the simulator forgets its orders", [(XSIM, "        self.sent.lock().unwrap().push(intent.clone());\n", "")], EXEC_TEST),
         case("X7 the actor names the wrong environment", [(XACT, "    pub fn env(&self) -> Env {\n        E::ENV", "    pub fn env(&self) -> Env {\n        Env::Virtual")], EXEC_TEST),
         case("X8 the wrong-account error names them the other way round", [(XACT, "                actor: self.account,\n                intent: intent.account,", "                actor: intent.account,\n                intent: self.account,")], EXEC_TEST),
+    ],
+    "calendar": [
+        # The file against NYSE's list.
+        case("C1 Thanksgiving 2026 left out", [(CDATA, '    { date = "2026-11-26", name = "Thanksgiving Day" },\n', "")], CAL_TEST),
+        case("C2 an early close NYSE doesn't have", [(CDATA, '    { date = "2026-12-24", close = "13:00", name = "Christmas Eve" },\n', '    { date = "2026-12-24", close = "13:00", name = "Christmas Eve" },\n    { date = "2027-07-02", close = "13:00", name = "Made up" },\n')], CAL_TEST),
+        case("C3 Good Friday 2027 a day early", [(CDATA, '"2027-03-26", name = "Good Friday"', '"2027-03-25", name = "Good Friday"')], CAL_TEST),
+        case("C4 the options' 1:15 close used for stocks", [(CDATA, '{ date = "2026-11-27", close = "13:00"', '{ date = "2026-11-27", close = "13:15"')], CAL_TEST),
+        case("C5 Eastern time without daylight saving", [(CDATA, 'time_zone = "America/New_York"', 'time_zone = "EST"')], CAL_TEST),
+        # Days and times.
+        case("C6 Saturdays get a session", [(CLIB, "if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {", "if matches!(date.weekday(), Weekday::Sun) {")], CAL_TEST),
+        case("C7 the exchange date taken in UTC", [(CLIB, "at.with_timezone(&self.tz).date_naive()", "at.date_naive()")], CAL_TEST),
+        case("C8 a time in a clock change resolved quietly", [(CLIB, "        .single()\n", "        .earliest()\n")], CAL_TEST, "23:30:00 is not a single time"),
+        case("C9 the next session can be the same day", [(CLIB, "        let mut d = date;\n", "        let mut d = date - Days::new(1);\n")], CAL_TEST),
+        case("C10 weekends written to the table", [(CLIB, "Day::Weekend(_) => return None,", "Day::Weekend(_) => (SessionType::Holiday, None, None),")], CAL_TEST),
+        case("C11 an early close stored as regular", [(CLIB, "if self.early_close.is_some() {", "if self.early_close.is_some() && self.date.day() == 0 {")], CAL_TEST),
+        case("C12 entries allowed at the cutoff", [(CSCH, "self.open <= at && at < self.entry_cutoff", "self.open <= at && at <= self.entry_cutoff")], CAL_TEST),
+        case("C13 entries allowed before the open", [(CSCH, "self.open <= at && at < self.entry_cutoff", "self.morning_evaluation <= at && at < self.entry_cutoff")], CAL_TEST),
+        case("C14 the cutoff fixed at 15:45", [(CSCH, "entry_cutoff: s.close - min(self.entry_cutoff_minutes),", "entry_cutoff: s.open + min(375),")], CAL_TEST),
+        case("C15 the hold-or-exit call fixed at 15:30", [(CSCH, "let hold_or_exit = s.close - min(self.hold_or_exit_minutes);", "let hold_or_exit = s.open + min(360);")], CAL_TEST),
+        case("C16 the hold-or-exit call uses the cutoff's minutes", [(CSCH, "let hold_or_exit = s.close - min(self.hold_or_exit_minutes);", "let hold_or_exit = s.close - min(self.entry_cutoff_minutes);")], CAL_TEST),
+        case("C17 the after-close work at the close", [(CSCH, "after_close: s.close + min(5),", "after_close: s.close,")], CAL_TEST),
+        case("C18 the hourly checks start at the open", [(CSCH, "let mut t = s.open + min(30);", "let mut t = s.open;")], CAL_TEST),
+        case("C19 a zero-minute schedule accepted", [(CSCH, "if !(1..=MAX_BEFORE_CLOSE_MINUTES).contains(&m) {", "if !(0..=MAX_BEFORE_CLOSE_MINUTES).contains(&m) {")], CAL_TEST),
+        case("C20 a schedule past 2 hours accepted", [(CSCH, "const MAX_BEFORE_CLOSE_MINUTES: u32 = 120;", "const MAX_BEFORE_CLOSE_MINUTES: u32 = 180;")], CAL_TEST),
+        # The file's checks.
+        case("C21 a lower-case calendar code accepted", [(CFILE, "b.is_ascii_uppercase() || b.is_ascii_digit()", "b.is_ascii_alphanumeric()")], CAL_TEST),
+        case("C22 a 17-character version accepted", [(CFILE, "(1..=16).contains(&raw.version.len())", "(1..=17).contains(&raw.version.len())")], CAL_TEST),
+        case("C23 a loosely written date accepted", [(CFILE, '        .filter(|d| d.format("%Y-%m-%d").to_string() == text)\n', "")], CAL_TEST),
+        case("C24 a loosely written time accepted", [(CFILE, '        .filter(|t| t.format("%H:%M").to_string() == text)\n', "")], CAL_TEST),
+        case("C25 a regular session of exactly 3 hours refused", [(CFILE, "if close - open < MIN_SESSION {", "if close - open <= MIN_SESSION {")], CAL_TEST),
+        case("C26 a short early close accepted", [(CFILE, "if t - open < MIN_SESSION {", "if t - open < TimeDelta::hours(1) {")], CAL_TEST),
+        case("C27 an early close at the regular close accepted", [(CFILE, "if t >= close {", "if t > close {")], CAL_TEST),
+        case("C28 a holiday on a Saturday accepted", [(CFILE, "if matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {", "if matches!(d.weekday(), Weekday::Sun) {")], CAL_TEST),
+        case("C29 a date after the range accepted", [(CFILE, "if d < first || d > last {", "if d < first {")], CAL_TEST),
+        case("C30 a holiday listed twice accepted", [(CFILE, "if holidays.insert(d, name).is_some() {", "if holidays.insert(d, name).is_some() && d.year() < 0 {")], CAL_TEST),
+        case("C31 a holiday that is also an early close accepted", [(CFILE, "if holidays.contains_key(&d) {", "if holidays.contains_key(&d) && d < first {")], CAL_TEST),
     ],
     "ops": [
         # The lint rules for unsafe code (Doc 14, 14.4).
