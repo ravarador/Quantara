@@ -1,0 +1,24 @@
+# The workspace root for the trading platform (Doc 14, 14.4).
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+# Add a crate here, at the version Doc 2 lists, when the first workspace crate needs it, and write
+# `name = { workspace = true }` in that crate. Cargo warns about entries that nothing uses.
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
+debug = "line-tables-only"

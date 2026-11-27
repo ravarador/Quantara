@@ -1,0 +1,4 @@
+# Copied to .gitattributes. Git keeps every file byte for byte, with no line-ending conversion on any machine:
+# tradingctl migrate compares each applied V###__name.sql file's SHA-256 (Doc 3, 3.14), and Git for Windows
+# would otherwise turn LF into CRLF on checkout, which changes that checksum.
+* -text

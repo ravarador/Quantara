@@ -1,0 +1,12 @@
+# Copied to .gitignore (Doc 14, 14.1): build output, installed packages, secrets, backups and local settings.
+/target/
+/release/
+/ui/node_modules/
+/ui/dist/
+tradingd.toml
+*.dpapi
+*.bak
+*.trn
+*.cer
+*.pvk
+*.pfx

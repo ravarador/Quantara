@@ -1,0 +1,4 @@
+# Pin the toolchain the blueprint was verified with, so every machine builds with the same compiler.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
