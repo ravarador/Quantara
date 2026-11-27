@@ -1,8 +1,9 @@
 /* service_login.sql : gives the tradingd service its rights in the Trading database, and nothing more: a login for its
    Windows identity and membership of app_engine (Doc 3, 3.13). Run as a sysadmin after the tradingd service exists,
-   because the login is the service's virtual account (Doc 11, 11.6). Then run backup_monitor.sql with the same
-   ServiceLogin. Safe to re-run. It stops with an error, before changing anything in the database, if the login or
-   user has rights that would get around the append-only rules, or if the user belongs to a different login.
+   because the login is the service's virtual account (Doc 11, 11.6). Once the backups are set up (Stage 5's B46),
+   run backup_monitor.sql with the same ServiceLogin. Safe to re-run. It stops with an error, before changing
+   anything in the database, if the login or user has rights that would get around the append-only rules, or if the
+   user belongs to a different login.
    sqlcmd variables: ServiceLogin (NT SERVICE\tradingd), DbName (Trading). */
 SET NOCOUNT ON;
 USE master;
