@@ -11,9 +11,12 @@
 //! entry twice or applies a fill twice ([`AccountActor::recover`]). Running, it reads exits, stops and halts from a
 //! priority inbox ahead of entries, and a panic suspends only its own account ([`AccountActor::spawn`]). The crash
 //! points of the kill drills are in [`fault`].
+//!
+//! The account's money, its cash ledger, positions, reservations, conversions and trade journal, is in [`ledger`].
 
 mod actor;
 pub mod fault;
+pub mod ledger;
 mod outbox;
 mod sim;
 

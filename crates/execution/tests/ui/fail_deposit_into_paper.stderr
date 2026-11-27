@@ -1,0 +1,7 @@
+error[E0599]: no method named `deposit` found for struct `Ledger<domain::Paper>` in the current scope
+ --> tests/ui/fail_deposit_into_paper.rs:9:15
+  |
+9 |     let _ = l.deposit(Currency::Cad, Decimal::ONE, Utc::now());
+  |               ^^^^^^^ method not found in `Ledger<domain::Paper>`
+  |
+  = note: the method was found for `Ledger<domain::Virtual>`

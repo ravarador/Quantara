@@ -1,0 +1,13 @@
+error[E0599]: the method `broker_sync` exists for struct `Ledger<domain::Virtual>`, but its trait bounds were not satisfied
+ --> tests/ui/fail_broker_sync_in_virtual.rs:9:15
+  |
+9 |     let _ = l.broker_sync(Currency::Usd, Decimal::ONE, "statement", Utc::now());
+  |               ^^^^^^^^^^^ method cannot be called on `Ledger<domain::Virtual>` due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/crates/domain/src/env.rs
+  |
+  | pub struct Virtual;
+  | ------------------ doesn't satisfy `domain::Virtual: BrokerEnv`
+  |
+  = note: the following trait bounds were not satisfied:
+          `domain::Virtual: BrokerEnv`

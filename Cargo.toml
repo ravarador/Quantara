@@ -43,6 +43,7 @@ windows-sys = "0.61.2"
 zeroize = "1.9.2"
 
 # The workspace's own crates.
+calendar = { path = "crates/calendar" }
 domain = { path = "crates/domain" }
 ops = { path = "crates/ops" }
 ports = { path = "crates/ports" }

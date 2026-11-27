@@ -11,6 +11,7 @@ description = "The account actors and the simulator's adapter: each account send
 fault-injection = []
 
 [dependencies]
+chrono = { workspace = true }
 domain = { workspace = true }
 ports = { workspace = true }
 rust_decimal = { workspace = true }
@@ -18,6 +19,8 @@ sim = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+calendar = { workspace = true }
+proptest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 testkit = { workspace = true }

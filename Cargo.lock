@@ -467,8 +467,11 @@ dependencies = [
 name = "execution"
 version = "0.1.0"
 dependencies = [
+ "calendar",
+ "chrono",
  "domain",
  "ports",
+ "proptest",
  "rust_decimal",
  "serde_json",
  "sim",
