@@ -115,6 +115,10 @@ SIMC = "crates/sim/src/costs.rs"
 SIMB = "crates/sim/src/bars.rs"
 
 
+GATES_TEST = ["cargo", "test", "-q", "-p", "gates"]
+GL = "crates/gates/src/lib.rs"
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -433,6 +437,56 @@ CASES = {
         case("TT3 arguments after --version accepted", [(TT, 'if args.len() == 1 && args[0] == "--version" {', 'if args.first().is_some_and(|a| a == "--version") {')], TRADINGTASK_TEST, env=STAMP),
         case("TT4 a refused command ends with success", [(TT, "    ExitCode::from(2)\n", "    ExitCode::SUCCESS\n")], TRADINGTASK_TEST, env=STAMP),
         case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
+    ],
+    "gates": [
+        # The spike's 47 (Doc 12, 12.9), with its ids.
+        case('G1 shown items block the promotion', [(GL, 'self.items.iter().all(|i| i.kind == Kind::Shown || i.passed)', 'self.items.iter().all(|i| i.passed)')], GATES_TEST),
+        case('G2 one passed hard item allows it', [(GL, 'self.items.iter().all(|i| i.kind == Kind::Shown || i.passed)', 'self.items.iter().any(|i| i.kind == Kind::Hard && i.passed)')], GATES_TEST),
+        case('G3 shown items listed as blocking', [(GL, '.filter(|i| i.kind == Kind::Hard && !i.passed)', '.filter(|i| !i.passed)')], GATES_TEST),
+        case('G4 the stored JSON always says allowed', [(GL, '            self.allowed(),\n', '            true,\n')], GATES_TEST),
+        case('G5 a quote in a detail not escaped', [(GL, '\'"\' => out.push_str("\\\\\\""),', '\'"\' => out.push(\'"\'),')], GATES_TEST),
+        case('G6 control characters escaped only below newline', [(GL, 'c if (c as u32) < 0x20 =>', 'c if (c as u32) < 0x0a =>')], GATES_TEST),
+        case('T1 a threshold above its maximum accepted', [(GL, 'if v < lo || v > hi {', 'if v < lo {')], GATES_TEST),
+        case('T2 a threshold at its minimum refused', [(GL, 'if v < lo || v > hi {', 'if v <= lo || v > hi {')], GATES_TEST),
+        case('M1 a trip that breaks even counted as a win', [(GL, '        if net > 0 {\n', '        if net >= 0 {\n')], GATES_TEST),
+        case('M2 losses counted as gains', [(GL, 'm.gross_loss_cents = m.gross_loss_cents.saturating_sub(net);', 'm.gross_loss_cents = m.gross_loss_cents.saturating_add(net);')], GATES_TEST),
+        case('M3 the one-tick cost rounded down', [(GL, 'saturating_add(999_999) / 1_000_000', 'saturating_add(0) / 1_000_000')], GATES_TEST),
+        case('M4 a negative share count not ignored', [(GL, 'let usd_cents = i128::from(t.shares.max(0));', 'let usd_cents = i128::from(t.shares);')], GATES_TEST),
+        case('M5 the one-tick-worse result never charged', [(GL, 'm.one_tick_worse_cents = m.net_cents.saturating_sub(tick_cost);', 'm.one_tick_worse_cents = m.net_cents;')], GATES_TEST),
+        case('M6 no losses passes the profit factor without a gain', [(GL, '        return m.gross_win_cents > 0;\n', '        return true;\n')], GATES_TEST),
+        case('M7 a profit factor exactly at the bar refused', [(GL, 'm.gross_win_cents.saturating_mul(1000) >= m.gross_loss_cents', 'm.gross_win_cents.saturating_mul(1000) > m.gross_loss_cents')], GATES_TEST),
+        case('M8 every exit but the target counted as a stop', [(GL, '        if t.exit == Exit::Stop {\n', '        if t.exit != Exit::Target {\n')], GATES_TEST),
+        case('C1 a check exactly at its age limit refused', [(GL, 'matches!(v, Some(n) if n <= max)', 'matches!(v, Some(n) if n < max)')], GATES_TEST),
+        case('C2 a missing check passes', [(GL, 'matches!(v, Some(n) if n <= max)', 'v.is_none_or(|n| n <= max)')], GATES_TEST),
+        case('C3 bad audit rows ignored', [(GL, 'within(ops.audit_checked_min_ago, MAX_AUDIT_AGE_MIN) && ops.audit_bad_rows == 0,', 'within(ops.audit_checked_min_ago, MAX_AUDIT_AGE_MIN),')], GATES_TEST),
+        case('C4 one open reconciliation difference allowed', [(GL, '            ops.open_recon_diffs == 0,\n', '            ops.open_recon_diffs <= 1,\n')], GATES_TEST),
+        case('C5 open Critical alerts ignored', [(GL, '            ops.open_critical_alerts == 0,\n', '            true,\n')], GATES_TEST),
+        case('C6 ledger mismatches ignored', [(GL, '            ops.ledger_mismatches == 0,\n', '            true,\n')], GATES_TEST),
+        case("C7 the restore drill's age ignored", [(GL, '        && within(ops.drill_ok_days_ago, MAX_DRILL_DAYS);', ';')], GATES_TEST),
+        case('C8 a lower-case Developer edition not caught', [(GL, '!ops.sql_edition.to_ascii_lowercase().contains("developer")', '!ops.sql_edition.contains("Developer")')], GATES_TEST),
+        case('C9 an empty SQL Server edition accepted', [(GL, '                && !ops.sql_edition.trim().is_empty(),', ',')], GATES_TEST),
+        case('V1 Virtual sessions not required', [(GL, 'ev.sessions_running >= th.vp_sessions && m.trips >= th.vp_trips,', 'm.trips >= th.vp_trips,')], GATES_TEST),
+        case('V2 Virtual trips exactly at the minimum refused', [(GL, 'ev.sessions_running >= th.vp_sessions && m.trips >= th.vp_trips,', 'ev.sessions_running >= th.vp_sessions && m.trips > th.vp_trips,')], GATES_TEST),
+        case('L1 a test number outside the plan counted', [(GL, 'if (1..=PLAN_TESTS).contains(&r.test) {', 'if r.test <= PLAN_TESTS && r.test > 0 || r.test == 22 {')], GATES_TEST),
+        case("L2a a same-day failure doesn't beat a pass", [(GL, 'Some((day, passed)) => r.day > day || (r.day == day && passed && !r.passed),', 'Some((day, _)) => r.day > day,')], GATES_TEST),
+        case('L2b a same-day result always replaces the last', [(GL, 'Some((day, passed)) => r.day > day || (r.day == day && passed && !r.passed),', 'Some((day, _)) => r.day >= day,')], GATES_TEST),
+        case('L2c a failed test counted as done', [(GL, '.filter(|n| !matches!(last[usize::from(n - 1)], Some((_, true))))', '.filter(|n| last[usize::from(n - 1)].is_none())')], GATES_TEST),
+        case('L2d a first result counted only if it passed', [(GL, '                        None => true,\n', '                        None => r.passed,\n')], GATES_TEST),
+        case('L2e on the same day a pass beats a failure', [(GL, 'Some((day, passed)) => r.day > day || (r.day == day && passed && !r.passed),', 'Some((day, passed)) => r.day > day || (r.day == day && !passed && r.passed),')], GATES_TEST),
+        case('F1 the shown figures marked failed', [(GL, '            "F1",\n            true,\n', '            "F1",\n            false,\n')], GATES_TEST),
+        case('F2 the Live bar figure ignores the net result', [(GL, '    let live_bar = m.net_cents > 0\n', '    let live_bar = true || m.net_cents > 0\n')], GATES_TEST),
+        case('L3 the 14 days of Paper tests not required', [(GL, 'missing.is_empty() && span >= i64::from(PLAN_MIN_DAYS),', 'missing.is_empty(),')], GATES_TEST),
+        case('L4 exactly 14 days refused', [(GL, 'missing.is_empty() && span >= i64::from(PLAN_MIN_DAYS),', 'missing.is_empty() && span > i64::from(PLAN_MIN_DAYS),')], GATES_TEST),
+        case('L5 stopped entries counted without all entries', [(GL, 'paper.entries >= MIN_ENTRIES && paper.entries_stopped_in_10s == paper.entries,', 'paper.entries_stopped_in_10s >= MIN_ENTRIES,')], GATES_TEST),
+        case('L6 kills checked without all clean', [(GL, 'paper.kills >= MIN_KILLS && paper.kills_clean == paper.kills,', 'paper.kills_clean >= MIN_KILLS,')], GATES_TEST),
+        case('L7 a missing flatten time passes', [(GL, 'within(paper.flatten_ms, MAX_FLATTEN_MS),', 'paper.flatten_ms.is_none_or(|ms| ms <= MAX_FLATTEN_MS),')], GATES_TEST),
+        case('L8 one PC check may fail', [(GL, 'paper.pc_checks_passed == PC_CHECKS,', 'paper.pc_checks_passed >= PC_CHECKS - 1,')], GATES_TEST),
+        case('L9 Paper sessions held to the Virtual minimum', [(GL, 'ev.sessions_running >= th.pl_sessions && m.trips >= th.pl_trips,', 'ev.sessions_running >= th.vp_sessions && m.trips >= th.pl_trips,')], GATES_TEST),
+        case('L10 a net result of zero passes', [(GL, '                m.net_cents > 0,\n', '                m.net_cents >= 0,\n')], GATES_TEST),
+        case('L11 one tick worse not required positive', [(GL, '                m.one_tick_worse_cents > 0,\n', '                m.net_cents > 0,\n')], GATES_TEST),
+        case('L12 loss halts ignored', [(GL, '                ev.loss_halts_last_10_sessions == 0,\n', '                true,\n')], GATES_TEST),
+        case('L13 unconfirmed Paper facts not listed', [(GL, '.filter(|(ok, _)| !ok)', '.filter(|(ok, _)| !ok).take(0)')], GATES_TEST),
+        case('L14 the Live profit factor fixed at 1.0', [(GL, 'profit_factor_at_least(&m, th.pl_profit_factor_milli),', 'profit_factor_at_least(&m, 1000),')], GATES_TEST),
     ],
     "sim": [
         # The spike's 78 (Doc 9, 9.12), with its ids. Three change no result; each says why.

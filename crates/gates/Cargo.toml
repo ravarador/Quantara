@@ -4,8 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "The promotion gates: a pure function from the evidence in the database to a verdict that lists every reason (Doc 12, 12.9)."
 
 [dependencies]
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

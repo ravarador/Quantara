@@ -581,6 +581,10 @@ version = "0.1.0"
 [[package]]
 name = "gates"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+]
 
 [[package]]
 name = "getrandom"
