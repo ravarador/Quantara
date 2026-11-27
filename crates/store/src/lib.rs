@@ -1,14 +1,50 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! The only crate that talks to SQL Server (Doc 14, 14.3): connections, the guarded pool, the migration runner and the
+//! repositories. Everything else asks this crate, so switching driver stays here (Doc 3, 3.15): the fallback,
+//! `tiberius-ng` 0.13.2, takes the same code with `use tiberius_ng as tiberius;` in the modules and one line in
+//! Cargo.toml.
+
+pub mod conn;
+pub mod migrate;
+pub mod tables;
+
+pub use conn::{Client, GuardedManager, Login, Pool, Settings, connect, pool};
+
+/// Every way a call into the database can fail. Messages never hold a password.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("SQL Server: {0}")]
+    Db(#[from] tiberius::error::Error),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("SQL Server didn't answer within {0} seconds")]
+    Timeout(u64),
+    #[error("{0}")]
+    Unsupported(&'static str),
+    #[error("a pooled connection came back with {0} open transaction(s), so it was discarded")]
+    OpenTransaction(i32),
+    #[error("{0}")]
+    Migration(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("the result had no row or column where one was expected: {0}")]
+    Shape(&'static str),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl StoreError {
+    /// SQL Server's error number, such as 229 for a refused permission or 51010 for a limit raised too soon.
+    pub fn code(&self) -> Option<u32> {
+        match self {
+            StoreError::Db(e) => e.code(),
+            _ => None,
+        }
+    }
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+impl From<bb8::RunError<StoreError>> for StoreError {
+    fn from(e: bb8::RunError<StoreError>) -> Self {
+        match e {
+            bb8::RunError::User(e) => e,
+            bb8::RunError::TimedOut => StoreError::Timeout(conn::CHECKOUT_TIMEOUT.as_secs()),
+        }
     }
 }

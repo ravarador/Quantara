@@ -11,17 +11,27 @@ publish = false
 [workspace.dependencies]
 # Add a crate here, at the version Doc 2 lists, when the first workspace crate needs it, and write
 # `name = { workspace = true }` in that crate. Cargo warns about entries that nothing uses.
+anyhow = "1.0.105"
 argon2 = "0.6.0"
 base64 = "0.22.1"
+bb8 = "=0.9.1"
 getrandom = "0.4.3"
 proptest = "=1.12.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 tempfile = "3.27.0"
+thiserror = "2.0.21"
+tiberius = { version = "=0.13.0", default-features = false, features = ["tds80", "native-tls", "rust_decimal", "chrono", "winauth"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.2.3"
 windows-sys = "0.61.2"
 zeroize = "1.9.2"
+
+# The workspace's own crates.
+ops = { path = "crates/ops" }
+store = { path = "crates/store" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

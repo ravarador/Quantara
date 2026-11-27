@@ -10,7 +10,7 @@ Run from anywhere, on a clean working tree:
     python3 -I scripts/planted.py --list            the crates it knows
 Exits 1 when any case is missed.
 """
-import pathlib, subprocess, sys
+import os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -31,6 +31,11 @@ CFG = "crates/ops/src/config.rs"
 SELF = "crates/ops/src/selftest.rs"
 SEC = "crates/ops/src/secrets.rs"
 F = "crates/ops/src/files.rs"
+
+
+STORE_TEST = ["cargo", "test", "-q", "-p", "store", "--", "--include-ignored"]
+MIG = "crates/store/src/migrate.rs"
+TAB = "crates/store/src/tables.rs"
 
 
 def dep(crate_toml, line):
@@ -119,7 +124,31 @@ CASES = {
         case("W1 the watchdog fires at the limit instead of after it", [("crates/ops/src/watchdog.rs", "(age > limit_ms).then_some(age)", "(age >= limit_ms).then_some(age)")], OPS_TEST),
         case("B1 back-off below its floor", [("crates/ops/src/backoff.rs", ".clamp(self.min_ms, self.cap_ms)", ".min(self.cap_ms)")], OPS_TEST),
     ],
+    "store": [
+        # The migration runner's file checks.
+        case("M1 a GO inside a block comment accepted", [(MIG, "            if let Some(what) = open_construct(&lex) {\n                return Err(format!(\n                    \"line {}: GO inside",
+                                                          "            if let Some(what) = open_construct(&lex).filter(|_| false) {\n                return Err(format!(\n                    \"line {}: GO inside")], STORE_TEST),
+        case("M2 nested block comments not counted", [(MIG, "self.block_depth += 1;", "self.block_depth = 1;")], STORE_TEST),
+        case("M3 a doubled quote ends the string", [(MIG, "self.in_string = c != b'\\'';", "self.in_string = false;")], STORE_TEST),
+        case("M4 a line comment doesn't end the line's lexing", [(MIG, "(b'-', Some(b'-')) => return,", "(b'-', Some(b'-')) => i += 2,")], STORE_TEST),
+        case("M5 a misnamed migration skipped quietly", [(MIG, "if !file_name.starts_with(['V', 'v']) {", "if !file_name.starts_with('V') || !file_name.contains(\"__\") {")], STORE_TEST),
+        case("M6 a gap in the versions accepted", [(MIG, "if m.version != expected {", "if m.version < expected {")], STORE_TEST),
+        case("M7 a changed checksum ignored", [(MIG, "Some(m) if m.checksum.as_slice() != a.checksum.as_slice() => {", "Some(m) if false && m.checksum.as_slice() != a.checksum.as_slice() => {")], STORE_TEST),
+        case("M8 an applied version without a file ignored", [(MIG, "            None => out.push(Problem::Missing {\n                version: a.version,\n                name: a.name.clone(),\n            }),",
+                                                                 "            None => {}")], STORE_TEST),
+        # Against SQL Server.
+        case("M9 the service starts with a pending migration", [(MIG, "    if problems.is_empty() {", "    if problems.iter().all(|p| matches!(p, Problem::Pending { .. })) {")], STORE_TEST),
+        case("M10 the checksum never recorded", [(MIG, '"INSERT ops.SchemaVersion (Version, Name, Checksum) VALUES (@P1, @P2, @P3)"', '"SELECT @P1, @P2, @P3"')], STORE_TEST),
+        case("M11 a migration outside a transaction", [(MIG, 'c.simple_query("SET XACT_ABORT ON; BEGIN TRANSACTION;")', 'c.simple_query("SET XACT_ABORT ON;")')], STORE_TEST),
+        case("G1 the pool hands out an open transaction", [("crates/store/src/conn.rs", "        if open == 0 {\n            Ok(())", "        if open >= 0 {\n            Ok(())")], STORE_TEST),
+        case("U1 a second user allowed", [(TAB, "IF EXISTS (SELECT 1 FROM ops.AppUser)", "IF 1 = 0")], STORE_TEST),
+        case("U2 reset leaves the PIN lockout", [(TAB, "FailedPinCount = 0,\n             PinLockedUntilUtc = NULL WHERE UserId = @id;", "FailedPinCount = 0\n             WHERE UserId = @id;")], STORE_TEST),
+        case("U3 a PIN change not audited", [(TAB, "EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'", "IF 1 = 0 EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'")], STORE_TEST),
+    ],
 }
+
+# Crates whose cases run tests against SQL Server, and the variable those tests need.
+NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN"}
 
 
 def run(cmd):
@@ -135,6 +164,9 @@ def main():
     crate = args[0]
     if crate not in CASES:
         sys.exit(f"no cases for {crate!r}; known: {', '.join(sorted(CASES))}")
+    need = NEEDS_ENV.get(crate)
+    if need and not os.environ.get(need):
+        sys.exit(f"{crate}'s tests need SQL Server: set {need} (see crates/store/tests/sqlserver.rs)")
     code, out = run(["git", "status", "--porcelain"])
     if code != 0 or out.strip():
         sys.exit("the working tree has changes; commit or stash them first, so a restore can't lose work\n" + out)
