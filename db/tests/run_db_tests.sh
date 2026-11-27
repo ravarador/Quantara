@@ -3,6 +3,8 @@
 # plus the backup scripts in ../ops. T006 needs SQL Server Agent running in the container:
 #   docker exec -u 0 mssql-bp /opt/mssql/bin/mssql-conf set sqlagent.enabled true && docker restart mssql-bp
 # Usage: MSSQL_SA_PASSWORD=... bash tests/run_db_tests.sh [container]   (default container: mssql-bp)
+# On Windows, run_db_tests.ps1 runs the database-level suites (T001 to T004 and T007) against TradingTest, and never
+# T005 or T006, which change Agent jobs, the backup certificate and sa (Doc 13, 13.4).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; DB_DIR="$(dirname "$HERE")"
 CTR="${1:-mssql-bp}"; DB=TradingTest
