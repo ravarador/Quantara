@@ -4,8 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "Checks the workspace's dependency rules (Doc 14, 14.3) against what cargo metadata reports."
 
-[dependencies]
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

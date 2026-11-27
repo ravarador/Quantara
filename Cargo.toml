@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 # Add a crate here, at the version Doc 2 lists, when the first workspace crate needs it, and write
 # `name = { workspace = true }` in that crate. Cargo warns about entries that nothing uses.
+serde_json = "1.0.154"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
