@@ -4,8 +4,22 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "The AI contract (Doc 6): the catalogue the model chooses from, the answer schemas, the validator every answer passes, the request body, the cost of a call and the monthly spend cap. Pure: no network, no clock."
 
 [dependencies]
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+domain = { workspace = true }
+rust_decimal = { workspace = true }
+serde = { workspace = true }
+# raw_value reads each number in an answer as the text the model wrote (Doc 6, 6.6).
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+strategy = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+proptest = { workspace = true }
 
 [lints]
 workspace = true

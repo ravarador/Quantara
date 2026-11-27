@@ -87,6 +87,20 @@ PORTS = "crates/ports/src/lib.rs"
 XLED = "crates/execution/src/ledger.rs"
 # The ledger's own tests: its unit tests, worked examples, the ledger property and the five synthetic days.
 XLED_TEST = EXEC_TEST + ["--lib", "--test", "ledger", "--test", "ledger_props", "--test", "ledger_days"]
+
+# The AI contract (B28).
+AI_TEST = ["cargo", "test", "-q", "-p", "ai"]
+# The unit tests alone, the spend-cap tests alone, and the 10,000-answer fuzz test alone.
+AI_UNIT = AI_TEST + ["--lib"]
+AI_BUDGET = AI_TEST + ["--test", "budget"]
+AI_FUZZ = AI_TEST + ["--test", "fuzz"]
+AV = "crates/ai/src/validate.rs"
+ACAT = "crates/ai/src/catalogue.rs"
+ASCH = "crates/ai/src/schema.rs"
+AJSON = "crates/ai/src/json.rs"
+AREQ = "crates/ai/src/request.rs"
+ACOST = "crates/ai/src/cost.rs"
+ABUD = "crates/ai/src/budget.rs"
 # trybuild's words when a program that must not compile does.
 COMPILED = "Expected test case to fail to compile, but it succeeded"
 
@@ -370,6 +384,84 @@ CASES = {
         case("P2 an Arc'd adapter reports no orders", [(PORTS, "        (**self).orders()", "        std::future::ready(Ok(Vec::new()))")], EXEC_TEST),
         case("P3 an Arc'd adapter reports no executions", [(PORTS, "        (**self).executions()", "        std::future::ready(Ok(Vec::new()))")], EXEC_TEST),
         case("P4 an Arc'd adapter accepts without sending", [(PORTS, "        (**self).submit(intent)", "        std::future::ready(Ok(SubmitAck {\n            env: E::ENV,\n            intent: intent.id,\n        }))")], EXEC_TEST),
+    ],
+    # The AI contract (B28): the validator, catalogue, schemas, ordered JSON, request, cost and spend cap.
+    "ai": [
+        case('AI1 an unknown stock accepted', [(AV, '        if !universe.contains(&symbol) {', '        if false && !universe.contains(&symbol) {')], AI_TEST),
+        case('AI2 a stock assigned twice', [(AV, '        if !seen.insert(symbol.clone()) {\n            c.add(\n                &at,\n                "A02_DUPLICATE_SYMBOL",', '        if !seen.insert(symbol.clone()) && false {\n            c.add(\n                &at,\n                "A02_DUPLICATE_SYMBOL",')], AI_TEST),
+        case('AI3 an unknown strategy taken as the first', [(AV, '        } else if let Some(spec) = cx.catalogue.find(&code) {', '        } else if let Some(spec) = cx.catalogue.find(&code).or(cx.catalogue.specs().first()) {')], AI_TEST),
+        case('AI4 NO_TRADE with parameters', [(AV, '        let strategy = if code == NO_TRADE {\n            if !a.params.is_empty() {', '        let strategy = if code == NO_TRADE {\n            if false {')], AI_TEST),
+        case('AI5 a parameter from another strategy', [(AV, '                let Some(p) = spec.param(&name) else {', '                let Some(p) = spec.param(&name).or_else(|| cx.catalogue.specs().iter().find_map(|s| s.param(&name))) else {')], AI_TEST),
+        case('AI6 a parameter given twice', [(AV, '                if !given.insert(p.name()) {', '                if !given.insert(p.name()) && false {')], AI_TEST),
+        case('AI7 whole numbers not exact', [(AV, '            if !raw.fract().is_zero() {', '            if false {')], AI_TEST),
+        case('AI8 decimals not rounded', [(AV, '            raw.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)', '            raw')], AI_TEST),
+        case('AI9 decimals rounded half to even', [(AV, '            raw.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)', '            raw.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven)')], AI_TEST),
+        case('AI10 0 taken as off everywhere', [(AV, '        if r.zero_means_off && value.is_zero() {', '        if value.is_zero() {')], AI_TEST),
+        case('AI11 the range one step too wide', [(AV, '        if value < r.min || value > r.max {', '        if value < r.min || value > r.max + r.step {')], AI_TEST),
+        case('AI12 no step check', [(AV, '        if r.step > Decimal::ZERO && !((value - r.min) % r.step).is_zero() {', '        if false {')], AI_TEST),
+        case('AI13 the grid from 0, not the minimum', [(AV, '!((value - r.min) % r.step).is_zero()', '!(value % r.step).is_zero()')], AI_TEST),
+        case('AI14 a confidence above 1', [(AV, '            Some(c) if c >= Decimal::ZERO && c <= Decimal::ONE => c', '            Some(c) if c >= Decimal::ZERO => c')], AI_TEST),
+        case('AI15 an empty explanation', [(AV, '        if e.is_empty() {', '        if false {')], AI_TEST),
+        case('AI16 the morning answer need not cover every stock', [(AV, '    if cx.purpose == Purpose::Morning {', '    if false {')], AI_TEST),
+        case('AI17 a position not held', [(AV, '        if !held.contains(&symbol) {', '        if false {')], AI_TEST),
+        case('AI18 an unknown action taken as a hold', [(AV, '            "HOLD" => false,', '            _ => false,')], AI_TEST),
+        case('AI19 the hold-or-exit answer need not cover every position', [(AV, '    if matches!(cx.purpose, Purpose::Morning | Purpose::HoldExit) {', '    if matches!(cx.purpose, Purpose::Morning) {')], AI_TEST),
+        case('AI20 hold ranks counting the exits', [(AV, '            next_rank += 1;\n            Some(next_rank - 1)', '            next_rank += 1;\n            Some(i + 1)')], AI_TEST),
+        case("AI21 a list that wasn't asked for", [(AV, '    if raw.assignments.is_some() != cx.expects_assignments() {', '    if raw.assignments.is_none() && cx.expects_assignments() {')], AI_TEST),
+        case('AI22 a null list taken as no list', [(AV, '    #[serde(default, deserialize_with = "present")]\n    assignments:', '    #[serde(default)]\n    assignments:')], AI_TEST),
+        case('AI23 a string taken as a number', [(AV, "    t.starts_with(|c: char| c == '-' || c.is_ascii_digit())", '    t.starts_with(|_: char| true)')], AI_TEST),
+        case('AI24 numbers read as binary floats', [(AV, "    if text.contains(['e', 'E']) {\n        Decimal::from_scientific(text).ok()\n    } else {\n        Decimal::from_str(text).ok()\n    }", '    let _ = Decimal::from_str;\n    rust_decimal::prelude::FromPrimitive::from_f64(text.parse::<f64>().ok()?)')], AI_TEST),
+        case('AI25 the summary not clipped', [(AV, '            summary: clip(&raw.summary, MAX_SUMMARY_CHARS),\n            assignments,', '            summary: raw.summary.clone(),\n            assignments,')], AI_TEST),
+        case('AI26 explanations clipped at 1,000', [(AV, 'pub const MAX_EXPLANATION_CHARS: usize = 400;', 'pub const MAX_EXPLANATION_CHARS: usize = 1000;')], AI_TEST),
+        case('AI27 a review topic not on the list', [(AV, '        match REVIEW_TOPICS.iter().find(|t| **t == topic) {', '        match REVIEW_TOPICS.iter().find(|t| **t == topic).or(Some(&"OTHER")) {')], AI_TEST),
+        case('AI28 a review of an unknown strategy', [(AV, '        match cat.find(&code) {', '        match cat.find(&code).or(cat.specs().first()) {')], AI_TEST),
+        case('AF1 the range one step too wide, fuzz test only', [(AV, '        if value < r.min || value > r.max {', '        if value < r.min || value > r.max + r.step {')], AI_FUZZ),
+        case('AF2 no step check, fuzz test only', [(AV, '        if r.step > Decimal::ZERO && !((value - r.min) % r.step).is_zero() {', '        if false {')], AI_FUZZ),
+        case('AF3 no morning coverage, fuzz test only', [(AV, '    if cx.purpose == Purpose::Morning {', '    if false {')], AI_FUZZ),
+        case('AF4 an unknown strategy taken as the first, fuzz test only', [(AV, '        } else if let Some(spec) = cx.catalogue.find(&code) {', '        } else if let Some(spec) = cx.catalogue.find(&code).or(cx.catalogue.specs().first()) {')], AI_FUZZ),
+        case('AI30 every parameter rounded as a decimal', [(ACAT, '                let whole = [r.step, r.min, r.max].iter().all(|x| x.fract().is_zero());', '                let whole = false;')], AI_TEST),
+        case('AI31 a parameter without a meaning', [(ACAT, '                let Some(meaning) = meaning else {', '                let Some(meaning) = meaning.or(Some("")) else {')], AI_UNIT),
+        case('AI32 codes without their version', [(ACAT, '            let model_code = format!("{}_V{}", info.code, info.version);', '            let model_code = info.code.to_string();')], AI_TEST),
+        case('AI33 NO_TRADE left out of the schema', [(ACAT, '        codes.push(NO_TRADE);', '')], AI_TEST),
+        case('AI34 parameter names repeated in the schema', [(ACAT, '        names.dedup();', '')], AI_UNIT),
+        case('AI35 a step finer than a cent', [(ACAT, '                if r.step < cent || !(r.step % cent).is_zero() {', '                if false {')], AI_UNIT),
+        case('AI40 objects that allow other keys', [(ASCH, '        ("additionalProperties", Json::from(false)),', '        ("additionalProperties", Json::from(true)),')], AI_TEST),
+        case('AI41 hold-or-exit with assignments', [(ASCH, '    if !hold_exit && !assignable.is_empty() {', '    if !assignable.is_empty() {')], AI_TEST),
+        case('AI42 stock lists not normalised', [(ASCH, '    let assignable = normalise_symbols(assignable);', '    let assignable = assignable.to_vec();')], AI_TEST),
+        case('AI45 the linter misses unsupported keywords', [(ASCH, '        if UNSUPPORTED.contains(&key.as_str()) {', '        if false {')], AI_UNIT),
+        case('AI46 the linter misses reasoning', [(ASCH, '                if REASONING_WORDS.iter().any(|w| lower.contains(w)) {', '                if false {')], AI_UNIT),
+        case('AI47 the linter misses optional properties', [(ASCH, '                if !required.contains(&name.as_str()) {', '                if false {')], AI_UNIT),
+        case('AI43 objects written in reverse', [(AJSON, '                let mut map = s.serialize_map(Some(pairs.len()))?;\n                for (k, v) in pairs {', '                let mut map = s.serialize_map(Some(pairs.len()))?;\n                for (k, v) in pairs.iter().rev() {')], AI_UNIT),
+        case('AI44 a key set twice appears twice', [(AJSON, '            match pairs.iter_mut().find(|(k, _)| k == key) {', '            match None::<&mut (String, Json)> {')], AI_UNIT),
+        case('AI50 a sampling parameter sent', [(AREQ, '        ("max_tokens", Json::from(s.max_tokens)),', '        ("max_tokens", Json::from(s.max_tokens)),\n        ("temperature", Json::from(0u32)),')], AI_UNIT),
+        case('AI51 the fallback header without fallback', [(AREQ, '    if s.fallback {\n        h.push(', '    if true {\n        h.push(')], AI_UNIT),
+        case('AI52 the hash of a re-sorted body', [(AREQ, '    Sha256::digest(body.to_text().as_bytes()).into()', '    Sha256::digest(serde_json::to_string(&body.to_value()).unwrap().as_bytes()).into()')], AI_UNIT),
+        case('AI53 text from before the fallback', [(AREQ, '        .map_or(0, |i| i + 1);', '        .map_or(0, |_| 0);')], AI_UNIT),
+        case('AI54 a cut-off answer read as whole', [(AREQ, '        "max_tokens" => return Reply::Truncated,', '        "max_tokens" => {}')], AI_UNIT),
+        case('AI60 fallback attempts not charged', [(ACOST, '        Some(its) if !its.is_empty() => its', '        Some(its) if false && !its.is_empty() => its')], AI_UNIT),
+        case('AI61 an unknown model charged at the lowest prices', [(ACOST, '            .max()', '            .min()')], AI_UNIT),
+        case('AI62 any suffix taken as a date', [(ACOST, '            .map(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))', '            .map(|_| true)')], AI_UNIT),
+        case('AI63 the worst case at the input price', [(ACOST, 'per_million(input_tokens, p.input.max(write))', 'per_million(input_tokens, p.input)')], AI_TEST),
+        case('AI64 every cache write at the 1-hour price', [(ACOST, '            per_million(c.ephemeral_5m_input_tokens, p.write_5m)', '            per_million(c.ephemeral_5m_input_tokens, p.write_1h)')], AI_UNIT),
+        case('AI65 cache reads at the input price', [(ACOST, 'per_million(read, p.read)', 'per_million(read, p.input)')], AI_UNIT),
+        case('AI70 calls running not counted', [(ABUD, '                .filter(|(m, _)| *m == self.month)', '                .filter(|_| false)')], AI_BUDGET),
+        case('AI71 a call that fits exactly refused', [(ABUD, '        if committed + worst > cap {', '        if committed + worst >= cap {')], AI_BUDGET),
+        case("AI72 the cap without the call's worst case", [(ABUD, '        if committed + worst > cap {', '        if committed > cap {')], AI_BUDGET),
+        case('AI73 the month in UTC', [(ABUD, '    let et = at.with_timezone(&New_York);', '    let et = at;')], AI_BUDGET),
+        case('AI74 the spend kept into the new month', [(ABUD, '            self.spent = Decimal::ZERO;\n', '')], AI_BUDGET),
+        case("AI75 last month's call counted this month", [(ABUD, '        if permit.month != self.month {\n            return Vec::new();\n        }\n', '')], AI_BUDGET),
+        case('AI76 alerts raised again after a restart', [(ABUD, '        c.alerted = c.passed();', '        c.alerted = 0;')], AI_BUDGET),
+        case("AI77 the first alert at the second's level", [(ABUD, 'self.spent >= self.policy.at_pct(self.policy.alerts[self.alerted])', 'self.spent >= self.policy.at_pct(self.policy.alerts[1])')], AI_BUDGET),
+        case('AI78 the least at stake keeps its calls', [(ABUD, '            .max_by_key(|e| stake(*e))', '            .min_by_key(|e| stake(*e))')], AI_BUDGET),
+        case("AI79 Virtual's hold-or-exit call given way", [(ABUD, '        let essential = matches!(call.purpose, Purpose::Morning | Purpose::HoldExit);', '        let essential = matches!(call.purpose, Purpose::Morning);')], AI_BUDGET),
+        case('AI80 Virtual gives way from the first alert', [(ABUD, 'committed >= self.policy.at_pct(self.policy.alerts[1])', 'committed >= self.policy.at_pct(self.policy.alerts[0])')], AI_BUDGET),
+        case('AI82 a timeout booked at nothing', [(ABUD, '        self.book(permit, worst, now)', '        let _ = worst;\n        self.book(permit, Decimal::ZERO, now)')], AI_BUDGET),
+        case('AI83 a negative cost given back', [(ABUD, '        self.spent += cost_usd.max(Decimal::ZERO);', '        self.spent += cost_usd;')], AI_BUDGET),
+        case('AI84 a cap above USD 1,000', [(ABUD, '            || cap_usd > Decimal::from(1000)\n', '')], AI_BUDGET),
+        case('AI85 a cap with fractions of a cent', [(ABUD, '            || cap_usd.round_dp(2) != cap_usd\n', '')], AI_BUDGET),
+        case('AI86 a raised cap leaves the alerts spent', [(ABUD, '        self.alerted = self.passed();', '')], AI_BUDGET),
+        case('AI87 every skip alerts', [(ABUD, '            let first = !self.cap_alerted;', '            let first = true;')], AI_BUDGET),
+        case('AI88 a negative worst case lowers the commitment', [(ABUD, '        let worst = call.worst_usd.max(Decimal::ZERO);', '        let worst = call.worst_usd;')], AI_BUDGET),
     ],
     "calendar": [
         # The file against NYSE's list.
