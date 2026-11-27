@@ -1546,6 +1546,10 @@ dependencies = [
 [[package]]
 name = "sim"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rust_decimal",
+]
 
 [[package]]
 name = "simdutf8"

@@ -1,14 +1,11 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! The Virtual-mode simulator (Doc 9).
+//!
+//! - `engine`: live Virtual fills from IBKR's quotes and trade prints, one `Sim` per stock.
+//! - `bars`: the rules for filling from 1-minute bars, used to replay a restart and for backtests.
+//! - `costs`: IBKR Canada's Fixed commission, the regulatory fees on top of it, and the CAD to USD cost.
+//!
+//! Everything here is pure and deterministic: the same inputs always give the same fills.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod bars;
+pub mod costs;
+pub mod engine;

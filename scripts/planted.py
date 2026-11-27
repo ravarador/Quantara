@@ -15,9 +15,10 @@ import os, pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def case(name, edits, test, expect=None, env=None):
-    """edits: [(file, old, new)], each old must occur exactly once in its file. env: extra variables for the test."""
-    return {"name": name, "edits": edits, "test": test, "expect": expect, "env": env}
+def case(name, edits, test, expect=None, env=None, same=None):
+    """edits: [(file, old, new)], each old must occur exactly once in its file. env: extra variables for the test.
+    same: why the change can't alter any result (Doc 13, 13.11); such a case counts when the tests still pass."""
+    return {"name": name, "edits": edits, "test": test, "expect": expect, "env": env, "same": same}
 
 
 # The release script stamps the commit into each program (Doc 14, 14.8); these cases build with a stamp, so a
@@ -106,6 +107,12 @@ SB = "crates/strategy/src/strategies/breakout_swing.rs"
 SC = "crates/strategy/src/common.rs"
 SI = "crates/strategy/src/indicators.rs"
 SL = "crates/strategy/src/lib.rs"
+
+
+SIM_TEST = ["cargo", "test", "-q", "-p", "sim"]
+SIME = "crates/sim/src/engine.rs"
+SIMC = "crates/sim/src/costs.rs"
+SIMB = "crates/sim/src/bars.rs"
 
 
 def dep(crate_toml, line):
@@ -424,6 +431,103 @@ CASES = {
         case("TT4 a refused command ends with success", [(TT, "    ExitCode::from(2)\n", "    ExitCode::SUCCESS\n")], TRADINGTASK_TEST, env=STAMP),
         case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
     ],
+    "sim": [
+        # The spike's 78 (Doc 9, 9.12), with its ids. Three change no result; each says why.
+        case('E01 volume from print size', [(SIME, 'Some(prev) if total >= prev => total - prev,', 'Some(prev) if total >= prev => size,')], SIM_TEST),
+        case('E02 equal total uses size', [(SIME, 'Some(prev) if total >= prev => total - prev,', 'Some(prev) if total > prev => total - prev,')], SIM_TEST),
+        case('E03 stop needs print below', [(SIME, 'if !w.fired && price <= stop {', 'if !w.fired && price < stop {')], SIM_TEST),
+        case('E04 stop re-fire guard', [(SIME, 'if !w.fired && price <= stop {', 'if price <= stop {')], SIM_TEST, same='a second trigger finds the stop already a market order; run_due skips it once done, and the walk takes only displayed size not used yet'),
+        case('E05 no stop delay', [(SIME, 'self.schedule(t + self.p.stop_ms, Cmd::Fire(id));', 'self.schedule(t, Cmd::Fire(id));')], SIM_TEST),
+        case('E06 no arrival delay (single)', [(SIME, 'self.insert(order, None);\n        self.schedule(t + self.p.arrival_ms, Cmd::Arrive(id));', 'self.insert(order, None);\n        self.schedule(t, Cmd::Arrive(id));')], SIM_TEST),
+        case('E07 no arrival delay (bracket)', [(SIME, 'for id in [b.entry, b.take_profit, b.stop] {\n            self.schedule(t + self.p.arrival_ms, Cmd::Arrive(id));', 'for id in [b.entry, b.take_profit, b.stop] {\n            self.schedule(t, Cmd::Arrive(id));')], SIM_TEST),
+        case('E08 child not capped by position', [(SIME, 'own.min(self.position(b))', 'own')], SIM_TEST),
+        case('E09 child active before entry fill', [(SIME, 'Some(entry) => self.orders[&entry].filled > Decimal::ZERO,', 'Some(_) => true,')], SIM_TEST),
+        case('E10 arrival takes out of session', [(SIME, 'if self.in_session && self.active(id) && self.is_limit(id) {', 'if self.active(id) && self.is_limit(id) {')], SIM_TEST),
+        case('E11 modify keeps queue place', [(SIME, '        w.queue_ahead = None;\n        w.checked = false;\n', '        w.checked = false;\n')], SIM_TEST),
+        case('E13 modify keeps checked', [(SIME, 'w.queue_ahead = None;\n        w.checked = false;\n        out.push(Output::Modified {', 'w.queue_ahead = None;\n        out.push(Output::Modified {')], SIM_TEST),
+        case('E14 modify keeps version', [(SIME, 'w.version += 1;', '')], SIM_TEST),
+        case('E15 open does not re-check', [(SIME, 'for w in self.orders.values_mut() {\n                    w.checked = false;\n                    w.used = None;\n                }', 'for w in self.orders.values_mut() {\n                    w.used = None;\n                }')], SIM_TEST),
+        case('E16 close expires GTC too', [(SIME, 'if !w.done && w.order.tif == Tif::Day {', 'if !w.done {')], SIM_TEST),
+        case('E17 close expires only GTC', [(SIME, 'if !w.done && w.order.tif == Tif::Day {', 'if !w.done && w.order.tif != Tif::Day {')], SIM_TEST),
+        case('E18 quotes fill out of session', [(SIME, 'self.quote = Some(q);\n        if !self.in_session {\n            return;\n        }', 'self.quote = Some(q);')], SIM_TEST),
+        case('E19 prints fill out of session', [(SIME, 'self.last_total = Some(total);\n        if !self.in_session {\n            return;\n        }', 'self.last_total = Some(total);')], SIM_TEST),
+        case('E20 stop sells out of session', [(SIME, '.market = true;\n        if !self.in_session {\n            return;\n        }', '.market = true;')], SIM_TEST),
+        case('E21 displayed size reused', [(SIME, 'Some((p, s)) if p == price => (size - s).max(Decimal::ZERO),', 'Some((p, s)) if p == price => size,')], SIM_TEST),
+        case('E22 buy at the ask not marketable', [(SIME, 'Side::Buy => limit >= touch,', 'Side::Buy => limit > touch,')], SIM_TEST),
+        case('E23 sell at the bid not marketable', [(SIME, 'Side::Sell => limit <= touch,', 'Side::Sell => limit < touch,')], SIM_TEST),
+        case('E24 no one-tick floor', [(SIME, 'Side::Sell => (touch - offset).max(self.p.tick),', 'Side::Sell => touch - offset,')], SIM_TEST),
+        case('E25 buy walk stops before limit', [(SIME, '(Side::Buy, Some(l)) => price <= l,', '(Side::Buy, Some(l)) => price < l,')], SIM_TEST),
+        case('E26 sell walk stops before limit', [(SIME, '(Side::Sell, Some(l)) => price >= l,', '(Side::Sell, Some(l)) => price > l,')], SIM_TEST),
+        case('E27 buy walk ignores limit', [(SIME, '(Side::Buy, Some(l)) => price <= l,', '(Side::Buy, Some(_)) => true,')], SIM_TEST),
+        case('E28 sell walk ignores limit', [(SIME, '(Side::Sell, Some(l)) => price >= l,', '(Side::Sell, Some(_)) => true,')], SIM_TEST),
+        case('E29 last level not unlimited', [(SIME, 'let chunk = if level + 1 == MAX_LEVELS {', 'let chunk = if false {')], SIM_TEST),
+        case('E30 walk ignores used marker', [(SIME, 'let first = self.available(id, touch, size);', 'let first = size;')], SIM_TEST),
+        case('E31 walk does not mark used', [(SIME, 'let first = self.available(id, touch, size);\n        self.orders.get_mut(&id).expect("known order").used = Some((touch, size));', 'let first = self.available(id, touch, size);')], SIM_TEST),
+        case('E32 price-came does not mark used', [(SIME, 'let f = self.remaining(id).min(self.available(id, touch, size));\n        self.orders.get_mut(&id).expect("known order").used = Some((touch, size));', 'let f = self.remaining(id).min(self.available(id, touch, size));')], SIM_TEST),
+        case('E33 buy price-came needs better', [(SIME, 'Side::Buy => touch <= limit,', 'Side::Buy => touch < limit,')], SIM_TEST),
+        case('E34 sell price-came needs better', [(SIME, 'Side::Sell => touch >= limit,', 'Side::Sell => touch > limit,')], SIM_TEST),
+        case('E35 buy better than bid still queues', [(SIME, 'Side::Buy => (q.bid == limit, q.bid_size, q.bid < limit),', 'Side::Buy => (q.bid == limit, q.bid_size, false),')], SIM_TEST),
+        case('E36 sell better than ask still queues', [(SIME, 'Side::Sell => (q.ask == limit, q.ask_size, q.ask > limit),', 'Side::Sell => (q.ask == limit, q.ask_size, false),')], SIM_TEST),
+        case('E37 buy joining bid has no queue', [(SIME, 'Side::Buy => (q.bid == limit, q.bid_size, q.bid < limit),', 'Side::Buy => (false, q.bid_size, q.bid < limit),')], SIM_TEST),
+        case('E38 queue ignores fraction', [(SIME, 'w.queue_ahead = Some(size * fraction);', 'w.queue_ahead = Some(size);')], SIM_TEST),
+        case('E39 queue reset on every quote', [(SIME, '} else if same && w.queue_ahead.is_none() {', '} else if same {')], SIM_TEST),
+        case('E40 buy print at limit is trade-through', [(SIME, 'Side::Buy => price < limit,', 'Side::Buy => price <= limit,')], SIM_TEST),
+        case('E41 sell print at limit is trade-through', [(SIME, 'Side::Sell => price > limit,', 'Side::Sell => price >= limit,')], SIM_TEST),
+        case('E42 trade-through not capped by volume', [(SIME, 'self.fill(t, id, left.min(vol), limit, Basis::TradeThrough, out);', 'self.fill(t, id, left, limit, Basis::TradeThrough, out);')], SIM_TEST),
+        case('E43 queue fill ignores those ahead', [(SIME, 'self.fill(t, id, left.min(vol - ahead), limit, Basis::Queue, out);', 'self.fill(t, id, left.min(vol), limit, Basis::Queue, out);')], SIM_TEST),
+        case('E44 queue fills when volume equals ahead', [(SIME, 'Some(ahead) if vol > ahead => {', 'Some(ahead) if vol >= ahead => {')], SIM_TEST),
+        case('E45 queue never shrinks', [(SIME, 'Some(ahead) => w.queue_ahead = Some(ahead - vol),', 'Some(ahead) => w.queue_ahead = Some(ahead),')], SIM_TEST),
+        case('E46 child done when full', [(SIME, 'if w.child_of.is_none() && w.filled >= w.order.qty {', 'if w.filled >= w.order.qty {')], SIM_TEST, same="a child can't fill more than the bracket holds, and settle marks it done when the bracket is flat"),
+        case('E47 settle ignores position', [(SIME, 'if self.position(b) > Decimal::ZERO || !self.orders[&b.entry].done {', 'if !self.orders[&b.entry].done {')], SIM_TEST),
+        case('E48 settle ignores entry done', [(SIME, 'if self.position(b) > Decimal::ZERO || !self.orders[&b.entry].done {', 'if self.position(b) > Decimal::ZERO {')], SIM_TEST),
+        case('E49 settle reports filled children', [(SIME, 'if w.filled < w.order.qty {\n                out.push(Output::Cancelled {', 'if true {\n                out.push(Output::Cancelled {')], SIM_TEST),
+        case('E50 fire after cancel', [(SIME, 'if !self.orders[&id].done {\n                        self.execute_market(due, id, out);', 'if true {\n                        self.execute_market(due, id, out);')], SIM_TEST, same='a cancelled stop is done, and the walk stops at once for a done order'),
+        case('E51 due commands wait for later input', [(SIME, 'if key.0 > t {', 'if key.0 >= t {')], SIM_TEST),
+        case('E52 locked quote unusable', [(SIME, '&& self.ask >= self.bid', '&& self.ask > self.bid')], SIM_TEST),
+        case('E53 crossed quote usable', [(SIME, '&& self.ask >= self.bid', '')], SIM_TEST),
+        case('E54 bracket target check removed', [(SIME, 'if !(stop < entry && entry < target) {', 'if !(stop < entry) {')], SIM_TEST),
+        case('E55 bracket stop qty check removed', [(SIME, 'if tp.qty != e.qty || s.qty != e.qty {', 'if tp.qty != e.qty {')], SIM_TEST),
+        case('E56 position ignores stop fills', [(SIME, '- self.orders[&b.take_profit].filled\n            - self.orders[&b.stop].filled', '- self.orders[&b.take_profit].filled')], SIM_TEST),
+        case('E57 close keeps session open', [(SIME, 'self.in_session = false;', '')], SIM_TEST),
+        case('E58 entry cancel keeps children', [(SIME, '&& id == b.entry\n        {\n            self.settle(t, b, out);', '&& id == b.entry\n        {')], SIM_TEST),
+        case('C01 minimum beats the 1% cap', [(SIMC, '(qty * f.per_share).max(f.min).min(value * f.max_rate)', '(qty * f.per_share).min(value * f.max_rate).max(f.min)')], SIM_TEST),
+        case('C02 no 1% cap', [(SIMC, '(qty * f.per_share).max(f.min).min(value * f.max_rate)', '(qty * f.per_share).max(f.min)')], SIM_TEST),
+        case('C03 each execution pays the minimum', [(SIMC, 'let c = total - self.charged;', 'let c = total;')], SIM_TEST),
+        case('C04 segment value not cumulative', [(SIMC, 'self.value += qty * price;', 'self.value = qty * price;')], SIM_TEST),
+        case('C05 SEC fee on buys', [(SIMC, 'if side == Side::Sell {\n        fee += qty * price * r.sec_rate;', 'fee += qty * price * r.sec_rate;\n    if side == Side::Sell {')], SIM_TEST),
+        case('C06 no CAT fee', [(SIMC, 'let mut fee = qty * r.cat_per_share;', 'let mut fee = Decimal::ZERO;')], SIM_TEST),
+        case('C07 TAF uncapped', [(SIMC, 'fee += r.taf_max.map_or(taf, |m| taf.min(m));', 'fee += taf;')], SIM_TEST),
+        case('C08 FX rounds to nearest', [(SIMC, 'RoundingStrategy::ToPositiveInfinity', 'RoundingStrategy::MidpointNearestEven')], SIM_TEST),
+        case('B01 entry at open needs ask below limit', [(SIMB, 'let price = if ask_at_open <= self.entry {', 'let price = if ask_at_open < self.entry {')], SIM_TEST),
+        case('B02 entry on a low at the limit', [(SIMB, '} else if bar.low < self.entry {', '} else if bar.low <= self.entry {')], SIM_TEST),
+        case('B03 stop needs low below', [(SIMB, 'if held > Decimal::ZERO && bar.low <= self.stop {', 'if held > Decimal::ZERO && bar.low < self.stop {')], SIM_TEST),
+        case('B04 gap below stop sells at stop', [(SIMB, 'let base = bar.open.min(self.stop);', 'let base = self.stop;')], SIM_TEST),
+        case('B05 take-profit on a high at the target', [(SIMB, '} else if bar.high > self.take_profit {', '} else if bar.high >= self.take_profit {')], SIM_TEST),
+        case('B06 same-bar shares can take profit', [(SIMB, 'let held_before = self.held();', 'let held_before = self.qty;')], SIM_TEST),
+        case('B07 no participation cap', [(SIMB, 'let qty = (self.qty - self.bought).min(cap);', 'let qty = self.qty - self.bought;')], SIM_TEST),
+        case('B08 no slip on entry at open', [(SIMB, 'Some((ask_at_open + slip).min(self.entry))', 'Some(ask_at_open.min(self.entry))')], SIM_TEST),
+        case('B09 take-profit at open below target', [(SIMB, 'Some((bid_at_open - slip).max(self.take_profit))', 'Some(bid_at_open - slip)')], SIM_TEST),
+        case('B10 no one-tick floor', [(SIMB, 'let price = (base - p.half_spread - slip).max(p.tick);', 'let price = base - p.half_spread - slip;')], SIM_TEST),
+        case('B11 take-profit after the stop', [(SIMB, 'fills.push(BarFill::Stop { qty: held, price });\n            return fills;', 'fills.push(BarFill::Stop { qty: held, price });')], SIM_TEST),
+        case('N01 modify forgets the size taken', [(SIME, 'w.queue_ahead = None;\n        w.checked = false;\n        out.push(Output::Modified {', 'w.queue_ahead = None;\n        w.used = None;\n        w.checked = false;\n        out.push(Output::Modified {')], SIM_TEST),
+        case('N02 open keeps the size taken yesterday', [(SIME, 'w.checked = false;\n                    w.used = None;\n                }', 'w.checked = false;\n                }')], SIM_TEST),
+        # Beyond the spike's list: the order checks, what a fill reports, and the defaults Doc 9 names.
+        case('S1 a duplicate order id accepted', [(SIME, 'if self.orders.contains_key(&o.id) {\n            return Some("duplicate order id");', 'if false {\n            return Some("duplicate order id");')], SIM_TEST),
+        case('S2 a fraction of a share accepted', [(SIME, ' || !o.qty.fract().is_zero()', '')], SIM_TEST),
+        case('S3 a zero quantity accepted', [(SIME, 'if o.qty <= Decimal::ZERO ||', 'if o.qty < Decimal::ZERO ||')], SIM_TEST),
+        case('S4 a zero price accepted', [(SIME, 'if price <= Decimal::ZERO {', 'if price < Decimal::ZERO {')], SIM_TEST),
+        case('S5 a buy stop accepted', [(SIME, '&& o.side == Side::Buy {', '&& o.side == Side::Buy && false {')], SIM_TEST),
+        case('S6 a bracket with a repeated leg id accepted', [(SIME, 'if e.id == tp.id || e.id == s.id || tp.id == s.id {', 'if e.id == tp.id {')], SIM_TEST),
+        case('S7 only the entry of a refused bracket reported', [(SIME, 'for id in [entry.id, take_profit.id, stop.id] {\n                out.push(Output::Rejected { t, id, why });', 'for id in [entry.id] {\n                out.push(Output::Rejected { t, id, why });')], SIM_TEST),
+        case('S8 a finished order modified', [(SIME, '        if w.done {\n            out.push(Output::Rejected {\n                t,\n                id,\n                why: "order is no longer working",\n            });\n            return;\n        }\n        if w.fired {', '        if w.fired {')], SIM_TEST),
+        case('S9 a triggered stop modified', [(SIME, '        if w.fired {\n            out.push(Output::Rejected {', '        if false {\n            out.push(Output::Rejected {')], SIM_TEST),
+        case('S10 cancelling a finished order not refused', [(SIME, '            if why == Why::Requested {\n', '            if false {\n')], SIM_TEST),
+        case('S11 a fill records the bid and ask swapped', [(SIME, 'let (bid, ask) = (self.quote.map(|q| q.bid), self.quote.map(|q| q.ask));', 'let (bid, ask) = (self.quote.map(|q| q.ask), self.quote.map(|q| q.bid));')], SIM_TEST),
+        case("S12 a fill doesn't name its order's version", [(SIME, '            version: w.version,\n            qty,', '            version: 0,\n            qty,')], SIM_TEST),
+        case('S13 the 300 ms arrival', [(SIME, '            arrival_ms: 300,\n', '            arrival_ms: 200,\n')], SIM_TEST),
+        case('S14 the 250 ms stop delay', [(SIME, '            stop_ms: 250,\n', '            stop_ms: 150,\n')], SIM_TEST),
+        case('S15 the book walked one level further', [(SIME, 'const MAX_LEVELS: u32 = 20;', 'const MAX_LEVELS: u32 = 21;')], SIM_TEST),
+    ],
     "strategy": [
         # What each strategy does (B23), with the hash pin skipped.
         case("G1 ORB's range one minute longer", [(SO, 'let range_minutes = whole(p.range_minutes);', 'let range_minutes = whole(p.range_minutes) + 1;')], STRAT_BEHAVIOUR),
@@ -529,6 +633,7 @@ def main():
     if only and len(cases) != len(only):
         sys.exit(f"unknown case ids: {sorted(only - {c['name'].split()[0] for c in cases})}")
     caught = 0
+    same = 0
     missed = []
     lock = ROOT / "Cargo.lock"
     for c in cases:
@@ -551,7 +656,7 @@ def main():
                     sys.exit(f"{c['name']}: cargo couldn't resolve the planted dependency:\n{out}")
             code, out = run(c["test"], c["env"])
             if code == 0:
-                verdict = "MISSED"
+                verdict = "SAME" if c["same"] else "MISSED"
             elif c["expect"]:
                 verdict = "CAUGHT" if c["expect"] in out else "FAILED FOR ANOTHER REASON"
             elif "could not compile" in out:
@@ -562,7 +667,10 @@ def main():
             for p, text in originals.items():
                 p.write_text(text, encoding="utf-8")
         print(f"{verdict:8} {c['name']}", flush=True)
-        if verdict == "CAUGHT":
+        if verdict == "SAME":
+            print(f"    changes no result: {c['same']}")
+            same += 1
+        elif verdict == "CAUGHT":
             caught += 1
         else:
             missed.append(c["name"])
@@ -571,7 +679,8 @@ def main():
     code, out = run(["git", "status", "--porcelain"])
     if out.strip():
         sys.exit("files were not restored:\n" + out)
-    print(f"{caught} of {len(cases)} caught; working tree restored")
+    alike = f", {same} change no result" if same else ""
+    print(f"{caught} of {len(cases)} caught{alike}; working tree restored")
     return 1 if missed else 0
 
 

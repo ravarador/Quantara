@@ -4,8 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "The Virtual-mode simulator: live fills from quotes and trade prints, worst-case fills from 1-minute bars, and IBKR Canada's costs (Doc 9)."
 
 [dependencies]
+rust_decimal = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true
