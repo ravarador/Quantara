@@ -146,7 +146,19 @@ try {
         }
         Write-Host $got
     }
-    Rename-Item -LiteralPath $partial -NewName $name
+    # On 28 Nov 2026 the rename failed once on the PC and the folder kept its .partial name; the error wasn't kept.
+    # Right after the programs ran, something can hold the folder for a moment (an antivirus scan of the new .exe
+    # files, or Explorer showing the folder), so the rename is tried again for up to 30 seconds, and the error shows.
+    for ($try = 1; ; $try++) {
+        try {
+            Rename-Item -LiteralPath $partial -NewName $name
+            break
+        } catch {
+            if ($try -ge 30) { throw "couldn't rename $partial to $name after $try tries: $($_.Exception.Message)" }
+            if ($try -eq 1) { Write-Host "the folder is still in use ($($_.Exception.Message)); trying again every second" }
+            Start-Sleep -Seconds 1
+        }
+    }
 
     Write-Section "release\$name"
     foreach ($f in $Files) {

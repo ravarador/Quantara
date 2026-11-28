@@ -787,7 +787,7 @@ CASES = {
         case("S14 a stop cuts off the heartbeat in flight", [(TD, "finished: matches!(tokio::time::timeout(STOP_BEAT_GRACE, &mut beat).await, Ok(Ok(Ok(_)))),", "finished: false,")], TRADINGD_TEST),
         case("S15 a stop waits as long as the heartbeat takes", [(TD, "tokio::time::timeout(STOP_BEAT_GRACE, &mut beat)", "tokio::time::timeout(Duration::from_secs(30), &mut beat)")], TRADINGD_TEST),
         # The API in the service (B40).
-        case("S16 the API never started", [(TD, "        Some(a) => Some(ApiServer::start(a, &w.database).await?),", "        Some(_) => None::<ApiServer>,")], TRADINGD_TEST),
+        case("S16 the API never started", [(TD, "        Some(a) => Some(ApiServer::start(a, &w.database, monitor.clone()).await?),", "        Some(_) => None::<ApiServer>,")], TRADINGD_TEST),
         case("S17 a taken port not refused", [(TD, "                return Err(Refusal::Listen(m));", "                return Err(Refusal::Install(m));")], TRADINGD_TEST),
         case("S18 the API left running after a stop", [(TD, "    if let Some(server) = server {\n        server.stop().await;\n    }\n", "    std::mem::forget(server);\n")], TRADINGD_TEST),
         case("S19 the API without the Host allowlist", [(TD, "api::router(state.clone(), true)", "api::router(state.clone(), false)")], TRADINGD_TEST),
