@@ -235,6 +235,33 @@ pub async fn verify_audit_chain(c: &mut Client) -> Result<(Option<i64>, i64), St
     ))
 }
 
+/// `ops.usp_VerifyAuditChain` with the newest row's hash too, for the audit page: (first bad row, rows checked,
+/// last hash). The hash is `None` when the log is empty.
+pub async fn audit_check(
+    c: &mut Client,
+) -> Result<(Option<i64>, i64, Option<[u8; 32]>), StoreError> {
+    let row = c
+        .simple_query(
+            "DECLARE @b BIGINT, @r BIGINT, @h BINARY(32);
+             EXEC ops.usp_VerifyAuditChain @FirstBadSeq = @b OUTPUT, @RowsChecked = @r OUTPUT, @LastHash = @h OUTPUT;
+             SELECT @b, @r, @h;",
+        )
+        .await?
+        .into_row()
+        .await?
+        .ok_or(StoreError::Shape("usp_VerifyAuditChain"))?;
+    let last = match row.get::<&[u8], _>(2) {
+        None => None,
+        Some(h) => Some(h.try_into().map_err(|_| StoreError::Shape("LastHash"))?),
+    };
+    Ok((
+        row.get::<i64, _>(0),
+        row.get::<i64, _>(1)
+            .ok_or(StoreError::Shape("RowsChecked"))?,
+        last,
+    ))
+}
+
 // The service's side of the user (Doc 4; Doc 10, 10.2), written as `app_engine` by the dashboard's API. Each change
 // writes its audit row in the same transaction, with the username and never a password, PIN or hash.
 

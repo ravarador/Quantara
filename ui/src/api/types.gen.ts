@@ -6,6 +6,42 @@
 export type Account = { accountId: string, env: Env, name: string, baseCurrency: string, brokerAccountCode: string | null, startingCapital: string | null, status: string, createdUtc: string, };
 
 /**
+ * One row of the audit log (`ops.AuditLog`), as the audit page shows it (Doc 10, 10.4).
+ */
+export type AuditEntry = { seq: number, auditId: string, occurredUtc: string, 
+/**
+ * USER, SYSTEM, AI or TELEGRAM.
+ */
+actor: string, action: string, env: Env | null, entityType: string | null, entityId: string | null, 
+/**
+ * The row's JSON details as stored, never a password, PIN or hash.
+ */
+details: string | null, 
+/**
+ * The row's SHA-256 in upper-case hex, as the 5:00 PM summary's anchor spells it, to compare the two.
+ */
+rowHash: string, };
+
+/**
+ * `GET /api/v1/audit?limit=&before=`: the newest rows first. `nextCursor` goes in `before` for the older ones, and is
+ * none on the last page.
+ */
+export type AuditPage = { rows: Array<AuditEntry>, nextCursor: string | null, };
+
+/**
+ * `POST /api/v1/audit/verify`: what `ops.usp_VerifyAuditChain` found.
+ */
+export type AuditVerdict = { 
+/**
+ * The first row whose hashes don't match; none when the whole chain checks out.
+ */
+firstBadSeq: number | null, rowsChecked: number, 
+/**
+ * The newest row's hash in upper-case hex; none when the log is empty.
+ */
+lastHash: string | null, checkedUtc: string, };
+
+/**
  * A new password; the current PIN goes with it (Doc 4, 4.3).
  */
 export type ChangePassword = { newPassword: string, pin?: string, };
@@ -16,9 +52,50 @@ export type ChangePassword = { newPassword: string, pin?: string, };
 export type ChangePin = { newPin: string, pin?: string, };
 
 /**
+ * One check of the health board.
+ */
+export type CheckRow = { 
+/**
+ * A stable key, such as `database` or `gateway.paper`.
+ */
+key: string, 
+/**
+ * What the page shows, such as "Database" or "Gateway (Paper)".
+ */
+name: string, 
+/**
+ * The environment the check belongs to; none for the shared checks.
+ */
+env: Env | null, state: CheckState, 
+/**
+ * Why it is degraded or down, as its reporter said.
+ */
+detail: string | null, 
+/**
+ * How old its last report is; none when nothing reported it.
+ */
+ageMs: number | null, ttlMs: number, };
+
+/**
+ * How one check of the health board stands now (Doc 10, 10.5).
+ */
+export type CheckState = "healthy" | "degraded" | "down" | "missing" | "stale" | "fromTheFuture";
+
+/**
  * An environment, as the paths spell it (`/api/v1/env/{env}/...`).
  */
 export type Env = "virtual" | "paper" | "live";
+
+/**
+ * One environment's two gates (Doc 10, 10.5): new entries need every check; sending exits, stops and cancels needs
+ * only the database, the account and, for Paper and Live, the Gateway.
+ */
+export type EnvGates = { env: Env, entries: GateView, sending: GateView, };
+
+/**
+ * A gate, open or blocked with every reason, not only the first.
+ */
+export type GateView = { open: boolean, reasons: Array<string>, };
 
 /**
  * `GET /api/v1/health`: up or down only, for the watchdog, with no login and no details.
@@ -42,6 +119,23 @@ export type Order = { intentId: string, accountId: string, env: Env, symbol: str
  * RFC 9457 problem details, with a stable machine code the UI switches on (Doc 4, 4.7).
  */
 export type Problem = { type: string, title: string, status: number, code: string, detail: string | null, };
+
+/**
+ * `GET /api/v1/status`: everything on the health page (Doc 4, 4.4; Doc 10, 10.5 and 10.9).
+ */
+export type StatusReport = { 
+/**
+ * This build, as `tradingd --version` prints it.
+ */
+version: string, startedUtc: string, 
+/**
+ * Every check of the health board, reported or not, in a fixed order.
+ */
+checks: Array<CheckRow>, 
+/**
+ * Each environment's gates, with every reason a gate is blocked.
+ */
+environments: Array<EnvGates>, };
 
 /**
  * What the UI may send over the WebSocket.

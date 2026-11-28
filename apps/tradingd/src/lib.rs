@@ -159,8 +159,10 @@ pub async fn run<P: Protector>(
         Err(e) => return refuse_install(e.to_string()),
     };
 
+    // The health board: the heartbeats report the database into it, and the health page reads it (Doc 10, 10.5).
+    let monitor = api::Monitor::new(&version);
     let server = match &w.api {
-        Some(a) => Some(ApiServer::start(a, &w.database).await?),
+        Some(a) => Some(ApiServer::start(a, &w.database, monitor.clone()).await?),
         None => None,
     };
 
@@ -173,7 +175,7 @@ pub async fn run<P: Protector>(
         ),
     ];
 
-    let result = database_loop(&w, &files, unsent, &mut stop).await;
+    let result = database_loop(&w, &files, unsent, &mut stop, &monitor).await;
     if let Some(server) = server {
         server.stop().await;
     }
@@ -189,7 +191,11 @@ struct ApiServer {
 }
 
 impl ApiServer {
-    async fn start(a: &ApiWiring, database: &store::Settings) -> Result<ApiServer, Refusal> {
+    async fn start(
+        a: &ApiWiring,
+        database: &store::Settings,
+        monitor: api::Monitor,
+    ) -> Result<ApiServer, Refusal> {
         let listener = match tokio::net::TcpListener::bind(a.listen).await {
             Ok(l) => l,
             Err(e) => {
@@ -199,7 +205,8 @@ impl ApiServer {
             }
         };
         let pool = store::pool(database.clone(), API_POOL_SIZE);
-        let state = api::Api::new(api::sql::SqlBackend::new(pool), a.config.clone());
+        let state =
+            api::Api::new(api::sql::SqlBackend::new(pool), a.config.clone()).with_monitor(monitor);
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let app = api::router(state.clone(), true);
         let serve = tokio::spawn(async move {
@@ -247,6 +254,7 @@ async fn database_loop<P>(
     files: &[Migration],
     mut unsent: Vec<(&'static str, String)>,
     stop: &mut watch::Receiver<bool>,
+    monitor: &api::Monitor,
 ) -> Result<(), Refusal> {
     let clock = Instant::now();
     let ms = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -259,7 +267,8 @@ async fn database_loop<P>(
     let mut failures: u64 = 0;
 
     loop {
-        let failure = match session(w, files, &mut unsent, stop, &mut backoff, ms()).await {
+        let failure = match session(w, files, &mut unsent, stop, &mut backoff, ms(), monitor).await
+        {
             End::Stopped => {
                 info!(event = "SERVICE_STOPPED", "tradingd stopped");
                 return Ok(());
@@ -274,6 +283,10 @@ async fn database_loop<P>(
             }
             End::Failed(e) => e,
         };
+        monitor.report(
+            ops::health::Check::Database,
+            ops::health::Status::Down(failure.to_string()),
+        );
         backoff.disconnected(ms());
         failures += 1;
         if last_unavailable_log.is_none_or(|t| t.elapsed() >= UNAVAILABLE_LOG_EVERY) {
@@ -337,8 +350,9 @@ async fn session<P>(
     stop: &mut watch::Receiver<bool>,
     backoff: &mut Backoff,
     now_ms: u64,
+    monitor: &api::Monitor,
 ) -> End {
-    match session_steps(w, files, unsent, stop, backoff, now_ms).await {
+    match session_steps(w, files, unsent, stop, backoff, now_ms, monitor).await {
         Ok(never) => match never {},
         Err(end) => end,
     }
@@ -351,6 +365,7 @@ async fn session_steps<P>(
     stop: &mut watch::Receiver<bool>,
     backoff: &mut Backoff,
     now_ms: u64,
+    monitor: &api::Monitor,
 ) -> Result<std::convert::Infallible, End> {
     // No limit of its own here: store::connect gives up after 15 seconds. Duration::MAX sets no deadline.
     let mut c = step(stop, Duration::MAX, store::connect(&w.database)).await?;
@@ -389,6 +404,13 @@ async fn session_steps<P>(
                 return Err(End::Stopped);
             }
         };
+        monitor.report(
+            ops::health::Check::Database,
+            match beat_status(Some(took)) {
+                (BeatStatus::Degraded, Some(d)) => ops::health::Status::Degraded(d),
+                _ => ops::health::Status::Healthy,
+            },
+        );
         if took > SLOW_BEAT {
             warn!(
                 event = "DATABASE_SLOW",

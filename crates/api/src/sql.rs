@@ -1,7 +1,7 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
-use crate::backend::{Backend, BackendError, IdKind, Res, UserRecord};
-use crate::types::{Account, Env, Order};
+use crate::backend::{Backend, BackendError, ChainCheck, IdKind, Res, UserRecord};
+use crate::types::{Account, AuditEntry, Env, Order};
 use chrono::{DateTime, Utc};
 use store::{Pool, StoreError, tables, views};
 use uuid::Uuid;
@@ -143,5 +143,34 @@ impl Backend for SqlBackend {
         };
         let env = with_conn!(self, c => views::owner(c, k, id.as_u128()))?;
         env.as_deref().map(env_from_db).transpose()
+    }
+
+    async fn audit_page(&self, before: Option<i64>, limit: i64) -> Res<Vec<AuditEntry>> {
+        let rows = with_conn!(self, c => views::audit_page(c, before, limit))?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(AuditEntry {
+                    seq: r.seq,
+                    audit_id: Uuid::from_u128(r.audit_id),
+                    occurred_utc: r.occurred_utc,
+                    actor: r.actor,
+                    action: r.action,
+                    env: r.env.as_deref().map(env_from_db).transpose()?,
+                    entity_type: r.entity_type,
+                    entity_id: r.entity_id.map(Uuid::from_u128),
+                    details: r.details_json,
+                    row_hash: ops::audit::hex(&r.row_hash),
+                })
+            })
+            .collect()
+    }
+
+    async fn audit_check(&self) -> Res<ChainCheck> {
+        let (first_bad, rows_checked, last_hash) = with_conn!(self, c => tables::audit_check(c))?;
+        Ok(ChainCheck {
+            first_bad,
+            rows_checked,
+            last_hash,
+        })
     }
 }

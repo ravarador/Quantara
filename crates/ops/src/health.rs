@@ -112,6 +112,11 @@ impl HealthBoard {
         self.reports.insert(check, (status, at));
     }
 
+    /// The last report of `check` and when it was made, if anything has reported it.
+    pub fn report_of(&self, check: Check) -> Option<(&Status, Millis)> {
+        self.reports.get(&check).map(|(s, at)| (s, *at))
+    }
+
     pub fn entries(&self, env: Env, now: Millis) -> Gate {
         self.evaluate(&required_for_entries(env), now)
     }

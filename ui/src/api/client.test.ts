@@ -1,11 +1,12 @@
-import { afterAll, afterEach, beforeAll, expect, test } from 'vitest'
+import { beforeEach, expect, test } from 'vitest'
 import { http, HttpResponse } from 'msw'
-import { setupServer } from 'msw/node'
+import { server } from '../test/server'
+import { signedIn } from '../test/fixtures'
 import { ApiError, createClient } from './client'
 import type { Account, ChangePin, LoginRequest, Me } from './types.gen'
 
 const BASE = 'http://127.0.0.1:8740'
-const server = setupServer(
+const handlers = [
   http.post(`${BASE}/api/v1/auth/login`, async ({ request }) => {
     const body = (await request.json()) as LoginRequest
     if (body.password === 'right') return HttpResponse.json({ username: body.username, pinLockedUntilUtc: null } satisfies Me)
@@ -38,10 +39,8 @@ const server = setupServer(
     ]
     return HttpResponse.json(accounts)
   }),
-)
-beforeAll(() => server.listen({ onUnhandledFrame: 'error' }))
-afterEach(() => server.resetHandlers())
-afterAll(() => server.close())
+]
+beforeEach(() => server.use(...handlers))
 
 test('a refused login surfaces the problem code', async () => {
   const api = createClient(BASE)
@@ -69,4 +68,33 @@ test('accounts come back with money as a string', async () => {
   const api = createClient(BASE)
   const r = await api.get<Account[]>('/api/v1/env/virtual/accounts')
   expect(r[0]).toMatchObject({ env: 'virtual', startingCapital: '25000.00' })
+})
+
+test('signing out answers 204 with no body, and the client takes it', async () => {
+  signedIn(true)
+  const api = createClient(BASE)
+  await expect(api.post<null>('/api/v1/auth/logout')).resolves.toBeNull()
+})
+
+test('a refusal with Retry-After carries the wait in seconds', async () => {
+  server.use(
+    http.post(
+      `${BASE}/api/v1/auth/login`,
+      () =>
+        new HttpResponse(JSON.stringify({ type: 'about:blank', title: 'Too many requests', status: 429, code: 'RATE_LIMITED', detail: null }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/problem+json', 'Retry-After': '120' },
+        }),
+    ),
+  )
+  const api = createClient(BASE)
+  const err = await api.post('/api/v1/auth/login', { username: 'u', password: 'too many' } satisfies LoginRequest).catch((e: unknown) => e)
+  expect([(err as ApiError).code, (err as ApiError).retryAfter]).toEqual(['RATE_LIMITED', 120])
+})
+
+test('an answer that is not problem details still becomes an ApiError with its status', async () => {
+  server.use(http.get(`${BASE}/api/v1/status`, () => new HttpResponse('<html>proxy error</html>', { status: 502, statusText: 'Bad Gateway' })))
+  const api = createClient(BASE)
+  const err = await api.get('/api/v1/status').catch((e: unknown) => e)
+  expect((err as ApiError).problem).toMatchObject({ status: 502, code: 'unexpected', title: 'Bad Gateway' })
 })

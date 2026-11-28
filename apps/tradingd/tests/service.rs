@@ -983,6 +983,10 @@ async fn serves_the_dashboard_and_its_api_until_it_stops() {
             .await
             .unwrap();
         let health = http(port, "GET", "/api/v1/health", None, "").await.unwrap();
+        // The heartbeats report into the board the health page reads.
+        let status = http(port, "GET", "/api/v1/status", Some(&cookie), "")
+            .await
+            .unwrap();
         let rebound = http_as(
             &format!("evil.example:{port}"),
             port,
@@ -993,7 +997,9 @@ async fn serves_the_dashboard_and_its_api_until_it_stops() {
         )
         .await
         .unwrap();
-        seen.lock().unwrap().extend([me, page, health, rebound]);
+        seen.lock()
+            .unwrap()
+            .extend([me, page, health, rebound, status]);
         true
     })
     .await;
@@ -1010,6 +1016,14 @@ async fn serves_the_dashboard_and_its_api_until_it_stops() {
     );
     assert_eq!((seen[2].0, seen[2].2.as_str()), (200, r#"{"status":"up"}"#));
     assert_eq!(seen[3].0, 421, "the Host allowlist is on: {:?}", seen[3]);
+    let status: serde_json::Value = serde_json::from_str(&seen[4].2).unwrap();
+    assert_eq!(seen[4].0, 200, "{:?}", seen[4]);
+    assert_eq!(status["checks"][0]["key"], "database");
+    assert_eq!(status["checks"][0]["state"], "healthy", "{status}");
+    assert!(
+        status["version"].as_str().unwrap().starts_with("tradingd "),
+        "{status}"
+    );
     assert!(
         http(port, "GET", "/api/v1/health", None, "")
             .await

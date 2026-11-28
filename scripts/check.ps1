@@ -14,10 +14,12 @@ Runs every check on this PC, in order, and stops at the first failure (Doc 14, 1
  7. ui tests       npm test (Vitest)
  8. ui build       npm run build, which writes ui\dist
  9. database       db\tests\run_db_tests.ps1, the database-level suites (Doc 13, 13.4)
-The browser tests join in Stage 5's B41.
+10. browser        the Playwright tests in ui\e2e, in Google Chrome and Microsoft Edge (Stage 5, B41). They build the
+                   dashboard and serve it with crates\api\examples\e2e.rs on 127.0.0.1:18740 to 18760, beside an
+                   installed tradingd on 8740, with a test password and PIN made up for the run
 
-Written in a Linux container without PowerShell, where steps 1 to 8 ran as plain commands: the script itself
-needs testing on your PC.
+Written in a Linux container without PowerShell, where steps 1 to 8 ran as plain commands and step 10 ran in
+Chromium only: the script itself needs testing on your PC.
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1
@@ -76,6 +78,7 @@ try {
     $cargo = Find-Tool 'cargo.exe' 'install Rust with rustup (Stage 5, B01), then open a new window'
     $git = Find-Tool 'git.exe' 'install Git for Windows (Stage 5, B01)'
     $npm = Find-Tool 'npm.cmd' 'install Node.js (Stage 5, B01), then open a new window'
+    $npx = Find-Tool 'npx.cmd' 'install Node.js (Stage 5, B01), then open a new window'
     $shell = (Get-Process -Id $PID).Path
     if (-not $env:TRADING_TEST_SQL_LOGIN) { $env:TRADING_TEST_SQL_LOGIN = 'windows' }
     $untrackedBefore = @()
@@ -89,7 +92,8 @@ try {
         @{ Name = 'ui types'; Exe = $npm; Args = @('run', 'typecheck'); Dir = $Ui },
         @{ Name = 'ui tests'; Exe = $npm; Args = @('test'); Dir = $Ui },
         @{ Name = 'ui build'; Exe = $npm; Args = @('run', 'build'); Dir = $Ui },
-        @{ Name = 'database'; Exe = $shell; Args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $DbRunner); Dir = $Root }
+        @{ Name = 'database'; Exe = $shell; Args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $DbRunner); Dir = $Root },
+        @{ Name = 'browser'; Exe = $npx; Args = @('playwright', 'test', '--project=chrome', '--project=msedge'); Dir = $Ui }
     )
     $number = 0
     foreach ($step in $steps) {

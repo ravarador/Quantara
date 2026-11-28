@@ -576,3 +576,82 @@ async fn environment_routes_on_real_rows_refuse_another_environments_ids() {
     assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
     db.drop_db().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_audit_page_reads_the_log_and_checks_its_chain_as_the_service() {
+    let db = TestDb::create("audit").await;
+    let (_, app) = with_user(&db).await;
+    let cookie = signed_in(&app).await;
+    for _ in 0..2 {
+        send(
+            &app,
+            browser(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                r#"{"username":"ravni","password":"not it at all"}"#,
+            ),
+        )
+        .await;
+    }
+    // USER_CREATED by tradingctl, SIGN_IN, then two SIGN_IN_FAILED.
+    let all = db.audit().await;
+    assert_eq!(all.len(), 4, "{all:?}");
+
+    let a = send(
+        &app,
+        browser("GET", "/api/v1/audit?limit=3", Some(&cookie), ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let rows = a.json["rows"].as_array().unwrap();
+    let seqs: Vec<i64> = rows.iter().map(|r| r["seq"].as_i64().unwrap()).collect();
+    assert_eq!(seqs.len(), 3);
+    assert!(
+        seqs.windows(2).all(|w| w[0] > w[1]),
+        "newest first: {seqs:?}"
+    );
+    assert_eq!(rows[0]["action"], "SIGN_IN_FAILED");
+    assert_eq!(rows[0]["actor"], "USER");
+    assert_eq!(rows[0]["entityType"], "AppUser");
+    assert!(rows[0]["occurredUtc"].as_str().unwrap().ends_with('Z'));
+    let details: serde_json::Value =
+        serde_json::from_str(rows[0]["details"].as_str().unwrap()).unwrap();
+    assert_eq!(details["via"], "dashboard");
+    let cursor = a.json["nextCursor"].as_str().unwrap().to_string();
+    assert_eq!(cursor, seqs[2].to_string());
+    let a = send(
+        &app,
+        browser(
+            "GET",
+            &format!("/api/v1/audit?before={cursor}"),
+            Some(&cookie),
+            "",
+        ),
+    )
+    .await;
+    let older = a.json["rows"].as_array().unwrap();
+    assert_eq!(older.len(), 1, "{}", a.text);
+    assert_eq!(older[0]["action"], all[0].0);
+    assert_eq!(a.json["nextCursor"], serde_json::Value::Null);
+
+    let a = send(
+        &app,
+        browser("POST", "/api/v1/audit/verify", Some(&cookie), ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["firstBadSeq"], serde_json::Value::Null, "{}", a.text);
+    assert_eq!(a.json["rowsChecked"], 4);
+    assert_eq!(a.json["lastHash"], rows[0]["rowHash"]);
+    let hash = a.json["lastHash"].as_str().unwrap();
+    assert!(
+        hash.len() == 64
+            && hash
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()),
+        "{hash}"
+    );
+    db.drop_db().await;
+}
