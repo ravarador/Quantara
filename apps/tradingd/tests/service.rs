@@ -319,6 +319,7 @@ fn wiring(
         protector,
         database,
         db_dir: db_dir.to_path_buf(),
+        api: None,
     }
 }
 
@@ -860,4 +861,250 @@ fn outside_windows_it_only_prints_its_version() {
         String::from_utf8(out.stderr).unwrap(),
         "tradingd runs as a Windows service; on this system only --version works.\n"
     );
+}
+
+/// A free port on 127.0.0.1, for the API to listen on.
+fn free_port() -> u16 {
+    closed_port()
+}
+
+fn api_on(port: u16, ui: Option<&Path>) -> tradingd::ApiWiring {
+    tradingd::ApiWiring {
+        listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        config: api::Config {
+            allowed_hosts: vec![format!("127.0.0.1:{port}")],
+            ui_dir: ui.map(Path::to_path_buf),
+        },
+    }
+}
+
+/// One HTTP/1.1 request over a fresh connection, as a browser on the dashboard's own page sends it. Returns the
+/// status, the raw head and the body; `None` when nothing listens.
+async fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: &str,
+) -> Option<(u16, String, String)> {
+    http_as(
+        &format!("127.0.0.1:{port}"),
+        port,
+        method,
+        path,
+        cookie,
+        body,
+    )
+    .await
+}
+
+/// The same with another Host header, as a page on a rebound domain sends it.
+async fn http_as(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: &str,
+) -> Option<(u16, String, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(c) = cookie {
+        head.push_str(&format!("Cookie: {c}\r\n"));
+    }
+    head.push_str("\r\n");
+    s.write_all(head.as_bytes()).await.ok()?;
+    s.write_all(body.as_bytes()).await.ok()?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.ok()?;
+    let text = String::from_utf8_lossy(&out).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.split(' ').nth(1)?.parse().ok()?;
+    Some((status, head.to_string(), body.to_string()))
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn serves_the_dashboard_and_its_api_until_it_stops() {
+    let db = TestDb::create("api", true).await;
+    let engine = db.engine_login().await;
+    let (password, pin) = ("correct horse battery", "482913");
+    let hash = |s: &str| ops::passwords::hash(&ops::secrets::Secret::new(s.into())).unwrap();
+    store::tables::create_user(&mut db.admin().await, "ravni", &hash(password), &hash(pin))
+        .await
+        .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let ui = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ui.path().join("index.html"),
+        "<!doctype html><title>DASHBOARD</title>",
+    )
+    .unwrap();
+    let port = free_port();
+    let mut w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        on_test_server(&db.name, engine),
+        &repo_db(),
+    );
+    w.api = Some(api_on(port, Some(ui.path())));
+
+    let login = format!(r#"{{"username":"ravni","password":"{password}"}}"#);
+    let seen = std::sync::Mutex::new(Vec::new());
+    let (r, took) = run_until(w, logs.path(), || async {
+        if !db.has_beaten_after_start(1).await {
+            return false;
+        }
+        let Some((status, head, _)) = http(port, "POST", "/api/v1/auth/login", None, &login).await
+        else {
+            return false;
+        };
+        assert_eq!(status, 200, "{head}");
+        let cookie = head
+            .lines()
+            .find_map(|l| l.strip_prefix("set-cookie: "))
+            .and_then(|c| c.split(';').next())
+            .unwrap()
+            .to_string();
+        let me = http(port, "GET", "/api/v1/auth/me", Some(&cookie), "")
+            .await
+            .unwrap();
+        let page = http(port, "GET", "/journal/2026-11-27", None, "")
+            .await
+            .unwrap();
+        let health = http(port, "GET", "/api/v1/health", None, "").await.unwrap();
+        let rebound = http_as(
+            &format!("evil.example:{port}"),
+            port,
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            &login,
+        )
+        .await
+        .unwrap();
+        seen.lock().unwrap().extend([me, page, health, rebound]);
+        true
+    })
+    .await;
+    assert_eq!(r, Ok(()));
+    assert!(took < Duration::from_secs(5), "stopping took {took:?}");
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen[0].0, 200);
+    assert!(seen[0].2.contains(r#""username":"ravni""#), "{:?}", seen[0]);
+    assert_eq!(
+        (seen[1].0, seen[1].2.contains("DASHBOARD")),
+        (200, true),
+        "{:?}",
+        seen[1]
+    );
+    assert_eq!((seen[2].0, seen[2].2.as_str()), (200, r#"{"status":"up"}"#));
+    assert_eq!(seen[3].0, 421, "the Host allowlist is on: {:?}", seen[3]);
+    assert!(
+        http(port, "GET", "/api/v1/health", None, "")
+            .await
+            .is_none(),
+        "nothing listens after the stop"
+    );
+    let ev = log_events(&log_lines(logs.path()));
+    assert_eq!(
+        names(&ev),
+        [
+            "SERVICE_STARTING",
+            "DPAPI_SELFTEST_CREATED",
+            "API_LISTENING",
+            "DATABASE_READY",
+            "SERVICE_STOPPED"
+        ]
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_api_answers_its_health_check_before_the_database_does() {
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let login = Login::Sql {
+        user: "nobody".into(),
+        password: "unused".into(),
+    };
+    let mut w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(closed_port(), "Trading", login),
+        &repo_db(),
+    );
+    w.api = Some(api_on(port, None));
+    let answers = std::sync::Mutex::new(Vec::new());
+    let (r, _) = run_until(w, logs.path(), || async {
+        let Some(h) = http(port, "GET", "/api/v1/health", None, "").await else {
+            return false;
+        };
+        let l = http(
+            port,
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"ravni","password":"correct horse battery"}"#,
+        )
+        .await
+        .unwrap();
+        answers.lock().unwrap().extend([h, l]);
+        true
+    })
+    .await;
+    assert_eq!(r, Ok(()));
+    let a = answers.into_inner().unwrap();
+    assert_eq!(a[0].0, 200);
+    assert_eq!(a[1].0, 503, "{:?}", a[1]);
+    assert!(
+        a[1].2.contains("DB_UNAVAILABLE") && a[1].1.to_lowercase().contains("retry-after: 5"),
+        "{:?}",
+        a[1]
+    );
+}
+
+#[tokio::test]
+async fn refuses_to_start_when_the_dashboards_port_is_taken() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let login = Login::Sql {
+        user: "nobody".into(),
+        password: "unused".into(),
+    };
+    let mut w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        settings(closed_port(), "Trading", login),
+        &repo_db(),
+    );
+    w.api = Some(api_on(port, None));
+    let (r, _) = run_until(w, logs.path(), || async { false }).await;
+    match r {
+        Err(Refusal::Listen(m)) => assert!(m.starts_with(&format!("127.0.0.1:{port}: ")), "{m}"),
+        other => panic!("expected a listen refusal, got {other:?}"),
+    }
+    let ev = log_events(&log_lines(logs.path()));
+    assert_eq!(
+        names(&ev),
+        [
+            "SERVICE_STARTING",
+            "DPAPI_SELFTEST_CREATED",
+            "API_LISTEN_FAILED"
+        ]
+    );
+    drop(taken);
 }

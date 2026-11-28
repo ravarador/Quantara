@@ -6,6 +6,7 @@
 pub mod conn;
 pub mod migrate;
 pub mod tables;
+pub mod views;
 
 pub use conn::{Client, GuardedManager, Login, Pool, Settings, connect, pool};
 

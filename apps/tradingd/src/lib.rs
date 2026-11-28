@@ -1,11 +1,14 @@
-//! The service's wiring (Doc 14, 14.5). In Phase 0 it does five things, in this order:
+//! The service's wiring (Doc 14, 14.5). It does six things, in this order:
 //!
 //! 1. Logs its version, commit and features, so every log says which build wrote it (Doc 14, 14.8).
 //! 2. Runs the DPAPI self-test (Stage 5, S5.6) and logs `DPAPI_SELFTEST_CREATED`, `_OK` or `_FAIL`.
 //! 3. Reads the `db` folder installed next to it, and refuses to start when it is missing or holds no migrations.
-//! 4. Waits for the database, retrying with back-off (Doc 2's start-up flow), and refuses to start when the applied
+//! 4. Starts the dashboard's API on 127.0.0.1:8740 (Doc 4; Stage 5, B40), and refuses to start when it can't listen
+//!    there. The API answers its health check at once and asks the database for everything else, so it says
+//!    `DB_UNAVAILABLE` until the database answers.
+//! 5. Waits for the database, retrying with back-off (Doc 2's start-up flow), and refuses to start when the applied
 //!    migrations don't match that folder: a changed, renamed, missing or pending file (Doc 3, 3.14).
-//! 5. Records its start and the self-test's result in `ops.SystemEvent`, then writes its `ops.Heartbeat` row every
+//! 6. Records its start and the self-test's result in `ops.SystemEvent`, then writes its `ops.Heartbeat` row every
 //!    10 seconds through its own login (Doc 10, 10.5's Database check) until it is asked to stop.
 //!
 //! Everything here runs the same way in the tests, with a stand-in for DPAPI and a SQL login for the service's.
@@ -14,6 +17,7 @@ use ops::backoff::{Backoff, Jitter};
 use ops::secrets::{DpapiScope, Protector};
 use serde_json::json;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use store::StoreError;
@@ -36,6 +40,10 @@ const STOP_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_BEAT_GRACE: Duration = Duration::from_secs(1);
 /// How often a database that stays unavailable is logged again.
 const UNAVAILABLE_LOG_EVERY: Duration = Duration::from_secs(60);
+/// The API's connections to the database, through the service's own login.
+const API_POOL_SIZE: u32 = 4;
+/// How long a stop waits for the API's open requests to finish before it closes them.
+const API_STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// What `--version` prints and the first log line says.
 pub fn version_line() -> String {
@@ -57,6 +65,15 @@ pub struct Wiring<P> {
     pub database: store::Settings,
     /// The `db` folder installed next to tradingd.exe, whose migrations must all be applied, unchanged.
     pub db_dir: PathBuf,
+    /// The dashboard's API, from `[server]`; `None` runs the service without it.
+    pub api: Option<ApiWiring>,
+}
+
+/// Where the API listens, the Host headers it accepts and where the dashboard's files are.
+pub struct ApiWiring {
+    /// `[server] listen`, a loopback address (ops::config checks it).
+    pub listen: SocketAddr,
+    pub config: api::Config,
 }
 
 /// Why the service refused to keep running. Each is a fault a person must fix; retrying can't.
@@ -67,6 +84,8 @@ pub enum Refusal {
     /// The applied migrations don't match the installed `db` folder: run `tradingctl migrate`, or find out who
     /// changed the database.
     Schema(String),
+    /// The API can't listen on its address, usually because another program has the port.
+    Listen(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -74,6 +93,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::Install(m) => write!(f, "the installed db folder is unusable: {m}"),
             Refusal::Schema(m) => write!(f, "the database schema doesn't match this build: {m}"),
+            Refusal::Listen(m) => write!(f, "the dashboard's API can't listen: {m}"),
         }
     }
 }
@@ -139,8 +159,13 @@ pub async fn run<P: Protector>(
         Err(e) => return refuse_install(e.to_string()),
     };
 
+    let server = match &w.api {
+        Some(a) => Some(ApiServer::start(a, &w.database).await?),
+        None => None,
+    };
+
     // Written to ops.SystemEvent once the database answers, in this order.
-    let mut unsent = vec![
+    let unsent = vec![
         ("SERVICE_STARTED", json!({ "version": version }).to_string()),
         (
             event,
@@ -148,6 +173,81 @@ pub async fn run<P: Protector>(
         ),
     ];
 
+    let result = database_loop(&w, &files, unsent, &mut stop).await;
+    if let Some(server) = server {
+        server.stop().await;
+    }
+    result
+}
+
+/// The dashboard's API, running beside the heartbeats until the service stops.
+struct ApiServer {
+    state: api::Api<api::sql::SqlBackend>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    serve: tokio::task::JoinHandle<()>,
+    resets: tokio::task::JoinHandle<()>,
+}
+
+impl ApiServer {
+    async fn start(a: &ApiWiring, database: &store::Settings) -> Result<ApiServer, Refusal> {
+        let listener = match tokio::net::TcpListener::bind(a.listen).await {
+            Ok(l) => l,
+            Err(e) => {
+                let m = format!("{}: {e}", a.listen);
+                error!(event = "API_LISTEN_FAILED", detail = %m, "refusing to start: the dashboard's address is taken");
+                return Err(Refusal::Listen(m));
+            }
+        };
+        let pool = store::pool(database.clone(), API_POOL_SIZE);
+        let state = api::Api::new(api::sql::SqlBackend::new(pool), a.config.clone());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let app = api::router(state.clone(), true);
+        let serve = tokio::spawn(async move {
+            let r = api::server::serve(listener, app, async {
+                let _ = stopped.await;
+            })
+            .await;
+            if let Err(e) = r {
+                error!(event = "API_FAILED", detail = %e, "the dashboard's API stopped");
+            }
+        });
+        let resets = tokio::spawn(api::watch_resets(state.clone(), api::server::RESET_POLL));
+        info!(
+            event = "API_LISTENING",
+            address = %a.listen,
+            ui = a.config.ui_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            "the dashboard's API is listening"
+        );
+        Ok(ApiServer {
+            state,
+            stop,
+            serve,
+            resets,
+        })
+    }
+
+    /// Stops taking connections, ends every session so open WebSockets close, and gives open requests a moment.
+    async fn stop(self) {
+        self.resets.abort();
+        let _ = self.stop.send(());
+        self.state.sessions.end_all();
+        let mut serve = self.serve;
+        if tokio::time::timeout(API_STOP_GRACE, &mut serve)
+            .await
+            .is_err()
+        {
+            serve.abort();
+        }
+    }
+}
+
+/// Connects, checks the schema and beats, again after every failure, until a stop (Ok) or a refusal.
+async fn database_loop<P>(
+    w: &Wiring<P>,
+    files: &[Migration],
+    mut unsent: Vec<(&'static str, String)>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(), Refusal> {
     let clock = Instant::now();
     let ms = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut backoff = Backoff::new(1_000, 30_000, 250, 60_000);
@@ -159,7 +259,7 @@ pub async fn run<P: Protector>(
     let mut failures: u64 = 0;
 
     loop {
-        let failure = match session(&w, &files, &mut unsent, &mut stop, &mut backoff, ms()).await {
+        let failure = match session(w, files, &mut unsent, stop, &mut backoff, ms()).await {
             End::Stopped => {
                 info!(event = "SERVICE_STOPPED", "tradingd stopped");
                 return Ok(());
@@ -187,7 +287,7 @@ pub async fn run<P: Protector>(
             last_unavailable_log = Some(Instant::now());
         }
         let delay = Duration::from_millis(backoff.next_delay(&mut |n| jitter.uniform(n)));
-        if wait(&mut stop, delay).await {
+        if wait(stop, delay).await {
             info!(
                 event = "SERVICE_STOPPED",
                 "tradingd stopped before the database answered"
@@ -390,6 +490,13 @@ pub fn production(
             application_name: COMPONENT.into(),
         },
         db_dir,
+        api: Some(ApiWiring {
+            listen: config.server.listen,
+            config: api::Config {
+                allowed_hosts: config.server.allowed_hosts.clone(),
+                ui_dir: Some(exe.parent().ok_or("tradingd.exe has no folder")?.join("ui")),
+            },
+        }),
     })
 }
 
