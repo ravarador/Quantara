@@ -24,6 +24,10 @@ use tokio::sync::mpsc;
 
 const ACCOUNT: AccountId<Paper> = AccountId::from_u128(1);
 
+/// How a process ended by `std::process::abort()` exits on Windows (0xC0000409, as `ExitStatus::code` gives it).
+#[cfg(windows)]
+const STATUS_STACK_BUFFER_OVERRUN: i32 = 0xC000_0409_u32 as i32;
+
 fn entry(n: u128) -> OrderIntent<Paper> {
     OrderIntent {
         id: IntentId::from_u128(n),
@@ -299,10 +303,12 @@ fn drill(point: FaultPoint) -> After {
             "{point:?}: not an abort\n{said}"
         );
     }
+    // On Windows, Rust's abort() is a fast fail, which ends the process with STATUS_STACK_BUFFER_OVERRUN
+    // (0xC0000409), not the C runtime's exit code 3. A panic would end it with 101.
     #[cfg(windows)]
     assert_eq!(
         out.status.code(),
-        Some(3),
+        Some(STATUS_STACK_BUFFER_OVERRUN),
         "{point:?}: not an abort\n{said}"
     );
     After { dir }
