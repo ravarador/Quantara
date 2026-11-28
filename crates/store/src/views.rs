@@ -168,3 +168,59 @@ pub async fn owner(c: &mut Client, kind: Kind, id: u128) -> Result<Option<String
         .await?;
     row.map(|r| text(&r, 0, "Env")).transpose()
 }
+
+/// One row of `ops.AuditLog`, as the audit page shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub seq: i64,
+    pub audit_id: u128,
+    pub occurred_utc: chrono::DateTime<chrono::Utc>,
+    pub actor: String,
+    pub action: String,
+    pub env: Option<String>,
+    pub entity_type: Option<String>,
+    pub entity_id: Option<u128>,
+    pub details_json: Option<String>,
+    pub row_hash: [u8; 32],
+}
+
+/// The audit log, newest first: at most `limit` rows, all older than `before` when given (cursor pagination on
+/// `Seq`, Doc 4, 4.1).
+pub async fn audit_page(
+    c: &mut Client,
+    before: Option<i64>,
+    limit: i64,
+) -> Result<Vec<AuditEntry>, StoreError> {
+    let rows = c
+        .query(
+            "SELECT TOP (@P1) Seq, AuditId, OccurredUtc, Actor, Action, Env, EntityType, EntityId, DetailsJson, RowHash
+             FROM ops.AuditLog WHERE @P2 IS NULL OR Seq < @P2 ORDER BY Seq DESC;",
+            &[&limit, &before],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.iter()
+        .map(|r| {
+            let hash = r
+                .get::<&[u8], _>(9)
+                .ok_or(StoreError::Shape("AuditLog.RowHash"))?;
+            Ok(AuditEntry {
+                seq: r
+                    .get::<i64, _>(0)
+                    .ok_or(StoreError::Shape("AuditLog.Seq"))?,
+                audit_id: id(r, 1, "AuditLog.AuditId")?,
+                occurred_utc: time(r, 2, "AuditLog.OccurredUtc")?,
+                actor: text(r, 3, "AuditLog.Actor")?,
+                action: text(r, 4, "AuditLog.Action")?,
+                env: r.get::<&str, _>(5).map(str::to_string),
+                entity_type: r.get::<&str, _>(6).map(str::to_string),
+                entity_id: r.get::<Uuid, _>(7).map(|u| u.as_u128()),
+                details_json: r.get::<&str, _>(8).map(str::to_string),
+                row_hash: hash
+                    .try_into()
+                    .map_err(|_| StoreError::Shape("AuditLog.RowHash"))?,
+            })
+        })
+        .collect()
+}

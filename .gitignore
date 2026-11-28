@@ -10,3 +10,5 @@ tradingd.toml
 *.cer
 *.pvk
 *.pfx
+/ui/test-results/
+/ui/playwright-report/

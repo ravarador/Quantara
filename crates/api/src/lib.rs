@@ -11,8 +11,10 @@ pub mod problem;
 pub mod routes;
 pub mod server;
 pub mod sql;
+pub mod status;
 pub mod types;
 pub mod ws;
 
 pub use backend::{Backend, MemoryBackend};
 pub use server::{Api, Config, router, watch_resets};
+pub use status::Monitor;

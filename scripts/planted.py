@@ -10,7 +10,7 @@ Run from anywhere, on a clean working tree:
     python3 -I scripts/planted.py --list            the crates it knows
 Exits 1 when any case is missed.
 """
-import os, pathlib, signal, subprocess, sys
+import os, pathlib, shutil, signal, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -167,6 +167,13 @@ AB = "crates/api/src/backend.rs"
 AQ = "crates/api/src/sql.rs"
 AT = "crates/api/src/types.rs"
 SV = "crates/store/src/views.rs"
+AST = "crates/api/src/status.rs"
+# The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
+# project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
+NPM = shutil.which("npm") or "npm"
+BROWSER_TEST = [NPM, "--prefix", "ui", "run", "-s", "e2e", "--", f"--project={os.environ.get('PLANTED_BROWSER', 'chromium')}"]
+CSS = "ui/src/styles.css"
+UC = "ui/src/api/client.ts"
 # The spike's naive file handler (spikes/apicheck/mutate_ui_files.py), in place of ServeDir.
 NAIVE_FILES = """Router::new().fallback({
             let ui = ui.clone();
@@ -743,6 +750,23 @@ CASES = {
         case("D4 the reset watch reads PIN_SET", [(AQ, 'tables::latest_audit_seq(c, "USER_RESET")', 'tables::latest_audit_seq(c, "PIN_SET")')], API_TEST),
         case("D5 no PIN_LOCKED row", [(TAB, "             {locked}\n", "             IF 1 = 0 BEGIN {locked} END;\n")], API_TEST),
         case("D6 the lockout by the app's clock, an hour off", [(TAB, "SET @until = DATEADD(MINUTE, @P3, SYSUTCDATETIME());", "SET @until = DATEADD(MINUTE, @P3 + 60, SYSUTCDATETIME());")], API_TEST),
+        # The health page's status (B41; Doc 10, 10.5).
+        case("ST1 the status without a session", [(AR, "pub async fn status<B: Backend>(State(st): State<Api<B>>, _a: Authed)", "pub async fn status<B: Backend>(State(st): State<Api<B>>)")], API_TEST),
+        case("ST2 a check nobody reported shown as healthy", [(AST, "        None => (CheckState::Missing, None, None),", "        None => (CheckState::Healthy, None, None),")], API_TEST),
+        case("ST3 a report past its limit still fresh", [(AST, "            let state = if age > ttl {", "            let state = if age > ttl * 2 {")], API_TEST),
+        case("ST4 a report from the future taken as fresh", [(AST, "        Some((_, at)) if at > now => (CheckState::FromTheFuture, None, None),\n", "")], API_TEST),
+        case("ST5 only the first reason a gate is blocked", [(AST, "            reasons: why\n                .iter()\n", "            reasons: why\n                .iter()\n                .take(1)\n")], API_TEST),
+        case("ST6 a down check without its cause", [(AST, "                Status::Degraded(m) | Status::Down(m) => Some(m.clone()),", "                Status::Degraded(_) | Status::Down(_) => None,")], API_TEST),
+        # The audit page (B41; Doc 10, 10.4).
+        case("AP1 the audit log without a session", [(AR, "    _a: Authed,\n    q: Result<Query<AuditQuery>, QueryRejection>,", "    q: Result<Query<AuditQuery>, QueryRejection>,")], API_TEST),
+        case("AP2 no cursor to the older rows", [(AR, "    let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);", "    let more = false;")], API_TEST),
+        case("AP3 the cursor's own row again on SQL Server", [(SV, "WHERE @P2 IS NULL OR Seq < @P2 ORDER BY Seq DESC;", "WHERE @P2 IS NULL OR Seq <= @P2 ORDER BY Seq DESC;")], API_TEST),
+        case("AP4 the same in memory", [(AB, ".filter(|e| before.is_none_or(|b| e.seq < b))", ".filter(|e| before.is_none_or(|b| e.seq <= b))")], API_TEST),
+        case("AP5 a page of 5,000 rows", [(AR, "pub const AUDIT_PAGE_MAX: i64 = 500;", "pub const AUDIT_PAGE_MAX: i64 = 5000;")], API_TEST),
+        case("AP6 a cursor of 0 taken", [(AR, '.map(|t| positive("before", t, i64::MAX))', '.map(|t| t.parse::<i64>().map_err(|_| ApiError::validation(StatusCode::BAD_REQUEST, "before")))')], API_TEST),
+        case("AP7 hashes in lower case, unlike the 5:00 PM anchor", [(AQ, "                    row_hash: ops::audit::hex(&r.row_hash),", "                    row_hash: ops::audit::hex(&r.row_hash).to_lowercase(),")], API_TEST),
+        case("AP8 the chain check a GET, which the CSRF layer lets through", [(AS, '.route("/v1/audit/verify", post(routes::audit_verify::<B>))', '.route("/v1/audit/verify", get(routes::audit_verify::<B>).post(routes::audit_verify::<B>))')], API_TEST),
+        case("AP9 a broken chain reported as whole", [(AR, "        first_bad_seq: c.first_bad,", "        first_bad_seq: None,")], API_TEST),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -763,10 +787,11 @@ CASES = {
         case("S14 a stop cuts off the heartbeat in flight", [(TD, "finished: matches!(tokio::time::timeout(STOP_BEAT_GRACE, &mut beat).await, Ok(Ok(Ok(_)))),", "finished: false,")], TRADINGD_TEST),
         case("S15 a stop waits as long as the heartbeat takes", [(TD, "tokio::time::timeout(STOP_BEAT_GRACE, &mut beat)", "tokio::time::timeout(Duration::from_secs(30), &mut beat)")], TRADINGD_TEST),
         # The API in the service (B40).
-        case("S16 the API never started", [(TD, "        Some(a) => Some(ApiServer::start(a, &w.database).await?),", "        Some(_) => None::<ApiServer>,")], TRADINGD_TEST),
+        case("S16 the API never started", [(TD, "        Some(a) => Some(ApiServer::start(a, &w.database, monitor.clone()).await?),", "        Some(_) => None::<ApiServer>,")], TRADINGD_TEST),
         case("S17 a taken port not refused", [(TD, "                return Err(Refusal::Listen(m));", "                return Err(Refusal::Install(m));")], TRADINGD_TEST),
         case("S18 the API left running after a stop", [(TD, "    if let Some(server) = server {\n        server.stop().await;\n    }\n", "    std::mem::forget(server);\n")], TRADINGD_TEST),
         case("S19 the API without the Host allowlist", [(TD, "api::router(state.clone(), true)", "api::router(state.clone(), false)")], TRADINGD_TEST),
+        case("S20 a good heartbeat reported as degraded", [(TD, "                _ => ops::health::Status::Healthy,\n", "                _ => ops::health::Status::Degraded(\"planted\".into()),\n")], TRADINGD_TEST),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.
@@ -796,6 +821,22 @@ CASES = {
         case("TT3 arguments after --version accepted", [(TT, 'if args.len() == 1 && args[0] == "--version" {', 'if args.first().is_some_and(|a| a == "--version") {')], TRADINGTASK_TEST, env=STAMP),
         case("TT4 a refused command ends with success", [(TT, "    ExitCode::from(2)\n", "    ExitCode::SUCCESS\n")], TRADINGTASK_TEST, env=STAMP),
         case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
+    ],
+    "browser": [
+        # The spike's 7 browser plants (spikes/apicheck/mutate_browser.py), now against the real API. The PIN plant
+        # is on the PIN change, since limits come in B42; the cooling-off plant waits for them too.
+        case("BR1 no CSRF layer", [(AS, "        .layer(tower_http::csrf::CsrfLayer::new());", ";")], BROWSER_TEST, expect="a page from another site cannot use your session"),
+        case("BR2 no Host allowlist", [(AS, "    let app = if with_host_check {", "    let app = if with_host_check && false {")], BROWSER_TEST, expect="a DNS-rebinding page is stopped by the Host allowlist"),
+        case("BR3 the cookie readable by scripts", [(AR, ".http_only(true)", ".http_only(false)")], BROWSER_TEST, expect="signing in sets a session cookie that page scripts cannot read"),
+        case("BR4 the cookie sent from other sites' links", [(AR, ".same_site(SameSite::Strict)", ".same_site(SameSite::Lax)")], BROWSER_TEST, expect="signing in sets a session cookie that page scripts cannot read"),
+        case("BR5 no WebSocket Origin check", [(AR, "if !st.config.allowed_origins().iter().any(|o| o == origin) {", "if false {")], BROWSER_TEST, expect="the live-update socket serves the dashboard and refuses other pages"),
+        case("BR6 a PIN change without the PIN", [(AR, "    let u = require_pin(&st, &a, req.pin).await?;\n    let password_hash", "    let _ = &req.pin;\n    let u = current_user(&st, &a).await?;\n    let password_hash")], BROWSER_TEST, expect="changing the PIN needs the current PIN"),
+        case("BR7 signing out leaves the session", [(AR, "    st.sessions.end(&a.session);\n    (\n        jar.remove", "    (\n        jar.remove")], BROWSER_TEST, expect="signing out ends the session"),
+        # The dashboard itself: what only a real browser shows (ENV-7).
+        case("BR8 the Live banner scrolls away", [(CSS, ".live-banner {\n  position: sticky;", ".live-banner {\n  position: static;")], BROWSER_TEST, expect="the Live banner stays on screen while the page scrolls"),
+        case("BR9 Paper in Virtual's colour", [(CSS, ".shell-paper {\n  --env: var(--paper);", ".shell-paper {\n  --env: var(--virtual);")], BROWSER_TEST, expect="every page shows its environment, in all three"),
+        case("BR10 Zod's eval probe, which breaks the page's security policy", [(UC, "z.config({ jitless: true })", "z.config({ jitless: false })")], BROWSER_TEST, expect="every page shows its environment, in all three"),
+        case("BR11 the stylesheet left out of the build", [("ui/src/main.tsx", "import './styles.css'\n", "")], BROWSER_TEST, expect="every page shows its environment, in all three"),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.

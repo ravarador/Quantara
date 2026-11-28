@@ -208,3 +208,121 @@ pub enum WsClientMessage {
     Unsubscribe { symbols: Vec<String> },
     Ping,
 }
+
+/// `GET /api/v1/status`: everything on the health page (Doc 4, 4.4; Doc 10, 10.5 and 10.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StatusReport {
+    /// This build, as `tradingd --version` prints it.
+    pub version: String,
+    pub started_utc: DateTime<Utc>,
+    /// Every check of the health board, reported or not, in a fixed order.
+    pub checks: Vec<CheckRow>,
+    /// Each environment's gates, with every reason a gate is blocked.
+    pub environments: Vec<EnvGates>,
+}
+
+/// How one check of the health board stands now (Doc 10, 10.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum CheckState {
+    Healthy,
+    /// Raises an alert but doesn't block.
+    Degraded,
+    Down,
+    /// Nothing has reported it yet.
+    Missing,
+    /// Its last report is older than its time to live.
+    Stale,
+    /// Its last report is dated after now.
+    FromTheFuture,
+}
+
+/// One check of the health board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CheckRow {
+    /// A stable key, such as `database` or `gateway.paper`.
+    pub key: String,
+    /// What the page shows, such as "Database" or "Gateway (Paper)".
+    pub name: String,
+    /// The environment the check belongs to; none for the shared checks.
+    pub env: Option<Env>,
+    pub state: CheckState,
+    /// Why it is degraded or down, as its reporter said.
+    pub detail: Option<String>,
+    /// How old its last report is; none when nothing reported it.
+    #[ts(type = "number | null")]
+    pub age_ms: Option<u64>,
+    #[ts(type = "number")]
+    pub ttl_ms: u64,
+}
+
+/// One environment's two gates (Doc 10, 10.5): new entries need every check; sending exits, stops and cancels needs
+/// only the database, the account and, for Paper and Live, the Gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct EnvGates {
+    pub env: Env,
+    pub entries: GateView,
+    pub sending: GateView,
+}
+
+/// A gate, open or blocked with every reason, not only the first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct GateView {
+    pub open: bool,
+    pub reasons: Vec<String>,
+}
+
+/// One row of the audit log (`ops.AuditLog`), as the audit page shows it (Doc 10, 10.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct AuditEntry {
+    #[ts(type = "number")]
+    pub seq: i64,
+    pub audit_id: Uuid,
+    pub occurred_utc: DateTime<Utc>,
+    /// USER, SYSTEM, AI or TELEGRAM.
+    pub actor: String,
+    pub action: String,
+    pub env: Option<Env>,
+    pub entity_type: Option<String>,
+    pub entity_id: Option<Uuid>,
+    /// The row's JSON details as stored, never a password, PIN or hash.
+    pub details: Option<String>,
+    /// The row's SHA-256 in upper-case hex, as the 5:00 PM summary's anchor spells it, to compare the two.
+    pub row_hash: String,
+}
+
+/// `GET /api/v1/audit?limit=&before=`: the newest rows first. `nextCursor` goes in `before` for the older ones, and is
+/// none on the last page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct AuditPage {
+    pub rows: Vec<AuditEntry>,
+    pub next_cursor: Option<String>,
+}
+
+/// `POST /api/v1/audit/verify`: what `ops.usp_VerifyAuditChain` found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct AuditVerdict {
+    /// The first row whose hashes don't match; none when the whole chain checks out.
+    #[ts(type = "number | null")]
+    pub first_bad_seq: Option<i64>,
+    #[ts(type = "number")]
+    pub rows_checked: i64,
+    /// The newest row's hash in upper-case hex; none when the log is empty.
+    pub last_hash: Option<String>,
+    pub checked_utc: DateTime<Utc>,
+}

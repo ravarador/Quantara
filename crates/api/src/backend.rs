@@ -1,7 +1,7 @@
 //! What the API needs from the rest of the service. In the service it is [`crate::sql::SqlBackend`], on the
 //! database; the tests use [`MemoryBackend`], which keeps the same rules in memory.
 
-use crate::types::{Account, Env, Order};
+use crate::types::{Account, AuditEntry, Env, Order};
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -80,6 +80,24 @@ pub trait Backend: Send + Sync + 'static {
     fn account(&self, env: Env, id: Uuid) -> impl Future<Output = Res<Option<Account>>> + Send;
     fn order(&self, env: Env, id: Uuid) -> impl Future<Output = Res<Option<Order>>> + Send;
     fn owner(&self, kind: IdKind, id: Uuid) -> impl Future<Output = Res<Option<Env>>> + Send;
+    /// The audit log, newest first: at most `limit` rows, older than `before` when given.
+    fn audit_page(
+        &self,
+        before: Option<i64>,
+        limit: i64,
+    ) -> impl Future<Output = Res<Vec<AuditEntry>>> + Send;
+    /// `ops.usp_VerifyAuditChain`.
+    fn audit_check(&self) -> impl Future<Output = Res<ChainCheck>> + Send;
+}
+
+/// What the audit chain check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainCheck {
+    /// The first row whose hashes don't match; none when the chain is whole.
+    pub first_bad: Option<i64>,
+    pub rows_checked: i64,
+    /// The newest row's hash; none when the log is empty.
+    pub last_hash: Option<[u8; 32]>,
 }
 
 /// One audit row the in-memory backend kept: the action and the username, if any.
@@ -90,6 +108,8 @@ pub struct Memory {
     pub user: Option<StoredUser>,
     pub now: Option<DateTime<Utc>>,
     pub audit: Vec<AuditRow>,
+    /// The same rows as a hash chain, as `ops.usp_AppendAudit` would write them.
+    pub chain: Vec<ops::audit::Row>,
     pub resets: Option<i64>,
     pub accounts: BTreeMap<Uuid, Account>,
     pub orders: BTreeMap<Uuid, Order>,
@@ -143,7 +163,7 @@ impl MemoryBackend {
         u.failed_pins = 0;
         u.pin_locked_until = None;
         let name = u.username.clone();
-        m.audit.push(("USER_RESET".into(), Some(name)));
+        push_audit(&mut m, "USER_RESET", Some(&name));
         m.resets = Some(m.resets.unwrap_or(0) + 1);
     }
 
@@ -154,10 +174,63 @@ impl MemoryBackend {
     pub fn actions(&self) -> Vec<String> {
         self.audit().into_iter().map(|(a, _)| a).collect()
     }
+
+    /// Changes row `seq`'s details behind the chain's back, as someone editing the table directly would.
+    pub fn tamper_audit(&self, seq: u64) {
+        let mut m = self.0.lock().unwrap();
+        let r = m
+            .chain
+            .iter_mut()
+            .find(|r| r.seq == seq)
+            .expect("a row with that seq");
+        r.event.details_json = Some(r#"{"username":"someone else","via":"dashboard"}"#.into());
+    }
 }
 
 fn now(m: &Memory) -> DateTime<Utc> {
     m.now.unwrap_or_else(Utc::now)
+}
+
+/// Adds an audit row, with its details as the database writes them: the username, or that what was typed isn't it.
+fn push_audit(m: &mut Memory, action: &str, username: Option<&str>) {
+    let details = match username {
+        Some(u) => serde_json::json!({ "username": u, "via": "dashboard" }),
+        None => serde_json::json!({ "knownUser": false, "via": "dashboard" }),
+    };
+    let event = ops::audit::Event::new(ops::audit::Actor::User, action).details(&details);
+    let at = ops::audit::to_millis(now(m));
+    let id = Uuid::new_v4().as_u128();
+    let prev_hash = m.chain.last().map_or(ops::audit::GENESIS, |r| r.row_hash);
+    let row_hash = ops::audit::row_hash(&ops::audit::canonical(id, at, &event, &prev_hash));
+    let seq = m.chain.last().map_or(1, |r| r.seq + 1);
+    m.chain.push(ops::audit::Row {
+        seq,
+        audit_id: id,
+        at,
+        event,
+        prev_hash,
+        row_hash,
+    });
+    m.audit.push((action.into(), username.map(str::to_string)));
+}
+
+fn audit_entry(r: &ops::audit::Row) -> AuditEntry {
+    AuditEntry {
+        seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
+        audit_id: Uuid::from_u128(r.audit_id),
+        occurred_utc: r.at,
+        actor: r.event.actor.db_name().into(),
+        action: r.event.action.clone(),
+        env: r.event.env.map(|e| match e {
+            ops::health::Env::Virtual => Env::Virtual,
+            ops::health::Env::Paper => Env::Paper,
+            ops::health::Env::Live => Env::Live,
+        }),
+        entity_type: r.event.entity_type.clone(),
+        entity_id: r.event.entity_id.map(Uuid::from_u128),
+        details: r.event.details_json.clone(),
+        row_hash: ops::audit::hex(&r.row_hash),
+    }
 }
 
 fn user_mut<'a>(m: &'a mut Memory, username: &str) -> Res<&'a mut StoredUser> {
@@ -184,7 +257,7 @@ impl Backend for MemoryBackend {
     async fn sign_in_succeeded(&self, username: &str) -> Res<()> {
         self.with(|m| {
             user_mut(m, username)?.failed_logins = 0;
-            m.audit.push(("SIGN_IN".into(), Some(username.into())));
+            push_audit(m, "SIGN_IN", Some(username));
             Ok(())
         })
     }
@@ -194,10 +267,9 @@ impl Backend for MemoryBackend {
             if let Some(name) = username {
                 user_mut(m, name)?.failed_logins += 1;
             }
-            let who = username.map(str::to_string);
-            m.audit.push(("SIGN_IN_FAILED".into(), who.clone()));
+            push_audit(m, "SIGN_IN_FAILED", username);
             if slowed {
-                m.audit.push(("SIGN_IN_SLOWED".into(), who));
+                push_audit(m, "SIGN_IN_SLOWED", username);
             }
             Ok(())
         })
@@ -220,9 +292,9 @@ impl Backend for MemoryBackend {
                 u.pin_locked_until = Some(until);
                 locked = Some(until);
             }
-            m.audit.push(("PIN_WRONG".into(), Some(username.into())));
+            push_audit(m, "PIN_WRONG", Some(username));
             if locked.is_some() {
-                m.audit.push(("PIN_LOCKED".into(), Some(username.into())));
+                push_audit(m, "PIN_LOCKED", Some(username));
             }
             Ok(locked)
         })
@@ -240,8 +312,7 @@ impl Backend for MemoryBackend {
             let u = user_mut(m, username)?;
             u.password_hash = hash.into();
             u.failed_logins = 0;
-            m.audit
-                .push(("PASSWORD_CHANGED".into(), Some(username.into())));
+            push_audit(m, "PASSWORD_CHANGED", Some(username));
             Ok(())
         })
     }
@@ -252,7 +323,7 @@ impl Backend for MemoryBackend {
             u.pin_hash = hash.into();
             u.failed_pins = 0;
             u.pin_locked_until = None;
-            m.audit.push(("PIN_CHANGED".into(), Some(username.into())));
+            push_audit(m, "PIN_CHANGED", Some(username));
             Ok(())
         })
     }
@@ -284,6 +355,29 @@ impl Backend for MemoryBackend {
             Ok(match kind {
                 IdKind::Account => m.accounts.get(&id).map(|a| a.env),
                 IdKind::Intent => m.orders.get(&id).map(|o| o.env),
+            })
+        })
+    }
+
+    async fn audit_page(&self, before: Option<i64>, limit: i64) -> Res<Vec<AuditEntry>> {
+        self.with(|m| {
+            Ok(m.chain
+                .iter()
+                .rev()
+                .map(audit_entry)
+                .filter(|e| before.is_none_or(|b| e.seq < b))
+                .take(usize::try_from(limit).unwrap_or(0))
+                .collect())
+        })
+    }
+
+    async fn audit_check(&self) -> Res<ChainCheck> {
+        self.with(|m| {
+            let v = ops::audit::verify(&m.chain);
+            Ok(ChainCheck {
+                first_bad: v.first_bad.map(|s| i64::try_from(s).unwrap_or(i64::MAX)),
+                rows_checked: i64::try_from(v.rows_checked).unwrap_or(i64::MAX),
+                last_hash: v.last_hash,
             })
         })
     }

@@ -1,19 +1,16 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createBrowserRouter, RouterProvider } from 'react-router'
-import { Journal } from './pages/Journal'
+import { ApiProvider, makeQueryClient } from './api/hooks'
+import { routes } from './app'
+import './styles.css'
 
-const router = createBrowserRouter([
-  { path: '/', element: <h1>Dashboard</h1> },
-  { path: '/journal/:day?', element: <Journal /> },
-])
-const queries = new QueryClient()
+const router = createBrowserRouter(routes)
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <QueryClientProvider client={queries}>
+    <ApiProvider queryClient={makeQueryClient()}>
       <RouterProvider router={router} />
-    </QueryClientProvider>
+    </ApiProvider>
   </StrictMode>,
 )

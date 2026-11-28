@@ -6,6 +6,7 @@ use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
 use crate::problem::ApiError;
 use crate::routes;
+use crate::status::Monitor;
 use crate::ws::Hub;
 use axum::Router;
 use axum::extract::{Request, State};
@@ -48,6 +49,8 @@ pub struct Api<B> {
     pub sessions: Arc<Sessions>,
     pub hub: Hub,
     pub config: Arc<Config>,
+    /// The health board the service reports into (Doc 10, 10.5).
+    pub monitor: Monitor,
     pub(crate) sign_ins: Arc<Mutex<SignInLimit>>,
     pub(crate) rate: Arc<RateLimit>,
 }
@@ -59,6 +62,7 @@ impl<B> Clone for Api<B> {
             sessions: self.sessions.clone(),
             hub: self.hub.clone(),
             config: self.config.clone(),
+            monitor: self.monitor.clone(),
             sign_ins: self.sign_ins.clone(),
             rate: self.rate.clone(),
         }
@@ -72,9 +76,16 @@ impl<B: Backend> Api<B> {
             sessions: Arc::new(Sessions::default()),
             hub: Hub::default(),
             config: Arc::new(config),
+            monitor: Monitor::new(concat!("api ", env!("CARGO_PKG_VERSION"))),
             sign_ins: Arc::new(Mutex::new(SignInLimit::default())),
             rate: Arc::new(RateLimit::default()),
         }
+    }
+
+    /// The service's own health board, so what it reports shows on the health page.
+    pub fn with_monitor(mut self, monitor: Monitor) -> Api<B> {
+        self.monitor = monitor;
+        self
     }
 }
 
@@ -157,6 +168,9 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             get(routes::account::<B>),
         )
         .route("/v1/env/{env}/orders/{intent_id}", get(routes::order::<B>))
+        .route("/v1/status", get(routes::status::<B>))
+        .route("/v1/audit", get(routes::audit::<B>))
+        .route("/v1/audit/verify", post(routes::audit_verify::<B>))
         .route("/v1/ws", get(routes::ws::<B>))
         .fallback(no_such_route)
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit::<B>))

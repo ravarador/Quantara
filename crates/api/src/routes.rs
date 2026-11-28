@@ -4,16 +4,20 @@ use crate::auth::{COOKIE, PIN_LOCK_AFTER, PIN_LOCK_MINUTES};
 use crate::backend::{Backend, BackendError, IdKind, UserRecord};
 use crate::problem::ApiError;
 use crate::server::Api;
-use crate::types::{Account, ChangePassword, ChangePin, Env, Health, LoginRequest, Me, Order};
+use crate::types::{
+    Account, AuditPage, AuditVerdict, ChangePassword, ChangePin, Env, Health, LoginRequest, Me,
+    Order, StatusReport,
+};
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Path, Request, State, WebSocketUpgrade};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use ops::passwords;
 use ops::secrets::Secret;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
@@ -347,4 +351,81 @@ pub async fn ws<B: Backend>(
     Ok(upgrade
         .max_message_size(crate::ws::MAX_CLIENT_MESSAGE)
         .on_upgrade(move |socket| crate::ws::run(socket, hub, sessions, a.session)))
+}
+
+/// `GET /api/v1/status`: the health board as of now. It reads only the service's memory, so it still answers, and
+/// shows the database as down, while the database is away.
+pub async fn status<B: Backend>(State(st): State<Api<B>>, _a: Authed) -> Json<StatusReport> {
+    Json(st.monitor.status())
+}
+
+/// How many audit rows a page holds when the request doesn't say, and at most.
+pub const AUDIT_PAGE: i64 = 100;
+pub const AUDIT_PAGE_MAX: i64 = 500;
+
+/// `?limit=&before=`. Other parameters are ignored.
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    limit: Option<String>,
+    before: Option<String>,
+}
+
+fn positive(name: &str, text: &str, max: i64) -> Result<i64, ApiError> {
+    match text.parse::<i64>() {
+        Ok(n) if (1..=max).contains(&n) => Ok(n),
+        _ => Err(ApiError::validation(
+            StatusCode::BAD_REQUEST,
+            format!("{name} must be a whole number from 1 to {max}, not {text:?}"),
+        )),
+    }
+}
+
+/// `GET /api/v1/audit`: the newest rows first, a page at a time (Doc 4, 4.1's cursor pagination on `Seq`).
+pub async fn audit<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    q: Result<Query<AuditQuery>, QueryRejection>,
+) -> Result<Json<AuditPage>, ApiError> {
+    let Query(q) = q.map_err(|e| ApiError::validation(StatusCode::BAD_REQUEST, e.body_text()))?;
+    let limit = match q.limit.as_deref() {
+        None => AUDIT_PAGE,
+        Some(t) => positive("limit", t, AUDIT_PAGE_MAX)?,
+    };
+    let before = q
+        .before
+        .as_deref()
+        .map(|t| positive("before", t, i64::MAX))
+        .transpose()?;
+    // One more than asked, to know whether an older page exists.
+    let mut rows = st.backend.audit_page(before, limit + 1).await?;
+    let more = rows.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+    rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    let next_cursor = if more {
+        rows.last().map(|r| r.seq.to_string())
+    } else {
+        None
+    };
+    Ok(Json(AuditPage { rows, next_cursor }))
+}
+
+/// `POST /api/v1/audit/verify`: runs `ops.usp_VerifyAuditChain` now (Doc 10, 10.4). It changes nothing.
+pub async fn audit_verify<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+) -> Result<Json<AuditVerdict>, ApiError> {
+    let c = st.backend.audit_check().await?;
+    if let Some(seq) = c.first_bad {
+        tracing::error!(
+            event = "AUDIT_CHAIN_BROKEN",
+            first_bad_seq = seq,
+            rows_checked = c.rows_checked,
+            "the audit chain check found a row whose hashes don't match"
+        );
+    }
+    Ok(Json(AuditVerdict {
+        first_bad_seq: c.first_bad,
+        rows_checked: c.rows_checked,
+        last_hash: c.last_hash.map(|h| ops::audit::hex(&h)),
+        checked_utc: chrono::Utc::now(),
+    }))
 }
