@@ -11,6 +11,7 @@ mod exit {
     pub const LOGGING: u32 = 3;
     pub const RUNTIME: u32 = 4;
     pub const INSTALL: u32 = 5;
+    pub const LISTEN: u32 = 6;
 }
 
 fn main() -> ExitCode {
@@ -165,6 +166,7 @@ mod service {
             Ok(()) => 0,
             Err(tradingd::Refusal::Schema(_)) => exit::SCHEMA,
             Err(tradingd::Refusal::Install(_)) => exit::INSTALL,
+            Err(tradingd::Refusal::Listen(_)) => exit::LISTEN,
         }
     }
 }

@@ -2,22 +2,41 @@ import { afterAll, afterEach, beforeAll, expect, test } from 'vitest'
 import { http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import { ApiError, createClient } from './client'
-import type { LimitsAccepted, LimitsChange, LoginRequest } from './types.gen'
+import type { Account, ChangePin, LoginRequest, Me } from './types.gen'
 
 const BASE = 'http://127.0.0.1:8740'
 const server = setupServer(
-  http.post(`${BASE}/api/login`, async ({ request }) => {
+  http.post(`${BASE}/api/v1/auth/login`, async ({ request }) => {
     const body = (await request.json()) as LoginRequest
-    if (body.password === 'right') return HttpResponse.json({ username: body.username })
+    if (body.password === 'right') return HttpResponse.json({ username: body.username, pinLockedUntilUtc: null } satisfies Me)
     return HttpResponse.json(
-      { type: 'about:blank', title: 'Wrong username or password', status: 401, code: 'bad_credentials', detail: null },
+      { type: 'about:blank', title: 'Wrong username or password', status: 401, code: 'LOGIN_FAILED', detail: null },
       { status: 401 },
     )
   }),
-  http.post(`${BASE}/api/limits/paper`, async ({ request }) => {
-    const body = (await request.json()) as LimitsChange
-    const accepted: LimitsAccepted = { env: 'paper', riskPerTradePct: body.riskPerTradePct, effectiveFromUtc: '2026-11-26T15:15:00Z', coolingOff: true }
-    return HttpResponse.json(accepted)
+  http.post(`${BASE}/api/v1/auth/pin`, async ({ request }) => {
+    const body = (await request.json()) as ChangePin
+    if (body.pin === undefined)
+      return HttpResponse.json(
+        { type: 'about:blank', title: 'This action needs your PIN', status: 403, code: 'PIN_REQUIRED', detail: null },
+        { status: 403 },
+      )
+    return HttpResponse.json({ changed: body.newPin.length })
+  }),
+  http.get(`${BASE}/api/v1/env/virtual/accounts`, () => {
+    const accounts: Account[] = [
+      {
+        accountId: '11111111-1111-4111-8111-111111111111',
+        env: 'virtual',
+        name: 'Virtual',
+        baseCurrency: 'CAD',
+        brokerAccountCode: null,
+        startingCapital: '25000.00',
+        status: 'ACTIVE',
+        createdUtc: '2026-11-27T14:30:00Z',
+      },
+    ]
+    return HttpResponse.json(accounts)
   }),
 )
 beforeAll(() => server.listen({ onUnhandledFrame: 'error' }))
@@ -26,19 +45,28 @@ afterAll(() => server.close())
 
 test('a refused login surfaces the problem code', async () => {
   const api = createClient(BASE)
-  const err = await api.post('/api/login', { username: 'u', password: 'wrong' } satisfies LoginRequest).catch((e: unknown) => e)
+  const err = await api.post('/api/v1/auth/login', { username: 'u', password: 'wrong' } satisfies LoginRequest).catch((e: unknown) => e)
   expect(err).toBeInstanceOf(ApiError)
-  expect((err as ApiError).problem).toMatchObject({ status: 401, code: 'bad_credentials' })
+  expect((err as ApiError).problem).toMatchObject({ status: 401, code: 'LOGIN_FAILED' })
 })
 
-test('an accepted login returns the body', async () => {
+test('an accepted login returns who is signed in', async () => {
   const api = createClient(BASE)
-  await expect(api.post('/api/login', { username: 'u', password: 'right' } satisfies LoginRequest)).resolves.toEqual({ username: 'u' })
+  await expect(api.post<Me>('/api/v1/auth/login', { username: 'u', password: 'right' } satisfies LoginRequest)).resolves.toEqual({
+    username: 'u',
+    pinLockedUntilUtc: null,
+  })
 })
 
-test('a raised limit comes back with its cooling-off time, and money stays a string', async () => {
+test('a PIN action without the PIN is refused with PIN_REQUIRED', async () => {
   const api = createClient(BASE)
-  const change: LimitsChange = { riskPerTradePct: '0.50', pin: '123456' }
-  const r = await api.post<LimitsAccepted>('/api/limits/paper', change)
-  expect(r).toEqual({ env: 'paper', riskPerTradePct: '0.50', effectiveFromUtc: '2026-11-26T15:15:00Z', coolingOff: true })
+  const change: ChangePin = { newPin: '135792' }
+  const err = await api.post('/api/v1/auth/pin', change).catch((e: unknown) => e)
+  expect((err as ApiError).problem.code).toBe('PIN_REQUIRED')
+})
+
+test('accounts come back with money as a string', async () => {
+  const api = createClient(BASE)
+  const r = await api.get<Account[]>('/api/v1/env/virtual/accounts')
+  expect(r[0]).toMatchObject({ env: 'virtual', startingCapital: '25000.00' })
 })

@@ -157,6 +157,29 @@ AUD = "crates/ops/src/audit.rs"
 AUD_SQL = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "--", "--include-ignored", "the_audit_chain"]
 
 
+# The API (B40). Its SQL Server tests check the store's dashboard functions too.
+API_TEST = ["cargo", "test", "-q", "-p", "api", "--", "--include-ignored"]
+AS = "crates/api/src/server.rs"
+AR = "crates/api/src/routes.rs"
+AA = "crates/api/src/auth.rs"
+AW = "crates/api/src/ws.rs"
+AB = "crates/api/src/backend.rs"
+AQ = "crates/api/src/sql.rs"
+AT = "crates/api/src/types.rs"
+SV = "crates/store/src/views.rs"
+# The spike's naive file handler (spikes/apicheck/mutate_ui_files.py), in place of ServeDir.
+NAIVE_FILES = """Router::new().fallback({
+            let ui = ui.clone();
+            move |uri: axum::http::Uri| async move {
+                let rel = uri.path().trim_start_matches('/').replace("%2e", ".").replace("%2f", "/");
+                let page = std::fs::read_to_string(ui.join("index.html")).unwrap();
+                let file = std::fs::read_to_string(ui.join(&rel));
+                let ctype = if rel.ends_with(".js") && file.is_ok() { "text/javascript" } else { "text/html; charset=utf-8" };
+                (StatusCode::OK, [(header::CONTENT_TYPE, ctype)], file.unwrap_or(page))
+            }
+        }),"""
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -651,6 +674,76 @@ CASES = {
         case("U2 reset leaves the PIN lockout", [(TAB, "FailedPinCount = 0,\n             PinLockedUntilUtc = NULL WHERE UserId = @id;", "FailedPinCount = 0\n             WHERE UserId = @id;")], STORE_TEST),
         case("U3 a PIN change not audited", [(TAB, "EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'", "IF 1 = 0 EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'")], STORE_TEST),
     ],
+    "api": [
+        # The dashboard files: the spike's 4 (spikes/apicheck/mutate_ui_files.py), now in the API's own router.
+        case("U1 client routes get a 404", [(AS, ".fallback(ServeFile::new(", ".not_found_service(ServeFile::new(")], API_TEST),
+        case("U2 no API fallback, so unknown API routes get the page", [(AS, "        .fallback(no_such_route)\n", "")], API_TEST),
+        case("U3 a hand-written file handler instead of ServeDir", [(AS, """Router::new()
+            .fallback_service(ServeDir::new(ui).fallback(ServeFile::new(ui.join("index.html")))),""", NAIVE_FILES)], API_TEST),
+        case("U4 serves the install folder instead of its ui subfolder", [(AS, "ServeDir::new(ui)", "ServeDir::new(ui.parent().unwrap())")], API_TEST),
+        case("U5 /api/ gets the page", [(AS, '        .route("/api/", any(no_such_route))\n', "")], API_TEST),
+        # The pipeline (Doc 4, 4.2).
+        case("H1 no Host allowlist", [(AS, "    let app = if with_host_check {", "    let app = if with_host_check && false {")], API_TEST),
+        case("H2 the Host matched without its port", [(AS, "cfg.allowed_hosts.iter().any(|h| h == host)", "cfg.allowed_hosts.iter().any(|h| host.split(':').next() == h.split(':').next())")], API_TEST),
+        case("C1 no CSRF layer", [(AS, "        .layer(tower_http::csrf::CsrfLayer::new());", ";")], API_TEST),
+        case("B1 a 640 KB body limit", [(AS, "pub const BODY_LIMIT: usize = 64 * 1024;", "pub const BODY_LIMIT: usize = 640 * 1024;")], API_TEST),
+        case("X1 a loose Content-Security-Policy", [(AS, "\"default-src 'self'; frame-ancestors 'none'\"", "\"default-src *\"")], API_TEST),
+        case("X2 API answers cached", [(AS, "        .layer(middleware::from_fn(no_store))\n", "")], API_TEST),
+        case("X3 no rate limit", [(AS, "    if st.rate.allow() {", "    if st.rate.allow() || true {")], API_TEST),
+        case("X4 a burst of 60", [(AA, "pub const REQUEST_BURST: u64 = 50;", "pub const REQUEST_BURST: u64 = 60;")], API_TEST),
+        case("K1 the cookie readable by scripts", [(AR, ".http_only(true)", ".http_only(false)")], API_TEST),
+        case("K2 the cookie sent from other sites' links", [(AR, ".same_site(SameSite::Strict)", ".same_site(SameSite::Lax)")], API_TEST),
+        # Sign-in (Doc 4, 4.8; Doc 10, 10.2).
+        case("L1 slowed sign-ins still checked", [(AR, "st.sign_ins.lock().unwrap().check(now)", "st.sign_ins.lock().unwrap().check(now + std::time::Duration::from_secs(86_400))")], API_TEST),
+        case("L2 six wrong sign-ins a minute", [(AA, "pub const SIGN_INS_PER_WINDOW: usize = 5;", "pub const SIGN_INS_PER_WINDOW: usize = 6;")], API_TEST),
+        case("L3 the wait never grows", [(AA, ".saturating_mul(2u32.saturating_pow(self.slowdowns))", ".saturating_mul(1)")], API_TEST),
+        case("L4 the right password with another username", [(AR, "(known, known && ok)", "(known, ok)")], API_TEST),
+        case("L5 the slow-down not recorded", [(AR, "st.backend.sign_in_failed(who, slowed).await?;", "st.backend.sign_in_failed(who, false).await?;")], API_TEST),
+        case("L6 a wrong username counted as the user's", [(AR, "let who = user.as_ref().filter(|_| known)", "let who = user.as_ref().filter(|_| true)")], API_TEST),
+        # Sessions.
+        case("S1 sessions last 13 hours", [(AA, "Duration::from_secs(12 * 3600);", "Duration::from_secs(13 * 3600);")], API_TEST),
+        case("S2 3 idle hours", [(AA, "Duration::from_secs(2 * 3600);", "Duration::from_secs(3 * 3600);")], API_TEST),
+        case("S3 a request isn't activity", [(AA, "                if activity {\n                    s.seen = now;\n                }\n", "")], API_TEST),
+        case("S4 a new password keeps the other sessions", [(AR, "    st.sessions.end_others(&a.session);\n", "")], API_TEST),
+        case("S5 tradingctl user reset ends no session", [(AS, "                st.sessions.end_all();\n", "")], API_TEST),
+        case("S6 signing out leaves the session", [(AR, "    st.sessions.end(&a.session);\n    (\n        jar.remove", "    (\n        jar.remove")], API_TEST),
+        case("S7 an ended session's WebSocket stays open", [(AW, "if changed.is_err() || sessions.peek(&session).is_none() {", "if changed.is_err() {")], API_TEST),
+        # The PIN (Doc 4, 4.3).
+        case("P1 a lockout not checked first", [(AR, "    if let Some(until) = u.pin_locked() {\n        return Err(ApiError::PinLocked { until });\n    }\n", "")], API_TEST),
+        case("P2 six wrong PINs", [(AA, "pub const PIN_LOCK_AFTER: i32 = 5;", "pub const PIN_LOCK_AFTER: i32 = 6;")], API_TEST),
+        case("P3 a 10-minute lockout", [(AA, "pub const PIN_LOCK_MINUTES: i32 = 15;", "pub const PIN_LOCK_MINUTES: i32 = 10;")], API_TEST),
+        case("P4 a right PIN leaves the count", [(AR, "        st.backend.pin_right(&u.username).await?;\n", "")], API_TEST),
+        case("P5 still locked at the end time", [(AB, "self.pin_locked_until.filter(|u| *u > self.db_now)", "self.pin_locked_until.filter(|u| *u >= self.db_now)")], API_TEST),
+        case("P6 a missing PIN taken as a wrong one", [(AR, "let pin = pin.ok_or(ApiError::PinRequired)?;", "let pin = pin.unwrap_or_default();")], API_TEST),
+        case("P7 a new PIN may equal the password", [(AR, "        passwords::check_pin_differs_from_hash(&p, &password_hash)?;\n", "")], API_TEST),
+        case("P8 a new password may equal the PIN", [(AR, "        if passwords::verify(&p, &pin_hash) {", "        if false {")], API_TEST),
+        case("P9 password changes skip the PIN", [(AR, "    let u = require_pin(&st, &a, req.pin).await?;\n    let pin_hash", "    let _ = &req.pin;\n    let u = current_user(&st, &a).await?;\n    let pin_hash")], API_TEST),
+        # Environments (ENV-2).
+        case("E1 an account read without its environment", [(SV, "WHERE Env = @P1 AND AccountId = @P2;", "WHERE (Env = @P1 OR 1 = 1) AND AccountId = @P2;")], API_TEST),
+        case("E2 the same, and the handler trusts it", [(SV, "WHERE Env = @P1 AND AccountId = @P2;", "WHERE (Env = @P1 OR 1 = 1) AND AccountId = @P2;"),
+             (AR, "        Some(a) if a.env == env => Ok(Json(a)),", "        Some(a) => Ok(Json(a)),")], API_TEST),
+        case("E3 a mismatch reported as not found", [(AR, "Ok(Some(owner)) if owner != env => {", "Ok(Some(owner)) if owner != env && false => {")], API_TEST),
+        case("E4 environments in any case", [(AR, "Env::parse(text).ok_or_else", "Env::parse(&text.to_lowercase()).ok_or_else")], API_TEST),
+        case("E5 an intent's owner looked up among accounts", [(SV, '"SELECT Env FROM trd.OrderIntent WHERE IntentId = @P1;"', '"SELECT Env FROM trd.Account WHERE AccountId = @P1;"')], API_TEST),
+        case("E6 an order read without its environment", [(SV, "WHERE i.Env = @P1 AND i.IntentId = @P2;", "WHERE (i.Env = @P1 OR 1 = 1) AND i.IntentId = @P2;")], API_TEST),
+        # The WebSocket (Doc 4, 4.5).
+        case("W1 no Origin check", [(AR, "if !st.config.allowed_origins().iter().any(|o| o == origin) {", "if false {")], API_TEST),
+        case("W2 a connection that falls behind stays open", [(AW, 'return c.close(CLOSE_BEHIND, "fell behind; refetch and reconnect").await;', "continue;")], API_TEST),
+        case("W3 quotes not throttled", [(AW, "let due = last_quote.get(&sym).is_none_or(|t| t.elapsed() >= QUOTE_EVERY);", "let due = true;")], API_TEST),
+        case("W4 quotes for every symbol", [(AW, ".filter(|s| symbols.contains(s))", ".filter(|_| true)")], API_TEST),
+        case("W5 seq never moves", [(AW, "        self.seq += 1;\n", "")], API_TEST),
+        case("W6 the oldest waiting quote wins", [(AW, "                                waiting.insert(sym, ev);", "                                waiting.entry(sym).or_insert(ev);")], API_TEST),
+        # Answers and the database.
+        case("R1 a database error's cause sent to the browser", [(AR, "BackendError::Failed(m) => ApiError::internal(m),", "BackendError::Failed(m) => ApiError::validation(StatusCode::INTERNAL_SERVER_ERROR, m),")], API_TEST),
+        case("R2 a database that isn't there called a bug", [(AQ, "StoreError::Db(_) | StoreError::Io(_) | StoreError::Timeout(_) => {\n            BackendError::Unavailable(e.to_string())", "StoreError::Db(_) | StoreError::Io(_) | StoreError::Timeout(_) => {\n            BackendError::Failed(e.to_string())")], API_TEST),
+        case("R3 a quantity typed as a number for the dashboard", [(AT, '    #[ts(type = "string")]\n    #[serde(with = "rust_decimal::serde::str")]\n    pub qty: Decimal,', '    #[ts(type = "number")]\n    #[serde(with = "rust_decimal::serde::str")]\n    pub qty: Decimal,')], API_TEST),
+        case("D1 the sixth wrong PIN locks", [(TAB, "         IF @n >= @P2\n", "         IF @n > @P2\n")], API_TEST),
+        case("D2 the count kept through a lockout", [(TAB, "UPDATE ops.AppUser SET FailedPinCount = 0, PinLockedUntilUtc = @until WHERE UserId = @id;", "UPDATE ops.AppUser SET PinLockedUntilUtc = @until WHERE UserId = @id;")], API_TEST),
+        case("D3 a sign-in leaves the failed count", [(TAB, "UPDATE ops.AppUser SET FailedLoginCount = 0, LastLoginUtc = SYSUTCDATETIME() WHERE UserId = @id;", "UPDATE ops.AppUser SET LastLoginUtc = SYSUTCDATETIME() WHERE UserId = @id;")], API_TEST),
+        case("D4 the reset watch reads PIN_SET", [(AQ, 'tables::latest_audit_seq(c, "USER_RESET")', 'tables::latest_audit_seq(c, "PIN_SET")')], API_TEST),
+        case("D5 no PIN_LOCKED row", [(TAB, "             {locked}\n", "             IF 1 = 0 BEGIN {locked} END;\n")], API_TEST),
+        case("D6 the lockout by the app's clock, an hour off", [(TAB, "SET @until = DATEADD(MINUTE, @P3, SYSUTCDATETIME());", "SET @until = DATEADD(MINUTE, @P3 + 60, SYSUTCDATETIME());")], API_TEST),
+    ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
         case("S2 the self-test result never recorded", [(TD, '        (\n            event,\n            json!({ "scope": w.scope.as_str(), "detail": detail }).to_string(),\n        ),\n', "")], TRADINGD_TEST),
@@ -669,6 +762,11 @@ CASES = {
         # A stop during a heartbeat (found in B24).
         case("S14 a stop cuts off the heartbeat in flight", [(TD, "finished: matches!(tokio::time::timeout(STOP_BEAT_GRACE, &mut beat).await, Ok(Ok(Ok(_)))),", "finished: false,")], TRADINGD_TEST),
         case("S15 a stop waits as long as the heartbeat takes", [(TD, "tokio::time::timeout(STOP_BEAT_GRACE, &mut beat)", "tokio::time::timeout(Duration::from_secs(30), &mut beat)")], TRADINGD_TEST),
+        # The API in the service (B40).
+        case("S16 the API never started", [(TD, "        Some(a) => Some(ApiServer::start(a, &w.database).await?),", "        Some(_) => None::<ApiServer>,")], TRADINGD_TEST),
+        case("S17 a taken port not refused", [(TD, "                return Err(Refusal::Listen(m));", "                return Err(Refusal::Install(m));")], TRADINGD_TEST),
+        case("S18 the API left running after a stop", [(TD, "    if let Some(server) = server {\n        server.stop().await;\n    }\n", "    std::mem::forget(server);\n")], TRADINGD_TEST),
+        case("S19 the API without the Host allowlist", [(TD, "api::router(state.clone(), true)", "api::router(state.clone(), false)")], TRADINGD_TEST),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.
@@ -989,7 +1087,7 @@ CASES = {
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.

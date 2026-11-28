@@ -12,6 +12,9 @@ publish = false
 # Add a crate here, at the version Doc 2 lists, when the first workspace crate needs it, and write
 # `name = { workspace = true }` in that crate. Cargo warns about entries that nothing uses.
 anyhow = "1.0.105"
+# The dashboard's web layer (Doc 4), used by api only (Doc 14, 14.3).
+axum = { version = "0.8.9", features = ["ws"] }
+axum-extra = { version = "0.12.6", features = ["cookie"] }
 argon2 = "0.6.0"
 base64 = "0.22.1"
 bb8 = "=0.9.1"
@@ -19,6 +22,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 # Eastern time with daylight saving, from the IANA database built into the crate (Doc 2; Doc 5, 5.1).
 chrono-tz = "0.10.4"
 getrandom = "0.4.3"
+http-body-util = "0.1.5"
 proptest = "=1.12.0"
 # Exact money and prices everywhere; never floating point (Doc 3, 3.3).
 rust_decimal = "1.43.0"
@@ -32,6 +36,14 @@ thiserror = "2.0.21"
 tiberius = { version = "=0.13.0", default-features = false, features = ["tds80", "native-tls", "rust_decimal", "chrono", "winauth"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
+# A real WebSocket client for the API tests.
+tokio-tungstenite = "0.29.0"
+futures-util = "0.3.34"
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["csrf", "limit", "fs"] }
+# The TypeScript types for the dashboard, generated from the API's Rust types (Doc 4, 4.1; Doc 14, 14.6).
+ts-rs = { version = "=12.0.1", features = ["uuid-impl", "chrono-impl"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 toml = "1.2.3"
 # Checks in tests that every AI answer the validator accepts also matches the schema that is sent (Doc 6, 6.13).
 jsonschema = { version = "=0.63.1", default-features = false }
@@ -46,6 +58,7 @@ zeroize = "1.9.2"
 
 # The workspace's own crates.
 ai = { path = "crates/ai" }
+api = { path = "crates/api" }
 calendar = { path = "crates/calendar" }
 domain = { path = "crates/domain" }
 execution = { path = "crates/execution" }

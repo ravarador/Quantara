@@ -6,8 +6,8 @@ NPM = shutil.which("npm")
 MUTANTS = [
     ("P1 the client treats a 4xx answer as success", "src/api/client.ts", "if (!res.ok) {", "if (res.status >= 500) {"),
     ("P2 the MSW 2 option name", "src/api/client.test.ts", "onUnhandledFrame: 'error'", "onUnhandledRequest: 'error'"),
-    ("P3 a field renamed in the Rust type", "src/api/types.gen.ts", "riskPerTradePct: string, pin", "riskPerTrade: string, pin"),
-    ("P4 a request nobody mocked", "src/api/client.test.ts", "api.post<LimitsAccepted>('/api/limits/paper'", "api.post<LimitsAccepted>('/api/limit/paper'"),
+    ("P3 a field renamed in the Rust type", "src/api/types.gen.ts", "newPin: string, pin?", "pinNew: string, pin?"),
+    ("P4 a request nobody mocked", "src/api/client.test.ts", "api.get<Account[]>('/api/v1/env/virtual/accounts')", "api.get<Account[]>('/api/v1/env/virtual/account')"),
 ]
 def run():
     out = ""

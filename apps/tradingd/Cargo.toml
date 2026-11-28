@@ -4,9 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The trading service. In Phase 0: the DPAPI self-test, the database start-up checks and heartbeats (Stage 5, B05 and B07)."
+description = "The trading service: the DPAPI self-test, the database start-up checks and heartbeats (Stage 5, B05 and B07), and the dashboard's API (B40)."
 
 [dependencies]
+api = { workspace = true }
 chrono = { workspace = true }
 ops = { workspace = true }
 serde_json = { workspace = true }

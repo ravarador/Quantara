@@ -1,0 +1,227 @@
+//! The router and its security pipeline (Doc 4, 4.2), in the order every request meets it: the Host allowlist, the
+//! CSRF layer, the body limit, then under `/api` the rate limit and `Cache-Control: no-store`, and in each handler
+//! the session and, where Doc 4, 4.3 asks, the PIN. Everything that isn't `/api` is the dashboard's files.
+
+use crate::auth::{RateLimit, Sessions, SignInLimit};
+use crate::backend::Backend;
+use crate::problem::ApiError;
+use crate::routes;
+use crate::ws::Hub;
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tower_http::services::{ServeDir, ServeFile};
+
+/// The largest request body (Doc 4, 4.2).
+pub const BODY_LIMIT: usize = 64 * 1024;
+/// How often the service looks for a `tradingctl user reset` that it must end the sessions for.
+pub const RESET_POLL: Duration = Duration::from_secs(2);
+
+/// From tradingd.toml's `[server]`, and where the dashboard's files are.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The Host headers accepted, such as `127.0.0.1:8740` (Doc 11, 11.7's `allowed_hosts`).
+    pub allowed_hosts: Vec<String>,
+    /// The built dashboard, the `ui` folder next to tradingd.exe; `None` serves no files.
+    pub ui_dir: Option<PathBuf>,
+}
+
+impl Config {
+    /// The Origins a WebSocket upgrade may come from: each allowed host over plain HTTP.
+    pub fn allowed_origins(&self) -> Vec<String> {
+        self.allowed_hosts
+            .iter()
+            .map(|h| format!("http://{h}"))
+            .collect()
+    }
+}
+
+/// Shared by every request. Cloning it is cheap.
+pub struct Api<B> {
+    pub backend: Arc<B>,
+    pub sessions: Arc<Sessions>,
+    pub hub: Hub,
+    pub config: Arc<Config>,
+    pub(crate) sign_ins: Arc<Mutex<SignInLimit>>,
+    pub(crate) rate: Arc<RateLimit>,
+}
+
+impl<B> Clone for Api<B> {
+    fn clone(&self) -> Self {
+        Api {
+            backend: self.backend.clone(),
+            sessions: self.sessions.clone(),
+            hub: self.hub.clone(),
+            config: self.config.clone(),
+            sign_ins: self.sign_ins.clone(),
+            rate: self.rate.clone(),
+        }
+    }
+}
+
+impl<B: Backend> Api<B> {
+    pub fn new(backend: B, config: Config) -> Api<B> {
+        Api {
+            backend: Arc::new(backend),
+            sessions: Arc::new(Sessions::default()),
+            hub: Hub::default(),
+            config: Arc::new(config),
+            sign_ins: Arc::new(Mutex::new(SignInLimit::default())),
+            rate: Arc::new(RateLimit::default()),
+        }
+    }
+}
+
+/// Refuses any Host but the loopback names the service listens on. This, not the CSRF layer, stops DNS rebinding:
+/// a rebound page is same-origin with itself, so its Origin and Sec-Fetch-Site look fine.
+async fn host_allowlist(State(cfg): State<Arc<Config>>, req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    if cfg.allowed_hosts.iter().any(|h| h == host) {
+        next.run(req).await
+    } else {
+        ApiError::HostRejected.into_response()
+    }
+}
+
+/// Doc 4, 4.2's headers, on every response, refusals included.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    r
+}
+
+async fn no_store(req: Request, next: Next) -> Response {
+    let mut r = next.run(req).await;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+async fn rate_limit<B: Backend>(State(st): State<Api<B>>, req: Request, next: Next) -> Response {
+    if st.rate.allow() {
+        next.run(req).await
+    } else {
+        ApiError::RateLimited {
+            retry_after_secs: 1,
+        }
+        .into_response()
+    }
+}
+
+async fn no_such_route() -> ApiError {
+    ApiError::NotFound("API route")
+}
+
+async fn no_dashboard() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "The dashboard isn't installed: its files go in the ui folder next to tradingd.exe.",
+    )
+        .into_response()
+}
+
+/// The API's routes under `/api`, before the pipeline is put round them.
+fn api_routes<B: Backend>(st: &Api<B>) -> Router {
+    Router::new()
+        .route("/v1/health", get(routes::health))
+        .route("/v1/auth/login", post(routes::login::<B>))
+        .route("/v1/auth/logout", post(routes::logout::<B>))
+        .route("/v1/auth/me", get(routes::me::<B>))
+        .route("/v1/auth/password", post(routes::change_password::<B>))
+        .route("/v1/auth/pin", post(routes::change_pin::<B>))
+        .route("/v1/env/{env}/accounts", get(routes::accounts::<B>))
+        .route(
+            "/v1/env/{env}/accounts/{account_id}",
+            get(routes::account::<B>),
+        )
+        .route("/v1/env/{env}/orders/{intent_id}", get(routes::order::<B>))
+        .route("/v1/ws", get(routes::ws::<B>))
+        .fallback(no_such_route)
+        .layer(middleware::from_fn_with_state(st.clone(), rate_limit::<B>))
+        .layer(middleware::from_fn(no_store))
+        .with_state(st.clone())
+}
+
+/// The whole service: `/api` and the dashboard's files behind the pipeline. `with_host_check` is false only in the
+/// test that shows what the Host allowlist stops.
+pub fn router<B: Backend>(st: Api<B>, with_host_check: bool) -> Router {
+    let files = match &st.config.ui_dir {
+        Some(ui) => Router::new()
+            .fallback_service(ServeDir::new(ui).fallback(ServeFile::new(ui.join("index.html")))),
+        None => Router::new().fallback(no_dashboard),
+    };
+    // `nest` takes `/api` but not `/api/`, which would otherwise fall through to the page.
+    let app = Router::new()
+        .route("/api/", any(no_such_route))
+        .nest("/api", api_routes(&st))
+        .merge(files)
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(BODY_LIMIT))
+        .layer(tower_http::csrf::CsrfLayer::new());
+    let app = if with_host_check {
+        app.layer(middleware::from_fn_with_state(
+            st.config.clone(),
+            host_allowlist,
+        ))
+    } else {
+        app
+    };
+    app.layer(middleware::from_fn(security_headers))
+}
+
+/// Serves `app` on `listener` until `shutdown` resolves, then lets open requests finish.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+/// Ends every session after each new `tradingctl user reset`, from its audit row (Doc 10, 10.2). Runs until the
+/// service stops; a database that doesn't answer is asked again at the next poll.
+pub async fn watch_resets<B: Backend>(st: Api<B>, poll: Duration) {
+    let mut seen: Option<Option<i64>> = None;
+    let mut tick = tokio::time::interval(poll);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Ok(latest) = st.backend.latest_reset().await else {
+            continue;
+        };
+        match seen {
+            Some(before) if before != latest => {
+                st.sessions.end_all();
+                tracing::warn!(
+                    event = "SESSIONS_ENDED",
+                    "tradingctl user reset ran: every dashboard session ended"
+                );
+            }
+            _ => {}
+        }
+        seen = Some(latest);
+    }
+}
