@@ -955,7 +955,8 @@ CASES = {
         case('E30 a strategy panic takes the desk down', [(EDESK, '        let result = catch_unwind(AssertUnwindSafe(|| runner.step(bar, &f, view.as_ref())));', '        let result = catch_unwind(AssertUnwindSafe(|| ()))\n            .map(|()| runner.step(bar, &f, view.as_ref()));')], ENGINE_TEST),
         case('E31 a signal acts on a quote from before the bar', [(EDESK, '            .is_some_and(|q| t - q.at <= age && q.at - t <= age)', '            .is_some_and(|q| q.at - t <= age)')], ENGINE_TEST),
         case("E32 the morning check doesn't place missing stops", [(EDESK, '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none())', '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none() && false)')], ENGINE_TEST),
-        case('E33 an entry sent with entries closed', [(EDESK, '        if !cx.entries_open {\n            // The risk check saw', '        if false {\n            // The risk check saw')], ENGINE_TEST),
+        case('E33 an entry sent with entries closed', [(EDESK, '        if !cx.entries_open {\n            // The risk check saw', '        if false {\n            // The risk check saw')], ENGINE_TEST,
+             same="the risk check refuses first whenever entries are closed (R01 health, R03 the halt and the bot's status, R04 and R05 the latched limits), so the desk's own guard is defence in depth"),
         case('E34 the entry pays up to 1% over the close', [(EDESK, 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(25, 0, 0, false, 2);', 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(100, 0, 0, false, 2);')], ENGINE_TEST),
         # The day's schedule, the snapshot and the watchdog.
         case('E35 an event run after its time has gone', [(ESCH, '            out.push(if now < i.until {', '            out.push(if true {')], ENGINE_TEST),
@@ -963,6 +964,8 @@ CASES = {
         case('E37 unrealized P&L valued at the old rate', [(ESNAP, '    let trading = realized_usd * r1 + (unr1 - unr0) * r1 - fees_cad;', '    let r0 = prev.map_or(r1, |p| p.usd_cad);\n    let trading = realized_usd * r1 + unr1 * r1 - unr0 * r0 - fees_cad;')], ENGINE_TEST),
         case('E38 the high-water mark forgets the peak', [(ESNAP, '        .max(te)\n        .max(Decimal::ZERO);', '        .min(te)\n        .max(Decimal::ZERO);')], ENGINE_TEST),
         case('E40 the first peak is the first close, not the capital', [(ESNAP, '    let hwm = (prev.map_or(Decimal::ZERO, |p| p.high_water_mark_cad) + flows)', '    let hwm = (prev.map_or(Decimal::ZERO, |p| p.high_water_mark_cad))')], ENGINE_TEST),
+        case('E41 resolving the drawdown limit keeps the old peak', [(EENG, '            self.peak_base = Some(f.trading_equity_cad - f.flows_cad);', '            let _ = f.flows_cad;')], ENGINE_TEST),
+        case("E42 the new drawdown period doesn't reach the day's snapshot", [(EENG, '        if let Some(base) = self.peak_base.take() {\n            snap = snapshot::with_peak_from(snap, base);\n        }', '        if let Some(base) = self.peak_base.take() {\n            let _ = base;\n        }')], ENGINE_TEST),
         case('E39 the watchdog still on during a shutdown', [(ESUP, '        self.stop_watchdog();\n        finish()', '        let r = finish();\n        self.stop_watchdog();\n        r')], ENGINE_TEST),
     ],
     "audit": [

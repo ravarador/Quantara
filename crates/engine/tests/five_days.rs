@@ -239,6 +239,11 @@ impl Run {
     fn report(&mut self, outages: &[Outage], day: usize, date: NaiveDate) {
         let now = self.clock.now();
         let mono = self.mono();
+        // The loop beats before the watchdog's clock moves on, as the service's loop beats at each pass: the other
+        // way round, the watchdog could look in between and see the night's gap as a hang.
+        if let Some(s) = &self.supervisor {
+            s.beat(mono);
+        }
         self.mono.store(mono, Ordering::SeqCst);
         let down = |c: Check| {
             outages.iter().any(|o| {
@@ -260,9 +265,6 @@ impl Run {
         }
         self.engine.report_skew(15, mono);
         self.engine.report_disk(d("48"), mono);
-        if let Some(s) = &self.supervisor {
-            s.beat(mono);
-        }
     }
 
     fn sent(&self) -> (usize, usize) {
@@ -274,6 +276,25 @@ impl Run {
             .filter(|n| matches!(n, Note::ExitStarted { .. }))
             .count();
         (all, exits)
+    }
+}
+
+fn settings(limits: Limits) -> Settings {
+    Settings {
+        account: AccountId::from_u128(0xA1),
+        bot: BotId::from_u128(0xB1),
+        starting_cad: Decimal::from(100_000),
+        limits,
+        times: calendar::Schedule::default(),
+        budget: ai::budget::BudgetPolicy::new(d("50"), 50, 80).unwrap(),
+        call: ai::request::CallSettings {
+            model: "claude-opus-5-5".into(),
+            effort: "medium".into(),
+            max_tokens: 4_000,
+            cache_ttl: None,
+            fallback: false,
+        },
+        spent_this_month_usd: Decimal::ZERO,
     }
 }
 
@@ -295,22 +316,7 @@ async fn run_with(outages: Vec<Outage>, tweak: impl FnOnce(&mut Limits)) -> Run 
     let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
     limits.max_holding_days = 5;
     tweak(&mut limits);
-    let settings = Settings {
-        account: AccountId::from_u128(0xA1),
-        bot: BotId::from_u128(0xB1),
-        starting_cad: Decimal::from(100_000),
-        limits,
-        times: calendar::Schedule::default(),
-        budget: ai::budget::BudgetPolicy::new(d("50"), 50, 80).unwrap(),
-        call: ai::request::CallSettings {
-            model: "claude-opus-5-5".into(),
-            effort: "medium".into(),
-            max_tokens: 4_000,
-            cache_ttl: None,
-            fallback: false,
-        },
-        spent_this_month_usd: Decimal::ZERO,
-    };
+    let settings = settings(limits);
     let mut engine = Engine::new(settings, ai, t0, 0).unwrap();
     for s in SYMBOLS {
         let (daily, volumes) = history(s, dates[0]);
@@ -689,4 +695,304 @@ async fn the_daily_loss_limit_stops_entries_until_the_next_session() {
     );
     assert!(e.audit().verify().is_whole());
     assert_eq!(e.bot().state(), State::Running);
+}
+
+/// One day of prices through the engine, minute by minute from `from` to `until` ET, with every check healthy.
+/// Prices before `from` are left out, as an earlier call sent them.
+async fn drive_day(
+    e: &mut Engine<Ai>,
+    t0: DateTime<Utc>,
+    date: NaiveDate,
+    spec: DaySpec,
+    from: (u32, u32),
+    until: (u32, u32),
+) {
+    let built = spec.build();
+    let start = et(date, from.0, from.1);
+    let mut events = built
+        .events
+        .iter()
+        .filter(|ev| match ev {
+            MarketEvent::Bar(b) => b.end() > start - Duration::minutes(1),
+            MarketEvent::Quote(q) => q.at > start - Duration::minutes(1),
+            _ => true,
+        })
+        .peekable();
+    let mut t = start;
+    while t <= et(date, until.0, until.1) {
+        let mono = (t - t0).num_milliseconds() as Millis;
+        e.report(Check::Database, Status::Healthy, mono);
+        e.report(Check::MarketData, Status::Healthy, mono);
+        e.report_skew(15, mono);
+        e.report_disk(d("48"), mono);
+        while let Some(ev) = events.peek() {
+            let at = match ev {
+                MarketEvent::Bar(b) => b.end(),
+                MarketEvent::Quote(q) => q.at,
+                _ => t,
+            };
+            if at > t {
+                break;
+            }
+            match events.next().unwrap() {
+                MarketEvent::Bar(b) => e.bar(b, t, mono).await,
+                MarketEvent::Quote(q) => e.quote(q, t, mono).await,
+                _ => {}
+            }
+        }
+        e.tick(t, mono).await;
+        t += Duration::minutes(1);
+    }
+}
+
+/// A Virtual engine as the five-day run starts it, at 7:00 ET on `first`, its stocks approved.
+fn started(limits: Limits, first: NaiveDate) -> Engine<Ai> {
+    let t0 = et(first, 7, 0);
+    let ai: Ai = Box::new(advisor(Arc::new(Mutex::new(Vec::new()))));
+    let mut e = Engine::new(settings(limits), ai, t0, 0).unwrap();
+    for s in SYMBOLS {
+        let (daily, volumes) = history(s, first);
+        e.seed_history(&sym(s), daily, volumes);
+    }
+    let symbols: Vec<Symbol> = SYMBOLS.iter().map(|s| sym(s)).collect();
+    e.approve(&symbols, t0);
+    e
+}
+
+/// Doc 7's drawdown limit, set at 0.1% so the first day's stop-out reaches it: it latches, survives the night, and
+/// once you resolve it a new drawdown period starts from today's trading equity, so it doesn't block again at once.
+#[tokio::test]
+async fn resolving_the_drawdown_limit_starts_a_new_drawdown_period() {
+    let dates = sessions();
+    let t0 = et(dates[0], 7, 0);
+    let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
+    limits.max_drawdown_pct = d("0.1");
+    let mut e = started(limits, dates[0]);
+    let (mid, ask) = rate(0);
+    e.set_fx(mid, ask);
+    let first = [14_940_i64, 39_840, 11_950];
+    // The stop-out at 10:22 reaches the limit.
+    drive_day(
+        &mut e,
+        t0,
+        dates[0],
+        day_spec(dates[0], &first, 7),
+        (8, 0),
+        (11, 0),
+    )
+    .await;
+    let raised = |e: &Engine<Ai>| -> usize {
+        e.audit()
+            .rows()
+            .iter()
+            .filter(|r| {
+                r.event.action == "TRIGGER_RAISED"
+                    && r.event
+                        .details_json
+                        .as_deref()
+                        .is_some_and(|j| j.contains("DRAWDOWN"))
+            })
+            .count()
+    };
+    assert_eq!(raised(&e), 1, "the limit was reached");
+    assert!(e.bot().triggers().contains(&Trigger::Drawdown));
+    assert_eq!(e.bot().state(), State::Suspended);
+    let before = e.figures();
+    assert!(before.drawdown_pct >= d("0.1"), "{}", before.drawdown_pct);
+
+    // You review and resolve it at 11:00, then resume: a new period starts at today's trading equity.
+    let t = et(dates[0], 11, 0);
+    let mono = (t - t0).num_milliseconds() as Millis;
+    e.resolve(Trigger::Drawdown, t, mono).await.unwrap();
+    e.resume(t).unwrap();
+    assert_eq!(e.bot().state(), State::Running);
+    let after = e.figures();
+    assert_eq!(after.drawdown_pct, Decimal::ZERO);
+    assert_eq!(after.high_water_mark_cad, before.trading_equity_cad);
+    let actions: Vec<&str> = e
+        .audit()
+        .rows()
+        .iter()
+        .map(|r| r.event.action.as_str())
+        .collect();
+    let i = actions
+        .iter()
+        .position(|a| *a == "TRIGGER_RESOLVED")
+        .unwrap();
+    assert_eq!(
+        &actions[i..i + 3],
+        ["TRIGGER_RESOLVED", "DRAWDOWN_PERIOD_RESET", "RESUME"]
+    );
+
+    // The day's snapshot carries the new period, and the next day doesn't block again at the open.
+    drive_day(
+        &mut e,
+        t0,
+        dates[0],
+        day_spec(dates[0], &first, 7),
+        (11, 1),
+        (17, 10),
+    )
+    .await;
+    let s1 = e.snapshots().last().unwrap().clone();
+    assert_eq!(
+        s1.high_water_mark_cad,
+        before.trading_equity_cad.max(s1.trading_equity_cad)
+    );
+    let (mid, ask) = rate(1);
+    e.set_fx(mid, ask);
+    drive_day(
+        &mut e,
+        t0,
+        dates[1],
+        day_spec(dates[1], &first, 8),
+        (8, 0),
+        (10, 0),
+    )
+    .await;
+    assert_eq!(raised(&e), 1, "not blocked again at once");
+    assert!(e.bot().triggers().is_empty(), "{:?}", e.bot().triggers());
+    assert!(e.entries_open());
+    assert!(e.audit().verify().is_whole());
+}
+
+/// Doc 1's criterion 7 through the whole engine. Thanksgiving week 2026: the prices that trade on Wednesday
+/// 25 November are sent again on Thursday, the holiday, as if a feed sent them, and trade nothing; on Friday's early
+/// close (1:00 PM ET) the cutoff is 12:45, the hold-or-exit call 12:30 and the review 1:05.
+#[tokio::test]
+async fn no_entries_on_thanksgiving_and_the_early_close_the_day_after() {
+    let wed = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+    let (thu, fri) = (wed + Duration::days(1), wed + Duration::days(2));
+    let cal = calendar::Calendar::nyse();
+    assert!(
+        cal.day(thu).unwrap().session().is_none(),
+        "Thanksgiving is a holiday"
+    );
+    let t0 = et(wed, 7, 0);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let ai: Ai = Box::new(advisor(calls.clone()));
+    let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
+    limits.max_holding_days = 5;
+    let mut e = Engine::new(settings(limits), ai, t0, 0).unwrap();
+    for s in SYMBOLS {
+        let (daily, volumes) = history(s, wed);
+        e.seed_history(&sym(s), daily, volumes);
+    }
+    let symbols: Vec<Symbol> = SYMBOLS.iter().map(|s| sym(s)).collect();
+    e.approve(&symbols, t0);
+    e.set_fx(d("1.3950"), d("1.3955"));
+
+    // Wednesday has the five-day run's second day of prices, when NVDA breaks out and is held for days, so a
+    // position is still open at Friday's hold-or-exit call.
+    let first = [14_940_i64, 39_840, 11_950];
+    let day1 = day_spec(wed, &first, 7).build();
+    let opens: Vec<i64> = SYMBOLS
+        .iter()
+        .map(|s| {
+            let last = day1
+                .bars()
+                .filter(|b| b.symbol.as_str() == *s)
+                .last()
+                .unwrap();
+            (last.close * Decimal::ONE_HUNDRED).try_into().unwrap()
+        })
+        .collect();
+    let opens: [i64; 3] = opens.try_into().unwrap();
+    let mut holiday = day_spec(wed, &opens, 8);
+    holiday.open += Duration::days(1);
+    holiday.close += Duration::days(1);
+    let days = [
+        (wed, day_spec(wed, &opens, 8)),
+        (thu, holiday),
+        (fri, day_spec(fri, &opens, 9)),
+    ];
+    for (date, spec) in days {
+        drive_day(&mut e, t0, date, spec, (8, 0), (17, 10)).await;
+    }
+    // Friday's session stays the engine's day until Monday's scanner.
+    let friday_plan = e.day_plan().cloned();
+    let day_of = |t: DateTime<Utc>| t.with_timezone(&New_York).date_naive();
+    let entries_on = |date: NaiveDate| {
+        e.journal()
+            .iter()
+            .filter(|n| matches!(n, Note::Entered { at, .. } if day_of(*at) == date))
+            .count()
+    };
+    // The same prices trade on Wednesday, and nothing at all happens on Thursday.
+    assert!(entries_on(wed) > 0, "Wednesday's prices trade");
+    assert_eq!(entries_on(thu), 0, "no entries on Thanksgiving");
+    assert!(
+        e.calls().iter().all(|c| day_of(c.at) != thu),
+        "no AI calls on Thanksgiving"
+    );
+    assert!(
+        e.audit().rows().iter().all(|r| day_of(r.at) != thu),
+        "nothing to record on Thanksgiving"
+    );
+
+    // Friday closes at 1:00 PM: the cutoff at 12:45 and the hold-or-exit call at 12:30.
+    let plan = friday_plan.expect("Friday has a session");
+    assert_eq!(plan.close, et(fri, 13, 0));
+    assert_eq!(plan.entry_cutoff, et(fri, 12, 45));
+    assert_eq!(plan.hold_or_exit, et(fri, 12, 30));
+    assert_eq!(plan.after_close, et(fri, 13, 5));
+    let late: Vec<&Note> = e
+        .journal()
+        .iter()
+        .filter(|n| matches!(n, Note::Entered { at, .. } if day_of(*at) == fri && *at >= et(fri, 12, 45)))
+        .collect();
+    assert!(late.is_empty(), "entries after the cutoff: {late:?}");
+    let review = e
+        .calls()
+        .iter()
+        .find(|c| day_of(c.at) == fri && c.purpose.db_name() == "DAILY_REVIEW")
+        .expect("Friday's review");
+    assert_eq!(review.at, et(fri, 13, 5));
+    // NVDA, bought on Wednesday, is still held on Friday: the hold-or-exit call goes at 12:30, and its decision
+    // is recorded then.
+    let hold_exit: Vec<DateTime<Utc>> = e
+        .calls()
+        .iter()
+        .filter(|c| day_of(c.at) == fri && c.purpose.db_name() == "HOLD_EXIT")
+        .map(|c| c.at)
+        .collect();
+    assert_eq!(hold_exit, [et(fri, 12, 30)]);
+    let decided: Vec<DateTime<Utc>> = e
+        .audit()
+        .rows()
+        .iter()
+        .filter(|r| {
+            day_of(r.at) == fri
+                && r.event.action == "HOLD_OR_EXIT"
+                && r.event
+                    .details_json
+                    .as_deref()
+                    .is_some_and(|j| j.contains("\"call\":\"HOLD_EXIT\""))
+        })
+        .map(|r| r.at)
+        .collect();
+    assert!(
+        !decided.is_empty() && decided.iter().all(|t| *t == et(fri, 12, 30)),
+        "{decided:?}"
+    );
+    assert!(e.audit().verify().is_whole());
+    assert!(
+        e.reports().iter().all(|r| r.differences.is_empty()),
+        "every reconciliation is clean"
+    );
+    if std::env::var("FIVE_DAYS_AUDIT").is_ok() {
+        for n in e.journal() {
+            if matches!(n, Note::Entered { .. } | Note::Closed { .. }) {
+                println!("{n:?}");
+            }
+        }
+        for r in e.audit().rows() {
+            println!(
+                "{} {} {}",
+                r.at,
+                r.event.action,
+                r.event.details_json.as_deref().unwrap_or("")
+            );
+        }
+    }
 }

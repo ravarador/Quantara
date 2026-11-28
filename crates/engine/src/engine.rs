@@ -150,6 +150,9 @@ pub struct Engine<A: Advisor> {
     ready_once: bool,
     entries_were_open: Option<bool>,
     usd_cad: (Decimal, Decimal),
+    /// A new drawdown period started today, when you resolved the drawdown limit (Doc 7): its starting peak, before
+    /// today's flows. The next snapshot carries it on.
+    peak_base: Option<Decimal>,
 }
 
 fn sym_strings(s: &BTreeSet<Symbol>) -> Vec<String> {
@@ -213,6 +216,7 @@ impl<A: Advisor> Engine<A> {
             ready_once: false,
             entries_were_open: None,
             usd_cad: (Decimal::ONE, Decimal::ONE),
+            peak_base: None,
         };
         e.record(Event::new(Actor::System, "START"));
         e.bot.apply(Command::Start).map_err(|r| r.to_string())?;
@@ -270,6 +274,11 @@ impl<A: Advisor> Engine<A> {
 
     pub fn approved(&self) -> &BTreeSet<Symbol> {
         &self.approved
+    }
+
+    /// The times of the session the engine is working on, None on a day with no session.
+    pub fn day_plan(&self) -> Option<&calendar::DayPlan> {
+        self.today.as_ref().map(|t| t.schedule.plan())
     }
 
     // ------------------------------------------------------------------ what the caller tells it
@@ -383,6 +392,18 @@ impl<A: Advisor> Engine<A> {
             .env(HealthEnv::Virtual)
             .details(&json!({ "trigger": t.code() }));
         self.record(e);
+        if t == Trigger::Drawdown {
+            // A new drawdown period from today's trading equity, or the limit would block again at once (Doc 7).
+            let f = self.figures();
+            self.peak_base = Some(f.trading_equity_cad - f.flows_cad);
+            let e = Event::new(Actor::User, "DRAWDOWN_PERIOD_RESET")
+                .env(HealthEnv::Virtual)
+                .details(&json!({
+                    "trading_equity_cad": f.trading_equity_cad.round_dp(2).to_string(),
+                    "previous_peak_cad": f.high_water_mark_cad.round_dp(2).to_string(),
+                }));
+            self.record(e);
+        }
         self.entries_audit();
         Ok(())
     }
@@ -745,7 +766,7 @@ impl<A: Advisor> Engine<A> {
         };
         let differences = self.reconcile_and_report(true).await;
         let prev = self.snapshots.last();
-        let snap = snapshot::take(
+        let mut snap = snapshot::take(
             self.desk.ledger(),
             prev,
             date,
@@ -753,6 +774,9 @@ impl<A: Advisor> Engine<A> {
             self.usd_cad.0,
             RateSource::IbkrQuote,
         );
+        if let Some(base) = self.peak_base.take() {
+            snap = snapshot::with_peak_from(snap, base);
+        }
         self.snapshots.push(snap.clone());
         let review = self.review().await;
         let (seq, hash) = self.audit.anchor().unwrap_or((0, String::new()));
@@ -1153,14 +1177,18 @@ impl<A: Advisor> Engine<A> {
             .today
             .as_ref()
             .map_or(self.now.date_naive(), |t| t.session.date);
-        snapshot::take(
+        let s = snapshot::take(
             self.desk.ledger(),
             self.snapshots.last(),
             date,
             self.now,
             self.usd_cad.0,
             RateSource::IbkrQuote,
-        )
+        );
+        match self.peak_base {
+            Some(base) => snapshot::with_peak_from(s, base),
+            None => s,
+        }
     }
 
     fn start_of_day_equity(&self) -> Decimal {

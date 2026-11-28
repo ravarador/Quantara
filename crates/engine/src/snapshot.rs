@@ -104,6 +104,27 @@ fn unrealized_usd<E: EnvKind>(ledger: &Ledger<E>) -> Decimal {
     ledger.market_value_usd() - cost
 }
 
+/// How far below its peak trading equity is, in percent to 4 places.
+fn drawdown_pct(hwm: Decimal, te: Decimal) -> Decimal {
+    if hwm > Decimal::ZERO {
+        ((hwm - te) / hwm * Decimal::ONE_HUNDRED)
+            .round_dp(4)
+            .max(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    }
+}
+
+/// The same snapshot in a new drawdown period (Doc 7): `base` is the period's starting peak before the flows since
+/// the previous snapshot, so the peak still moves with deposits and withdrawals.
+pub fn with_peak_from(mut s: Snapshot, base: Decimal) -> Snapshot {
+    s.high_water_mark_cad = (base + s.flows_cad)
+        .max(s.trading_equity_cad)
+        .max(Decimal::ZERO);
+    s.drawdown_pct = drawdown_pct(s.high_water_mark_cad, s.trading_equity_cad);
+    s
+}
+
 /// The snapshot at `now`, with the ledger marked at its latest prices and `usd_cad` as today's rate.
 pub fn take<E: EnvKind>(
     ledger: &Ledger<E>,
@@ -150,13 +171,7 @@ pub fn take<E: EnvKind>(
     let hwm = (prev.map_or(Decimal::ZERO, |p| p.high_water_mark_cad) + flows)
         .max(te)
         .max(Decimal::ZERO);
-    let drawdown_pct = if hwm > Decimal::ZERO {
-        ((hwm - te) / hwm * Decimal::ONE_HUNDRED)
-            .round_dp(4)
-            .max(Decimal::ZERO)
-    } else {
-        Decimal::ZERO
-    };
+    let drawdown_pct = drawdown_pct(hwm, te);
     let after = prev.map(|p| p.taken_at);
     let trades_closed = ledger
         .trades()

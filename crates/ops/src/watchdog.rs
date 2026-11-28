@@ -22,10 +22,10 @@ impl Heartbeat {
         }
     }
     pub fn beat(&self, now: Millis) {
-        self.last.fetch_max(now, Ordering::Relaxed);
+        self.last.fetch_max(now, Ordering::Release);
     }
     pub fn last(&self) -> Millis {
-        self.last.load(Ordering::Relaxed)
+        self.last.load(Ordering::Acquire)
     }
 }
 
@@ -53,7 +53,10 @@ where
         .spawn(move || {
             let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
             while !stop.load(Ordering::Relaxed) {
-                if let Some(age) = stalled_for(beat.last(), clock(), limit_ms) {
+                // The clock first, then the beat: a loop that beats and then moves the clock on can't be caught
+                // between the two and look silent for the whole step.
+                let now = clock();
+                if let Some(age) = stalled_for(beat.last(), now, limit_ms) {
                     on_stall(age);
                     return;
                 }
