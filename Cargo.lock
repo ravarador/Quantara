@@ -509,6 +509,24 @@ dependencies = [
 [[package]]
 name = "engine"
 version = "0.1.0"
+dependencies = [
+ "ai",
+ "calendar",
+ "chrono",
+ "chrono-tz",
+ "domain",
+ "execution",
+ "ops",
+ "ports",
+ "proptest",
+ "risk",
+ "rust_decimal",
+ "serde_json",
+ "sim",
+ "strategy",
+ "testkit",
+ "tokio",
+]
 
 [[package]]
 name = "enumflags2"
@@ -1251,6 +1269,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
+ "chrono",
  "getrandom 0.4.3",
  "proptest",
  "serde",
@@ -1938,6 +1957,9 @@ name = "store"
 version = "0.1.0"
 dependencies = [
  "bb8",
+ "chrono",
+ "ops",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",

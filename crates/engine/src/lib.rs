@@ -1,14 +1,10 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! The engine (Doc 5; Doc 10): one Virtual account's trading day, offline, on the simulator.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod bot;
+pub mod desk;
+pub mod engine;
+pub mod monitor;
+pub mod runner;
+pub mod schedule;
+pub mod snapshot;
+pub mod supervisor;

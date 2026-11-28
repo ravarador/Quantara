@@ -576,3 +576,226 @@ fn the_migration_scan_of_the_repository_finds_v001_only() {
         [Problem::Pending { version: 1, .. }]
     ));
 }
+
+/// `ops.AuditLog` read back with the texts SQL Server hashes, and SQL Server's own canonical text for each row.
+async fn audit_rows(c: &mut store::Client) -> Vec<(ops::audit::Row, String, String)> {
+    let rows = c
+        .simple_query(
+            "SELECT Seq, CONVERT(NCHAR(36), AuditId), CONVERT(NVARCHAR(30), OccurredUtc, 127), Actor, Action, Env,
+                    EntityType, CONVERT(NCHAR(36), EntityId), DetailsJson, CONVERT(NVARCHAR(64), PrevHash, 2),
+                    CONVERT(NVARCHAR(64), RowHash, 2),
+                    ops.fn_AuditCanonical(AuditId, OccurredUtc, Actor, Action, Env, EntityType, EntityId, DetailsJson, PrevHash)
+             FROM ops.AuditLog ORDER BY Seq",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let unhex = |t: &str| -> [u8; 32] {
+        let bytes: Vec<u8> = (0..t.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+            .collect();
+        bytes.try_into().unwrap()
+    };
+    rows.iter()
+        .map(|r| {
+            let text = |i: usize| r.get::<&str, _>(i).map(str::to_string);
+            let time = text(2).unwrap();
+            let at = chrono::NaiveDateTime::parse_from_str(&time, "%Y-%m-%dT%H:%M:%S%.f")
+                .unwrap_or_else(|e| panic!("{time:?}: {e}"))
+                .and_utc();
+            let event = ops::audit::Event {
+                actor: ops::audit::Actor::from_db(&text(3).unwrap()).unwrap(),
+                action: text(4).unwrap(),
+                env: text(5).map(|e| ops::health::Env::from_db(&e).unwrap()),
+                entity_type: text(6),
+                entity_id: text(7).map(|g| ops::audit::parse_guid(&g).unwrap()),
+                details_json: text(8),
+            };
+            let row = ops::audit::Row {
+                seq: u64::try_from(r.get::<i64, _>(0).unwrap()).unwrap(),
+                audit_id: ops::audit::parse_guid(&text(1).unwrap()).unwrap(),
+                at,
+                event,
+                prev_hash: unhex(&text(9).unwrap()),
+                row_hash: unhex(&text(10).unwrap()),
+            };
+            (row, time, text(11).unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_audit_chain_in_rust_is_the_databases_byte_for_byte() {
+    use ops::audit::{self, Actor, Chain, Event};
+    use ops::health::Env;
+
+    // 1. Rows written by ops.usp_AppendAudit, as the service writes them, are what Rust works out from their fields.
+    let db = TestDb::create("audit").await;
+    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+        .await
+        .unwrap();
+    let mut e = db.engine_client().await;
+    let details = serde_json::json!({"note": "café 📈", "quote": "a \"b\" \\ c", "qty": 12.5});
+    let entity = "0f8fad5b-d9cb-469f-a165-70867728950e"; // lower case in, upper case out
+    let written: Vec<Event> = vec![
+        Event::new(Actor::User, "LOGIN"),
+        Event::new(Actor::System, "ORDER_SENT")
+            .env(Env::Virtual)
+            .entity("ORDER", audit::parse_guid(entity).unwrap())
+            .details(&details),
+        Event::new(Actor::Telegram, "HALT")
+            .env(Env::Paper)
+            .details(&serde_json::json!({})),
+        Event::new(Actor::Ai, "ASSIGNMENT")
+            .env(Env::Live)
+            .details(&serde_json::json!(["é", "📈", null])),
+    ];
+    for ev in &written {
+        ev.check().unwrap();
+        let entity_text = if ev.entity_id.is_some() {
+            Some(entity)
+        } else {
+            None
+        };
+        e.execute(
+            "EXEC ops.usp_AppendAudit @Actor = @P1, @Action = @P2, @Env = @P3, @EntityType = @P4,
+                  @EntityId = @P5, @DetailsJson = @P6",
+            &[
+                &ev.actor.db_name(),
+                &ev.action.as_str(),
+                &ev.env.map(Env::db_name),
+                &ev.entity_type.as_deref(),
+                &entity_text,
+                &ev.details_json.as_deref(),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    // Reading the canonical text takes the admin: the service may append and verify, not call the function itself.
+    let back = audit_rows(&mut db.admin().await).await;
+    assert_eq!(back.len(), written.len());
+    for ((row, time, sql_canonical), ev) in back.iter().zip(&written) {
+        assert_eq!(&row.event, ev, "the fields come back as written");
+        assert_eq!(audit::time_text(row.at), *time);
+        assert_eq!(
+            audit::canonical(row.audit_id, row.at, &row.event, &row.prev_hash),
+            *sql_canonical,
+            "row {}",
+            row.seq
+        );
+        assert_eq!(row.expected_hash(), row.row_hash, "row {}", row.seq);
+    }
+    let rows: Vec<audit::Row> = back.iter().map(|(r, _, _)| r.clone()).collect();
+    let v = audit::verify(&rows);
+    assert!(v.is_whole(), "{v:?}");
+    assert_eq!(v.rows_checked, 4);
+    assert_eq!(tables::verify_audit_chain(&mut e).await.unwrap(), (None, 4));
+    drop(e);
+    db.drop_db().await;
+
+    // 2. A chain kept in Rust, written into an empty log, is whole to the database; a forged row is caught where it is.
+    let db = TestDb::create("audit2").await;
+    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+        .await
+        .unwrap();
+    let mut chain = Chain::new();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 1)
+        .unwrap()
+        .and_hms_opt(14, 30, 0)
+        .unwrap()
+        .and_utc();
+    let ms = chrono::TimeDelta::milliseconds;
+    chain
+        .append(
+            0x1111_2222_3333_4444_5555_6666_7777_8888,
+            day,
+            Event::new(Actor::System, "STARTED").env(Env::Virtual),
+        )
+        .unwrap();
+    chain
+        .append(
+            0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_0001,
+            day + ms(5),
+            Event::new(Actor::System, "ORDER_SENT")
+                .env(Env::Virtual)
+                .entity("ORDER", 0x0123_4567_89AB_CDEF_0123_4567_89AB_CDEF)
+                .details(&details),
+        )
+        .unwrap();
+    chain
+        .append(
+            0x0000_0000_0000_0000_0000_0000_0000_0003,
+            day + ms(120),
+            Event::new(Actor::User, "HALT"),
+        )
+        .unwrap();
+    let mut forged = Chain::new();
+    for r in chain.rows() {
+        forged.append(r.audit_id, r.at, r.event.clone()).unwrap();
+    }
+    forged
+        .append(
+            0x0000_0000_0000_0000_0000_0000_0000_0004,
+            day + ms(1_000),
+            Event::new(Actor::System, "STOPPED"),
+        )
+        .unwrap();
+    let mut fourth = forged.rows()[3].clone();
+    fourth.event.action = "STOPPED_EDITED".into(); // the fields change, the hash stays
+
+    let mut a = db.admin().await;
+    for r in chain.rows().iter().chain([&fourth]) {
+        a.execute(
+            "INSERT ops.AuditLog (AuditId, OccurredUtc, Actor, Action, Env, EntityType, EntityId, DetailsJson, PrevHash, RowHash)
+             VALUES (@P1, @P2, @P3, @P4, @P5, @P6, @P7, @P8, CONVERT(BINARY(32), @P9, 2), CONVERT(BINARY(32), @P10, 2))",
+            &[
+                &audit::guid_text(r.audit_id),
+                &r.at.format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
+                &r.event.actor.db_name(),
+                &r.event.action.as_str(),
+                &r.event.env.map(Env::db_name),
+                &r.event.entity_type.as_deref(),
+                &r.event.entity_id.map(audit::guid_text),
+                &r.event.details_json.as_deref(),
+                &audit::hex(&r.prev_hash),
+                &audit::hex(&r.row_hash),
+            ],
+        )
+        .await
+        .unwrap();
+        if r.seq == 3 {
+            assert_eq!(tables::verify_audit_chain(&mut a).await.unwrap(), (None, 3));
+        }
+    }
+    assert_eq!(
+        tables::verify_audit_chain(&mut a).await.unwrap(),
+        (Some(4), 4)
+    );
+    let back = audit_rows(&mut a).await;
+    let times: Vec<&str> = back.iter().map(|(_, t, _)| t.as_str()).collect();
+    assert_eq!(
+        times,
+        [
+            "2026-12-01T14:30:00",
+            "2026-12-01T14:30:00.005",
+            "2026-12-01T14:30:00.120",
+            "2026-12-01T14:30:01"
+        ]
+    );
+    for ((row, _, sql_canonical), mine) in back.iter().zip(chain.rows().iter().chain([&fourth])) {
+        assert_eq!(row, mine);
+        assert_eq!(
+            audit::canonical(row.audit_id, row.at, &row.event, &row.prev_hash),
+            *sql_canonical
+        );
+    }
+    let rows: Vec<audit::Row> = back.into_iter().map(|(r, _, _)| r).collect();
+    assert_eq!(audit::verify(&rows).first_bad, Some(4));
+    drop(a);
+    db.drop_db().await;
+}

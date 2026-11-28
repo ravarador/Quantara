@@ -45,10 +45,13 @@ windows-sys = "0.61.2"
 zeroize = "1.9.2"
 
 # The workspace's own crates.
+ai = { path = "crates/ai" }
 calendar = { path = "crates/calendar" }
 domain = { path = "crates/domain" }
+execution = { path = "crates/execution" }
 ops = { path = "crates/ops" }
 ports = { path = "crates/ports" }
+risk = { path = "crates/risk" }
 sim = { path = "crates/sim" }
 store = { path = "crates/store" }
 strategy = { path = "crates/strategy" }

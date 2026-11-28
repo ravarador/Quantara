@@ -1,0 +1,756 @@
+//! The desk on its own: a scripted strategy, quotes and bars made by hand, and the simulator behind the account
+//! actor. Every test ends with the three records agreeing: the ledger recomputes from its rows, and the actor's
+//! positions and the simulator's fills match it.
+
+use super::*;
+use chrono::TimeZone;
+use domain::PriceLabel;
+use std::str::FromStr;
+
+const OPEN_H: u32 = 14;
+const OPEN_M: u32 = 30;
+
+fn d(x: &str) -> Decimal {
+    Decimal::from_str(x).unwrap()
+}
+
+fn sym(s: &str) -> Symbol {
+    Symbol::new(s).unwrap()
+}
+
+fn session() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+}
+
+/// Minutes after the open on Tuesday 1 December 2026 (9:30 in New York is 14:30 UTC).
+fn at(minute: i64) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 1, OPEN_H, OPEN_M, 0)
+        .unwrap()
+        + TimeDelta::minutes(minute)
+}
+
+/// A strategy that says what it is told, at the bars it is told, and can be made to panic.
+struct Script {
+    plan: BTreeMap<i64, Vec<Signal>>,
+    panic_at: Option<i64>,
+    horizon: Horizon,
+}
+
+impl Script {
+    fn new(plan: Vec<(i64, Signal)>) -> Box<Script> {
+        let mut m: BTreeMap<i64, Vec<Signal>> = BTreeMap::new();
+        for (minute, s) in plan {
+            m.entry(minute).or_default().push(s);
+        }
+        Box::new(Script {
+            plan: m,
+            panic_at: None,
+            horizon: Horizon::Intraday,
+        })
+    }
+}
+
+impl Step for Script {
+    fn code(&self) -> &'static str {
+        "ORB"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn horizon(&self) -> Horizon {
+        self.horizon
+    }
+    fn params_json(&self) -> String {
+        format!("{{\"horizon\":\"{:?}\"}}", self.horizon)
+    }
+    fn step(&mut self, bar: &Bar, _f: &domain::Features, _p: Option<&PositionView>) -> Vec<Signal> {
+        // The bar that starts at minute m closes at minute m + 1.
+        let minute = (bar.start - at(0)).num_minutes();
+        if self.panic_at == Some(minute) {
+            panic!("a planted strategy panic");
+        }
+        self.plan.remove(&minute).unwrap_or_default()
+    }
+}
+
+fn enter(stop: &str, target: Option<&str>) -> Signal {
+    Signal::Enter {
+        stop: d(stop),
+        target: target.map(d),
+        reason: "scripted",
+    }
+}
+
+struct World {
+    desk: Desk,
+    now: DateTime<Utc>,
+    entries_open: bool,
+    sending_open: bool,
+    universe: BTreeSet<Symbol>,
+}
+
+impl World {
+    async fn new(symbols: &[&str]) -> World {
+        let mut desk = Desk::new(
+            AccountId::from_u128(1),
+            BotId::from_u128(1),
+            Limits::virtual_defaults(Decimal::from(100_000)),
+            Decimal::from(100_000),
+            at(-600),
+        )
+        .unwrap();
+        desk.set_fx(d("1.4000"), d("1.4005"));
+        for s in symbols {
+            let daily: Vec<Bar> = (0..30)
+                .map(|i| Bar {
+                    symbol: sym(s),
+                    start: at(0) - TimeDelta::days(31 - i),
+                    seconds: 23_400,
+                    open: d("100"),
+                    high: d("101"),
+                    low: d("99"),
+                    close: d("100"),
+                    volume: Decimal::from(3_900_000),
+                    label: PriceLabel::Simulated,
+                })
+                .collect();
+            desk.seed_history(&sym(s), daily, vec![vec![Decimal::from(10_000); 390]; 30]);
+        }
+        desk.open(at(0), session()).await;
+        World {
+            desk,
+            now: at(0),
+            entries_open: true,
+            sending_open: true,
+            universe: symbols.iter().map(|s| sym(s)).collect(),
+        }
+    }
+
+    fn cx(&self) -> Context {
+        let equity = self.desk.ledger().equity_cad(self.desk.usd_cad());
+        let mut health = risk::Health::all_ok();
+        health.db_ok = self.entries_open;
+        Context {
+            now: self.now,
+            session: session(),
+            open: at(0),
+            close: at(390),
+            hold_or_exit: at(380),
+            entry_cutoff: at(375),
+            break_before_next_session: false,
+            entries_open: self.entries_open,
+            sending_open: self.sending_open,
+            manage: true,
+            halted: false,
+            bot_status: risk::BotStatus::Running,
+            health,
+            universe: self.universe.clone(),
+            start_of_day_equity_cad: Decimal::from(100_000),
+            day_trading_pnl_cad: Decimal::ZERO,
+            daily_loss_latched: false,
+            trading_equity_cad: equity,
+            drawdown_peak_cad: Decimal::from(100_000),
+            drawdown_latched: false,
+        }
+    }
+
+    /// The bar that started a minute ago closes at `close`, with a quote a cent either side of it.
+    async fn minute(&mut self, s: &str, close: &str) {
+        let c = d(close);
+        self.minute_quoted(s, close, c - d("0.01"), c + d("0.01"))
+            .await;
+    }
+
+    /// The same, with the quote that follows the bar given.
+    async fn minute_quoted(&mut self, s: &str, close: &str, bid: Decimal, ask: Decimal) {
+        self.now += TimeDelta::minutes(1);
+        let c = d(close);
+        let bar = Bar {
+            symbol: sym(s),
+            start: self.now - TimeDelta::minutes(1),
+            seconds: 60,
+            open: c,
+            high: c,
+            low: c,
+            close: c,
+            volume: Decimal::from(10_000),
+            label: PriceLabel::Simulated,
+        };
+        let cx = self.cx();
+        self.desk.bar(&bar, &cx).await;
+        self.quote(s, bid, ask, d("500"), 0).await;
+    }
+
+    /// A quote `secs` seconds on. A bid size of 0 makes a quote the simulator won't trade against.
+    async fn quote(&mut self, s: &str, bid: Decimal, ask: Decimal, bid_size: Decimal, secs: i64) {
+        self.now += TimeDelta::seconds(secs);
+        let q = Quote {
+            symbol: sym(s),
+            bid,
+            ask,
+            bid_size,
+            ask_size: d("500"),
+            last: None,
+            at: self.now,
+            label: PriceLabel::Simulated,
+        };
+        let cx = self.cx();
+        self.desk.quote(&q, &cx).await;
+    }
+
+    fn qty(&self, s: &str) -> Decimal {
+        self.desk
+            .ledger()
+            .position(&sym(s))
+            .map_or(Decimal::ZERO, |p| p.qty)
+    }
+
+    /// What was sent, in order: purpose and price.
+    fn sent(&self) -> Vec<(Purpose, Decimal)> {
+        self.desk
+            .actor
+            .adapter()
+            .sent()
+            .iter()
+            .map(|i| {
+                let price = match i.spec.order_type() {
+                    OrderType::Limit { limit } => limit,
+                    OrderType::Stop { stop } => stop,
+                    _ => Decimal::ZERO,
+                };
+                (i.spec.purpose(), price)
+            })
+            .collect()
+    }
+
+    fn notes(&mut self) -> Vec<Note> {
+        self.desk.take_notes()
+    }
+
+    /// The ledger recomputes from its rows, and the actor and the simulator hold what it holds.
+    async fn agree(&self) {
+        self.desk.ledger().check().unwrap();
+        let ledger: BTreeMap<Symbol, Decimal> = self
+            .desk
+            .ledger()
+            .positions()
+            .iter()
+            .map(|(s, p)| (s.clone(), p.qty))
+            .collect();
+        let actor: BTreeMap<Symbol, Decimal> = self
+            .desk
+            .actor_positions()
+            .iter()
+            .filter(|(_, q)| !q.is_zero())
+            .map(|(s, q)| (s.clone(), *q))
+            .collect();
+        assert_eq!(actor, ledger, "the actor's positions");
+        let mut sim: BTreeMap<Symbol, Decimal> = BTreeMap::new();
+        let sent = self.desk.actor.adapter().sent();
+        for x in self.desk.sim_executions().await {
+            let i = sent.iter().find(|i| i.id == x.intent).unwrap();
+            let signed = if i.spec.side() == Side::Buy {
+                x.qty
+            } else {
+                -x.qty
+            };
+            *sim.entry(i.symbol.clone()).or_default() += signed;
+        }
+        sim.retain(|_, q| !q.is_zero());
+        assert_eq!(sim, ledger, "the simulator's fills");
+        for q in sim.values() {
+            assert!(*q > Decimal::ZERO, "never sold more than held");
+        }
+    }
+}
+
+/// Enters AAPL at minute 1's close (100) with a stop at 99 and a target at 102, and lets it fill.
+async fn entered(symbols: &[&str]) -> World {
+    let mut w = World::new(symbols).await;
+    w.desk.assign(
+        &sym("AAPL"),
+        Script::new(vec![(0, enter("99", Some("102")))]),
+        Some(7),
+    );
+    w.minute("AAPL", "100").await;
+    w.minute("AAPL", "100").await;
+    assert!(
+        w.qty("AAPL") > Decimal::ZERO,
+        "the entry filled: {:?}",
+        w.notes()
+    );
+    w
+}
+
+#[tokio::test]
+async fn an_entry_is_protected_by_its_target_and_then_its_stop() {
+    let mut w = entered(&["AAPL"]).await;
+    let sent = w.sent();
+    assert_eq!(
+        sent.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        [Purpose::Entry, Purpose::Target, Purpose::Stop],
+        "the stop goes last"
+    );
+    // The entry pays at most the ask plus 5 basis points: 100.01 + 0.05 = 100.06.
+    assert_eq!(sent[0].1, d("100.06"));
+    assert_eq!(sent[1].1, d("102"));
+    assert_eq!(sent[2].1, d("99"));
+    let notes = w.notes();
+    assert!(
+        matches!(
+            notes[0],
+            Note::Entered {
+                strategy: "ORB",
+                ..
+            }
+        ),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| matches!(n, Note::Protected { stop, target: Some(t), .. } if *stop == d("99") && *t == d("102")))
+    );
+    let held = &w.desk.held()[&sym("AAPL")];
+    assert_eq!(
+        (held.stop, held.ai_decision, held.entry_reason),
+        (d("99"), Some(7), "scripted")
+    );
+    assert!(
+        w.desk.ledger().reserved_usd().is_zero(),
+        "the entry's money is no longer reserved"
+    );
+    let trade = &w.desk.ledger().trades()[0];
+    assert_eq!(trade.context.reason, "scripted");
+    assert_eq!(trade.context.ai_decision, Some(7));
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn the_target_filling_cancels_the_stop() {
+    let mut w = entered(&["AAPL"]).await;
+    w.notes();
+    w.minute("AAPL", "102.50").await;
+    w.minute("AAPL", "102.50").await;
+    assert!(w.qty("AAPL").is_zero());
+    let notes = w.notes();
+    assert!(
+        notes.iter().any(|n| matches!(
+            n,
+            Note::Closed {
+                reason: ExitReason::Target,
+                ..
+            }
+        )),
+        "{notes:?}"
+    );
+    // Long after, the price falls through the old stop: nothing more is sold.
+    w.minute("AAPL", "95").await;
+    w.minute("AAPL", "95").await;
+    assert!(w.qty("AAPL").is_zero());
+    assert!(w.desk.held().is_empty());
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn the_stop_filling_cancels_the_target() {
+    let mut w = entered(&["AAPL"]).await;
+    w.notes();
+    w.minute("AAPL", "98.50").await;
+    w.minute("AAPL", "98.50").await;
+    assert!(w.qty("AAPL").is_zero());
+    let notes = w.notes();
+    assert!(
+        notes.iter().any(|n| matches!(
+            n,
+            Note::Closed {
+                reason: ExitReason::Stop,
+                ..
+            }
+        )),
+        "{notes:?}"
+    );
+    w.minute("AAPL", "105").await;
+    w.minute("AAPL", "105").await;
+    assert!(w.qty("AAPL").is_zero());
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn an_exit_takes_down_the_stop_and_target_before_it_sells() {
+    let mut w = entered(&["AAPL"]).await;
+    let before = w.sent().len();
+    let cx = w.cx();
+    w.desk
+        .start_exit(&sym("AAPL"), ExitReason::Signal, Purpose::Exit, &cx)
+        .await;
+    // Nothing sells while either leg may still be working.
+    assert!(w.sent()[before..].iter().all(|(p, _)| *p != Purpose::Exit));
+    // The cancels arrive, then the exit goes at the bid less 5 basis points.
+    w.quote("AAPL", d("99.99"), d("100.01"), d("500"), 1).await;
+    w.quote("AAPL", d("99.99"), d("100.01"), d("500"), 1).await;
+    let exits: Vec<Decimal> = w.sent()[before..]
+        .iter()
+        .filter(|(p, _)| *p == Purpose::Exit)
+        .map(|(_, x)| *x)
+        .collect();
+    assert_eq!(exits, [d("99.94")]);
+    // The price falls through where the stop was, as the exit fills: the shares are sold once.
+    w.minute("AAPL", "97").await;
+    w.minute("AAPL", "97").await;
+    assert!(w.qty("AAPL").is_zero());
+    let notes = w.notes();
+    assert!(
+        notes.iter().any(|n| matches!(
+            n,
+            Note::Closed {
+                reason: ExitReason::Signal,
+                ..
+            }
+        )),
+        "{notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Fault(_))),
+        "{notes:?}"
+    );
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn an_exit_not_filled_is_priced_again_every_15_seconds_and_from_the_fourth_try_1_percent_under()
+ {
+    let mut w = entered(&["AAPL"]).await;
+    let before = w.sent().len();
+    let cx = w.cx();
+    w.desk
+        .start_exit(&sym("AAPL"), ExitReason::Risk, Purpose::Exit, &cx)
+        .await;
+    // Quotes with no size on the bid: the simulator can't sell into them, so the exit keeps waiting.
+    for _ in 0..14 {
+        w.quote("AAPL", d("100.00"), d("100.02"), Decimal::ZERO, 5)
+            .await;
+    }
+    let exits: Vec<Decimal> = w.sent()[before..]
+        .iter()
+        .filter(|(p, _)| *p == Purpose::Exit)
+        .map(|(_, x)| *x)
+        .collect();
+    assert!(exits.len() >= 4, "{exits:?}");
+    // 100.00 less 5 bp is 99.95; 1% under is 99.00.
+    assert_eq!(
+        &exits[..4],
+        [d("99.95"), d("99.95"), d("99.95"), d("99.00")]
+    );
+    assert!(exits[4..].iter().all(|x| *x == d("99.00")));
+    // Never more than one exit order working at a time.
+    let working = w.desk.stocks[&sym("AAPL")].exit.as_ref().unwrap();
+    assert!(working.order.is_some());
+    assert!(w.qty("AAPL") > Decimal::ZERO);
+    // The bid comes back: it sells.
+    w.quote("AAPL", d("100.00"), d("100.02"), d("500"), 5).await;
+    w.quote("AAPL", d("100.00"), d("100.02"), d("500"), 5).await;
+    assert!(w.qty("AAPL").is_zero());
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn stops_only_move_up() {
+    let mut w = World::new(&["AAPL"]).await;
+    let plan = vec![
+        (0, enter("99", None)),
+        (
+            3,
+            Signal::MoveStop {
+                stop: d("98"),
+                reason: "lower",
+            },
+        ),
+        (
+            4,
+            Signal::MoveStop {
+                stop: d("99.50"),
+                reason: "higher",
+            },
+        ),
+    ];
+    w.desk.assign(&sym("AAPL"), Script::new(plan), None);
+    for _ in 0..6 {
+        w.minute("AAPL", "100").await;
+    }
+    let notes = w.notes();
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, Note::Ignored { why, .. } if why.contains("moved down"))),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| matches!(n, Note::StopMoved { from, to, .. } if *from == d("99") && *to == d("99.50"))),
+        "{notes:?}"
+    );
+    let stops: Vec<Decimal> = w
+        .sent()
+        .iter()
+        .filter(|(p, _)| *p == Purpose::Stop)
+        .map(|(_, x)| *x)
+        .collect();
+    assert_eq!(stops, [d("99"), d("99.50")]);
+    assert_eq!(w.desk.held()[&sym("AAPL")].stop, d("99.50"));
+    assert_eq!(w.desk.stocks[&sym("AAPL")].stop.unwrap().qty, w.qty("AAPL"));
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn an_entry_not_filled_in_60_seconds_is_cancelled_and_its_money_released() {
+    let mut w = World::new(&["AAPL"]).await;
+    w.desk.assign(
+        &sym("AAPL"),
+        Script::new(vec![(0, enter("99", None))]),
+        None,
+    );
+    w.minute("AAPL", "100").await;
+    assert!(w.desk.ledger().reserved_usd() > Decimal::ZERO);
+    // The ask runs away before the entry arrives: its limit of 100.06 never reaches it.
+    w.quote("AAPL", d("101.00"), d("101.02"), d("500"), 0).await;
+    for _ in 0..13 {
+        w.quote("AAPL", d("101.00"), d("101.02"), d("500"), 5).await;
+    }
+    assert!(w.qty("AAPL").is_zero());
+    assert!(w.desk.ledger().reserved_usd().is_zero());
+    assert!(w.desk.stocks[&sym("AAPL")].entry.is_none());
+    let statuses = ports::ExecutionAdapter::orders(w.desk.actor.adapter())
+        .await
+        .unwrap();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].status, BrokerStatus::Cancelled);
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn the_cutoff_cancels_entries_still_working() {
+    let mut w = World::new(&["AAPL"]).await;
+    w.desk.assign(
+        &sym("AAPL"),
+        Script::new(vec![(0, enter("99", None))]),
+        None,
+    );
+    w.minute("AAPL", "100").await;
+    w.quote("AAPL", d("101.00"), d("101.02"), d("500"), 0).await;
+    w.quote("AAPL", d("101.00"), d("101.02"), d("500"), 5).await;
+    assert!(w.desk.stocks[&sym("AAPL")].entry.is_some());
+    w.desk.cancel_entries().await;
+    w.quote("AAPL", d("101.00"), d("101.02"), d("500"), 5).await;
+    assert!(w.qty("AAPL").is_zero());
+    assert!(w.desk.stocks[&sym("AAPL")].entry.is_none());
+    assert!(w.desk.ledger().reserved_usd().is_zero());
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn closed_entries_refuse_new_entries_but_exits_still_go() {
+    let mut w = entered(&["AAPL", "MSFT"]).await;
+    w.entries_open = false;
+    w.desk.assign(
+        &sym("MSFT"),
+        Script::new(vec![(3, enter("99", None))]),
+        None,
+    );
+    w.minute("MSFT", "100").await;
+    w.minute("MSFT", "100").await;
+    let notes = w.notes();
+    assert!(
+        notes.iter().any(|n| matches!(
+            n,
+            Note::Rejected {
+                rule: "R01_SYSTEM_HEALTHY",
+                ..
+            }
+        )),
+        "{notes:?}"
+    );
+    assert!(w.qty("MSFT").is_zero());
+    // AAPL's exit still goes.
+    let cx = w.cx();
+    w.desk
+        .start_exit(&sym("AAPL"), ExitReason::Risk, Purpose::Exit, &cx)
+        .await;
+    for _ in 0..3 {
+        w.minute("AAPL", "100").await;
+    }
+    assert!(w.qty("AAPL").is_zero());
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn with_sending_closed_an_exit_waits_then_goes() {
+    let mut w = entered(&["AAPL"]).await;
+    w.sending_open = false;
+    let before = w.sent().len();
+    let cx = w.cx();
+    w.desk
+        .start_exit(&sym("AAPL"), ExitReason::Risk, Purpose::Exit, &cx)
+        .await;
+    for _ in 0..3 {
+        w.minute("AAPL", "100").await;
+    }
+    assert_eq!(
+        w.sent().len(),
+        before,
+        "nothing is sent while sending is closed"
+    );
+    assert!(w.qty("AAPL") > Decimal::ZERO);
+    w.sending_open = true;
+    for _ in 0..3 {
+        w.minute("AAPL", "100").await;
+    }
+    assert!(w.qty("AAPL").is_zero());
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn a_strategy_that_panics_stops_that_stock_only_until_the_next_session() {
+    let mut w = World::new(&["AAPL", "MSFT"]).await;
+    let mut bad = Script::new(vec![(1, enter("99", None))]);
+    bad.panic_at = Some(0);
+    w.desk.assign(&sym("AAPL"), bad, None);
+    w.desk.assign(
+        &sym("MSFT"),
+        Script::new(vec![(0, enter("99", None))]),
+        None,
+    );
+    w.minute("AAPL", "100").await;
+    w.now -= TimeDelta::minutes(1);
+    w.minute("MSFT", "100").await;
+    w.minute("AAPL", "100").await;
+    w.now -= TimeDelta::minutes(1);
+    w.minute("MSFT", "100").await;
+    let notes = w.notes();
+    assert!(
+        notes.iter().any(
+            |n| matches!(n, Note::StrategyFault { message, .. } if message.contains("planted"))
+        )
+    );
+    assert_eq!(w.desk.blocks(&sym("AAPL")), BTreeSet::from([Block::Fault]));
+    assert!(w.qty("AAPL").is_zero(), "the panicking stock stops");
+    assert!(w.qty("MSFT") > Decimal::ZERO, "the other stock carries on");
+    w.desk
+        .open(at(24 * 60), session().succ_opt().unwrap())
+        .await;
+    assert!(
+        w.desk.blocks(&sym("AAPL")).is_empty(),
+        "cleared at the next session"
+    );
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn the_morning_check_places_a_missing_stop_again() {
+    let mut w = entered(&["AAPL"]).await;
+    w.desk.drop_stop(&sym("AAPL")).await;
+    w.quote("AAPL", d("99.99"), d("100.01"), d("500"), 1).await;
+    assert!(w.desk.stocks[&sym("AAPL")].stop.is_none());
+    w.notes();
+    w.desk.check_stops().await;
+    let notes = w.notes();
+    assert_eq!(
+        notes,
+        [Note::StopPlacedAgain {
+            symbol: sym("AAPL"),
+            stop: d("99")
+        }]
+    );
+    let stop = w.desk.stocks[&sym("AAPL")].stop.unwrap();
+    assert_eq!((stop.price, stop.qty), (d("99"), w.qty("AAPL")));
+    // Run again with the stop in place, it does nothing.
+    w.desk.check_stops().await;
+    assert!(w.notes().is_empty());
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn a_new_assignment_waits_for_the_open_position_to_close() {
+    let mut w = entered(&["AAPL"]).await;
+    let mut next = Script::new(Vec::new());
+    next.horizon = Horizon::MultiDay;
+    assert!(w.desk.assign(&sym("AAPL"), next, Some(9)));
+    assert_eq!(w.desk.held()[&sym("AAPL")].strategy, "ORB");
+    assert_eq!(
+        w.desk.stocks[&sym("AAPL")]
+            .runner
+            .as_ref()
+            .unwrap()
+            .horizon(),
+        Horizon::Intraday
+    );
+    w.minute("AAPL", "102.50").await;
+    w.minute("AAPL", "102.50").await;
+    assert!(w.qty("AAPL").is_zero());
+    let st = &w.desk.stocks[&sym("AAPL")];
+    assert_eq!(st.runner.as_ref().unwrap().horizon(), Horizon::MultiDay);
+    assert_eq!(st.ai_decision, Some(9));
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn an_entry_pays_at_most_a_quarter_percent_over_the_signal_bars_close() {
+    let mut w = World::new(&["AAPL"]).await;
+    w.desk.assign(
+        &sym("AAPL"),
+        Script::new(vec![(0, enter("99", Some("102")))]),
+        Some(7),
+    );
+    // The bar closes at 100 but the ask is already 100.40: the ask plus 5 basis points would be 100.45, and the
+    // close plus 0.25% is 100.25, the lower of the two.
+    w.minute_quoted("AAPL", "100", d("100.39"), d("100.40"))
+        .await;
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0], (Purpose::Entry, d("100.25")));
+}
+
+#[tokio::test]
+async fn an_exit_takes_down_the_target_too_so_a_jump_through_it_sells_once() {
+    let mut w = entered(&["AAPL"]).await;
+    let held = w.qty("AAPL");
+    let cx = w.cx();
+    w.desk
+        .start_exit(&sym("AAPL"), ExitReason::Signal, Purpose::Exit, &cx)
+        .await;
+    // The cancels arrive on quotes the simulator won't trade against, so the exit is sent but can't fill yet.
+    w.quote("AAPL", d("99.99"), d("100.01"), Decimal::ZERO, 1)
+        .await;
+    w.quote("AAPL", d("99.99"), d("100.01"), Decimal::ZERO, 1)
+        .await;
+    assert!(w.sent().iter().any(|(p, _)| *p == Purpose::Exit));
+    assert_eq!(w.qty("AAPL"), held);
+    // Then the price jumps through where the target was (102): only the exit may sell.
+    w.minute("AAPL", "103").await;
+    w.minute("AAPL", "103").await;
+    assert!(w.qty("AAPL").is_zero());
+    let notes = w.notes();
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Fault(_))),
+        "{notes:?}"
+    );
+    w.agree().await;
+}
+
+/// The cancels go out as the price jumps through the target: whichever the simulator does first, the target's fill
+/// or its cancel, the shares are sold once, because the exit waits until both legs are known to be gone.
+#[tokio::test]
+async fn an_exit_racing_a_target_fill_still_sells_once() {
+    let mut w = entered(&["AAPL"]).await;
+    let cx = w.cx();
+    w.desk
+        .start_exit(&sym("AAPL"), ExitReason::Signal, Purpose::Exit, &cx)
+        .await;
+    for _ in 0..3 {
+        w.minute("AAPL", "103").await;
+    }
+    assert!(w.qty("AAPL").is_zero());
+    let notes = w.notes();
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Fault(_))),
+        "{notes:?}"
+    );
+    w.agree().await;
+}

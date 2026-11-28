@@ -1,5 +1,6 @@
 //! Reliability and security pieces of the service (Doc 10), testable without Windows or IBKR.
 //!
+//! * [`audit`]: the audit log's hash chain, the same bytes as the database's (V001), and its check.
 //! * [`health`]: the fail-closed health board behind NFR-2. Entries need every required check fresh and up;
 //!   sending any order needs the database first, because every intent is saved before it is sent.
 //! * [`watchdog`]: catches a supervisor loop that hangs while the process still runs.
@@ -13,6 +14,7 @@
 //! `unsafe` is denied here, as everywhere, except in the DPAPI module, which allows it for its two Windows calls.
 
 pub mod alerts;
+pub mod audit;
 pub mod backoff;
 pub mod config;
 pub mod files;

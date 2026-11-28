@@ -9,6 +9,8 @@ description = "Secrets under DPAPI, the DPAPI self-test, password and PIN hashin
 [dependencies]
 argon2 = { workspace = true }
 base64 = { workspace = true }
+# The audit chain's times, in the text SQL Server writes for them (V001, ops.fn_AuditCanonical).
+chrono = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

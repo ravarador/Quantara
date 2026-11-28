@@ -1,0 +1,1419 @@
+//! One Virtual account's trading days (Doc 5): the schedule's events in order, the health gates and triggers,
+//! the AI's calls under the spend cap, the hold-or-exit decision, the reconciliation, the daily snapshot and the
+//! audit rows, around the account's [`Desk`].
+//!
+//! The engine owns no clock and no network. Its caller passes the wall-clock time and a monotonic time with every
+//! call, reports the health checks it measures (database, market data, clock, disk), and supplies the AI as an
+//! [`Advisor`]. So a test can run five trading days in a second, and fail any check at any moment.
+//!
+//! What it checks and reports itself: the account's actor (the desk, in-process) and the reconciliation, every
+//! 5 minutes and after the close. Triggers from the health checks apply once the bot has first been ready, so a
+//! start with checks not yet reported waits in Starting instead of latching triggers that need you.
+
+use crate::bot::{Bot, Command, State, Trigger};
+use crate::desk::{Context, Desk, Held, Note};
+use crate::monitor::{Monitor, check_name, why_text};
+use crate::runner;
+use crate::schedule::{DayEvent, DaySchedule, Due};
+use crate::snapshot::{self, Snapshot};
+use ai::budget::{BudgetAlert, BudgetPolicy, CallRequest, Skip, SpendCounter};
+use ai::catalogue::Catalogue;
+use ai::cost::{Ttl, prices_for, unknown_model_prices, worst_case};
+use ai::request::{CallSettings, system_prompt};
+use ai::validate::{Decision, Rejection, Review, corrective_message, validate, validate_review};
+use ai::{Purpose as AiPurpose, schema};
+use calendar::{Calendar, Schedule as Times, Session};
+use chrono::{DateTime, NaiveDate, Utc};
+use domain::{AccountId, BotId, Env, Horizon, Purpose, Symbol, Virtual};
+use execution::ledger::{ExitReason, RateSource};
+use ops::Millis;
+use ops::audit::{Actor, Chain, Event};
+use ops::health::{Check, Env as HealthEnv, Gate, Status};
+use risk::Limits;
+use rust_decimal::Decimal;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+
+/// How often the engine reconciles the account during the day (Doc 10, 10.5: every 5 minutes and after events).
+pub const RECONCILE_EVERY_MS: Millis = 300_000;
+/// A rough count of characters a token, on the low side so the worst case is never under the real cost.
+const CHARS_PER_TOKEN: u64 = 3;
+
+/// One call to the AI: what the request carries.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub purpose: AiPurpose,
+    pub session: NaiveDate,
+    pub system: String,
+    /// The day's facts, as JSON text.
+    pub user: String,
+    pub schema: serde_json::Value,
+    /// On the one corrective retry: what was wrong with the first answer.
+    pub correction: Option<String>,
+}
+
+/// The model's answer text and what the call cost.
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub text: String,
+    pub cost_usd: Decimal,
+}
+
+/// The AI, as the engine sees it. A closure is one, for tests and for replaying recorded answers.
+pub trait Advisor: Send {
+    fn ask(&mut self, call: &Call) -> impl Future<Output = Result<Answer, String>> + Send;
+}
+
+impl<F> Advisor for F
+where
+    F: FnMut(&Call) -> Result<Answer, String> + Send,
+{
+    fn ask(&mut self, call: &Call) -> impl Future<Output = Result<Answer, String>> + Send {
+        std::future::ready(self(call))
+    }
+}
+
+/// `ai.[Call]`, as far as the engine knows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallRecord {
+    pub purpose: AiPurpose,
+    pub at: DateTime<Utc>,
+    /// 1, or 2 for the corrective retry.
+    pub attempt: u8,
+    /// OK, INVALID_SCHEMA, INVALID_ENVELOPE, ERROR or SKIPPED_BUDGET.
+    pub outcome: &'static str,
+    pub cost_usd: Decimal,
+}
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub account: AccountId<Virtual>,
+    pub bot: BotId,
+    pub starting_cad: Decimal,
+    pub limits: Limits,
+    pub times: Times,
+    pub budget: BudgetPolicy,
+    pub call: CallSettings,
+    /// AI spend already booked this month, from `ai.[Call]`.
+    pub spent_this_month_usd: Decimal,
+}
+
+/// What the after-close work found for one session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayReport {
+    pub session: NaiveDate,
+    pub differences: Vec<String>,
+    pub snapshot: Snapshot,
+    pub review: Option<Review>,
+    /// The audit anchor the summary carries: the latest row and the first 16 hex digits of its hash.
+    pub anchor: (u64, String),
+    pub summary: String,
+}
+
+struct Today {
+    session: Session,
+    schedule: DaySchedule,
+    break_after: bool,
+    /// Exits the morning call asked for, which go after the first bar closes (Doc 5, 5.1).
+    exits_after_first_bar: Vec<Symbol>,
+    /// Each held stock's price at the last AI call, for the hourly check's 1R test.
+    marks: BTreeMap<Symbol, Decimal>,
+}
+
+pub struct Engine<A: Advisor> {
+    settings: Settings,
+    calendar: Calendar,
+    desk: Desk,
+    bot: Bot,
+    monitor: Monitor,
+    audit: Chain,
+    next_audit_id: u128,
+    advisor: A,
+    spend: SpendCounter,
+    catalogue: Catalogue,
+    system: String,
+    approved: BTreeSet<Symbol>,
+    approved_since_last_call: bool,
+    today: Option<Today>,
+    last_session: Option<NaiveDate>,
+    snapshots: Vec<Snapshot>,
+    reports: Vec<DayReport>,
+    calls: Vec<CallRecord>,
+    alerts: Vec<String>,
+    journal: Vec<Note>,
+    next_decision: u128,
+    now: DateTime<Utc>,
+    mono: Millis,
+    last_reconcile: Option<Millis>,
+    halted: bool,
+    ready_once: bool,
+    entries_were_open: Option<bool>,
+    usd_cad: (Decimal, Decimal),
+}
+
+fn sym_strings(s: &BTreeSet<Symbol>) -> Vec<String> {
+    s.iter().map(|x| x.as_str().to_string()).collect()
+}
+
+fn exit_reason_for(rule: &str) -> ExitReason {
+    match rule {
+        "MAX_HOLDING_DAYS" => ExitReason::MaxHold,
+        "END_OF_DAY_FLATTEN" => ExitReason::Cutoff,
+        _ => ExitReason::Risk,
+    }
+}
+
+impl<A: Advisor> Engine<A> {
+    /// A new engine for a new Virtual account: its starting capital deposited, the bot started and checked, and
+    /// waiting in Starting until every check an entry needs is fresh and up.
+    pub fn new(
+        settings: Settings,
+        advisor: A,
+        now: DateTime<Utc>,
+        mono: Millis,
+    ) -> Result<Engine<A>, String> {
+        let desk = Desk::new(
+            settings.account,
+            settings.bot,
+            settings.limits.clone(),
+            settings.starting_cad,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        let catalogue = Catalogue::v1();
+        let system = system_prompt(&catalogue);
+        let spend = SpendCounter::new(settings.budget, now, settings.spent_this_month_usd);
+        let mut e = Engine {
+            settings,
+            calendar: Calendar::nyse(),
+            desk,
+            bot: Bot::new(),
+            monitor: Monitor::new(),
+            audit: Chain::new(),
+            next_audit_id: 0,
+            advisor,
+            spend,
+            catalogue,
+            system,
+            approved: BTreeSet::new(),
+            approved_since_last_call: false,
+            today: None,
+            last_session: None,
+            snapshots: Vec::new(),
+            reports: Vec::new(),
+            calls: Vec::new(),
+            alerts: Vec::new(),
+            journal: Vec::new(),
+            next_decision: 0,
+            now,
+            mono,
+            last_reconcile: None,
+            halted: false,
+            ready_once: false,
+            entries_were_open: None,
+            usd_cad: (Decimal::ONE, Decimal::ONE),
+        };
+        e.record(Event::new(Actor::System, "START"));
+        e.bot.apply(Command::Start).map_err(|r| r.to_string())?;
+        let checks = e.desk.ledger().check();
+        let c = if checks.is_ok() {
+            Command::ChecksPassed
+        } else {
+            Command::ChecksFailed
+        };
+        e.bot.apply(c).map_err(|r| r.to_string())?;
+        if let Err(problems) = checks {
+            return Err(problems.join("; "));
+        }
+        Ok(e)
+    }
+
+    // ------------------------------------------------------------------ what the engine shows
+
+    pub fn bot(&self) -> &Bot {
+        &self.bot
+    }
+
+    pub fn desk(&self) -> &Desk {
+        &self.desk
+    }
+
+    pub fn audit(&self) -> &Chain {
+        &self.audit
+    }
+
+    pub fn snapshots(&self) -> &[Snapshot] {
+        &self.snapshots
+    }
+
+    pub fn reports(&self) -> &[DayReport] {
+        &self.reports
+    }
+
+    pub fn calls(&self) -> &[CallRecord] {
+        &self.calls
+    }
+
+    pub fn alerts(&self) -> &[String] {
+        &self.alerts
+    }
+
+    /// Everything the desk did, in order.
+    pub fn journal(&self) -> &[Note] {
+        &self.journal
+    }
+
+    pub fn monitor(&self) -> &Monitor {
+        &self.monitor
+    }
+
+    pub fn approved(&self) -> &BTreeSet<Symbol> {
+        &self.approved
+    }
+
+    // ------------------------------------------------------------------ what the caller tells it
+
+    /// Every call brings the time. The account's actor runs inside the engine, so it answers its ping (Doc 10,
+    /// 10.5) at every call: healthy unless it has faulted and you haven't resolved it.
+    fn clock(&mut self, now: DateTime<Utc>, mono: Millis) {
+        self.now = self.now.max(now);
+        self.mono = self.mono.max(mono);
+        let status = self.account_status();
+        self.monitor
+            .report(Check::Account(HealthEnv::Virtual), status, self.mono);
+    }
+
+    /// A health check's report (Doc 10, 10.5).
+    pub fn report(&mut self, check: Check, status: Status, mono: Millis) {
+        self.mono = self.mono.max(mono);
+        self.monitor.report(check, status, mono);
+    }
+
+    pub fn report_disk(&mut self, free_pct: Decimal, mono: Millis) {
+        self.mono = self.mono.max(mono);
+        self.monitor.report_disk(free_pct, mono);
+    }
+
+    pub fn report_skew(&mut self, skew_ms: u64, mono: Millis) {
+        self.mono = self.mono.max(mono);
+        self.monitor.report_skew(skew_ms, mono);
+    }
+
+    /// Earlier sessions for a stock, from the market data store: daily bars, oldest first, and each session's
+    /// 1-minute volumes.
+    pub fn seed_history(
+        &mut self,
+        s: &Symbol,
+        daily: Vec<domain::Bar>,
+        volumes: Vec<Vec<Decimal>>,
+    ) {
+        self.desk.seed_history(s, daily, volumes);
+    }
+
+    /// Today's USD.CAD: the mid for valuing USD, and the ask the automatic conversion pays.
+    pub fn set_fx(&mut self, mid: Decimal, ask: Decimal) {
+        self.usd_cad = (mid, ask);
+        self.desk.set_fx(mid, ask);
+    }
+
+    /// Your standing approval of stocks (Doc 5, 5.1). It carries over from day to day.
+    pub fn approve(&mut self, symbols: &[Symbol], now: DateTime<Utc>) {
+        self.now = self.now.max(now);
+        for s in symbols {
+            if self.approved.insert(s.clone()) {
+                self.approved_since_last_call = true;
+                let e = Event::new(Actor::User, "APPROVE_STOCK")
+                    .env(HealthEnv::Virtual)
+                    .details(&json!({ "symbol": s.as_str() }));
+                self.record(e);
+            }
+        }
+    }
+
+    /// The emergency stop (RISK-4): no entries, working entries cancelled, stops and exits carry on.
+    pub async fn halt(&mut self, actor: Actor, now: DateTime<Utc>, mono: Millis) {
+        self.clock(now, mono);
+        self.halted = true;
+        self.bot.raise(Trigger::Halt);
+        let cancelled = self.desk.halt().await;
+        let e = Event::new(actor, "HALT")
+            .env(HealthEnv::Virtual)
+            .details(&json!({ "entries_cancelled": cancelled.len() }));
+        self.record(e);
+        self.after_desk();
+        self.entries_audit();
+    }
+
+    /// You resolve a trigger that needs you (Doc 5, 5.3). The bot comes back Paused; [`Engine::resume`] runs it.
+    /// An account fault is resolved only after a clean reconciliation.
+    pub async fn resolve(
+        &mut self,
+        t: Trigger,
+        now: DateTime<Utc>,
+        mono: Millis,
+    ) -> Result<(), String> {
+        self.clock(now, mono);
+        if t.clears_by_itself() {
+            return Err(format!("{} clears by itself", t.code()));
+        }
+        if !self.bot.triggers().contains(&t) {
+            return Err(format!("{} is not raised", t.code()));
+        }
+        if matches!(t, Trigger::ActorFault | Trigger::ReconMismatch) {
+            let differences = self.reconcile().await;
+            if !differences.is_empty() {
+                return Err(format!(
+                    "the reconciliation still differs: {}",
+                    differences.join("; ")
+                ));
+            }
+            self.monitor.report(
+                Check::Account(HealthEnv::Virtual),
+                Status::Healthy,
+                self.mono,
+            );
+        }
+        if t == Trigger::Halt {
+            self.halted = false;
+            self.desk.resume();
+        }
+        self.bot.resolve(t);
+        let e = Event::new(Actor::User, "TRIGGER_RESOLVED")
+            .env(HealthEnv::Virtual)
+            .details(&json!({ "trigger": t.code() }));
+        self.record(e);
+        self.entries_audit();
+        Ok(())
+    }
+
+    /// Paused to Running.
+    pub fn resume(&mut self, now: DateTime<Utc>) -> Result<(), String> {
+        self.now = self.now.max(now);
+        self.bot.apply(Command::Resume).map_err(|r| r.to_string())?;
+        self.record(Event::new(Actor::User, "RESUME").env(HealthEnv::Virtual));
+        self.entries_audit();
+        Ok(())
+    }
+
+    /// A normal stop: positions keep their stops and targets at the simulator (Doc 5, 5.2).
+    pub fn shutdown(&mut self, now: DateTime<Utc>) {
+        self.now = self.now.max(now);
+        if self.bot.apply(Command::Stop).is_ok() {
+            self.record(Event::new(Actor::System, "STOP"));
+        }
+    }
+
+    // ------------------------------------------------------------------ time and market data
+
+    /// The clock moves on: due events run, the account is reconciled when it is time, and the triggers follow
+    /// the checks.
+    pub async fn tick(&mut self, now: DateTime<Utc>, mono: Millis) {
+        self.clock(now, mono);
+        self.ensure_today();
+        // Every 5 minutes, and at once while a trigger waits for a clean reconciliation after an outage.
+        let waiting = [
+            Trigger::Database,
+            Trigger::Gateway,
+            Trigger::Unchecked,
+            Trigger::TimeJump,
+        ]
+        .iter()
+        .any(|t| self.bot.triggers().contains(t));
+        if waiting
+            || self
+                .last_reconcile
+                .is_none_or(|t| self.mono.saturating_sub(t) >= RECONCILE_EVERY_MS)
+        {
+            self.reconcile_and_report(false).await;
+        }
+        self.health().await;
+        let due = match self.today.as_mut() {
+            Some(t) => t.schedule.due(self.now),
+            None => Vec::new(),
+        };
+        for d in due {
+            match d {
+                Due::Run { event, at, late } => {
+                    if late {
+                        self.alerts.push(format!(
+                            "{} ran late: due at {at}, run at {}",
+                            event.code(),
+                            self.now
+                        ));
+                    }
+                    self.run(event, at).await;
+                }
+                Due::Skipped { event, at } => {
+                    self.alerts.push(format!(
+                        "{} due at {at} was skipped: too late to run",
+                        event.code()
+                    ));
+                }
+            }
+            self.health().await;
+        }
+        self.limits_check();
+        self.entries_audit();
+    }
+
+    /// A closed 1-minute bar.
+    pub async fn bar(&mut self, bar: &domain::Bar, now: DateTime<Utc>, mono: Millis) {
+        self.clock(now, mono);
+        if self.today.is_none() {
+            return;
+        }
+        self.health().await;
+        let cx = self.context();
+        self.desk.bar(bar, &cx).await;
+        self.after_desk();
+        self.limits_check();
+        self.entries_audit();
+    }
+
+    pub async fn quote(&mut self, q: &domain::Quote, now: DateTime<Utc>, mono: Millis) {
+        self.clock(now, mono);
+        if self.today.is_none() {
+            return;
+        }
+        let cx = self.context();
+        self.desk.quote(q, &cx).await;
+        self.after_desk();
+    }
+
+    /// One stock's prices went stale: its entries stop until two fresh bars in a row (Doc 5, 5.3).
+    pub fn stale(&mut self, s: &Symbol) {
+        self.desk.mark_stale(s);
+    }
+
+    // ------------------------------------------------------------------ the day
+
+    fn ensure_today(&mut self) {
+        let date = self.calendar.exchange_date(self.now);
+        if self.today.as_ref().is_some_and(|t| t.session.date >= date) {
+            return;
+        }
+        if self.today.as_ref().is_some_and(|t| !t.schedule.is_done()) {
+            // Yesterday's after-close window runs until today's scanner.
+            return;
+        }
+        let Ok(day) = self.calendar.day(date) else {
+            self.today = None;
+            return;
+        };
+        let Some(session) = day.session().cloned() else {
+            self.today = None;
+            return;
+        };
+        let Ok(next) = self.calendar.next_session(date).cloned() else {
+            self.today = None;
+            return;
+        };
+        let plan = session.plan(&self.settings.times);
+        let next_plan = next.plan(&self.settings.times);
+        let break_after = (next.date - date).num_days() > 1;
+        self.today = Some(Today {
+            schedule: DaySchedule::new(date, &plan, next_plan.scanner),
+            session,
+            break_after,
+            exits_after_first_bar: Vec::new(),
+            marks: BTreeMap::new(),
+        });
+    }
+
+    async fn run(&mut self, event: DayEvent, at: DateTime<Utc>) {
+        match event {
+            DayEvent::Scanner | DayEvent::Approvals => {}
+            DayEvent::Morning => self.morning().await,
+            DayEvent::Open => self.open(at).await,
+            DayEvent::FirstBarClose => {
+                let exits = self
+                    .today
+                    .as_mut()
+                    .map(|t| std::mem::take(&mut t.exits_after_first_bar))
+                    .unwrap_or_default();
+                let cx = self.context();
+                for s in exits {
+                    self.desk
+                        .start_exit(&s, ExitReason::AiExit, Purpose::Exit, &cx)
+                        .await;
+                }
+                self.after_desk();
+            }
+            DayEvent::Hourly(_) => self.hourly().await,
+            DayEvent::HoldOrExit => self.hold_or_exit().await,
+            DayEvent::Cutoff => {
+                self.desk.cancel_entries().await;
+                self.after_desk();
+            }
+            DayEvent::Close => {
+                self.desk.close(at).await;
+                self.after_desk();
+            }
+            DayEvent::AfterClose => self.after_close().await,
+        }
+    }
+
+    async fn open(&mut self, at: DateTime<Utc>) {
+        let Some(date) = self.today.as_ref().map(|t| t.session.date) else {
+            return;
+        };
+        self.desk.open(at, date).await;
+        // The daily loss limit lifts on the next trading day, never the same day.
+        if self.last_session.is_some_and(|d| d < date)
+            && self.bot.triggers().contains(&Trigger::DailyLoss)
+        {
+            self.bot.clear(Trigger::DailyLoss);
+            let e = Event::new(Actor::System, "TRIGGER_CLEARED")
+                .env(HealthEnv::Virtual)
+                .details(&json!({ "trigger": "DAILY_LOSS" }));
+            self.record(e);
+        }
+        self.last_session = Some(date);
+        self.after_desk();
+    }
+
+    async fn morning(&mut self) {
+        // Every position must have a working stop (ORD-5).
+        self.desk.check_stops().await;
+        self.after_desk();
+        let universe = sym_strings(&self.approved);
+        let held: Vec<String> = self
+            .desk
+            .held()
+            .keys()
+            .map(|s| s.as_str().to_string())
+            .collect();
+        if let Some((d, id)) = self.consult(AiPurpose::Morning, &universe, &held).await {
+            self.apply_assignments(&d, id);
+            let exits: Vec<Symbol> = d
+                .positions
+                .iter()
+                .filter(|p| p.exit)
+                .filter_map(|p| Symbol::new(&p.symbol).ok())
+                .collect();
+            self.audit_positions(&d, id, "MORNING");
+            if let Some(t) = self.today.as_mut() {
+                t.exits_after_first_bar = exits;
+            }
+        }
+        self.mark_ai_prices();
+    }
+
+    /// The hourly check calls the AI only when it is needed (Doc 6): a position moved more than 1R since the last
+    /// call, or a stock was approved since then.
+    async fn hourly(&mut self) {
+        let held = self.desk.held();
+        let moved = held.iter().any(|(s, h)| {
+            let then = self.today.as_ref().and_then(|t| t.marks.get(s)).copied();
+            let now = self.desk.last_close(s);
+            let one_r = (h.one_r).abs();
+            matches!((then, now), (Some(a), Some(b)) if one_r > Decimal::ZERO && (b - a).abs() > one_r)
+        });
+        if !moved && !self.approved_since_last_call {
+            return;
+        }
+        let universe = sym_strings(&self.approved);
+        let held: Vec<String> = held.keys().map(|s| s.as_str().to_string()).collect();
+        if let Some((d, id)) = self.consult(AiPurpose::Hourly, &universe, &held).await {
+            self.apply_assignments(&d, id);
+            self.audit_positions(&d, id, "HOURLY");
+            let cx = self.context();
+            for p in d.positions.iter().filter(|p| p.exit) {
+                if let Ok(s) = Symbol::new(&p.symbol) {
+                    self.desk
+                        .start_exit(&s, ExitReason::AiExit, Purpose::Exit, &cx)
+                        .await;
+                }
+            }
+            self.after_desk();
+        }
+        self.mark_ai_prices();
+    }
+
+    fn mark_ai_prices(&mut self) {
+        let marks: BTreeMap<Symbol, Decimal> = self
+            .desk
+            .held()
+            .keys()
+            .filter_map(|s| self.desk.last_close(s).map(|p| (s.clone(), p)))
+            .collect();
+        if let Some(t) = self.today.as_mut() {
+            t.marks = marks;
+        }
+    }
+
+    /// 5.8: the hard rules first, then the AI for what is left, its defaults when it has no valid answer, and
+    /// the overnight cap last.
+    async fn hold_or_exit(&mut self) {
+        let held = self.desk.held();
+        if held.is_empty() {
+            return;
+        }
+        let break_after = self.today.as_ref().is_some_and(|t| t.break_after);
+        let limits = self.settings.limits.clone();
+        let mut exits: Vec<(Symbol, ExitReason, String, Actor)> = Vec::new();
+        let mut asked: Vec<(Symbol, Held)> = Vec::new();
+        for (s, h) in &held {
+            let hard = risk::hard_exit_reasons(
+                h.sessions,
+                &limits,
+                break_after,
+                Some(false),
+                h.horizon == Horizon::Intraday,
+            );
+            match hard.first() {
+                Some(rule) => exits.push((
+                    s.clone(),
+                    exit_reason_for(rule),
+                    (*rule).to_string(),
+                    Actor::System,
+                )),
+                None => asked.push((s.clone(), h.clone())),
+            }
+        }
+        let mut ranks: BTreeMap<Symbol, u32> = BTreeMap::new();
+        if !asked.is_empty() {
+            let names: Vec<String> = asked.iter().map(|(s, _)| s.as_str().to_string()).collect();
+            match self.consult(AiPurpose::HoldExit, &[], &names).await {
+                Some((d, id)) => {
+                    self.audit_positions(&d, id, "HOLD_EXIT");
+                    for p in &d.positions {
+                        let Ok(s) = Symbol::new(&p.symbol) else {
+                            continue;
+                        };
+                        if p.exit {
+                            exits.push((s, ExitReason::AiExit, "AI_EXIT".into(), Actor::Ai));
+                        } else {
+                            ranks.insert(s, p.hold_rank.map_or(u32::MAX, |r| r as u32));
+                        }
+                    }
+                }
+                None => {
+                    // No valid answer: the defaults. Intraday positions exit (the hard rule above), multi-day hold.
+                    for (i, (s, _)) in asked.iter().enumerate() {
+                        ranks.insert(s.clone(), i as u32 + 1);
+                        let e = Event::new(Actor::System, "HOLD_OR_EXIT")
+                            .env(HealthEnv::Virtual)
+                            .details(&json!({
+                                "symbol": s.as_str(),
+                                "action": "HOLD",
+                                "rule": "NO_VALID_ANSWER",
+                            }));
+                        self.record(e);
+                    }
+                }
+            }
+        }
+        let r = self.usd_cad.0;
+        let cands: Vec<risk::HoldCandidate> = ranks
+            .iter()
+            .filter_map(|(s, rank)| {
+                let qty = self.desk.ledger().position(s)?.qty;
+                let price = self.desk.last_close(s)?;
+                Some(risk::HoldCandidate {
+                    symbol: s.as_str().to_string(),
+                    rank: *rank,
+                    value_cad: qty * price * r,
+                })
+            })
+            .collect();
+        let equity = self.desk.ledger().equity_cad(r);
+        let (_, over) = risk::overnight_plan(&cands, equity, limits.max_overnight_exposure_pct);
+        for s in over {
+            if let Ok(s) = Symbol::new(&s) {
+                exits.push((s, ExitReason::Risk, "OVERNIGHT_CAP".into(), Actor::System));
+            }
+        }
+        let cx = self.context();
+        for (s, reason, rule, actor) in exits {
+            // The AI's own calls have their rows already.
+            if actor == Actor::System {
+                let e = Event::new(actor, "HOLD_OR_EXIT")
+                    .env(HealthEnv::Virtual)
+                    .details(&json!({ "symbol": s.as_str(), "action": "EXIT", "rule": rule }));
+                self.record(e);
+            }
+            self.desk.start_exit(&s, reason, Purpose::Exit, &cx).await;
+        }
+        self.after_desk();
+    }
+
+    async fn after_close(&mut self) {
+        let Some(date) = self.today.as_ref().map(|t| t.session.date) else {
+            return;
+        };
+        let differences = self.reconcile_and_report(true).await;
+        let prev = self.snapshots.last();
+        let snap = snapshot::take(
+            self.desk.ledger(),
+            prev,
+            date,
+            self.now,
+            self.usd_cad.0,
+            RateSource::IbkrQuote,
+        );
+        self.snapshots.push(snap.clone());
+        let review = self.review().await;
+        let (seq, hash) = self.audit.anchor().unwrap_or((0, String::new()));
+        let summary = format!(
+            "{date}: equity CAD {} (trading {}, FX {}), {} open, {} closed today, drawdown {}%. Audit row {seq}, {hash}.",
+            snap.equity_cad.round_dp(2),
+            snap.trading_pnl_cad.round_dp(2),
+            snap.fx_pnl_cad.round_dp(2),
+            snap.open_positions,
+            snap.trades_closed,
+            snap.drawdown_pct,
+        );
+        let e = Event::new(Actor::System, "SUMMARY")
+            .env(HealthEnv::Virtual)
+            .details(&json!({
+                "session": date.to_string(),
+                "equity_cad": snap.equity_cad.round_dp(4).to_string(),
+                "audit_seq": seq,
+                "audit_hash": hash,
+            }));
+        self.record(e);
+        self.reports.push(DayReport {
+            session: date,
+            differences,
+            snapshot: snap,
+            review,
+            anchor: (seq, hash),
+            summary,
+        });
+    }
+
+    async fn review(&mut self) -> Option<Review> {
+        let user = json!({
+            "purpose": "DAILY_REVIEW",
+            "session": self.today.as_ref().map(|t| t.session.date.to_string()),
+            "trades_closed": self.desk.ledger().trades().iter().filter(|t| t.closed.is_some()).count(),
+        })
+        .to_string();
+        let schema = schema::review_schema(&self.catalogue).to_value();
+        let mut fix = None;
+        for attempt in 1..=2u8 {
+            if attempt == 2 && fix.is_none() {
+                break;
+            }
+            let text = self
+                .ask_with(
+                    AiPurpose::DailyReview,
+                    user.clone(),
+                    schema.clone(),
+                    fix.take(),
+                    attempt,
+                )
+                .await?;
+            match validate_review(&text, &self.catalogue) {
+                Ok(r) => return Some(r),
+                Err(r) => {
+                    self.outcome(attempt, r.outcome());
+                    fix = Some(correction(&r));
+                }
+            }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------ the AI
+
+    fn worst_usd(&self, call: &Call) -> Decimal {
+        let s = &self.settings.call;
+        let prices = prices_for(&s.model).unwrap_or_else(unknown_model_prices);
+        let chars = call.system.len()
+            + call.user.len()
+            + call.schema.to_string().len()
+            + call.correction.as_ref().map_or(0, String::len);
+        let tokens = chars as u64 / CHARS_PER_TOKEN + 1;
+        worst_case(
+            &prices,
+            tokens,
+            u64::from(s.max_tokens),
+            s.cache_ttl.unwrap_or(Ttl::FiveMinutes),
+        )
+    }
+
+    /// One call under the spend cap. Its record is added here and its outcome set by the caller once the answer
+    /// is checked.
+    async fn ask_with(
+        &mut self,
+        purpose: AiPurpose,
+        user: String,
+        schema: serde_json::Value,
+        correction: Option<String>,
+        attempt: u8,
+    ) -> Option<String> {
+        let session = self
+            .today
+            .as_ref()
+            .map_or(self.now.date_naive(), |t| t.session.date);
+        let call = Call {
+            purpose,
+            session,
+            system: self.system.clone(),
+            user,
+            schema,
+            correction,
+        };
+        let request = CallRequest {
+            env: Env::Virtual,
+            purpose,
+            worst_usd: self.worst_usd(&call),
+        };
+        let permit = match self.spend.permit(request, &[Env::Virtual], self.now) {
+            Ok(p) => p,
+            Err(skip) => {
+                if let Skip::Cap {
+                    first: true,
+                    cap_usd,
+                    ..
+                } = &skip
+                {
+                    self.alerts.push(format!(
+                        "ai_budget: the monthly cap of USD {cap_usd} is reached; AI calls stop"
+                    ));
+                }
+                self.calls.push(CallRecord {
+                    purpose,
+                    at: self.now,
+                    attempt,
+                    outcome: skip.outcome(),
+                    cost_usd: Decimal::ZERO,
+                });
+                return None;
+            }
+        };
+        let answer = self.advisor.ask(&call).await;
+        let (text, cost, alerts) = match answer {
+            Ok(a) => {
+                let alerts = self.spend.book(permit, a.cost_usd, self.now);
+                (Some(a.text), a.cost_usd, alerts)
+            }
+            Err(e) => {
+                let worst = permit.worst_usd();
+                let alerts = self.spend.book_worst(permit, self.now);
+                self.alerts
+                    .push(format!("ai: the {} call failed: {e}", purpose.db_name()));
+                (None, worst, alerts)
+            }
+        };
+        for BudgetAlert::Crossed {
+            pct,
+            spent_usd,
+            cap_usd,
+        } in alerts
+        {
+            self.alerts.push(format!(
+                "ai_budget: {pct}% of the cap, USD {spent_usd} of {cap_usd}"
+            ));
+        }
+        self.calls.push(CallRecord {
+            purpose,
+            at: self.now,
+            attempt,
+            outcome: if text.is_some() { "OK" } else { "ERROR" },
+            cost_usd: cost,
+        });
+        text
+    }
+
+    fn outcome(&mut self, attempt: u8, outcome: &'static str) {
+        if let Some(c) = self.calls.iter_mut().rev().find(|c| c.attempt == attempt) {
+            c.outcome = outcome;
+        }
+    }
+
+    fn user_message(&self, purpose: AiPurpose, universe: &[String], held: &[String]) -> String {
+        let held_map = self.desk.held();
+        let stocks: Vec<serde_json::Value> = universe
+            .iter()
+            .map(|s| {
+                let sym = Symbol::new(s).ok();
+                let last = sym.as_ref().and_then(|x| self.desk.last_close(x));
+                let current = sym
+                    .as_ref()
+                    .and_then(|x| self.desk.assignment(x))
+                    .map(|(c, _)| c);
+                json!({ "symbol": s, "last": last.map(|p| p.to_string()), "current": current })
+            })
+            .collect();
+        let positions: Vec<serde_json::Value> = held
+            .iter()
+            .filter_map(|s| {
+                let sym = Symbol::new(s).ok()?;
+                let h = held_map.get(&sym)?;
+                let p = self.desk.ledger().position(&sym)?;
+                Some(json!({
+                    "symbol": s,
+                    "qty": p.qty.to_string(),
+                    "strategy": h.strategy,
+                    "days_held": h.sessions,
+                    "stop": h.stop.to_string(),
+                    "last": self.desk.last_close(&sym).map(|x| x.to_string()),
+                }))
+            })
+            .collect();
+        json!({
+            "purpose": purpose.db_name(),
+            "session": self.today.as_ref().map(|t| t.session.date.to_string()),
+            "stocks": stocks,
+            "positions": positions,
+        })
+        .to_string()
+    }
+
+    /// Asks, checks the answer, and asks once more with what was wrong (Doc 6). None keeps everything as it is.
+    async fn consult(
+        &mut self,
+        purpose: AiPurpose,
+        universe: &[String],
+        held: &[String],
+    ) -> Option<(Decision, u128)> {
+        if purpose != AiPurpose::HoldExit {
+            self.approved_since_last_call = false;
+        }
+        let user = self.user_message(purpose, universe, held);
+        let schema = schema::answer_schema(
+            &self.catalogue,
+            universe,
+            held,
+            purpose == AiPurpose::HoldExit,
+        )
+        .to_value();
+        let mut fix = None;
+        for attempt in 1..=2u8 {
+            if attempt == 2 && fix.is_none() {
+                break;
+            }
+            let text = self
+                .ask_with(purpose, user.clone(), schema.clone(), fix.take(), attempt)
+                .await?;
+            let cx = ai::validate::Context {
+                purpose,
+                catalogue: &self.catalogue,
+                universe,
+                held,
+            };
+            match validate(&text, &cx) {
+                Ok(d) => {
+                    self.next_decision += 1;
+                    return Some((d, self.next_decision));
+                }
+                Err(r) => {
+                    self.outcome(attempt, r.outcome());
+                    fix = Some(correction(&r));
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_assignments(&mut self, d: &Decision, id: u128) {
+        for a in &d.assignments {
+            let Ok(s) = Symbol::new(&a.symbol) else {
+                continue;
+            };
+            let code = a.strategy.map_or(ai::catalogue::NO_TRADE, |c| c.code);
+            let step = match runner::runner(code, &a.params) {
+                Ok(step) => step,
+                Err(why) => {
+                    self.alerts
+                        .push(format!("an assignment the strategy refused for {s}: {why}"));
+                    continue;
+                }
+            };
+            if self.desk.assign(&s, step, Some(id)) {
+                let e = Event::new(Actor::Ai, "ASSIGNMENT")
+                    .env(HealthEnv::Virtual)
+                    .entity("AI_DECISION", id)
+                    .details(&json!({
+                        "symbol": s.as_str(),
+                        "strategy": code,
+                        "version": a.strategy.map(|c| c.version),
+                        "params": a.params_json(),
+                        "confidence": a.confidence.to_string(),
+                    }));
+                self.record(e);
+            }
+        }
+    }
+
+    fn audit_positions(&mut self, d: &Decision, id: u128, when: &str) {
+        for p in &d.positions {
+            let e = Event::new(Actor::Ai, "HOLD_OR_EXIT")
+                .env(HealthEnv::Virtual)
+                .entity("AI_DECISION", id)
+                .details(&json!({
+                    "symbol": p.symbol,
+                    "action": if p.exit { "EXIT" } else { "HOLD" },
+                    "rank": p.hold_rank,
+                    "call": when,
+                }));
+            self.record(e);
+        }
+    }
+
+    // ------------------------------------------------------------------ health, limits and the bot
+
+    fn account_status(&self) -> Status {
+        match self.journal.iter().rev().find_map(|n| match n {
+            Note::Fault(m) => Some(m.clone()),
+            _ => None,
+        }) {
+            Some(m) if self.bot.triggers().contains(&Trigger::ActorFault) => Status::Down(m),
+            _ => Status::Healthy,
+        }
+    }
+
+    /// Applies the monitor's triggers to the bot, and moves a starting bot to its target once entries could go.
+    async fn health(&mut self) {
+        let raised = self.monitor.triggers(HealthEnv::Virtual, self.mono);
+        if self.ready_once {
+            let now: BTreeSet<Trigger> = raised.iter().map(|r| r.trigger).collect();
+            for r in &raised {
+                if !self.bot.triggers().contains(&r.trigger) {
+                    self.bot.raise(r.trigger);
+                    let checks: Vec<String> = r
+                        .checks
+                        .iter()
+                        .map(|(c, w)| format!("{}: {}", check_name(*c), why_text(w)))
+                        .collect();
+                    let e = Event::new(Actor::System, "TRIGGER_RAISED")
+                        .env(HealthEnv::Virtual)
+                        .details(&json!({ "trigger": r.trigger.code(), "checks": checks }));
+                    self.record(e);
+                }
+            }
+            let health_triggers = [
+                Trigger::Database,
+                Trigger::FeedStale,
+                Trigger::ClockSkew,
+                Trigger::Disk,
+                Trigger::Gateway,
+                Trigger::Unchecked,
+            ];
+            for t in health_triggers {
+                if self.bot.triggers().contains(&t) && !now.contains(&t) {
+                    self.bot.clear(t);
+                    let e = Event::new(Actor::System, "TRIGGER_CLEARED")
+                        .env(HealthEnv::Virtual)
+                        .details(&json!({ "trigger": t.code() }));
+                    self.record(e);
+                }
+            }
+        }
+        if self.bot.state() == State::Starting
+            && self
+                .monitor
+                .entries(HealthEnv::Virtual, self.mono)
+                .is_open()
+        {
+            self.bot.apply(Command::Ready).ok();
+            self.ready_once = true;
+        }
+    }
+
+    /// The daily loss and drawdown limits, from the day's figures so far (Doc 7).
+    fn limits_check(&mut self) {
+        if self.today.is_none() || !self.ready_once {
+            return;
+        }
+        let f = self.figures();
+        let start = self.start_of_day_equity();
+        let loss_cap = start * self.settings.limits.max_daily_loss_pct / Decimal::ONE_HUNDRED;
+        if -f.trading_pnl_cad >= loss_cap && !self.bot.triggers().contains(&Trigger::DailyLoss) {
+            self.bot.raise(Trigger::DailyLoss);
+            let e = Event::new(Actor::System, "TRIGGER_RAISED")
+                .env(HealthEnv::Virtual)
+                .details(&json!({
+                    "trigger": "DAILY_LOSS",
+                    "trading_pnl_cad": f.trading_pnl_cad.round_dp(2).to_string(),
+                }));
+            self.record(e);
+        }
+        if f.drawdown_pct >= self.settings.limits.max_drawdown_pct
+            && !self.bot.triggers().contains(&Trigger::Drawdown)
+        {
+            self.bot.raise(Trigger::Drawdown);
+            let e = Event::new(Actor::System, "TRIGGER_RAISED")
+                .env(HealthEnv::Virtual)
+                .details(&json!({
+                    "trigger": "DRAWDOWN",
+                    "drawdown_pct": f.drawdown_pct.to_string(),
+                }));
+            self.record(e);
+        }
+    }
+
+    /// The day's figures now, as the snapshot would have them.
+    pub fn figures(&self) -> Snapshot {
+        let date = self
+            .today
+            .as_ref()
+            .map_or(self.now.date_naive(), |t| t.session.date);
+        snapshot::take(
+            self.desk.ledger(),
+            self.snapshots.last(),
+            date,
+            self.now,
+            self.usd_cad.0,
+            RateSource::IbkrQuote,
+        )
+    }
+
+    fn start_of_day_equity(&self) -> Decimal {
+        self.snapshots
+            .last()
+            .map_or(self.settings.starting_cad, |s| s.equity_cad)
+    }
+
+    /// Entries go only with the bot Running, no trigger raised, every check an entry needs fresh and up, and no halt.
+    pub fn entries_open(&self) -> bool {
+        self.bot.takes_entries()
+            && self.bot.triggers().is_empty()
+            && !self.halted
+            && self
+                .monitor
+                .entries(HealthEnv::Virtual, self.mono)
+                .is_open()
+    }
+
+    fn entries_audit(&mut self) {
+        let open = self.entries_open();
+        if self.entries_were_open == Some(open) || (!self.ready_once && !open) {
+            return;
+        }
+        self.entries_were_open = Some(open);
+        let blocked: Vec<String> = match self.monitor.entries(HealthEnv::Virtual, self.mono) {
+            Gate::Open => Vec::new(),
+            Gate::Blocked(v) => v
+                .iter()
+                .map(|(c, w)| format!("{}: {}", check_name(*c), why_text(w)))
+                .collect(),
+        };
+        let triggers: Vec<&str> = self.bot.triggers().iter().map(|t| t.code()).collect();
+        let e = Event::new(Actor::System, if open { "ENTRIES_RESUMED" } else { "ENTRIES_SUSPENDED" })
+            .env(HealthEnv::Virtual)
+            .details(&json!({ "checks": blocked, "triggers": triggers, "state": self.bot.state().db_name() }));
+        self.record(e);
+    }
+
+    fn risk_health(&self) -> risk::Health {
+        let mut h = risk::Health::all_ok();
+        if let Gate::Blocked(v) = self.monitor.entries(HealthEnv::Virtual, self.mono) {
+            for (c, _) in v {
+                match c {
+                    Check::Database => h.db_ok = false,
+                    Check::MarketData => h.data_fresh = false,
+                    Check::Clock => h.clock_ok = false,
+                    Check::Disk => h.disk_ok = false,
+                    Check::Reconciled(_) => h.reconciled = false,
+                    Check::Gateway(_) | Check::Account(_) => h.broker_connected = false,
+                }
+            }
+        }
+        h.awake = !self.bot.triggers().contains(&Trigger::TimeJump);
+        h
+    }
+
+    fn context(&self) -> Context {
+        let (open, close, hold_or_exit, entry_cutoff, session, break_after) =
+            match self.today.as_ref() {
+                Some(t) => {
+                    let p = t.schedule.plan();
+                    (
+                        p.open,
+                        p.close,
+                        p.hold_or_exit,
+                        p.entry_cutoff,
+                        t.session.date,
+                        t.break_after,
+                    )
+                }
+                None => (
+                    self.now,
+                    self.now,
+                    self.now,
+                    self.now,
+                    self.now.date_naive(),
+                    false,
+                ),
+            };
+        let f = self.figures();
+        Context {
+            now: self.now,
+            session,
+            open,
+            close,
+            hold_or_exit,
+            entry_cutoff,
+            break_before_next_session: break_after,
+            entries_open: self.entries_open(),
+            sending_open: self
+                .monitor
+                .sending(HealthEnv::Virtual, self.mono)
+                .is_open(),
+            manage: self.bot.manages_positions(),
+            halted: self.halted,
+            bot_status: match self.bot.state() {
+                State::Running => risk::BotStatus::Running,
+                State::Paused => risk::BotStatus::Paused,
+                State::Suspended => risk::BotStatus::Suspended,
+                State::Stopped => risk::BotStatus::Stopped,
+                _ => risk::BotStatus::Other,
+            },
+            health: self.risk_health(),
+            universe: self.approved.clone(),
+            start_of_day_equity_cad: self.start_of_day_equity(),
+            day_trading_pnl_cad: f.trading_pnl_cad,
+            daily_loss_latched: self.bot.triggers().contains(&Trigger::DailyLoss),
+            trading_equity_cad: f.trading_equity_cad,
+            drawdown_peak_cad: f.high_water_mark_cad,
+            drawdown_latched: self.bot.triggers().contains(&Trigger::Drawdown),
+        }
+    }
+
+    /// What the desk did: audit rows for what the audit keeps (Doc 10, 10.4), and an account fault for anything
+    /// the ledger or the simulator refused.
+    fn after_desk(&mut self) {
+        for n in self.desk.take_notes() {
+            match &n {
+                Note::StopPlacedAgain { symbol, stop } => {
+                    let e = Event::new(Actor::System, "STOP_PLACED_AGAIN")
+                        .env(HealthEnv::Virtual)
+                        .details(&json!({ "symbol": symbol.as_str(), "stop": stop.to_string() }));
+                    self.record(e);
+                    self.alerts.push(format!(
+                        "stop: {symbol} had no working stop; placed again at {stop}"
+                    ));
+                }
+                Note::StopFailed { symbol, why } => {
+                    let e = Event::new(Actor::System, "STOP_FAILED_EXIT")
+                        .env(HealthEnv::Virtual)
+                        .details(&json!({ "symbol": symbol.as_str(), "why": why }));
+                    self.record(e);
+                }
+                Note::StrategyFault { symbol, message } => {
+                    let e = Event::new(Actor::System, "STRATEGY_FAULT")
+                        .env(HealthEnv::Virtual)
+                        .details(&json!({ "symbol": symbol.as_str(), "message": message }));
+                    self.record(e);
+                }
+                Note::Fault(m) => {
+                    if !self.bot.triggers().contains(&Trigger::ActorFault) {
+                        self.bot.raise(Trigger::ActorFault);
+                        let e = Event::new(Actor::System, "ACCOUNT_FAULT")
+                            .env(HealthEnv::Virtual)
+                            .details(&json!({ "why": m }));
+                        self.record(e);
+                    }
+                    self.monitor.report(
+                        Check::Account(HealthEnv::Virtual),
+                        Status::Down(m.clone()),
+                        self.mono,
+                    );
+                }
+                _ => {}
+            }
+            self.journal.push(n);
+        }
+    }
+
+    // ------------------------------------------------------------------ reconciliation and the audit
+
+    /// The ledger recomputes from its rows, and the actor's positions and the simulator's fills match it. After
+    /// the close no money stays reserved for an entry.
+    pub async fn reconcile(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Err(problems) = self.desk.ledger().check() {
+            out.extend(problems);
+        }
+        let ledger: BTreeMap<Symbol, Decimal> = self
+            .desk
+            .ledger()
+            .positions()
+            .iter()
+            .map(|(s, p)| (s.clone(), p.qty))
+            .collect();
+        let actor: BTreeMap<Symbol, Decimal> = self
+            .desk
+            .actor_positions()
+            .iter()
+            .filter(|(_, q)| !q.is_zero())
+            .map(|(s, q)| (s.clone(), *q))
+            .collect();
+        if actor != ledger {
+            out.push(format!("the actor holds {actor:?}, the ledger {ledger:?}"));
+        }
+        let sent = self.desk.sent_symbols();
+        let mut sim: BTreeMap<Symbol, Decimal> = BTreeMap::new();
+        for x in self.desk.sim_executions().await {
+            match sent.get(&x.intent) {
+                Some((s, side)) => {
+                    let q = if *side == domain::Side::Buy {
+                        x.qty
+                    } else {
+                        -x.qty
+                    };
+                    *sim.entry(s.clone()).or_default() += q;
+                }
+                None => out.push(format!("a fill for an order nobody sent: {}", x.exec_id)),
+            }
+        }
+        sim.retain(|_, q| !q.is_zero());
+        if sim != ledger {
+            out.push(format!(
+                "the simulator's fills hold {sim:?}, the ledger {ledger:?}"
+            ));
+        }
+        let after_close = self
+            .today
+            .as_ref()
+            .is_some_and(|t| self.now >= t.schedule.plan().close);
+        if after_close && !self.desk.ledger().reserved_usd().is_zero() {
+            out.push(format!(
+                "USD {} still reserved after the close",
+                self.desk.ledger().reserved_usd()
+            ));
+        }
+        out
+    }
+
+    /// Reconciles and reports the result to the monitor. The audit keeps the after-close run and any that differs.
+    async fn reconcile_and_report(&mut self, after_close: bool) -> Vec<String> {
+        let differences = self.reconcile().await;
+        self.last_reconcile = Some(self.mono);
+        let status = if differences.is_empty() {
+            Status::Healthy
+        } else {
+            Status::Down(differences.join("; "))
+        };
+        self.monitor
+            .report(Check::Reconciled(HealthEnv::Virtual), status, self.mono);
+        if after_close || !differences.is_empty() {
+            let e = Event::new(Actor::System, "RECONCILED")
+                .env(HealthEnv::Virtual)
+                .details(&json!({ "differences": differences }));
+            self.record(e);
+        }
+        differences
+    }
+
+    fn record(&mut self, event: Event) {
+        self.next_audit_id += 1;
+        if let Err(e) = self.audit.append(self.next_audit_id, self.now, event) {
+            self.alerts.push(format!("audit: a row was refused: {e}"));
+        }
+    }
+}
+
+fn correction(r: &Rejection) -> String {
+    match r {
+        Rejection::Envelope(v) => corrective_message(v),
+        Rejection::Schema(m) => format!(
+            "Your answer was rejected and nothing was applied: it does not match the schema ({m}). Send the complete answer again."
+        ),
+    }
+}

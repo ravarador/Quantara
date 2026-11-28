@@ -15,6 +15,10 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+# The audit chain kept in Rust, checked byte for byte against the one SQL Server keeps.
+chrono = { workspace = true }
+ops = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

@@ -141,6 +141,22 @@ GATES_TEST = ["cargo", "test", "-q", "-p", "gates"]
 GL = "crates/gates/src/lib.rs"
 
 
+# The engine (B29): its unit tests, the rule tests and the five synthetic days.
+ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine"]
+EBOT = "crates/engine/src/bot.rs"
+EMON = "crates/engine/src/monitor.rs"
+EENG = "crates/engine/src/engine.rs"
+EDESK = "crates/engine/src/desk.rs"
+ESCH = "crates/engine/src/schedule.rs"
+ESNAP = "crates/engine/src/snapshot.rs"
+ESUP = "crates/engine/src/supervisor.rs"
+
+
+# The audit chain in Rust (B29): its unit tests, and the SQL Server test that compares it with the database's.
+AUD = "crates/ops/src/audit.rs"
+AUD_SQL = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "--", "--include-ignored", "the_audit_chain"]
+
+
 def dep(crate_toml, line):
     """Adds a dependency line under [dependencies], which `cargo new` left empty."""
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
@@ -901,10 +917,76 @@ CASES = {
         case('G66 a comment added to the shared indicators', [(SI, '/// The mean of the last `n` values.', '/// The mean of the last `n` values, the plain average.')], STRAT_PIN, PINNED),
         case('G67 the hash leaves out the shared code', [(SL, 'for part in std::iter::once(own).chain(SHARED) {', 'for part in std::iter::once(own).chain(SHARED.into_iter().take(0)) {')], STRAT_PIN, PINNED),
     ],
+    "engine": [
+        # The bot's triggers (Doc 5, 5.3).
+        case('E1 the emergency stop clears by itself', [(EBOT, '                | Trigger::DailyLoss\n        )', '                | Trigger::DailyLoss\n                | Trigger::Halt\n        )')], ENGINE_TEST),
+        case('E2 a resolved trigger comes back Running, not Paused', [(EBOT, '            self.back_paused = true;', '            self.back_paused = false;')], ENGINE_TEST),
+        case('E3 a Paused bot not suspended by a trigger', [(EBOT, '            State::Running | State::Paused => {\n                self.target = self.state;', '            State::Running => {\n                self.target = self.state;')], ENGINE_TEST),
+        case('E4 a bot ready with a trigger raised runs anyway', [(EBOT, '        if self.triggers.is_empty() {\n            self.go(target, why)', '        if true {\n            self.go(target, why)')], ENGINE_TEST),
+        # The health checks behind them (Doc 10, 10.5).
+        case('E5 the database trigger clears without a reconciliation', [(EMON, '                self.healthy_for(check, now, DATABASE_CLEAR_MS)\n                    && self.reconciled_after(env, latch.since, now)', '                self.healthy_for(check, now, DATABASE_CLEAR_MS)')], ENGINE_TEST),
+        case('E6 the database trigger clears after 30 s', [(EMON, 'pub const DATABASE_CLEAR_MS: Millis = 60_000;', 'pub const DATABASE_CLEAR_MS: Millis = 30_000;')], ENGINE_TEST),
+        case('E7 the clock trigger clears after a minute', [(EMON, 'pub const CLOCK_CLEAR_MS: Millis = 300_000;', 'pub const CLOCK_CLEAR_MS: Millis = 60_000;')], ENGINE_TEST),
+        case("E8 a failure while recovering doesn't restart the count", [(EMON, '            self.recovered.insert(check, None);', '            self.recovered.entry(check).or_insert(None);')], ENGINE_TEST),
+        case('E9 a reconciliation that differs clears by itself', [(EMON, '        (Check::Reconciled(_), Why::Down(_)) => Trigger::ReconMismatch,', '        (Check::Reconciled(_), Why::Down(_)) => Trigger::Unchecked,')], ENGINE_TEST),
+        case('E10 the disk trigger clears at 5% free', [(EMON, 'pub const DISK_CLEAR_PCT: Decimal = Decimal::from_parts(10, 0, 0, false, 0);', 'pub const DISK_CLEAR_PCT: Decimal = Decimal::from_parts(5, 0, 0, false, 0);')], ENGINE_TEST),
+        # The engine's own rules.
+        case('E11 triggers latched before the bot was ever ready', [(EENG, '        if self.ready_once {\n            let now: BTreeSet<Trigger>', '        if true {\n            let now: BTreeSet<Trigger>')], ENGINE_TEST),
+        case('E12 the daily loss limit never lifts', [(EENG, '            self.bot.clear(Trigger::DailyLoss);\n', '')], ENGINE_TEST),
+        case('E13 the daily loss limit at twice its size', [(EENG, '        if -f.trading_pnl_cad >= loss_cap && ', '        if -f.trading_pnl_cad >= loss_cap * Decimal::TWO && ')], ENGINE_TEST),
+        case('E14 no reconciliation while an outage trigger waits', [(EENG, '        .any(|t| self.bot.triggers().contains(t));\n        if waiting', '        .any(|_| false);\n        if waiting')], ENGINE_TEST),
+        case('E15 a trigger that clears by itself may be resolved', [(EENG, '        if t.clears_by_itself() {\n            return Err(format!("{} clears by itself", t.code()));', '        if false {\n            return Err(format!("{} clears by itself", t.code()));')], ENGINE_TEST),
+        case("E16 a trigger that isn't raised may be resolved", [(EENG, '        if !self.bot.triggers().contains(&t) {\n            return Err(format!("{} is not raised", t.code()));', '        if false {\n            return Err(format!("{} is not raised", t.code()));')], ENGINE_TEST),
+        case('E17 the spend cap alerts at every skip', [(EENG, '                    first: true,\n                    cap_usd,', '                    first: _,\n                    cap_usd,')], ENGINE_TEST),
+        case('E18 the hourly call every hour', [(EENG, '        if !moved && !self.approved_since_last_call {', '        if !moved && !self.approved_since_last_call && false {')], ENGINE_TEST),
+        case("E19 the retry doesn't say what was wrong", [(EENG, '                .ask_with(purpose, user.clone(), schema.clone(), fix.take(), attempt)', '                .ask_with(purpose, user.clone(), schema.clone(), None, attempt)')], ENGINE_TEST),
+        case('E20 no retry for a bad answer', [(EENG, '                Err(r) => {\n                    self.outcome(attempt, r.outcome());\n                    fix = Some(correction(&r));\n                }\n            }\n        }\n        None\n    }\n\n    fn apply_assignments', '                Err(r) => {\n                    self.outcome(attempt, r.outcome());\n                    fix = None;\n                    let _ = correction(&r);\n                }\n            }\n        }\n        None\n    }\n\n    fn apply_assignments')], ENGINE_TEST),
+        case('E21 a failed hold-or-exit call exits everything', [(EENG, '                        ranks.insert(s.clone(), i as u32 + 1);', '                        let _ = i;\n                        exits.push((s.clone(), ExitReason::Risk, "NO_VALID_ANSWER".into(), Actor::System));')], ENGINE_TEST),
+        case('E22 the morning exits go at the open, not after the first bar', [(EENG, '            if let Some(t) = self.today.as_mut() {\n                t.exits_after_first_bar = exits;\n            }', '            let cx = self.context();\n            for s in exits {\n                self.desk.start_exit(&s, ExitReason::AiExit, Purpose::Exit, &cx).await;\n            }\n            self.after_desk();')], ENGINE_TEST),
+        # The desk (Doc 5, 5.5).
+        case('E23 prices rounded up to the cent', [(EDESK, '    x.round_dp_with_strategy(2, RoundingStrategy::ToNegativeInfinity)', '    x.round_dp_with_strategy(2, RoundingStrategy::ToPositiveInfinity)')], ENGINE_TEST),
+        case('E24 the exit sells while the target still works', [(EDESK, '        let legs: Vec<IntentId> = [st.stop, st.target]', '        let legs: Vec<IntentId> = [st.stop]')], ENGINE_TEST),
+        case("E25 the exit sells once one leg is gone, not both", [(EDESK, '        if !legs.is_empty() {\n            if !w.legs_cancelled {', '        if !legs.is_empty() && !w.legs_cancelled {\n            if !w.legs_cancelled {')], ENGINE_TEST,
+             same="the simulator confirms the second cancel before any fill can follow the first, so selling after one confirmation sells once here too (desk test an_exit_racing_a_target_fill_still_sells_once); the wait matters with a broker whose cancels can come late, Paper and Live"),
+        case('E26 the last exit try at the usual price', [(EDESK, '            cent_down(q.bid * Decimal::new(99, 2))', '            cent_down(q.bid - five_bp(q.bid))')], ENGINE_TEST),
+        case('E27 the last exit try one try later', [(EDESK, 'pub const EXIT_LAST_TRY: u32 = 4;', 'pub const EXIT_LAST_TRY: u32 = 5;')], ENGINE_TEST),
+        case('E28 an entry works for two minutes', [(EDESK, 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(60);', 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(120);')], ENGINE_TEST),
+        case('E29 a stop moved down', [(EDESK, '        if to <= leg.price {', '        if to == leg.price {')], ENGINE_TEST),
+        case('E30 a strategy panic takes the desk down', [(EDESK, '        let result = catch_unwind(AssertUnwindSafe(|| runner.step(bar, &f, view.as_ref())));', '        let result = catch_unwind(AssertUnwindSafe(|| ()))\n            .map(|()| runner.step(bar, &f, view.as_ref()));')], ENGINE_TEST),
+        case('E31 a signal acts on a quote from before the bar', [(EDESK, '            .is_some_and(|q| t - q.at <= age && q.at - t <= age)', '            .is_some_and(|q| q.at - t <= age)')], ENGINE_TEST),
+        case("E32 the morning check doesn't place missing stops", [(EDESK, '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none())', '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none() && false)')], ENGINE_TEST),
+        case('E33 an entry sent with entries closed', [(EDESK, '        if !cx.entries_open {\n            // The risk check saw', '        if false {\n            // The risk check saw')], ENGINE_TEST),
+        case('E34 the entry pays up to 1% over the close', [(EDESK, 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(25, 0, 0, false, 2);', 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(100, 0, 0, false, 2);')], ENGINE_TEST),
+        # The day's schedule, the snapshot and the watchdog.
+        case('E35 an event run after its time has gone', [(ESCH, '            out.push(if now < i.until {', '            out.push(if true {')], ENGINE_TEST),
+        case('E36 trading P&L without the fees', [(ESNAP, '    let trading = realized_usd * r1 + (unr1 - unr0) * r1 - fees_cad;', '    let trading = realized_usd * r1 + (unr1 - unr0) * r1;')], ENGINE_TEST),
+        case('E37 unrealized P&L valued at the old rate', [(ESNAP, '    let trading = realized_usd * r1 + (unr1 - unr0) * r1 - fees_cad;', '    let r0 = prev.map_or(r1, |p| p.usd_cad);\n    let trading = realized_usd * r1 + unr1 * r1 - unr0 * r0 - fees_cad;')], ENGINE_TEST),
+        case('E38 the high-water mark forgets the peak', [(ESNAP, '        .max(te)\n        .max(Decimal::ZERO);', '        .min(te)\n        .max(Decimal::ZERO);')], ENGINE_TEST),
+        case('E40 the first peak is the first close, not the capital', [(ESNAP, '    let hwm = (prev.map_or(Decimal::ZERO, |p| p.high_water_mark_cad) + flows)', '    let hwm = (prev.map_or(Decimal::ZERO, |p| p.high_water_mark_cad))')], ENGINE_TEST),
+        case('E39 the watchdog still on during a shutdown', [(ESUP, '        self.stop_watchdog();\n        finish()', '        let r = finish();\n        self.stop_watchdog();\n        r')], ENGINE_TEST),
+    ],
+    "audit": [
+        # What each row hashes (Doc 10, 10.4), against the unit tests and against SQL Server itself.
+        case('AU1 a missing entity id written as nothing', [(AUD, '        e.entity_id.map(guid_text).unwrap_or_else(no_entity_id),', '        e.entity_id.map(guid_text).unwrap_or_else(|| no_entity_id().trim().to_string()),')], OPS_TEST),
+        case('AU2 a missing entity id written as nothing, SQL Server test only', [(AUD, '        e.entity_id.map(guid_text).unwrap_or_else(no_entity_id),', '        e.entity_id.map(guid_text).unwrap_or_else(|| no_entity_id().trim().to_string()),')], AUD_SQL),
+        case('AU3 whole seconds written with .000', [(AUD, '    if ms == 0 {\n        whole', '    if false {\n        whole')], AUD_SQL),
+        case('AU4 ids in lower case', [(AUD, '    let h = format!("{id:032X}");', '    let h = format!("{id:032x}");')], AUD_SQL),
+        case('AU5 the previous hash in lower case', [(AUD, '    bytes.iter().map(|b| format!("{b:02X}")).collect()', '    bytes.iter().map(|b| format!("{b:02x}")).collect()')], AUD_SQL),
+        case('AU6 the hash of UTF-8, not UTF-16', [(AUD, '    for unit in canonical.encode_utf16() {\n        h.update(unit.to_le_bytes());\n    }', '    h.update(canonical.as_bytes());')], AUD_SQL),
+        case('AU7 UTF-16 big-endian', [(AUD, '        h.update(unit.to_le_bytes());', '        h.update(unit.to_be_bytes());')], OPS_TEST),
+        case('AU8 the actor and action swapped', [(AUD, '        e.actor.db_name().to_string(),\n        e.action.clone(),', '        e.action.clone(),\n        e.actor.db_name().to_string(),')], AUD_SQL),
+        case('AU9 times cut to the millisecond, not rounded', [(AUD, '    let ms = (nanos + 500_000) / 1_000_000;', '    let ms = nanos / 1_000_000;')], OPS_TEST),
+        case("AU10 verify doesn't check the link to the row before", [(AUD, '        if first_bad.is_none() && (r.prev_hash != expected_prev || r.row_hash != r.expected_hash())', '        if first_bad.is_none() && (r.row_hash != r.expected_hash())')], OPS_TEST),
+        case("AU11 verify doesn't check a row's own hash", [(AUD, '        if first_bad.is_none() && (r.prev_hash != expected_prev || r.row_hash != r.expected_hash())', '        if first_bad.is_none() && (r.prev_hash != expected_prev)')], OPS_TEST),
+        case("AU12 verify doesn't check a row's own hash, SQL Server test only", [(AUD, '        if first_bad.is_none() && (r.prev_hash != expected_prev || r.row_hash != r.expected_hash())', '        if first_bad.is_none() && (r.prev_hash != expected_prev)')], AUD_SQL),
+        case('AU13 a | allowed in the action', [(AUD, "        if self.action.contains('|') {", '        if false {')], OPS_TEST),
+        case('AU14 an id used twice', [(AUD, '        if self.ids.contains(&id) {', '        if false {')], OPS_TEST),
+        case('AU15 the details not JSON', [(AUD, '            && serde_json::from_str::<serde_json::Value>(j).is_err()', '            && j.is_empty()')], OPS_TEST),
+    ],
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.

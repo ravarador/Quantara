@@ -4,8 +4,27 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "The trading day (Doc 5): the schedule, the bot's states, the health gates, each account's desk of orders, stops and exits, the AI calls, the daily snapshot and the audit chain. Offline on the simulator in Phase 1."
 
 [dependencies]
+ai = { workspace = true }
+calendar = { workspace = true }
+chrono = { workspace = true }
+domain = { workspace = true }
+execution = { workspace = true }
+ops = { workspace = true }
+ports = { workspace = true }
+risk = { workspace = true }
+rust_decimal = { workspace = true }
+serde_json = { workspace = true }
+sim = { workspace = true }
+strategy = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+chrono-tz = { workspace = true }
+proptest = { workspace = true }
+testkit = { workspace = true }
 
 [lints]
 workspace = true
