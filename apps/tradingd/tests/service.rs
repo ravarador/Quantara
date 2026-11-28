@@ -984,9 +984,14 @@ async fn serves_the_dashboard_and_its_api_until_it_stops() {
             .unwrap();
         let health = http(port, "GET", "/api/v1/health", None, "").await.unwrap();
         // The heartbeats report into the board the health page reads.
+        // The beat's row is written a moment before the beat reports into the board, so wait for the report.
         let status = http(port, "GET", "/api/v1/status", Some(&cookie), "")
             .await
             .unwrap();
+        let board: serde_json::Value = serde_json::from_str(&status.2).unwrap_or_default();
+        if board["checks"][0]["state"] == "missing" {
+            return false;
+        }
         let rebound = http_as(
             &format!("evil.example:{port}"),
             port,
