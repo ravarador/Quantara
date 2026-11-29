@@ -6,7 +6,8 @@
 //!   encrypted at once. A value is never returned, logged, put in the database or in an alert.
 //! * [`run`]: the service's alert loop. It saves each alert in `ops.AlertLog` (retrying while the database is away),
 //!   tells the open dashboards, raises a condition for every health check that is down or has gone quiet, and sends
-//!   what has become due.
+//!   what has become due. It also reads the halts from before the start and saves the halts that waited for the
+//!   database ([`crate::halts`]).
 
 use crate::backend::Backend;
 use crate::problem::ApiError;
@@ -280,6 +281,9 @@ pub async fn store_secret<B: Backend>(
     );
     st.alerts
         .event("security.secret", None, &changed_message(name, true));
+    if name == crate::telegram::TOKEN {
+        st.telegram.token_changed();
+    }
     Ok(Json(secrets_view(&st).await?))
 }
 
@@ -308,6 +312,9 @@ pub async fn remove_secret<B: Backend>(
     );
     st.alerts
         .event("security.secret", None, &changed_message(name, false));
+    if name == crate::telegram::TOKEN {
+        st.telegram.token_changed();
+    }
     Ok(Json(secrets_view(&st).await?))
 }
 
@@ -406,6 +413,7 @@ pub async fn run<B: Backend>(st: Api<B>) {
     };
     let mut pending: VecDeque<Write> = VecDeque::new();
     let mut seeded = false;
+    let mut halts_loaded = false;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -418,6 +426,10 @@ pub async fn run<B: Backend>(st: Api<B>) {
                 if !seeded {
                     seeded = seed(&st).await;
                 }
+                if !halts_loaded {
+                    halts_loaded = crate::halts::load(&st).await;
+                }
+                crate::halts::flush(&st).await;
                 check_health(&st);
                 st.alerts.tick();
             }
@@ -442,8 +454,8 @@ fn handle<B>(st: &Api<B>, change: Change, pending: &mut VecDeque<Write>) {
             (a, w)
         }
         Change::Telegram { alert, kind } => {
-            // Telegram arrives in part 2 of B43; until then the log says what it would have sent.
-            tracing::info!(event = "ALERT_TELEGRAM_DUE", key = %alert.key, kind = ?kind, "no Telegram yet");
+            tracing::info!(event = "ALERT_TELEGRAM_DUE", key = %alert.key, kind = ?kind, "to Telegram");
+            st.telegram.queue_alert(&alert, kind);
             return;
         }
     };

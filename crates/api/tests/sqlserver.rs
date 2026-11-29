@@ -1832,3 +1832,298 @@ async fn alerts_and_secrets_on_real_rows_as_the_service() {
     looping.abort();
     db.drop_db().await;
 }
+
+/// Rows of `ops.TradingHalt`, oldest first: (scope, action, actor, reason).
+async fn halt_rows(db: &TestDb) -> Vec<(String, String, String, String)> {
+    db.admin()
+        .await
+        .simple_query("SELECT Scope, Action, Actor, Reason FROM ops.TradingHalt ORDER BY Seq;")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let s = |i| r.get::<&str, _>(i).unwrap().to_string();
+            (s(0), s(1), s(2), s(3))
+        })
+        .collect()
+}
+
+/// The newest audit row's actor and environment.
+async fn last_audit_actor(db: &TestDb) -> (String, Option<String>) {
+    let r = db
+        .admin()
+        .await
+        .simple_query("SELECT TOP (1) Actor, Env FROM ops.AuditLog ORDER BY Seq DESC;")
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        r.get::<&str, _>(0).unwrap().to_string(),
+        r.get::<&str, _>(1).map(str::to_string),
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn halts_and_the_telegram_chat_on_real_rows_as_the_service() {
+    use common::service::{ME, eventually, pin};
+    use common::telegram::FakeTelegram;
+    use serde_json::json;
+
+    let db = TestDb::create("halts").await;
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let pool = db.engine_pool().await;
+    let tg = FakeTelegram::start(TOKEN).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = std::sync::Arc::new(ops::secrets::SecretStore::new(
+        dir.path().join("secrets.dpapi"),
+        Scramble,
+    ));
+    api::alerts::Vault::set(
+        &*vault,
+        api::telegram::TOKEN,
+        &ops::secrets::Secret::new(TOKEN.into()),
+        "2026-11-29T12:00:00Z",
+    )
+    .unwrap();
+    let start = || {
+        api::Api::new(SqlBackend::new(pool.clone()), config())
+            .with_vault(vault.clone())
+            .with_telegram(api::telegram::Telegram::at(&tg.base))
+    };
+    let st = start();
+    let app = api::router(st.clone(), true);
+    let looping = tokio::spawn(api::alerts::run(st.clone()));
+    let telegram = tokio::spawn(api::telegram::run(st.clone()));
+    let cookie = signed_in(&app).await;
+
+    // A halt from the dashboard: its row and its audit row, by you.
+    let a = send(
+        &app,
+        browser(
+            "POST",
+            "/api/v1/halts",
+            Some(&cookie),
+            r#"{"scope":"paper"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["saved"], true);
+    assert_eq!(
+        halt_rows(&db).await,
+        [(
+            "PAPER".into(),
+            "HALT".into(),
+            "USER".into(),
+            "Halted from the dashboard".into()
+        )]
+    );
+    let (action, has_id, details) = db.audit().await.last().cloned().unwrap();
+    assert_eq!((action.as_str(), has_id), ("HALT", true));
+    assert_eq!(
+        details,
+        json!({ "username": USER, "via": "dashboard", "scope": "PAPER" })
+    );
+    assert_eq!(
+        last_audit_actor(&db).await,
+        ("USER".into(), Some("PAPER".into()))
+    );
+
+    // Connecting your chat: a GLOBAL settings row and its audit row, keeping the settings already there.
+    batch(
+        &mut db.admin().await,
+        "INSERT ops.SettingsVersion (Scope, SettingsJson, EffectiveFromUtc, CreatedBy, Reason)
+         VALUES ('GLOBAL', N'{\"displayTimezone\":\"America/Toronto\"}', '2026-01-01', N'test', N'before');",
+    )
+    .await;
+    for _ in 0..250 {
+        if st.telegram.view().bot.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let a = send(
+        &app,
+        browser(
+            "POST",
+            "/api/v1/telegram/connect",
+            Some(&cookie),
+            &pin(Some(PIN)),
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let code = a.json["pairing"]["code"].as_str().unwrap().to_string();
+    tg.says(ME, "trader", &format!("/start {code}"));
+    tg.wait_sent(ME, "Connected.", 10).await;
+    let chat = store::halts::telegram_chat(&mut db.admin().await)
+        .await
+        .unwrap()
+        .expect("the chat saved");
+    assert_eq!((chat.chat_id, chat.name.as_str()), (ME, "@trader"));
+    let (action, _, details) = db.audit().await.last().cloned().unwrap();
+    assert_eq!(action, "TELEGRAM_CONNECTED");
+    assert_eq!(
+        details,
+        json!({ "username": USER, "via": "dashboard", "chat": "@trader" })
+    );
+
+    // The security alert went to the chat, and ops.AlertLog says so.
+    tg.wait_sent(ME, "Telegram alerts now go to @trader", 10)
+        .await;
+    let status = || async {
+        db.admin()
+            .await
+            .simple_query("SELECT TelegramStatus FROM ops.AlertLog WHERE DedupKey = 'security.telegram_chat';")
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .and_then(|r| r.get::<&str, _>(0).map(str::to_string))
+    };
+    let t0 = std::time::Instant::now();
+    while status().await.as_deref() != Some("SENT") {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            status().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // /halt from the chat: by TELEGRAM, naming the chat, for every environment.
+    tg.says(ME, "trader", "/halt");
+    tg.wait_sent(ME, "Halted every environment", 10).await;
+    assert_eq!(
+        halt_rows(&db).await.last().unwrap(),
+        &(
+            "ALL".into(),
+            "HALT".into(),
+            "TELEGRAM".into(),
+            "/halt from Telegram".into()
+        )
+    );
+    let (action, _, details) = db.audit().await.last().cloned().unwrap();
+    assert_eq!(action, "HALT");
+    assert_eq!(
+        details,
+        json!({ "chat": "@trader", "via": "telegram", "scope": "ALL" })
+    );
+    assert_eq!(last_audit_actor(&db).await, ("TELEGRAM".into(), None));
+
+    // The database itself refuses a resume by Telegram.
+    let refused = store::halts::record_halt(
+        &mut db.admin().await,
+        &store::halts::HaltWrite {
+            scope: "ALL".into(),
+            action: "RESUME".into(),
+            actor: "TELEGRAM".into(),
+            reason: "no".into(),
+            details_json: "{}".into(),
+        },
+    )
+    .await;
+    assert!(refused.is_err(), "CK_Halt_TelegramHaltsOnly");
+    assert_eq!(halt_rows(&db).await.len(), 2);
+
+    // Resuming ALL with the PIN: Paper stays halted by its own row.
+    let a = send(
+        &app,
+        browser(
+            "POST",
+            "/api/v1/halts/resume",
+            Some(&cookie),
+            &json!({ "scope": "all", "pin": PIN }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let latest = store::halts::latest_halts(&mut db.admin().await)
+        .await
+        .unwrap();
+    assert_eq!(
+        latest
+            .iter()
+            .map(|h| (h.scope.as_str(), h.action.as_str(), h.actor.as_str()))
+            .collect::<Vec<_>>(),
+        [("ALL", "RESUME", "USER"), ("PAPER", "HALT", "USER")]
+    );
+
+    // After a restart: the halts and the chat come back from the rows, and the chat's commands still work.
+    looping.abort();
+    telegram.abort();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let again = start();
+    let looping = tokio::spawn(api::alerts::run(again.clone()));
+    let telegram = tokio::spawn(api::telegram::run(again.clone()));
+    eventually(15, "the halts loaded", || again.halts.loaded()).await;
+    let h = again.halts.current();
+    assert!(h.halted(ops::health::Env::Paper));
+    assert!(!h.halted(ops::health::Env::Virtual));
+    let before = tg.sent().len();
+    tg.says(ME, "trader", "/status");
+    let s = tg
+        .wait_sent(ME, "Paper: halted from the dashboard", 10)
+        .await;
+    assert!(s.contains("Virtual: entries"), "{s}");
+    assert_eq!(tg.sent().len(), before + 1);
+
+    // Disconnecting forgets the chat and keeps every other setting.
+    let app = api::router(again.clone(), true);
+    let cookie = signed_in(&app).await;
+    let a = send(
+        &app,
+        browser("DELETE", "/api/v1/telegram", Some(&cookie), &pin(Some(PIN))),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert!(
+        store::halts::telegram_chat(&mut db.admin().await)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (action, _, details) = db.audit().await.last().cloned().unwrap();
+    assert_eq!(action, "TELEGRAM_DISCONNECTED");
+    assert_eq!(
+        details,
+        json!({ "username": USER, "via": "dashboard", "chat": null })
+    );
+    let rows: Vec<serde_json::Value> = db
+        .admin()
+        .await
+        .simple_query(
+            "SELECT SettingsJson FROM ops.SettingsVersion WHERE Scope = 'GLOBAL' ORDER BY Seq;",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str(r.get::<&str, _>(0).unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        rows.len(),
+        3,
+        "the one before, one to connect, one to disconnect"
+    );
+    assert_eq!(rows[1]["displayTimezone"], "America/Toronto");
+    assert_eq!(rows[1]["telegram"]["chatId"], ME.to_string());
+    assert_eq!(rows[2], json!({ "displayTimezone": "America/Toronto" }));
+    looping.abort();
+    telegram.abort();
+    drop(dir);
+    db.drop_db().await;
+}

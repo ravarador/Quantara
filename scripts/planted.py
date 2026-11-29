@@ -185,6 +185,18 @@ SAL = "crates/store/src/alerts.rs"
 ALERT_SQL_TEST = STOCKS_TEST
 NT = "crates/notify/src/lib.rs"
 NOTIFY_TEST = ["cargo", "test", "-q", "-p", "notify"]
+# Telegram and the halts (B43 part 2): the API's Telegram loop and routes against the fake Bot API, the halts and
+# their routes, the 1-second halt in Virtual; the store's rows through the API's SQL Server test; the Bot API client.
+TGS = "crates/api/src/telegram.rs"
+AH = "crates/api/src/halts.rs"
+SHS = "crates/store/src/halts.rs"
+NTG = "crates/notify/src/telegram.rs"
+OHS = "crates/ops/src/halts.rs"
+EDRV = "crates/engine/src/driver.rs"
+TG_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "telegram", "--test", "telegram_logs", "--test", "halts",
+           "--test", "halt_in_virtual"]
+HALT_SQL_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "--", "--include-ignored",
+                 "halts_and_the_telegram_chat"]
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -676,6 +688,10 @@ CASES = {
         case("H3 security alerts never reach Telegram", [("crates/ops/src/alerts.rs", '"security" => r(Severity::Warning, Some(0), None),', '"security" => r(Severity::Warning, None, None),')], OPS_TEST),
         case("W1 the watchdog fires at the limit instead of after it", [("crates/ops/src/watchdog.rs", "(age > limit_ms).then_some(age)", "(age >= limit_ms).then_some(age)")], OPS_TEST),
         case("B1 back-off below its floor", [("crates/ops/src/backoff.rs", ".clamp(self.min_ms, self.cap_ms)", ".min(self.cap_ms)")], OPS_TEST),
+        # The halts (B43 part 2): ALL covers every environment, the first halt's time stays, Telegram only halts.
+        case("OH1 ALL doesn't halt an environment", [(OHS, '        [Scope::All, Scope::Env(env)]\n            .into_iter()', '        [Scope::Env(env)]\n            .into_iter()')], OPS_TEST),
+        case("OH2 a second halt replaces the first's time", [(OHS, '                self.halts.entry(scope).or_insert(halt);', '                self.halts.insert(scope, halt);')], OPS_TEST),
+        case('OH3 Telegram may resume', [(OHS, '        Actor::Telegram => action == Action::Halt,', '        Actor::Telegram => true,')], OPS_TEST),
     ],
     "store": [
         # The migration runner's file checks.
@@ -915,6 +931,37 @@ CASES = {
         case("AL20 a second acknowledgement moves the first one's time", [(SAL, "WHERE AlertId = @P1 AND AcknowledgedUtc IS NULL;", "WHERE AlertId = @P1;")], ALERT_SQL_TEST),
         case("AL21 the oldest alerts loaded instead of the newest", [(SAL, "FROM ops.AlertLog ORDER BY Seq DESC;", "FROM ops.AlertLog ORDER BY Seq;")], ALERT_SQL_TEST),
         case("AL22 a stored secret audited as removed", [(SAL, 'let action = if stored {\n        "SECRET_STORED"', 'let action = if !stored {\n        "SECRET_STORED"')], ALERT_SQL_TEST),
+        # Telegram and the halts (B43 part 2).
+        case('TG1 commands from any chat count', [(TGS, '    if tg.with(|g| g.chat.as_ref().map(|c| c.chat_id)) != Some(chat_id) {', '    if false {')], TG_TEST, expect='halt_and_status_answer_your_chat_alone'),
+        case('TG2 a group connects as the chat', [(TGS, '        && m.chat.kind == "private"\n', '')], TG_TEST, expect='your_chat_connects_with_the_pin'),
+        case('TG3 a code that works twice', [(TGS, '                    g.chat_loaded = true;\n                    g.pairing = None;\n                });\n                tracing::warn!(event = "TELEGRAM_CONNECTED"', '                    g.chat_loaded = true;\n                });\n                tracing::warn!(event = "TELEGRAM_CONNECTED"')], TG_TEST, expect='your_chat_connects_with_the_pin'),
+        case('TG4 an expired code still connects', [(TGS, '    let pairing = tg.with(|g| {\n        let now = Utc::now();\n        if g.pairing.as_ref().is_some_and(|p| p.expires_utc <= now) {', '    let pairing = tg.with(|g| {\n        let now = Utc::now();\n        if g.pairing.as_ref().is_some_and(|p| p.expires_utc <= now - chrono::Duration::days(1)) {')], TG_TEST, expect='a_code_connects_for_10_minutes_and_not_after'),
+        case('TG5 a code without the PIN', [(TGS, '    let u = require_pin(&st, &a, req.pin).await?;\n    let Some(token) = read_token(&st).await else {', '    let _ = req.pin;\n    let u = st.backend.user().await?.ok_or(ApiError::AuthRequired)?;\n    let Some(token) = read_token(&st).await else {')], TG_TEST, expect='your_chat_connects_with_the_pin'),
+        case('TG6 the offset not moved past the update handled', [(TGS, 'offset = offset.max(u.update_id + 1);', 'offset = offset.max(u.update_id);')], TG_TEST, expect='each_command_is_handled_once'),
+        case('TG7 one 409 raises the security alert', [(TGS, '                    _ => {\n                        g.conflict_since = Some(Instant::now());\n                        false\n                    }', '                    _ => {\n                        g.conflict_since = Some(Instant::now());\n                        g.conflict_raised = true;\n                        true\n                    }')], TG_TEST, expect='one_conflict_is_a_restart'),
+        case('TG8 the conflict alert raised at every 409', [(TGS, 'Some(t) if t.elapsed() <= CONFLICT_WINDOW && !g.conflict_raised => {', 'Some(t) if t.elapsed() <= CONFLICT_WINDOW => {')], TG_TEST, expect='one_conflict_is_a_restart'),
+        case('TG9 no second between messages', [(TGS, 'pub const SEND_GAP: Duration = Duration::from_secs(1);', 'pub const SEND_GAP: Duration = Duration::from_millis(0);')], TG_TEST, expect='alerts_go_out_at_most_one_a_second'),
+        case('TG10 waiting alerts sent one by one', [(TGS, '                    text.push_str(t);\n                    ids.push(*id);\n                }', '                    text.push_str(t);\n                    ids.push(*id);\n                    break;\n                }')], TG_TEST, expect='alerts_go_out_at_most_one_a_second'),
+        case('TG11 account codes sent to Telegram as they are', [(TGS, '    let message = mask_accounts(&a.message);', '    let message = a.message.clone();')], TG_TEST, expect='alerts_go_out_at_most_one_a_second'),
+        case('TG12 no TelegramStatus saved for a sent alert', [(TGS, '                queue.drain(..taken.min(queue.len()));\n                mark(&st, &ids, TelegramStatus::Sent).await;', '                queue.drain(..taken.min(queue.len()));')], TG_TEST, expect='alerts_go_out_at_most_one_a_second'),
+        case('TG13 a refused alert tried again for ever', [(TGS, 'fn transient(e: &TgError) -> bool {\n    matches!(e, TgError::Network(_) | TgError::RetryAfter(_))', 'fn transient(e: &TgError) -> bool {\n    matches!(e, TgError::Network(_) | TgError::RetryAfter(_) | TgError::Api { .. })')], TG_TEST, expect='alerts_go_out_at_most_one_a_second'),
+        case('TG14 alerts sent with no chat connected wait for ever', [(TGS, '                    if loaded || bot.is_none() {', '                    if bot.is_none() {')], TG_TEST, expect='without_a_chat_alerts_stay_on_the_dashboard'),
+        case("TG15 a refused token's alert kept once Telegram takes it", [(TGS, '                        g.problem = None;\n                    });\n                    st.alerts.condition(REFUSED_KEY, None, false, "");', '                        g.problem = None;\n                    });')], TG_TEST, expect='a_refused_token_is_an_alert'),
+        case('TG16 the token logged through a Debug that shows it', [(TGS, '            tg.with(|g| {\n                g.bot = Some(bot);', '            tracing::debug!(?bot, "a new Telegram client");\n            tg.with(|g| {\n                g.bot = Some(bot);'), (NTG, '        write!(f, "Bot {{ base: {:?}, token: *** }}", self.base)', '        write!(f, "Bot {{ base: {:?}, token: {} }}", self.base, self.token.expose())')], TG_TEST, expect='the_token_was_logged'),
+        case('TG17 disconnecting without the PIN', [(TGS, '    let u = require_pin(&st, &a, req.pin).await?;\n    let tg = &st.telegram;\n    let Some(chat) = tg.chat() else {', '    let _ = req.pin;\n    let u = st.backend.user().await?.ok_or(ApiError::AuthRequired)?;\n    let tg = &st.telegram;\n    let Some(chat) = tg.chat() else {')], TG_TEST, expect='your_chat_connects_with_the_pin'),
+        case('TG18 /halt halts Virtual only', [(TGS, '        None | Some("all") => Some(Scope::All),', '        None | Some("all") => Some(Scope::Env(HealthEnv::Virtual)),')], TG_TEST, expect='halt_and_status_answer_your_chat_alone'),
+        case('HA1 a halt that takes the PIN', [(AH, '    halt(\n        &st,\n        scope_of(req.scope),\n        Actor::User,\n        reason,\n        &a.username,\n        "dashboard",\n    )\n    .await;', '    if require_pin(&st, &a, None).await.is_ok() {\n        halt(&st, scope_of(req.scope), Actor::User, reason, &a.username, "dashboard").await;\n    }')], TG_TEST, expect='halting_needs_a_session_but_no_pin'),
+        case('HA2 a resume without the PIN', [(AH, '    let u = require_pin(&st, &a, req.pin).await?;\n    let scope = scope_of(req.scope);', '    let _ = req.pin;\n    let u = st.backend.user().await?.ok_or(ApiError::AuthRequired)?;\n    let scope = scope_of(req.scope);')], TG_TEST, expect='resuming_takes_the_pin'),
+        case('HA3 a resume saved before the halts waiting', [(AH, '    flush(&st).await;\n    if !st.halts.saved() {\n        return Err(ApiError::DbUnavailable);\n    }\n', '')], TG_TEST, expect='saved_before_any_resume'),
+        case('HA4 older rows overwrite a halt since the start', [(AH, '            if !g.touched.contains(&r.scope) {', '            if true {')], TG_TEST, expect='what_happened_since_wins'),
+        case('HA5 a halt dropped while the database is away', [(AH, '            Err(BackendError::Unavailable(_)) => return,', '            Err(BackendError::Unavailable(_)) => {}')], TG_TEST, expect='the_database_away'),
+        case("HA6 a halted environment's entries gate left open", [(AH, '            g.entries.open = false;\n', '')], TG_TEST, expect='the_health_page_shows_a_halted_environment'),
+        case('HA7 halting a halted scope writes it again', [(AH, '        if st.halts.current().get(scope).is_some() {\n            return g.pending.is_empty();\n        }\n', '')], TG_TEST, expect='applies_at_once'),
+        case("HA8 a resume of a scope that isn't halted written anyway", [(AH, '    if st.halts.current().get(scope).is_none() {\n        return Ok(Json(view(&st.halts.current(), true)));\n    }\n', '')], TG_TEST, expect='resuming_takes_the_pin_and_lifts_that_scope_alone'),
+        case("SH1 a halt's audit row without the halt's id", [(SHS, "@EntityType = 'TradingHalt', @EntityId = @id,", "@EntityType = 'TradingHalt', @EntityId = NULL,")], HALT_SQL_TEST, expect='halts_and_the_telegram_chat_on_real_rows'),
+        case('SH2 disconnecting forgets every other setting', [(SHS, "JSON_MODIFY(ISNULL(@old, N'{}'), '$.telegram', NULL)", "N'{}'")], HALT_SQL_TEST, expect='halts_and_the_telegram_chat_on_real_rows'),
+        case("SH3 a halt for ALL audited as Virtual's", [(SHS, "DECLARE @env VARCHAR(7) = CASE WHEN @P1 = 'ALL' THEN NULL ELSE @P1 END;", "DECLARE @env VARCHAR(7) = CASE WHEN @P1 = 'ALL' THEN 'VIRTUAL' ELSE @P1 END;")], HALT_SQL_TEST, expect='halts_and_the_telegram_chat_on_real_rows'),
+        case("SH4 a sent alert's status not saved in ops.AlertLog", [(SHS, 'SET TelegramStatus = @P2 WHERE AlertId = @P1 AND TelegramStatus IS NULL;', 'SET TelegramStatus = @P2 WHERE AlertId = @P1 AND TelegramStatus IS NOT NULL;')], HALT_SQL_TEST, expect='halts_and_the_telegram_chat_on_real_rows'),
     ],
     "notify": [
         # The alert center (B43; Doc 10, 10.9): what needs you, what reaches Telegram, and what the history keeps.
@@ -933,6 +980,9 @@ CASES = {
         case("N13 a condition's new text ignored", [(NT, "                    a.message = text;", "                    let _ = text;")], NOTIFY_TEST),
         case("N14 an alert loaded twice after a restart", [(NT, "            if g.find(a.id).is_some() {\n                continue;\n            }\n", "")], NOTIFY_TEST),
         case("N15 the kind the database gives trusted over the key's", [(NT, "            a.kind = kind_of(&a.key);\n", "")], NOTIFY_TEST),
+        # The Bot API client (B43 part 2): the token never leaves in a message or a Debug.
+        case('TN1 an error that keeps the URL with the token', [(NTG, '    let e = e.without_url();\n', '')], NOTIFY_TEST, expect='an_error_never_holds_the_token'),
+        case("TN2 the bot's Debug shows the token", [(NTG, '        write!(f, "Bot {{ base: {:?}, token: *** }}", self.base)', '        write!(f, "Bot {{ base: {:?}, token: {} }}", self.base, self.token.expose())')], NOTIFY_TEST, expect='the_token_never_prints'),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -1032,6 +1082,9 @@ CASES = {
         case("BR34 no alert when a secret is stored", [(ALR, '    st.alerts\n        .event("security.secret", None, &changed_message(name, true));\n', '')], BROWSER_TEST, expect="storing the Telegram token takes the PIN, never comes back"),
         case("BR35 the history squeezed into a sliver on a phone", [(CSS, "  .alert-history,\n  .alert-history tbody,\n  .alert-history tr,\n  .alert-history td {\n    display: block;\n  }\n", "")], BROWSER_TEST, expect="the alerts and the secrets fit a phone"),
         case("BR36 the secret boxes wider than a phone", [(CSS, ".secret input {\n  width: 100%;", ".secret input {\n  width: 420px;")], BROWSER_TEST, expect="the alerts and the secrets fit a phone"),
+        case('BR37 no halt banner', [('ui/src/components/Shell.tsx', '      {user !== null && <HaltBanner env={env} />}\n', '')], BROWSER_TEST, expect='applies within a second, shows on every page'),
+        case('BR38 the link to the bot without the code', [('ui/src/components/Telegram.tsx', '              <a href={t.pairing.link} target="_blank" rel="noopener noreferrer">', '              <a href={`https://t.me/${(t.bot ?? \'\').slice(1)}`} target="_blank" rel="noopener noreferrer">')], BROWSER_TEST, expect='connecting your chat takes the PIN'),
+        case('BR39 the Halt panel over the page on a phone', [(CSS, '  .halt-panel {\n    position: static;\n    width: auto;', '  .halt-panel {\n    position: absolute;\n    left: 40px;\n    width: 26rem;')], BROWSER_TEST, expect='fits a phone'),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.
@@ -1301,6 +1354,12 @@ CASES = {
         case('E41 resolving the drawdown limit keeps the old peak', [(EENG, '            self.peak_base = Some(f.trading_equity_cad - f.flows_cad);', '            let _ = f.flows_cad;')], ENGINE_TEST),
         case("E42 the new drawdown period doesn't reach the day's snapshot", [(EENG, '        if let Some(base) = self.peak_base.take() {\n            snap = snapshot::with_peak_from(snap, base);\n        }', '        if let Some(base) = self.peak_base.take() {\n            let _ = base;\n        }')], ENGINE_TEST),
         case('E39 the watchdog still on during a shutdown', [(ESUP, '        self.stop_watchdog();\n        finish()', '        let r = finish();\n        self.stop_watchdog();\n        r')], ENGINE_TEST),
+        # The loop that drives the engine in the service (B43 part 2): halts first, and the engine reads them itself.
+        case("ED1 the engine doesn't read the halts itself", [(EENG, '            && !self.halted()\n            && self', '            && !self.halted\n            && self')], ENGINE_TEST, expect='the_engine_reads_the_halts_itself'),
+        case('ED2 a resume not followed', [(EDRV, '        None if raised\n            && e.resolve(', '        None if false\n            && e.resolve(')], ENGINE_TEST, expect='its_resume_opens_them_again'),
+        case('ED3 a halt from before the start waits', [(EDRV, '    follow(&mut engine, &first, &clock).await;\n', '    let _ = first;\n')], ENGINE_TEST, expect='a_halt_from_before_the_start_applies_first'),
+        case("ED4 any environment's halt halts Virtual", [(EDRV, '    match set.why(HealthEnv::Virtual) {', '    match set.iter().next() {')], ENGINE_TEST, expect='another_environment_s_halt_leaves_virtual_trading'),
+        case('ED5 the halts never followed after the start', [(EDRV, '                let set = halts.borrow_and_update().clone();\n                follow(&mut engine, &set, &clock).await;', '                let _ = halts.borrow_and_update().clone();')], ENGINE_TEST, expect='a_halt_closes_entries_at_once'),
     ],
     "audit": [
         # What each row hashes (Doc 10, 10.4), against the unit tests and against SQL Server itself.

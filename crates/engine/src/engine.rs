@@ -147,6 +147,8 @@ pub struct Engine<A: Advisor> {
     mono: Millis,
     last_reconcile: Option<Millis>,
     halted: bool,
+    /// The service's halts, read at every entry, so a halt closes entries even while a step is still running.
+    halt_line: Option<tokio::sync::watch::Receiver<ops::halts::HaltSet>>,
     ready_once: bool,
     entries_were_open: Option<bool>,
     usd_cad: (Decimal, Decimal),
@@ -213,6 +215,7 @@ impl<A: Advisor> Engine<A> {
             mono,
             last_reconcile: None,
             halted: false,
+            halt_line: None,
             ready_once: false,
             entries_were_open: None,
             usd_cad: (Decimal::ONE, Decimal::ONE),
@@ -338,6 +341,23 @@ impl<A: Advisor> Engine<A> {
                 self.record(e);
             }
         }
+    }
+
+    /// Reads the service's halts from now on: while one covers Virtual, no entry goes, from the moment it applies.
+    /// [`Engine::halt`] still has to run, to cancel the entries working and write the rows; the driver does that.
+    pub fn follow_halts(&mut self, line: tokio::sync::watch::Receiver<ops::halts::HaltSet>) {
+        self.halt_line = Some(line);
+    }
+
+    /// Whether the engine is halted: by [`Engine::halt`], or by a halt on the line it follows.
+    pub fn halted(&self) -> bool {
+        self.halted || self.line_halted()
+    }
+
+    fn line_halted(&self) -> bool {
+        self.halt_line
+            .as_ref()
+            .is_some_and(|l| l.borrow().halted(HealthEnv::Virtual))
     }
 
     /// The emergency stop (RISK-4): no entries, working entries cancelled, stops and exits carry on.
@@ -1201,7 +1221,7 @@ impl<A: Advisor> Engine<A> {
     pub fn entries_open(&self) -> bool {
         self.bot.takes_entries()
             && self.bot.triggers().is_empty()
-            && !self.halted
+            && !self.halted()
             && self
                 .monitor
                 .entries(HealthEnv::Virtual, self.mono)
@@ -1284,7 +1304,7 @@ impl<A: Advisor> Engine<A> {
                 .sending(HealthEnv::Virtual, self.mono)
                 .is_open(),
             manage: self.bot.manages_positions(),
-            halted: self.halted,
+            halted: self.halted(),
             bot_status: match self.bot.state() {
                 State::Running => risk::BotStatus::Running,
                 State::Paused => risk::BotStatus::Paused,

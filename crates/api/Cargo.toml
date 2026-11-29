@@ -27,12 +27,16 @@ ts-rs = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ai = { workspace = true }
+calendar = { workspace = true }
+engine = { workspace = true }
 futures-util = { workspace = true }
 gates = { workspace = true }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
+tracing-subscriber = { workspace = true }
 zeroize = { workspace = true }
 
 [lints]

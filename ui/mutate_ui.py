@@ -115,6 +115,19 @@ MUTANTS = [
     ("P98 storing offered with no secrets file", "src/components/Secrets.tsx", "{mode === null && available && (", "{mode === null && ("),
     ("P99 the client's DELETE drops its body", "src/api/client.ts", "del: <T>(path: string, body?: unknown) => call<T>('DELETE', path, body),", "del: <T>(path: string, _body?: unknown) => call<T>('DELETE', path),"),
     ("P100 a secret already removed shown as removed now", "src/components/Secrets.tsx", "        setError(`The ${s.label} was already removed.`)", "        setMessage(`Removed the ${s.label}.`)"),
+    # The halt controls and Settings → Telegram (B43 part 2).
+    ("P101 the banner for another environment's halt", 'ui/src/halts.ts', "return view.halts.find((h) => h.scope === 'all') ?? view.halts.find((h) => h.scope === env) ?? null", "return view.halts.find((h) => h.scope === 'all') ?? view.halts[0] ?? null"),
+    ('P102 a halt that asks for the PIN', 'ui/src/components/Halt.tsx', "      api.post<HaltsView>('/api/v1/halts', reason.trim() === '' ? { scope } : { scope, reason: reason.trim() }),", "      api.post<HaltsView>('/api/v1/halts', reason.trim() === '' ? { scope, pin: '' } : { scope, reason: reason.trim() }),"),
+    ('P103 the reason sent as typed', 'ui/src/components/Halt.tsx', '{ scope, reason: reason.trim() }', '{ scope, reason }'),
+    ('P104 resuming the environment instead of every one', 'ui/src/components/Halt.tsx', '    resume.mutate({ scope: h.scope, pin })', '    resume.mutate({ scope: env, pin })'),
+    ('P105 a wrong PIN left in the resume box', 'src/pin.ts', "  if (isProblem(e, 'PIN_INVALID')) return { text: 'Wrong PIN. Five wrong PINs in a row lock PIN actions for 15 minutes.', clear: true }", "  if (isProblem(e, 'PIN_INVALID')) return { text: 'Wrong PIN. Five wrong PINs in a row lock PIN actions for 15 minutes.', clear: false }"),
+    ('P106 the unsaved halt not mentioned', 'ui/src/components/Halt.tsx', '      {!halts.data.saved && (', '      {false && ('),
+    ('P107 the halts never asked for again', 'ui/src/halts.ts', '    refetchInterval: HALTS_POLL_MS,\n', ''),
+    ("P108 the code's page not asked again while it waits", 'ui/src/components/Telegram.tsx', 'refetchInterval: (query) => (query.state.data?.pairing ? PAIRING_POLL_MS : TELEGRAM_POLL_MS),', 'refetchInterval: TELEGRAM_POLL_MS,'),
+    ('P109 connecting without the PIN', 'ui/src/components/Telegram.tsx', "        ? api.post<TelegramView>('/api/v1/telegram/connect', { pin: v.pin })", "        ? api.post<TelegramView>('/api/v1/telegram/connect', {})"),
+    ("P110 the bot's link opened in the dashboard's tab", 'ui/src/components/Telegram.tsx', 'target="_blank" rel="noopener noreferrer"', 'rel="noopener noreferrer"'),
+    ('P111 the connection never announced', 'ui/src/components/Telegram.tsx', '    if (lastChat.current === null && chatName !== null) {', '    if (lastChat.current === undefined && chatName !== null) {'),
+    ('P112 the halt banner shown to nobody signed in', 'src/components/Shell.tsx', '      {user !== null && <HaltBanner env={env} />}', '      <HaltBanner env={env} />'),
 ]
 def run():
     out = ""

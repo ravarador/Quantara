@@ -42,6 +42,8 @@ pub enum ApiError {
         retry_after_secs: u64,
     },
     DbUnavailable,
+    /// Telegram refused or didn't answer: what it said, never with the token (502 `TELEGRAM_FAILED`).
+    Telegram(String),
     /// A bug. The id is in the log next to the cause.
     Internal {
         request_id: String,
@@ -62,6 +64,7 @@ impl ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             ApiError::DbUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Telegram(_) => StatusCode::BAD_GATEWAY,
             ApiError::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -80,6 +83,7 @@ impl ApiError {
             ApiError::NotFound(_) => "NOT_FOUND",
             ApiError::RateLimited { .. } => "RATE_LIMITED",
             ApiError::DbUnavailable => "DB_UNAVAILABLE",
+            ApiError::Telegram(_) => "TELEGRAM_FAILED",
             ApiError::Internal { .. } => "INTERNAL",
         }
     }
@@ -107,6 +111,7 @@ impl ApiError {
             ApiError::NotFound(what) => (format!("No such {what}"), None),
             ApiError::RateLimited { .. } => ("Too many requests".into(), None),
             ApiError::DbUnavailable => ("The database isn't answering".into(), None),
+            ApiError::Telegram(what) => ("Telegram didn't take it".into(), Some(what.clone())),
             ApiError::Internal { request_id } => (
                 "Something went wrong in the service".into(),
                 Some(format!("Request id {request_id}")),

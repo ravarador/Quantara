@@ -203,6 +203,87 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Res<()>> + Send;
     /// The newest `limit` alerts saved, newest first.
     fn recent_alerts(&self, limit: i64) -> impl Future<Output = Res<Vec<notify::Alert>>> + Send;
+    /// Whether an alert reached Telegram: `ops.AlertLog.TelegramStatus`. The first answer stays.
+    fn alert_telegram(
+        &self,
+        id: Uuid,
+        status: TelegramStatus,
+    ) -> impl Future<Output = Res<()>> + Send;
+    /// The newest halt or resume of every scope that has one (`ops.vTradingHalt`).
+    fn halts(&self) -> impl Future<Output = Res<Vec<HaltRecord>>> + Send;
+    /// A halt or a resume, with its audit row, in one transaction. Returns the row's time.
+    fn record_halt(&self, w: &HaltWrite) -> impl Future<Output = Res<DateTime<Utc>>> + Send;
+    /// The Telegram chat you connected, if any.
+    fn telegram_chat(&self) -> impl Future<Output = Res<Option<TelegramChat>>> + Send;
+    /// Connects a chat, or forgets it with `None`, with its audit row.
+    fn set_telegram_chat(
+        &self,
+        username: &str,
+        chat: Option<&TelegramChat>,
+    ) -> impl Future<Output = Res<()>> + Send;
+}
+
+/// `ops.AlertLog.TelegramStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramStatus {
+    Sent,
+    Failed,
+    /// Telegram wasn't set up: no token, or no chat connected.
+    Skipped,
+}
+
+impl TelegramStatus {
+    pub const fn db_name(self) -> &'static str {
+        match self {
+            TelegramStatus::Sent => "SENT",
+            TelegramStatus::Failed => "FAILED",
+            TelegramStatus::Skipped => "SKIPPED",
+        }
+    }
+}
+
+/// The newest row of one scope in `ops.TradingHalt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaltRecord {
+    pub scope: ops::halts::Scope,
+    pub action: ops::halts::Action,
+    pub actor: ops::audit::Actor,
+    pub reason: String,
+    pub at: DateTime<Utc>,
+}
+
+/// A halt or resume to save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaltWrite {
+    pub scope: ops::halts::Scope,
+    pub action: ops::halts::Action,
+    pub actor: ops::audit::Actor,
+    pub reason: String,
+    /// Who: the dashboard's user, or the chat's name for Telegram.
+    pub by: String,
+    /// `dashboard` or `telegram`.
+    pub via: &'static str,
+}
+
+impl HaltWrite {
+    /// The audit row's details: who, from where and the scope.
+    pub fn details(&self) -> serde_json::Value {
+        let who = if self.via == "telegram" {
+            "chat"
+        } else {
+            "username"
+        };
+        serde_json::json!({ who: self.by, "via": self.via, "scope": self.scope.db_name() })
+    }
+}
+
+/// The chat alerts go to, and the only one whose commands count (Doc 10, 10.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramChat {
+    pub chat_id: i64,
+    /// `@username`, or the first name.
+    pub name: String,
+    pub connected_utc: DateTime<Utc>,
 }
 
 pub use store::stocks::ListChange;
@@ -475,6 +556,12 @@ pub struct Memory {
     pub pin_sets: Option<i64>,
     /// When set, a secret's audit row fails as a database gone away would, after the PIN was checked.
     pub fail_secret_audit: bool,
+    /// `ops.TradingHalt`, in `Seq` order.
+    pub halts: Vec<HaltRecord>,
+    /// The GLOBAL settings' Telegram chat.
+    pub telegram_chat: Option<TelegramChat>,
+    /// `ops.AlertLog.TelegramStatus`, by alert.
+    pub telegram_status: BTreeMap<Uuid, TelegramStatus>,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
     /// When set, the trades, the days and the approvals come from every environment, as a query that lost its `Env =`
@@ -1424,6 +1511,76 @@ impl Backend for MemoryBackend {
                 .take(usize::try_from(limit).unwrap_or(0))
                 .cloned()
                 .collect())
+        })
+    }
+
+    async fn alert_telegram(&self, id: Uuid, status: TelegramStatus) -> Res<()> {
+        self.with(|m| {
+            m.telegram_status.entry(id).or_insert(status);
+            Ok(())
+        })
+    }
+
+    async fn halts(&self) -> Res<Vec<HaltRecord>> {
+        self.with(|m| {
+            let mut latest: BTreeMap<ops::halts::Scope, HaltRecord> = BTreeMap::new();
+            for h in &m.halts {
+                latest.insert(h.scope, h.clone());
+            }
+            Ok(latest.into_values().collect())
+        })
+    }
+
+    async fn record_halt(&self, w: &HaltWrite) -> Res<DateTime<Utc>> {
+        self.with(|m| {
+            if !ops::halts::may(w.actor, w.action) {
+                // CK_Halt_TelegramHaltsOnly and CK_Halt_Actor.
+                return Err(BackendError::Failed(format!(
+                    "{} may not {}",
+                    w.actor.db_name(),
+                    w.action.db_name()
+                )));
+            }
+            let at = millis(now(m));
+            m.halts.push(HaltRecord {
+                scope: w.scope,
+                action: w.action,
+                actor: w.actor,
+                reason: w.reason.clone(),
+                at,
+            });
+            let mut event =
+                ops::audit::Event::new(w.actor, w.action.db_name()).details(&w.details());
+            if let ops::halts::Scope::Env(e) = w.scope {
+                event = event.env(e);
+            }
+            event.entity_type = Some("TradingHalt".into());
+            let who = (w.via == "dashboard").then_some(w.by.as_str());
+            push_event(m, event, who);
+            Ok(at)
+        })
+    }
+
+    async fn telegram_chat(&self) -> Res<Option<TelegramChat>> {
+        self.with(|m| Ok(m.telegram_chat.clone()))
+    }
+
+    async fn set_telegram_chat(&self, username: &str, chat: Option<&TelegramChat>) -> Res<()> {
+        self.with(|m| {
+            let action = if chat.is_some() {
+                "TELEGRAM_CONNECTED"
+            } else {
+                "TELEGRAM_DISCONNECTED"
+            };
+            let details = serde_json::json!({
+                "username": username, "via": "dashboard", "chat": chat.map(|c| c.name.clone()),
+            });
+            let mut event =
+                ops::audit::Event::new(ops::audit::Actor::User, action).details(&details);
+            event.entity_type = Some("SettingsVersion".into());
+            m.telegram_chat = chat.cloned();
+            push_event(m, event, Some(username));
+            Ok(())
         })
     }
 }

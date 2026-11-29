@@ -8,6 +8,7 @@
 pub mod alerts;
 pub mod auth;
 pub mod backend;
+pub mod halts;
 pub mod limits;
 pub mod problem;
 pub mod review;
@@ -16,6 +17,7 @@ pub mod server;
 pub mod sql;
 pub mod status;
 pub mod stocks;
+pub mod telegram;
 pub mod types;
 pub mod ws;
 

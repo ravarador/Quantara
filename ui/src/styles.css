@@ -854,3 +854,87 @@ button.link {
 .secret input[aria-invalid='true'] {
   border-color: var(--bad);
 }
+
+/* The halts and Telegram (B43 part 2). */
+.halt-control {
+  position: relative;
+}
+.halt-panel {
+  position: absolute;
+  z-index: 20;
+  right: 0;
+  top: calc(100% + 6px);
+  width: min(26rem, 90vw);
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--paper-bg);
+  border: 2px solid var(--live);
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
+}
+.halt-panel p {
+  margin: 0;
+}
+.halt-panel label {
+  display: grid;
+  gap: 4px;
+}
+.halt-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  background: #fce8e6;
+  border-bottom: 2px solid var(--live);
+  color: var(--ink);
+}
+.halt-banner p {
+  margin: 0;
+}
+.halt-banner strong {
+  color: var(--bad);
+}
+.halt-unsaved {
+  color: var(--warn);
+  font-weight: 600;
+}
+.halt-resume {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+.telegram {
+  margin-top: 8px;
+}
+.pairing {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 8px 0;
+}
+.pairing p {
+  margin: 4px 0;
+}
+.pairing a {
+  word-break: break-all;
+}
+.pairing .code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 1.5rem;
+  letter-spacing: 0.15em;
+  font-weight: 700;
+}
+@media (max-width: 600px) {
+  /* On a phone the panel opens in the header's flow, full width, rather than over the page. */
+  .halt-control {
+    flex-basis: 100%;
+  }
+  .halt-panel {
+    position: static;
+    width: auto;
+    margin-top: 6px;
+  }
+}

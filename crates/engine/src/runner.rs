@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use strategy::{BreakoutSwing, NoTrade, Orb, TrendPullback, VwapReclaim};
 
-pub trait Step: Send {
+pub trait Step: Send + Sync {
     fn code(&self) -> &'static str;
     fn version(&self) -> u32;
     fn horizon(&self) -> Horizon;

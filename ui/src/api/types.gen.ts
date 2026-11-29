@@ -187,6 +187,15 @@ export type Env = "virtual" | "paper" | "live";
 export type EnvGates = { env: Env, entries: GateView, sending: GateView, };
 
 /**
+ * Whether new entries are halted in one environment, and by which halt.
+ */
+export type EnvHalt = { env: Env, halted: boolean, 
+/**
+ * `all` when the emergency stop halts it, its own scope otherwise; null when it isn't halted.
+ */
+by: HaltScope | null, };
+
+/**
  * `GET /api/v1/env/{env}/equity-curve`: each account's days from `from` to `to`, both included, oldest first. The
  * whole account's, whatever strategy or stock the review shows.
  */
@@ -224,6 +233,43 @@ export type Group = { key: string, label: string, filter: string | null, stats: 
  * How `GET /api/v1/env/{env}/performance` groups the trades.
  */
 export type GroupBy = "strategy" | "stock" | "regime" | "weekday" | "overnight";
+
+/**
+ * Who halted: you on the dashboard, you on Telegram, or the service itself.
+ */
+export type HaltActor = "user" | "telegram" | "system";
+
+/**
+ * `POST /api/v1/halts`: halts a scope. It never needs the PIN.
+ */
+export type HaltRequest = { scope: HaltScope, 
+/**
+ * Why, in your words; "Halted from the dashboard" when left out.
+ */
+reason?: string, };
+
+/**
+ * A halt's scope (`ops.TradingHalt.Scope`): every environment, which is the emergency stop, or one.
+ */
+export type HaltScope = "all" | "virtual" | "paper" | "live";
+
+/**
+ * One halt in force.
+ */
+export type HaltView = { scope: HaltScope, actor: HaltActor, reason: string, sinceUtc: string, };
+
+/**
+ * `GET /api/v1/halts` (Doc 4, 4.3): the halts in force and what they mean for each environment.
+ */
+export type HaltsView = { 
+/**
+ * The halts in force, in scope order; empty when nothing is halted.
+ */
+halts: Array<HaltView>, environments: Array<EnvHalt>, 
+/**
+ * False while a halt waits to be saved because the database is away. It applies already.
+ */
+saved: boolean, };
 
 /**
  * `GET /api/v1/health`: up or down only, for the watchdog, with no login and no details.
@@ -352,6 +398,15 @@ export type NewStock = { symbol: string, exchange: string, currency: string, nam
 export type Order = { intentId: string, accountId: string, env: Env, symbol: string, purpose: string, side: string, qty: string, orderType: string, limitPrice: string | null, stopPrice: string | null, timeInForce: string, reason: string | null, createdUtc: string, };
 
 /**
+ * A connection waiting for your message: send `/start <code>` to the bot, or open the link.
+ */
+export type PairingView = { code: string, 
+/**
+ * `https://t.me/<bot>?start=<code>`, which opens the bot with the code ready to send.
+ */
+link: string, expiresUtc: string, };
+
+/**
  * `PUT /api/v1/env/{env}/universe/{entryId}`: the approval's two permissions (UNI-3).
  */
 export type Permissions = { canMonitor: boolean, canTrade: boolean, };
@@ -378,6 +433,11 @@ reason: string | null, };
  * `DELETE /api/v1/secrets/{name}`, with the PIN.
  */
 export type RemoveSecret = { pin?: string, };
+
+/**
+ * `POST /api/v1/halts/resume`: resumes a scope, with the PIN.
+ */
+export type ResumeRequest = { scope: HaltScope, pin?: string, };
 
 /**
  * `GET /api/v1/env/{env}/performance`: the figures for every trade the filters keep, the same for each group, and
@@ -477,6 +537,37 @@ more: boolean, };
  * `PUT /api/v1/secrets/{name}`: the value, sent once and encrypted at once, with the PIN.
  */
 export type StoreSecret = { value: string, pin?: string, };
+
+/**
+ * The chat alerts go to.
+ */
+export type TelegramChatView = { 
+/**
+ * `@username`, or the first name.
+ */
+name: string, connectedUtc: string, };
+
+/**
+ * `POST /api/v1/telegram/connect` and `DELETE /api/v1/telegram`, with the PIN.
+ */
+export type TelegramPin = { pin?: string, };
+
+/**
+ * `GET /api/v1/telegram` (Doc 10, 10.9): the bot, the chat it talks to, and what is wrong, if anything.
+ */
+export type TelegramView = { 
+/**
+ * Whether the bot token is stored in Secrets.
+ */
+tokenStored: boolean, 
+/**
+ * The bot's `@username`, once Telegram has answered for the token.
+ */
+bot: string | null, chat: TelegramChatView | null, pairing: PairingView | null, 
+/**
+ * What stops Telegram from working now, in words: a refused token, another program polling.
+ */
+problem: string | null, };
 
 /**
  * The totals the journal shows and the review repeats for the same filters (criterion 10). Amounts in CAD add the

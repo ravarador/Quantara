@@ -6,6 +6,7 @@
 //! * [`watchdog`]: catches a supervisor loop that hangs while the process still runs.
 //! * [`backoff`]: reconnect delays with jitter, reset only after a connection stays up.
 //! * [`alerts`]: when an alert goes to the dashboard and when it also goes to Telegram.
+//! * [`halts`]: the halts in force, by scope, and who may halt and resume.
 //! * [`secrets`]: the secrets file (SEC-3): one DPAPI blob per secret, values that never print.
 //! * [`selftest`]: the DPAPI self-test the service runs at every start (Stage 5, S5.6).
 //! * [`passwords`]: Argon2id hashes of your dashboard password and PIN, and the rules for them and the username.
@@ -18,6 +19,7 @@ pub mod audit;
 pub mod backoff;
 pub mod config;
 pub mod files;
+pub mod halts;
 pub mod health;
 pub mod passwords;
 pub mod secrets;

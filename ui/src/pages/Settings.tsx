@@ -1,5 +1,5 @@
-// Settings: each account's risk limits (Doc 7, 7.7; RISK-5), then the secrets all three environments share (Doc 10,
-// 10.3). Lowering a limit applies at once and needs no PIN, even while PIN actions are locked. Raising one in Paper or
+// Settings: each account's risk limits (Doc 7, 7.7; RISK-5), then the Telegram chat and the secrets all three
+// environments share (Doc 10, 10.3 and 10.9). Lowering a limit applies at once and needs no PIN, even while PIN actions are locked. Raising one in Paper or
 // Live takes the PIN and waits 15 minutes and 5 seconds by the database's clock; a change that does both lowers now
 // and raises when the wait ends. A change that waits shows with its countdown, and any new change replaces it. Live
 // asks once more before it saves (ENV-7).
@@ -10,6 +10,7 @@ import { ApiError, isProblem } from '../api/client'
 import { useApi } from '../api/hooks'
 import { describeError, ProblemNote } from '../components/Problem'
 import { Secrets } from '../components/Secrets'
+import { Telegram } from '../components/Telegram'
 import { ENV_NAME } from '../env'
 import { duration, when } from '../format'
 import { draftOf, edits, emptyDraft, problemWith, valueText, type Draft, type Edit, type LimitKey } from '../limits'
@@ -45,6 +46,7 @@ export function Settings() {
       ) : (
         q.data.accounts.map((a) => <AccountForm key={a.accountId} env={env} view={q.data} account={a} fetchedAt={q.dataUpdatedAt} />)
       )}
+      <Telegram />
       <Secrets />
     </section>
   )

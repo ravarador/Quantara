@@ -2,6 +2,7 @@
 
 pub mod bot;
 pub mod desk;
+pub mod driver;
 pub mod engine;
 pub mod monitor;
 pub mod runner;

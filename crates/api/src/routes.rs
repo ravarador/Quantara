@@ -390,7 +390,9 @@ pub async fn ws<B: Backend>(
 /// `GET /api/v1/status`: the health board as of now. It reads only the service's memory, so it still answers, and
 /// shows the database as down, while the database is away.
 pub async fn status<B: Backend>(State(st): State<Api<B>>, _a: Authed) -> Json<StatusReport> {
-    Json(st.monitor.status())
+    let mut r = st.monitor.status();
+    crate::halts::close_gates(&mut r, &st.halts.current());
+    Json(r)
 }
 
 /// How many audit rows a page holds when the request doesn't say, and at most.
