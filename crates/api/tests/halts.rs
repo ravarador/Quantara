@@ -280,6 +280,14 @@ async fn the_health_page_shows_a_halted_environment_s_entries_closed_and_why() {
             .unwrap()["entries"]
             .clone()
     };
+    // Every check healthy, so nothing but the halt closes a gate.
+    for c in api::status::ALL_CHECKS {
+        st.monitor.report(c, ops::health::Status::Healthy);
+    }
+    let a = send(&app, browser("GET", "/api/v1/status", Some(&cookie), "")).await;
+    for env in ["virtual", "paper", "live"] {
+        assert_eq!(gate(&a.json, env)["open"], true, "{env}: {}", a.text);
+    }
     send(
         &app,
         browser("POST", "/api/v1/halts", Some(&cookie), &halt("paper")),
@@ -293,7 +301,11 @@ async fn the_health_page_shows_a_halted_environment_s_entries_closed_and_why() {
         paper["reasons"][0],
         "Halted from the dashboard: resume with your PIN"
     );
-    assert_ne!(gate(&a.json, "virtual")["reasons"][0], paper["reasons"][0]);
+    assert_eq!(
+        gate(&a.json, "virtual")["open"],
+        true,
+        "Paper's halt isn't Virtual's"
+    );
 
     api::halts::halt(
         &st,
@@ -333,8 +345,12 @@ async fn the_halts_from_before_a_restart_load_and_what_happened_since_wins() {
         rec(Scope::Env(Env::Live), Action::Resume, Actor::User),
         rec(Scope::All, Action::Resume, Actor::User),
     ];
-    // Before the rows load, someone halts everything: that is newer than the database's RESUME of ALL.
-    api::halts::halt(&st, Scope::All, Actor::User, "now", USER, "dashboard").await;
+    // Before the rows load, with the database away, someone halts everything: newer than the database's RESUME of
+    // ALL, and not in its rows yet when they load.
+    b.0.lock().unwrap().down = Some(BackendError::Unavailable("gone".into()));
+    let saved = api::halts::halt(&st, Scope::All, Actor::User, "now", USER, "dashboard").await;
+    assert!(!saved);
+    b.0.lock().unwrap().down = None;
     assert!(!st.halts.loaded());
     assert!(api::halts::load(&st).await);
     assert!(st.halts.loaded());
