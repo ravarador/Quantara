@@ -934,7 +934,7 @@ CASES = {
         # Telegram and the halts (B43 part 2).
         case('TG1 commands from any chat count', [(TGS, '    if tg.with(|g| g.chat.as_ref().map(|c| c.chat_id)) != Some(chat_id) {', '    if false {')], TG_TEST, expect='halt_and_status_answer_your_chat_alone'),
         case('TG2 a group connects as the chat', [(TGS, '        && m.chat.kind == "private"\n', '')], TG_TEST, expect='your_chat_connects_with_the_pin'),
-        case('TG3 a code that works twice', [(TGS, '                    g.chat_loaded = true;\n                    g.pairing = None;\n                });\n                tracing::warn!(event = "TELEGRAM_CONNECTED"', '                    g.chat_loaded = true;\n                });\n                tracing::warn!(event = "TELEGRAM_CONNECTED"')], TG_TEST, expect='your_chat_connects_with_the_pin'),
+        case('TG3 a code that works twice', [(TGS, '                    g.chat_loaded = true;\n                    g.pairing = None;\n                });\n                tracing::warn!(event = "TELEGRAM_CONNECTED"', '                    g.chat_loaded = true;\n                });\n                tracing::warn!(event = "TELEGRAM_CONNECTED"')], TG_TEST, expect='a_code_connects_for_10_minutes_and_not_after'),
         case('TG4 an expired code still connects', [(TGS, '    let pairing = tg.with(|g| {\n        let now = Utc::now();\n        if g.pairing.as_ref().is_some_and(|p| p.expires_utc <= now) {', '    let pairing = tg.with(|g| {\n        let now = Utc::now();\n        if g.pairing.as_ref().is_some_and(|p| p.expires_utc <= now - chrono::Duration::days(1)) {')], TG_TEST, expect='a_code_connects_for_10_minutes_and_not_after'),
         case('TG5 a code without the PIN', [(TGS, '    let u = require_pin(&st, &a, req.pin).await?;\n    let Some(token) = read_token(&st).await else {', '    let _ = req.pin;\n    let u = st.backend.user().await?.ok_or(ApiError::AuthRequired)?;\n    let Some(token) = read_token(&st).await else {')], TG_TEST, expect='your_chat_connects_with_the_pin'),
         case('TG6 the offset not moved past the update handled', [(TGS, 'offset = offset.max(u.update_id + 1);', 'offset = offset.max(u.update_id);')], TG_TEST, expect='each_command_is_handled_once'),
@@ -981,7 +981,7 @@ CASES = {
         case("N14 an alert loaded twice after a restart", [(NT, "            if g.find(a.id).is_some() {\n                continue;\n            }\n", "")], NOTIFY_TEST),
         case("N15 the kind the database gives trusted over the key's", [(NT, "            a.kind = kind_of(&a.key);\n", "")], NOTIFY_TEST),
         # The Bot API client (B43 part 2): the token never leaves in a message or a Debug.
-        case('TN1 an error that keeps the URL with the token', [(NTG, '    let e = e.without_url();\n', '')], NOTIFY_TEST, expect='an_error_never_holds_the_token'),
+        case('TN1 an error that keeps the URL with the token', [(NTG, '    let e = e.without_url();\n', '')], NOTIFY_TEST, expect='an_error_after_connecting_never_holds_the_token_either'),
         case("TN2 the bot's Debug shows the token", [(NTG, '        write!(f, "Bot {{ base: {:?}, token: *** }}", self.base)', '        write!(f, "Bot {{ base: {:?}, token: {} }}", self.base, self.token.expose())')], NOTIFY_TEST, expect='the_token_never_prints'),
     ],
     "tradingd": [

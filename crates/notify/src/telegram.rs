@@ -279,4 +279,31 @@ mod tests {
         assert!(!e.to_string().contains("secret-token"), "{e}");
         assert!(!format!("{e:?}").contains("secret-token"), "{e:?}");
     }
+
+    #[tokio::test]
+    async fn an_error_after_connecting_never_holds_the_token_either() {
+        // Something listens and hangs up before answering: not a connect error or a timeout, so the error's own
+        // words are kept, and reqwest puts the URL in them.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                drop(s);
+            }
+        });
+        let token = "123456789:AAH-secret-token-for-the-test_0000000";
+        let bot = Bot::at(
+            &format!("http://127.0.0.1:{port}"),
+            Secret::new(token.into()),
+        )
+        .unwrap();
+        let e = bot.me().await.unwrap_err();
+        let TgError::Network(m) = &e else {
+            panic!("{e:?}")
+        };
+        assert_ne!(m, "couldn't connect");
+        assert_ne!(m, "no answer in time");
+        assert!(!e.to_string().contains("secret-token"), "{e}");
+        assert!(!format!("{e:?}").contains("secret-token"), "{e:?}");
+    }
 }
