@@ -168,6 +168,9 @@ AQ = "crates/api/src/sql.rs"
 AT = "crates/api/src/types.rs"
 SV = "crates/store/src/views.rs"
 AST = "crates/api/src/status.rs"
+# The limits (B42): the API's rules, the database calls, and the in-memory backend's copy of the trigger.
+AL = "crates/api/src/limits.rs"
+SL = "crates/store/src/limits.rs"
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -767,6 +770,31 @@ CASES = {
         case("AP7 hashes in lower case, unlike the 5:00 PM anchor", [(AQ, "                    row_hash: ops::audit::hex(&r.row_hash),", "                    row_hash: ops::audit::hex(&r.row_hash).to_lowercase(),")], API_TEST),
         case("AP8 the chain check a GET, which the CSRF layer lets through", [(AS, '.route("/v1/audit/verify", post(routes::audit_verify::<B>))', '.route("/v1/audit/verify", get(routes::audit_verify::<B>).post(routes::audit_verify::<B>))')], API_TEST),
         case("AP9 a broken chain reported as whole", [(AR, "        first_bad_seq: c.first_bad,", "        first_bad_seq: None,")], API_TEST),
+        # The limits (B42; Doc 7, 7.7): what waits, what takes the PIN, and what the database writes.
+        case("LM1 a Paper or Live raise applied at once", [(AL, "    let waits = broker && !loosened.is_empty();", "    let waits = false && !loosened.is_empty();")], API_TEST),
+        case("LM2 Live treated as Virtual", [(AL, "    let broker = env != Env::Virtual;", "    let broker = env == Env::Paper;")], API_TEST),
+        case("LM3 a mixed change waits whole, its lowerings too", [(AL, "    } else if tightened.is_empty() && !waiting {", "    } else if !waiting {")], API_TEST),
+        case("LM4 a raise saved while another waits leaves that one waiting", [(AL, "    } else if tightened.is_empty() && !waiting {", "    } else if tightened.is_empty() {")], API_TEST),
+        case("LM5 the set that starts now takes the raises too", [(AL, "        for key in &tightened {", "        for key in tightened.iter().chain(&loosened) {")], API_TEST),
+        case("LM6 the minimum price's column misnamed", [(AL, '"minPriceUsd", "MinPrice",', '"minPriceUsd", "MinPriceUsd",')], API_TEST),
+        case("LM7 one limit's value read from another's field", [(AL, "    spec!(dec max_drawdown_pct,", "    spec!(dec max_daily_loss_pct,")], API_TEST),
+        case("LM8 an exclusive minimum taken as inclusive", [(AL, "    let above = if s.min_exclusive { d > lo } else { d >= lo };", "    let above = d >= lo;")], API_TEST),
+        case("LM9 decimal places not checked", [(AL, "    if d.normalize().scale() > s.decimals {", "    if d.normalize().scale() > s.decimals + 6 {")], API_TEST),
+        case("LM10 decimals taken as JSON numbers", [(AL, "            .as_str()\n            .and_then(plain_decimal)", "            .as_str()\n            .map(str::to_string)\n            .or_else(|| v.as_f64().map(|f| f.to_string()))\n            .and_then(|t| plain_decimal(&t))")], API_TEST),
+        case("LM11 a raise without the PIN", [(AR, "        if plan.needs_pin && !pin_checked {", "        if false && plan.needs_pin && !pin_checked {")], API_TEST),
+        case("LM12 lowering asks for the PIN, so it fails while PIN actions are locked", [(AL, "        needs_pin: waits,", "        needs_pin: broker,")], API_TEST),
+        case("LM13 a first Paper set without the PIN", [(AL, "            needs_pin: broker,", "            needs_pin: false,")], API_TEST),
+        case("LM14 a raise waits exactly 15 minutes, which the trigger refuses 2% of the time", [(SL, "pub const COOLING_OFF_MS: i64 = 905_000;", "pub const COOLING_OFF_MS: i64 = 900_000;")], API_TEST),
+        case("LM15 a change worked out on limits that moved since is saved", [(SL, "IF ISNULL(@cur, 0) <> ISNULL(@P4, 0) OR ISNULL(@last, 0) <> ISNULL(@P5, 0)", "IF 1 = 0")], API_TEST),
+        case("LM16 no audit row in the database", [(SL, "         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'LIMITS_CHANGED', @Env = @P3,\n             @EntityType = 'RiskLimitSet', @EntityId = @entity, @DetailsJson = @d;\n", "")], API_TEST),
+        case("LM17 a replaced raise still shown as waiting, from the database", [(SL, "(r.Seq > ISNULL(cur.Seq, 0) AND r.EffectiveFromUtc > @now)", "(r.EffectiveFromUtc > @now)")], API_TEST),
+        case("LM18 every environment's limits read for one", [(SL, "WHERE r.Env = @P1 AND (", "WHERE @P1 = @P1 AND (")], API_TEST),
+        case("LM19 a replaced raise still shown as waiting, in memory", [(AB, "|| (s.seq > cur.unwrap_or(0) && s.effective_from_utc > db_now)", "|| s.effective_from_utc > db_now")], API_TEST),
+        case("LM20 a change that lost a race refused instead of worked out again", [(AR, "        let Some(written) = st.backend.save_limits(&write).await? else {\n            continue;\n        };", "        let Some(written) = st.backend.save_limits(&write).await? else {\n            return Err(ApiError::internal(\"raced\"));\n        };")], API_TEST),
+        case("LM21 a replaced raise not reported", [(AR, "            replaced_pending: !waiting.is_empty(),", "            replaced_pending: false,")], API_TEST),
+        case("LM22 202 for a change that applies now", [(AR, "        let status = if cooling_off {", "        let status = if true {")], API_TEST),
+        case("LM23 a reason of any length", [(AR, ".is_some_and(|r| r.chars().count() > REASON_MAX)", ".is_some_and(|r| r.chars().count() > REASON_MAX * 10)")], API_TEST),
+        case("LM24 the audit row without what changed", [(AR, '            "changes": changes,', '            "changes": serde_json::json!({}),')], API_TEST),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -823,8 +851,8 @@ CASES = {
         case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
     ],
     "browser": [
-        # The spike's 7 browser plants (spikes/apicheck/mutate_browser.py), now against the real API. The PIN plant
-        # is on the PIN change, since limits come in B42; the cooling-off plant waits for them too.
+        # The spike's 7 browser plants (spikes/apicheck/mutate_browser.py), now against the real API, with the PIN
+        # plant on the PIN change; the spike's limit plants, the PIN and the cooling-off, are BR12 and BR13.
         case("BR1 no CSRF layer", [(AS, "        .layer(tower_http::csrf::CsrfLayer::new());", ";")], BROWSER_TEST, expect="a page from another site cannot use your session"),
         case("BR2 no Host allowlist", [(AS, "    let app = if with_host_check {", "    let app = if with_host_check && false {")], BROWSER_TEST, expect="a DNS-rebinding page is stopped by the Host allowlist"),
         case("BR3 the cookie readable by scripts", [(AR, ".http_only(true)", ".http_only(false)")], BROWSER_TEST, expect="signing in sets a session cookie that page scripts cannot read"),
@@ -837,6 +865,10 @@ CASES = {
         case("BR9 Paper in Virtual's colour", [(CSS, ".shell-paper {\n  --env: var(--paper);", ".shell-paper {\n  --env: var(--virtual);")], BROWSER_TEST, expect="every page shows its environment, in all three"),
         case("BR10 Zod's eval probe, which breaks the page's security policy", [(UC, "z.config({ jitless: true })", "z.config({ jitless: false })")], BROWSER_TEST, expect="every page shows its environment, in all three"),
         case("BR11 the stylesheet left out of the build", [("ui/src/main.tsx", "import './styles.css'\n", "")], BROWSER_TEST, expect="every page shows its environment, in all three"),
+        # The limits (B42).
+        case("BR12 a Paper raise without the PIN", [(AR, "        if plan.needs_pin && !pin_checked {", "        if false && plan.needs_pin && !pin_checked {")], BROWSER_TEST, expect="a Paper raise needs the right PIN and starts 15 minutes later"),
+        case("BR13 a Paper raise applied at once", [(AL, "    let waits = broker && !loosened.is_empty();", "    let waits = false && !loosened.is_empty();")], BROWSER_TEST, expect="a Paper raise needs the right PIN and starts 15 minutes later"),
+        case("BR14 Live saves without asking to confirm", [("ui/src/pages/Settings.tsx", "    if (env === 'live' && !confirming) {", "    if (env === 'paper' && !confirming) {")], BROWSER_TEST, expect="a Live raise asks to confirm and for the PIN"),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.

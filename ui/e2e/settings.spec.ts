@@ -1,0 +1,68 @@
+// The Settings page in a real browser (Stage 5, B42; Doc 7, 7.7): a lowering applies at once and shows on the audit
+// page, a Live raise asks to confirm and for the PIN and then waits with its countdown, and the waiting change can be
+// cancelled.
+import { expect, test, type Page } from '@playwright/test'
+import { DASH, PIN, signIn } from './helpers'
+
+function row(page: Page, key: string) {
+  return page.getByTestId(`limit-${key}`)
+}
+
+/** The value in effect, as the page shows it. */
+async function inEffect(page: Page, key: string): Promise<string> {
+  return (await row(page, key).locator('td').first().textContent()) ?? ''
+}
+
+test('lowering a Paper limit applies at once, and its audit row says what changed', async ({ page }) => {
+  await signIn(page)
+  await page.goto(`${DASH}/paper/settings`)
+  await expect(page.getByRole('heading', { level: 1, name: 'Paper settings' })).toBeVisible()
+  const was = Number(await inEffect(page, 'maxOpenPositions'))
+  await row(page, 'maxOpenPositions').getByRole('textbox').fill(String(was - 1))
+  await expect(row(page, 'maxOpenPositions')).toContainText('Lowers risk: applies now')
+  await expect(page.getByLabel('Your PIN')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByRole('status')).toHaveText('Saved. It applies now.')
+  await expect(row(page, 'maxOpenPositions').locator('td').first()).toHaveText(String(was - 1))
+  await page.getByRole('navigation', { name: 'Pages' }).getByRole('link', { name: 'Audit' }).click()
+  const newest = page.locator('[data-testid^="audit-row-"]').first()
+  await expect(newest).toContainText('LIMITS_CHANGED')
+  await expect(newest).toContainText(`"maxOpenPositions":{"from":${was},"to":${was - 1}}`)
+})
+
+test('a Live raise asks to confirm and for the PIN, then waits 15 minutes with its countdown, and can be cancelled', async ({ page }) => {
+  await signIn(page)
+  await page.goto(`${DASH}/live/settings`)
+  await expect(page.getByRole('heading', { level: 1, name: 'Live settings' })).toBeVisible()
+  await expect(page.getByTestId('live-banner')).toBeVisible()
+  const was = Number(await inEffect(page, 'maxTradesPerDay'))
+  await row(page, 'maxTradesPerDay').getByRole('textbox').fill(String(was + 5))
+  await expect(page.getByTestId('limits-summary')).toHaveText('1 change: 1 raises risk, needs your PIN and waits 15 min 5 s.')
+  const save = page.getByRole('button', { name: 'Save changes' })
+  await expect(save).toBeDisabled()
+  await page.getByLabel('Your PIN').fill(PIN)
+  await save.click()
+  const confirm = page.getByRole('alertdialog', { name: 'Confirm the Live change' })
+  await expect(confirm).toContainText('Live trades real money at IBKR')
+  await confirm.getByRole('button', { name: 'Yes, change Live’s limits' }).click()
+  await expect(page.getByRole('status')).toContainText('The raises apply at')
+  const waiting = page.getByTestId('pending')
+  await expect(waiting).toContainText(/\(in 1[45] min \d+ s\)/)
+  await expect(waiting).toContainText(`Max entries a day: ${was} → ${was + 5}`)
+  expect(await inEffect(page, 'maxTradesPerDay')).toBe(String(was))
+  await waiting.getByRole('button', { name: 'Cancel the waiting change' }).click()
+  await expect(page.getByRole('status')).toHaveText('Cancelled the waiting change. The limits in effect stay as they are.')
+  await expect(page.getByTestId('pending')).toHaveCount(0)
+  expect(await inEffect(page, 'maxTradesPerDay')).toBe(String(was))
+})
+
+test('a Virtual raise applies at once without the PIN', async ({ page }) => {
+  await signIn(page)
+  await page.goto(`${DASH}/virtual/settings`)
+  const was = Number(await inEffect(page, 'maxTradesPerDay'))
+  await row(page, 'maxTradesPerDay').getByRole('textbox').fill(String(was + 1))
+  await expect(page.getByLabel('Your PIN')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByRole('status')).toHaveText('Saved. It applies now.')
+  await expect(row(page, 'maxTradesPerDay').locator('td').first()).toHaveText(String(was + 1))
+})

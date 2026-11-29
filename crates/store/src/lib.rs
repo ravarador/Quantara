@@ -4,6 +4,7 @@
 //! Cargo.toml.
 
 pub mod conn;
+pub mod limits;
 pub mod migrate;
 pub mod tables;
 pub mod views;

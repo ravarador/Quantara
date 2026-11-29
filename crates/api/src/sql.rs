@@ -1,9 +1,12 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
-use crate::backend::{Backend, BackendError, ChainCheck, IdKind, Res, UserRecord};
+use crate::backend::{
+    Backend, BackendError, ChainCheck, IdKind, LimitsSnapshot, LimitsWrite, Res, StoredSet,
+    UserRecord, WrittenSet,
+};
 use crate::types::{Account, AuditEntry, Env, Order};
 use chrono::{DateTime, Utc};
-use store::{Pool, StoreError, tables, views};
+use store::{Pool, StoreError, limits, tables, views};
 use uuid::Uuid;
 
 pub struct SqlBackend {
@@ -163,6 +166,58 @@ impl Backend for SqlBackend {
                 })
             })
             .collect()
+    }
+
+    async fn limits(&self, env: Env) -> Res<LimitsSnapshot> {
+        let snap = with_conn!(self, c => limits::snapshot(c, env.domain().as_str()))?;
+        let sets = snap
+            .sets
+            .into_iter()
+            .map(|s| {
+                Ok(StoredSet {
+                    seq: s.seq,
+                    limit_set_id: Uuid::from_u128(s.limit_set_id),
+                    account_id: Uuid::from_u128(s.account_id),
+                    env: env_from_db(&s.env)?,
+                    limits: s.limits,
+                    effective_from_utc: s.effective_from_utc,
+                    created_utc: s.created_utc,
+                    created_by: s.created_by,
+                    reason: s.reason,
+                })
+            })
+            .collect::<Res<Vec<_>>>()?;
+        Ok(LimitsSnapshot {
+            db_now: snap.db_now,
+            sets,
+        })
+    }
+
+    async fn save_limits(&self, w: &LimitsWrite) -> Res<Option<Vec<WrittenSet>>> {
+        let details = serde_json::Value::Object(w.details.clone()).to_string();
+        let change = limits::Change {
+            username: &w.username,
+            account_id: w.account_id.as_u128(),
+            env: w.env.domain().as_str(),
+            expected_effective: w.expected_effective,
+            expected_latest: w.expected_latest,
+            now: w.now.as_ref(),
+            later: w.later.as_ref(),
+            reason: w.reason.as_deref(),
+            details_json: &details,
+        };
+        let saved = with_conn!(self, c => limits::save(c, &change))?;
+        Ok(saved.map(|rows| {
+            rows.into_iter()
+                .map(|r| WrittenSet {
+                    seq: r.seq,
+                    limit_set_id: Uuid::from_u128(r.limit_set_id),
+                    effective_from_utc: r.effective_from_utc,
+                    created_utc: r.created_utc,
+                    waits: r.waits,
+                })
+                .collect()
+        }))
     }
 
     async fn audit_check(&self) -> Res<ChainCheck> {

@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod backend;
+pub mod limits;
 pub mod problem;
 pub mod routes;
 pub mod server;

@@ -310,6 +310,77 @@ input {
   max-width: 600px;
 }
 
+.limits-account + .limits-account {
+  margin-top: 24px;
+}
+.limits th[scope='row'] {
+  font-weight: 600;
+}
+.limits .note {
+  font-weight: 400;
+  font-size: 0.8rem;
+}
+.limits input.value {
+  width: 9em;
+}
+.limits input[aria-invalid='true'] {
+  border-color: var(--bad);
+}
+.limits tr.raise td.change {
+  color: var(--warn);
+  font-weight: 600;
+}
+.limits tr.lower td.change {
+  color: var(--good);
+  font-weight: 600;
+}
+.field-problem {
+  font-size: 0.8rem;
+}
+.settings form > label {
+  display: grid;
+  gap: 4px;
+  max-width: 420px;
+  margin: 12px 0;
+}
+.summary {
+  font-weight: 600;
+}
+.warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+.pending {
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--warn);
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 12px 0;
+}
+.pending ul {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+.confirm {
+  border: 2px solid var(--live);
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 12px 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.confirm p {
+  margin: 0;
+  flex-basis: 100%;
+}
+button.danger {
+  background: var(--live);
+  border-color: var(--live);
+  color: #fff;
+}
+
 @media (max-width: 640px) {
   .switcher {
     margin-left: 0;

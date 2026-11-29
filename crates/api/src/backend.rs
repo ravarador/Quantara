@@ -88,7 +88,78 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Res<Vec<AuditEntry>>> + Send;
     /// `ops.usp_VerifyAuditChain`.
     fn audit_check(&self) -> impl Future<Output = Res<ChainCheck>> + Send;
+    /// The environment's limit sets that matter now: each account's set in effect and the sets waiting after it.
+    fn limits(&self, env: Env) -> impl Future<Output = Res<LimitsSnapshot>> + Send;
+    /// Saves a limit change and its audit row together. `None`, with nothing saved, when the account's limits moved
+    /// since the change was worked out, so it is worked out again.
+    fn save_limits(
+        &self,
+        w: &LimitsWrite,
+    ) -> impl Future<Output = Res<Option<Vec<WrittenSet>>>> + Send;
 }
+
+/// One stored limit set (`trd.RiskLimitSet`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSet {
+    pub seq: i64,
+    pub limit_set_id: Uuid,
+    pub account_id: Uuid,
+    pub env: Env,
+    pub limits: risk::Limits,
+    pub effective_from_utc: DateTime<Utc>,
+    pub created_utc: DateTime<Utc>,
+    pub created_by: String,
+    pub reason: Option<String>,
+}
+
+/// [`Backend::limits`]: the sets, oldest first within each account, and the database's clock when it read them. A
+/// set is waiting when it starts after `db_now`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitsSnapshot {
+    pub db_now: DateTime<Utc>,
+    pub sets: Vec<StoredSet>,
+}
+
+impl LimitsSnapshot {
+    /// One account's set in effect, and the sets waiting after it.
+    pub fn of(&self, account: Uuid) -> (Option<&StoredSet>, Vec<&StoredSet>) {
+        let mine = self.sets.iter().filter(|s| s.account_id == account);
+        let (waiting, started): (Vec<&StoredSet>, Vec<&StoredSet>) =
+            mine.partition(|s| s.effective_from_utc > self.db_now);
+        (started.into_iter().max_by_key(|s| s.seq), waiting)
+    }
+}
+
+/// A limit change to save: at most a set that starts now and one that starts when the cooling-off ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitsWrite {
+    pub username: String,
+    pub env: Env,
+    pub account_id: Uuid,
+    /// The set in effect and the newest set when the change was worked out.
+    pub expected_effective: Option<i64>,
+    pub expected_latest: Option<i64>,
+    pub now: Option<risk::Limits>,
+    pub later: Option<risk::Limits>,
+    pub reason: Option<String>,
+    /// The audit row's details; the backend adds `effectiveFromUtc`, when the whole change applies.
+    pub details: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A set [`Backend::save_limits`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenSet {
+    pub seq: i64,
+    pub limit_set_id: Uuid,
+    pub effective_from_utc: DateTime<Utc>,
+    pub created_utc: DateTime<Utc>,
+    /// It starts when the cooling-off ends.
+    pub waits: bool,
+}
+
+/// What a Paper or Live raise waits, by the database's clock: 15 minutes and 5 seconds (Doc 7, 7.7).
+pub const COOLING_OFF: chrono::Duration =
+    chrono::Duration::milliseconds(store::limits::COOLING_OFF_MS);
 
 /// What the audit chain check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +184,10 @@ pub struct Memory {
     pub resets: Option<i64>,
     pub accounts: BTreeMap<Uuid, Account>,
     pub orders: BTreeMap<Uuid, Order>,
+    /// `trd.RiskLimitSet`, in `Seq` order.
+    pub limit_sets: Vec<StoredSet>,
+    /// Sets that another change writes just before the next saves, one each, to test a change that races another.
+    pub racing: Vec<StoredSet>,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
 }
@@ -198,6 +273,19 @@ fn push_audit(m: &mut Memory, action: &str, username: Option<&str>) {
         None => serde_json::json!({ "knownUser": false, "via": "dashboard" }),
     };
     let event = ops::audit::Event::new(ops::audit::Actor::User, action).details(&details);
+    push_event(m, event, username);
+}
+
+fn audit_env(e: Env) -> ops::health::Env {
+    match e {
+        Env::Virtual => ops::health::Env::Virtual,
+        Env::Paper => ops::health::Env::Paper,
+        Env::Live => ops::health::Env::Live,
+    }
+}
+
+fn push_event(m: &mut Memory, event: ops::audit::Event, username: Option<&str>) {
+    let action = event.action.clone();
     let at = ops::audit::to_millis(now(m));
     let id = Uuid::new_v4().as_u128();
     let prev_hash = m.chain.last().map_or(ops::audit::GENESIS, |r| r.row_hash);
@@ -211,7 +299,23 @@ fn push_audit(m: &mut Memory, action: &str, username: Option<&str>) {
         prev_hash,
         row_hash,
     });
-    m.audit.push((action.into(), username.map(str::to_string)));
+    m.audit.push((action, username.map(str::to_string)));
+}
+
+/// Mirrors `TR_RiskLimitSet_CoolingOff`: a Paper or Live set that starts within 15 minutes may not loosen any limit
+/// of the set in effect before it.
+fn cooling_off_refuses(m: &Memory, new: &StoredSet, now: DateTime<Utc>) -> bool {
+    if new.env == Env::Virtual || new.effective_from_utc >= now + chrono::Duration::minutes(15) {
+        return false;
+    }
+    let cur = m
+        .limit_sets
+        .iter()
+        .filter(|p| {
+            p.account_id == new.account_id && p.seq < new.seq && p.effective_from_utc <= now
+        })
+        .max_by_key(|p| p.seq);
+    cur.is_some_and(|c| !c.limits.loosened_by(&new.limits).is_empty())
 }
 
 fn audit_entry(r: &ops::audit::Row) -> AuditEntry {
@@ -379,6 +483,115 @@ impl Backend for MemoryBackend {
                 rows_checked: i64::try_from(v.rows_checked).unwrap_or(i64::MAX),
                 last_hash: v.last_hash,
             })
+        })
+    }
+
+    async fn limits(&self, env: Env) -> Res<LimitsSnapshot> {
+        self.with(|m| {
+            let db_now = ops::audit::to_millis(now(m));
+            let effective = |account: Uuid| {
+                m.limit_sets
+                    .iter()
+                    .filter(|s| s.account_id == account && s.effective_from_utc <= db_now)
+                    .map(|s| s.seq)
+                    .max()
+            };
+            let mut sets: Vec<StoredSet> = m
+                .limit_sets
+                .iter()
+                .filter(|s| s.env == env)
+                .filter(|s| {
+                    let cur = effective(s.account_id);
+                    cur == Some(s.seq)
+                        || (s.seq > cur.unwrap_or(0) && s.effective_from_utc > db_now)
+                })
+                .cloned()
+                .collect();
+            sets.sort_by_key(|s| (s.account_id, s.seq));
+            Ok(LimitsSnapshot { db_now, sets })
+        })
+    }
+
+    async fn save_limits(&self, w: &LimitsWrite) -> Res<Option<Vec<WrittenSet>>> {
+        self.with(|m| {
+            let t = ops::audit::to_millis(now(m));
+            if !m.racing.is_empty() {
+                let mut other = m.racing.remove(0);
+                other.seq = m.limit_sets.last().map_or(0, |s| s.seq) + 1;
+                m.limit_sets.push(other);
+            }
+            let mine = || m.limit_sets.iter().filter(|s| s.account_id == w.account_id);
+            let cur = mine()
+                .filter(|s| s.effective_from_utc <= t)
+                .map(|s| s.seq)
+                .max();
+            let last = mine().map(|s| s.seq).max();
+            if cur != w.expected_effective || last != w.expected_latest {
+                return Ok(None);
+            }
+            if !m
+                .accounts
+                .get(&w.account_id)
+                .is_some_and(|a| a.env == w.env)
+            {
+                return Err(BackendError::Failed(
+                    "547: the account isn't in this environment (FK_Limits_Account)".into(),
+                ));
+            }
+            let mut seq = m.limit_sets.last().map_or(0, |s| s.seq);
+            let mut new = Vec::new();
+            for (limits, waits) in [(&w.now, false), (&w.later, true)] {
+                let Some(limits) = limits else { continue };
+                seq += 1;
+                new.push(StoredSet {
+                    seq,
+                    limit_set_id: Uuid::new_v4(),
+                    account_id: w.account_id,
+                    env: w.env,
+                    limits: limits.clone(),
+                    effective_from_utc: if waits { t + COOLING_OFF } else { t },
+                    created_utc: t,
+                    created_by: w.username.clone(),
+                    reason: w.reason.clone(),
+                });
+            }
+            let Some(entity) = new.last().map(|s| s.limit_set_id) else {
+                return Err(BackendError::Failed("a limit change with no sets".into()));
+            };
+            // The trigger sees each INSERT after the ones before it, as in SQL Server.
+            let before = m.limit_sets.len();
+            for s in &new {
+                if cooling_off_refuses(m, s, t) {
+                    m.limit_sets.truncate(before);
+                    return Err(BackendError::Failed(
+                        "51010: Raising a Paper or Live risk limit needs a 15-minute cooling-off."
+                            .into(),
+                    ));
+                }
+                m.limit_sets.push(s.clone());
+            }
+            let eff = new.iter().map(|s| s.effective_from_utc).max().unwrap_or(t);
+            let mut details = w.details.clone();
+            details.insert(
+                "effectiveFromUtc".into(),
+                serde_json::Value::String(format!("{}Z", ops::audit::time_text(eff))),
+            );
+            let event = ops::audit::Event::new(ops::audit::Actor::User, "LIMITS_CHANGED")
+                .env(audit_env(w.env))
+                .entity("RiskLimitSet", entity.as_u128())
+                .details(&serde_json::Value::Object(details));
+            push_event(m, event, Some(&w.username));
+            Ok(Some(
+                new.iter()
+                    .map(|s| WrittenSet {
+                        seq: s.seq,
+                        limit_set_id: s.limit_set_id,
+                        effective_from_utc: s.effective_from_utc,
+                        created_utc: s.created_utc,
+                        waits: s.effective_from_utc > t,
+                    })
+                    .collect(),
+            ))
         })
     }
 }

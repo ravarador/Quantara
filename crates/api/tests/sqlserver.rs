@@ -655,3 +655,255 @@ async fn the_audit_page_reads_the_log_and_checks_its_chain_as_the_service() {
     );
     db.drop_db().await;
 }
+
+/// The fixtures' limits for each account, as `trd.vEffectiveRiskLimits` has them now: (account's last digit,
+/// MaxOpenPositions, MaxTradesPerDay, HoldThroughEarnings).
+async fn effective_limits(db: &TestDb) -> Vec<(u8, i32, i32, bool)> {
+    let rows = db
+        .admin()
+        .await
+        .simple_query(
+            "SELECT RIGHT(CONVERT(VARCHAR(36), AccountId), 1), MaxOpenPositions, MaxTradesPerDay, HoldThroughEarnings
+             FROM trd.vEffectiveRiskLimits ORDER BY AccountId;",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|r| {
+            (
+                r.get::<&str, _>(0).unwrap().parse().unwrap(),
+                r.get(1).unwrap(),
+                r.get(2).unwrap(),
+                r.get(3).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Stands in for the 15 minutes passing: moves the account's waiting rows back by 906 seconds, as the administrator,
+/// past the append-only trigger, which the service's own login can't do.
+async fn wait_out_the_cooling_off(db: &TestDb) {
+    batch(
+        &mut db.admin().await,
+        "DISABLE TRIGGER trd.TR_RiskLimitSet_AppendOnly ON trd.RiskLimitSet;
+         UPDATE trd.RiskLimitSet SET EffectiveFromUtc = DATEADD(SECOND, -906, EffectiveFromUtc),
+             CreatedUtc = DATEADD(SECOND, -906, CreatedUtc)
+         WHERE EffectiveFromUtc > SYSUTCDATETIME();
+         ENABLE TRIGGER trd.TR_RiskLimitSet_AppendOnly ON trd.RiskLimitSet;",
+    )
+    .await;
+}
+
+const PAPER_ACCOUNT: &str = "00000000-0000-0000-0002-000000000002";
+
+fn limits_change(account: &str, changes: serde_json::Value, pin: Option<&str>) -> String {
+    let mut body = serde_json::json!({ "accountId": account, "changes": changes });
+    if let Some(p) = pin {
+        body["pin"] = serde_json::json!(p);
+    }
+    body.to_string()
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn limits_on_real_rows_lower_at_once_and_raise_after_the_databases_cooling_off() {
+    let db = TestDb::create("limits").await;
+    batch(&mut db.admin().await, FIXTURES).await;
+    let (st, app) = with_user(&db).await;
+    let c = signed_in(&app).await;
+    let get = |env: &'static str| {
+        let (app, c) = (app.clone(), c.clone());
+        async move {
+            let a = send(
+                &app,
+                browser("GET", &format!("/api/v1/env/{env}/limits"), Some(&c), ""),
+            )
+            .await;
+            assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+            a.json["accounts"][0].clone()
+        }
+    };
+    let p = get("paper").await;
+    assert_eq!(p["accountId"], PAPER_ACCOUNT);
+    assert_eq!(p["effective"]["values"]["riskPerTradePct"], "0.5");
+    assert_eq!(p["effective"]["values"]["maxOrderValueCad"], "5000");
+    assert_eq!(p["effective"]["createdBy"], "test");
+    assert_eq!(p["pending"], serde_json::json!([]));
+    assert_eq!(
+        effective_limits(&db).await,
+        [(1, 5, 20, false), (2, 5, 20, false), (3, 5, 20, false)]
+    );
+
+    // A lowering applies at once and takes no PIN.
+    let post = |body: String| {
+        let (app, c) = (app.clone(), c.clone());
+        async move {
+            send(
+                &app,
+                browser("POST", "/api/v1/env/paper/limits", Some(&c), &body),
+            )
+            .await
+        }
+    };
+    let a = post(limits_change(
+        PAPER_ACCOUNT,
+        serde_json::json!({"maxOpenPositions": 4}),
+        None,
+    ))
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(effective_limits(&db).await[1], (2, 4, 20, false));
+
+    // A raise takes the PIN and starts 905 seconds from the database's clock.
+    let raise = serde_json::json!({"maxTradesPerDay": 30, "maxOpenPositions": 3, "holdThroughEarnings": true});
+    let a = post(limits_change(PAPER_ACCOUNT, raise.clone(), None)).await;
+    assert!(a.is(StatusCode::FORBIDDEN, "PIN_REQUIRED"), "{}", a.text);
+    let a = post(limits_change(PAPER_ACCOUNT, raise, Some(PIN))).await;
+    assert_eq!(a.status, StatusCode::ACCEPTED, "{}", a.text);
+    assert_eq!(
+        a.json["sets"].as_array().unwrap().len(),
+        2,
+        "lowerings now, the whole change later: {}",
+        a.text
+    );
+    let waits = db
+        .admin()
+        .await
+        .simple_query(
+            "SELECT DATEDIFF(MILLISECOND, CreatedUtc, EffectiveFromUtc), DATEDIFF(MILLISECOND, SYSUTCDATETIME(), EffectiveFromUtc)
+             FROM trd.RiskLimitSet WHERE EffectiveFromUtc > SYSUTCDATETIME();",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(waits.len(), 1, "one set waits");
+    let (after_created, ahead) = (
+        waits[0].get::<i32, _>(0).unwrap(),
+        waits[0].get::<i32, _>(1).unwrap(),
+    );
+    assert!(
+        (904_000..=905_500).contains(&after_created),
+        "{after_created} ms after it was saved"
+    );
+    assert!(ahead > 900_000, "{ahead} ms from now");
+    assert_eq!(
+        effective_limits(&db).await[1],
+        (2, 3, 20, false),
+        "only the lowering applies now"
+    );
+    let p = get("paper").await;
+    assert_eq!(p["effective"]["values"]["maxOpenPositions"], 3);
+    assert_eq!(p["pending"][0]["values"]["maxTradesPerDay"], 30);
+    assert_eq!(p["pending"][0]["values"]["holdThroughEarnings"], true);
+
+    wait_out_the_cooling_off(&db).await;
+    assert_eq!(
+        effective_limits(&db).await[1],
+        (2, 3, 30, true),
+        "the whole change, once its time has come"
+    );
+    let p = get("paper").await;
+    assert_eq!(p["effective"]["values"]["maxTradesPerDay"], 30);
+    assert_eq!(p["pending"], serde_json::json!([]));
+
+    // A raise that waits, then any newer change, replaces it.
+    let a = post(limits_change(
+        PAPER_ACCOUNT,
+        serde_json::json!({"maxTradesPerDay": 40}),
+        Some(PIN),
+    ))
+    .await;
+    assert_eq!(a.status, StatusCode::ACCEPTED, "{}", a.text);
+    let a = post(limits_change(PAPER_ACCOUNT, serde_json::json!({}), None)).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["replacedPending"], true);
+    wait_out_the_cooling_off(&db).await;
+    assert_eq!(
+        effective_limits(&db).await[1],
+        (2, 3, 30, true),
+        "the replaced raise never applied"
+    );
+    assert_eq!(get("paper").await["pending"], serde_json::json!([]));
+
+    // Virtual and Live were untouched; the rows are written by the service's login with their audit rows.
+    let all = effective_limits(&db).await;
+    assert_eq!((all[0], all[2]), ((1, 5, 20, false), (3, 5, 20, false)));
+    let audit: Vec<_> = db
+        .audit()
+        .await
+        .into_iter()
+        .filter(|r| r.0 == "LIMITS_CHANGED")
+        .collect();
+    assert_eq!(audit.len(), 4, "{audit:?}");
+    assert!(audit.iter().all(|r| r.1), "each names its set");
+    let d = &audit[1].2;
+    assert_eq!(d["username"], USER);
+    assert_eq!(d["via"], "dashboard");
+    assert_eq!(d["accountId"], PAPER_ACCOUNT);
+    assert_eq!(d["tightened"], serde_json::json!(["maxOpenPositions"]));
+    assert_eq!(
+        d["loosened"],
+        serde_json::json!(["maxTradesPerDay", "holdThroughEarnings"])
+    );
+    assert_eq!(
+        d["changes"]["maxTradesPerDay"],
+        serde_json::json!({"from": 20, "to": 30})
+    );
+    assert_eq!(d["coolingOff"], true);
+    assert!(
+        d["effectiveFromUtc"].as_str().unwrap().ends_with('Z'),
+        "{d}"
+    );
+    let by = db
+        .admin()
+        .await
+        .simple_query("SELECT DISTINCT CreatedBy FROM trd.RiskLimitSet WHERE CreatedBy <> N'test';")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(by.len(), 1);
+    assert_eq!(by[0].get::<&str, _>(0), Some(USER));
+    let a = send(&app, browser("POST", "/api/v1/audit/verify", Some(&c), "")).await;
+    assert_eq!(a.json["firstBadSeq"], serde_json::Value::Null, "{}", a.text);
+
+    // The database is the backstop: a raise asked to start now is refused by its trigger (51010) and writes nothing,
+    // and a change worked out on limits that have moved since is refused before anything is written.
+    use api::Backend;
+    let snap = st.backend.limits(api::types::Env::Paper).await.unwrap();
+    let (cur, _) = snap.of(uuid::Uuid::parse_str(PAPER_ACCOUNT).unwrap());
+    let cur = cur.unwrap();
+    let mut up = cur.limits.clone();
+    up.max_trades_per_day += 1;
+    let write = |expected: Option<i64>| api::backend::LimitsWrite {
+        username: USER.into(),
+        env: api::types::Env::Paper,
+        account_id: cur.account_id,
+        expected_effective: expected,
+        expected_latest: expected,
+        now: Some(up.clone()),
+        later: None,
+        reason: None,
+        details: serde_json::Map::new(),
+    };
+    let before = db.audit().await.len();
+    let e = st
+        .backend
+        .save_limits(&write(Some(cur.seq)))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("cooling-off"), "{e}");
+    assert_eq!(
+        st.backend.save_limits(&write(Some(cur.seq - 1))).await,
+        Ok(None)
+    );
+    assert_eq!(db.audit().await.len(), before);
+    assert_eq!(effective_limits(&db).await[1], (2, 3, 30, true));
+    db.drop_db().await;
+}

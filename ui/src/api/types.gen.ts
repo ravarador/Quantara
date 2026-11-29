@@ -6,6 +6,24 @@
 export type Account = { accountId: string, env: Env, name: string, baseCurrency: string, brokerAccountCode: string | null, startingCapital: string | null, status: string, createdUtc: string, };
 
 /**
+ * One account's limits.
+ */
+export type AccountLimits = { accountId: string, accountName: string, 
+/**
+ * None until the first set is saved; until then the engine refuses every entry.
+ */
+effective: LimitSet | null, 
+/**
+ * Sets waiting to start, oldest first. Saving any new change replaces them (Doc 7, 7.7).
+ */
+pending: Array<LimitSet>, 
+/**
+ * Doc 7, 7.2's defaults for this account when it has no limits yet; none when they need an equity that isn't
+ * known yet (Paper and Live take it from IBKR).
+ */
+defaults: LimitValues | null, };
+
+/**
  * One row of the audit log (`ops.AuditLog`), as the audit page shows it (Doc 10, 10.4).
  */
 export type AuditEntry = { seq: number, auditId: string, occurredUtc: string, 
@@ -102,7 +120,95 @@ export type GateView = { open: boolean, reasons: Array<string>, };
  */
 export type Health = { status: string, };
 
+/**
+ * How the Settings page shows and checks one limit, in the order it shows them. The ranges are the database's.
+ */
+export type LimitField = { 
+/**
+ * The name in [`LimitValues`], such as `maxOpenPositions`.
+ */
+key: string, label: string, unit: string | null, note: string | null, kind: LimitKind, 
+/**
+ * The range as decimal strings; none for a flag.
+ */
+min: string | null, 
+/**
+ * The value must be above `min`, not equal to it.
+ */
+minExclusive: boolean, max: string | null, decimals: number, looser: Looser, };
+
+/**
+ * What a limit's value is.
+ */
+export type LimitKind = "decimal" | "count" | "flag";
+
+/**
+ * One saved set of limits.
+ */
+export type LimitSet = { limitSetId: string, values: LimitValues, 
+/**
+ * When it starts (or started), by the database's clock.
+ */
+effectiveFromUtc: string, createdUtc: string, createdBy: string, reason: string | null, };
+
+/**
+ * The 17 risk limits of one set (`trd.RiskLimitSet`; Doc 7, 7.2): percentages, money and prices as decimal strings,
+ * counts as numbers.
+ */
+export type LimitValues = { riskPerTradePct: string, maxPositionPct: string, maxStrategySharePct: string, maxOpenPositions: number, maxTradesPerDay: number, maxOrdersPerMinute: number, maxDailyLossPct: string, maxDrawdownPct: string, maxOvernightExposurePct: string, maxOrderValueCad: string, maxHoldingDays: number, minPriceUsd: string, maxSpreadBps: number, maxParticipationPct: string, allowWeekendHolds: boolean, holdThroughEarnings: boolean, entryCutoffMinutes: number, };
+
+/**
+ * `POST /api/v1/env/{env}/limits`: a change to one account's limits. `changes` holds only the limits that change,
+ * applied to the set in effect when the change is saved; with no set in effect yet it must hold all 17. Raising any
+ * limit in Paper or Live needs the PIN; lowering needs none, even while PIN actions are locked.
+ */
+export type LimitsChange = { accountId: string, changes: Partial<LimitValues>, reason?: string, pin?: string, };
+
+/**
+ * What a limit change saved: 200 when it all applies now, 202 when some of it waits (Doc 4, 4.4).
+ */
+export type LimitsSaved = { accountId: string, 
+/**
+ * One set, or two for a change that tightens some limits and loosens others in Paper or Live: the tightenings
+ * now, the whole change when the wait ends.
+ */
+sets: Array<LimitSet>, 
+/**
+ * The keys of the limits this change lowers and raises, in [`LimitField`] order.
+ */
+tightened: Array<string>, loosened: Array<string>, 
+/**
+ * Some of it waits.
+ */
+coolingOff: boolean, 
+/**
+ * When the whole change applies.
+ */
+effectiveFromUtc: string, 
+/**
+ * It replaced a set that was waiting.
+ */
+replacedPending: boolean, };
+
+/**
+ * `GET /api/v1/env/{env}/limits`: every account of the environment with the limits in effect and any waiting.
+ */
+export type LimitsView = { env: Env, 
+/**
+ * The database's clock, for the countdown to a waiting set.
+ */
+dbNowUtc: string, 
+/**
+ * How long a raise waits here: 15 minutes and 5 seconds in Paper and Live, 0 in Virtual.
+ */
+coolingOffMs: number, fields: Array<LimitField>, accounts: Array<AccountLimits>, };
+
 export type LoginRequest = { username: string, password: string, };
+
+/**
+ * Which way a limit takes more risk.
+ */
+export type Looser = "higher" | "lower";
 
 /**
  * Who is signed in, and whether PIN actions are locked (Doc 4, 4.3).
@@ -118,7 +224,11 @@ export type Order = { intentId: string, accountId: string, env: Env, symbol: str
 /**
  * RFC 9457 problem details, with a stable machine code the UI switches on (Doc 4, 4.7).
  */
-export type Problem = { type: string, title: string, status: number, code: string, detail: string | null, };
+export type Problem = { type: string, title: string, status: number, code: string, detail: string | null, 
+/**
+ * For `VALIDATION`, the body's fields that were refused, by their names in the body, so the page can mark them.
+ */
+fields?: Array<string>, };
 
 /**
  * `GET /api/v1/status`: everything on the health page (Doc 4, 4.4; Doc 10, 10.5 and 10.9).

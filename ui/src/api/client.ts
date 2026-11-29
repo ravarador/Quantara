@@ -12,6 +12,7 @@ const ProblemSchema = z.object({
   status: z.number(),
   code: z.string(),
   detail: z.string().nullable(),
+  fields: z.array(z.string()).optional(),
 })
 
 export class ApiError extends Error {

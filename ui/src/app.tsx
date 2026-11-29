@@ -4,6 +4,7 @@ import { NoSuchPage, Shell } from './components/Shell'
 import { Audit } from './pages/Audit'
 import { Health } from './pages/Health'
 import { Overview } from './pages/Overview'
+import { Settings } from './pages/Settings'
 
 export const routes: RouteObject[] = [
   // Nothing names an environment yet: start in Virtual, where no order can reach IBKR.
@@ -15,6 +16,7 @@ export const routes: RouteObject[] = [
       { index: true, element: <Overview /> },
       { path: 'health', element: <Health /> },
       { path: 'audit', element: <Audit /> },
+      { path: 'settings', element: <Settings /> },
       { path: '*', element: <NoSuchPage /> },
     ],
   },

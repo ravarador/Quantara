@@ -1,12 +1,16 @@
 //! The handlers. Each checks its own session, and where Doc 4, 4.3 asks, the PIN, before it does anything.
 
 use crate::auth::{COOKIE, PIN_LOCK_AFTER, PIN_LOCK_MINUTES};
-use crate::backend::{Backend, BackendError, IdKind, UserRecord};
+use crate::backend::{
+    Backend, BackendError, COOLING_OFF, IdKind, LimitsWrite, StoredSet, UserRecord,
+};
+use crate::limits;
 use crate::problem::ApiError;
 use crate::server::Api;
 use crate::types::{
-    Account, AuditPage, AuditVerdict, ChangePassword, ChangePin, Env, Health, LoginRequest, Me,
-    Order, StatusReport,
+    Account, AccountLimits, AuditPage, AuditVerdict, ChangePassword, ChangePin, Env, Health,
+    LimitSet, LimitValues, LimitsChange, LimitsSaved, LimitsView, LoginRequest, Me, Order,
+    StatusReport,
 };
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -428,4 +432,204 @@ pub async fn audit_verify<B: Backend>(
         last_hash: c.last_hash.map(|h| ops::audit::hex(&h)),
         checked_utc: chrono::Utc::now(),
     }))
+}
+
+fn limit_set(s: &StoredSet) -> LimitSet {
+    LimitSet {
+        limit_set_id: s.limit_set_id,
+        values: LimitValues::from(&s.limits),
+        effective_from_utc: s.effective_from_utc,
+        created_utc: s.created_utc,
+        created_by: s.created_by.clone(),
+        reason: s.reason.clone(),
+    }
+}
+
+/// `GET /api/v1/env/{env}/limits`: each account's limits in effect, and any set waiting to start (Doc 4, 4.4).
+pub async fn limits<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    Path(env): Path<String>,
+) -> Result<Json<LimitsView>, ApiError> {
+    let env = env_of(&env)?;
+    let accounts = st.backend.accounts(env).await?;
+    let snap = st.backend.limits(env).await?;
+    if let Some(s) = snap.sets.iter().find(|s| s.env != env) {
+        return Err(ApiError::internal(format!(
+            "the backend returned limit set {} of another environment",
+            s.limit_set_id
+        )));
+    }
+    let accounts = accounts
+        .iter()
+        .map(|a| {
+            let (effective, waiting) = snap.of(a.account_id);
+            AccountLimits {
+                account_id: a.account_id,
+                account_name: a.name.clone(),
+                effective: effective.map(limit_set),
+                pending: waiting.into_iter().map(limit_set).collect(),
+                defaults: match effective {
+                    None => limits::defaults(env, a.starting_capital),
+                    Some(_) => None,
+                },
+            }
+        })
+        .collect();
+    Ok(Json(LimitsView {
+        env,
+        db_now_utc: snap.db_now,
+        cooling_off_ms: match env {
+            Env::Virtual => 0,
+            Env::Paper | Env::Live => COOLING_OFF.num_milliseconds(),
+        },
+        fields: limits::fields(),
+        accounts,
+    }))
+}
+
+/// The longest reason a change keeps (`trd.RiskLimitSet.Reason`).
+pub const REASON_MAX: usize = 400;
+/// How many times a change is worked out again when the limits move while it is saved.
+const SAVE_ATTEMPTS: usize = 3;
+
+/// `POST /api/v1/env/{env}/limits`: 200 when the change applies now, 202 when some of it waits for the cooling-off
+/// (Doc 4, 4.4; Doc 7, 7.7). The PIN is asked only when the change raises a Paper or Live limit, or is an account's
+/// first set there; lowering needs none, so it still works while PIN actions are locked.
+pub async fn change_limits<B: Backend>(
+    State(st): State<Api<B>>,
+    a: Authed,
+    Path(env): Path<String>,
+    Body(req): Body<LimitsChange>,
+) -> Result<Response, ApiError> {
+    let env = env_of(&env)?;
+    let account = match st.backend.account(env, req.account_id).await? {
+        Some(acc) if acc.env == env => acc,
+        Some(_) => {
+            return Err(ApiError::internal(
+                "the backend returned another environment's account",
+            ));
+        }
+        None => return Err(missing(&st, env, IdKind::Account, req.account_id, "account").await),
+    };
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+    if reason
+        .as_ref()
+        .is_some_and(|r| r.chars().count() > REASON_MAX)
+    {
+        return Err(ApiError::fields(
+            format!("The reason can be at most {REASON_MAX} characters."),
+            vec!["reason".into()],
+        ));
+    }
+    let mut pin = req.pin;
+    let mut pin_checked = false;
+    for _ in 0..SAVE_ATTEMPTS {
+        let snap = st.backend.limits(env).await?;
+        let (effective, waiting) = snap.of(account.account_id);
+        let base = effective.map(|s| &s.limits);
+        let new = limits::apply(base, &req.changes)
+            .map_err(|r| ApiError::fields(format!("{}.", r.problems.join(". ")), r.fields))?;
+        if let Err(problems) = new.validate() {
+            return Err(ApiError::internal(format!(
+                "the limits table let through what risk::Limits::validate refuses: {problems:?}"
+            )));
+        }
+        let plan = limits::plan(env, base, new, !waiting.is_empty()).map_err(|_| {
+            ApiError::fields(
+                "Nothing to change: these are the limits in effect already.",
+                Vec::new(),
+            )
+        })?;
+        if plan.needs_pin && !pin_checked {
+            require_pin(&st, &a, pin.take()).await?;
+            pin_checked = true;
+        }
+        let changes: serde_json::Map<String, serde_json::Value> = plan
+            .changes
+            .iter()
+            .map(|(key, was, is)| {
+                (
+                    (*key).to_string(),
+                    serde_json::json!({ "from": was.json(), "to": is.json() }),
+                )
+            })
+            .collect();
+        let details = serde_json::json!({
+            "username": a.username,
+            "via": "dashboard",
+            "accountId": account.account_id,
+            "first": plan.first,
+            "changes": changes,
+            "tightened": plan.tightened,
+            "loosened": plan.loosened,
+            "coolingOff": plan.later.is_some(),
+            "replacedPending": !waiting.is_empty(),
+            "reason": reason,
+        });
+        let serde_json::Value::Object(details) = details else {
+            unreachable!("json! of an object is an object")
+        };
+        let write = LimitsWrite {
+            username: a.username.clone(),
+            env,
+            account_id: account.account_id,
+            expected_effective: effective.map(|s| s.seq),
+            expected_latest: effective.iter().chain(&waiting).map(|s| s.seq).max(),
+            now: plan.now.clone(),
+            later: plan.later.clone(),
+            reason: reason.clone(),
+            details,
+        };
+        let Some(written) = st.backend.save_limits(&write).await? else {
+            continue;
+        };
+        let sets: Vec<LimitSet> = written
+            .iter()
+            .map(|w| {
+                let l = if w.waits { &plan.later } else { &plan.now };
+                l.as_ref().map(|l| LimitSet {
+                    limit_set_id: w.limit_set_id,
+                    values: LimitValues::from(l),
+                    effective_from_utc: w.effective_from_utc,
+                    created_utc: w.created_utc,
+                    created_by: a.username.clone(),
+                    reason: reason.clone(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ApiError::internal("the backend wrote a set the change didn't have"))?;
+        let cooling_off = written.iter().any(|w| w.waits);
+        let effective_from_utc = written
+            .iter()
+            .map(|w| w.effective_from_utc)
+            .max()
+            .ok_or_else(|| ApiError::internal("the backend wrote no set"))?;
+        tracing::info!(event = "LIMITS_CHANGED", env = env.as_path(), account = %account.account_id,
+            tightened = ?plan.tightened, loosened = ?plan.loosened, cooling_off, effective_from = %effective_from_utc,
+            "risk limits changed");
+        let status = if cooling_off {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        };
+        let saved = LimitsSaved {
+            account_id: account.account_id,
+            sets,
+            tightened: plan.tightened.iter().map(|k| (*k).to_string()).collect(),
+            loosened: plan.loosened.iter().map(|k| (*k).to_string()).collect(),
+            cooling_off,
+            effective_from_utc,
+            replaced_pending: !waiting.is_empty(),
+        };
+        return Ok((status, Json(saved)).into_response());
+    }
+    Err(ApiError::internal(
+        "the limits kept changing while this change was saved",
+    ))
 }

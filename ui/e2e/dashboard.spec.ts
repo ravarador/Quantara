@@ -14,6 +14,7 @@ const PAGES: [string, RegExp][] = [
   ['', /overview$/],
   ['health', /health$/],
   ['audit', /^Audit log$/],
+  ['settings', /settings$/],
   ['not/a/page', /^No such page$/],
 ]
 

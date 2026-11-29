@@ -67,6 +67,10 @@ pub struct Problem {
     pub status: u16,
     pub code: String,
     pub detail: Option<String>,
+    /// For `VALIDATION`, the body's fields that were refused, by their names in the body, so the page can mark them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -325,4 +329,174 @@ pub struct AuditVerdict {
     /// The newest row's hash in upper-case hex; none when the log is empty.
     pub last_hash: Option<String>,
     pub checked_utc: DateTime<Utc>,
+}
+
+/// The 17 risk limits of one set (`trd.RiskLimitSet`; Doc 7, 7.2): percentages, money and prices as decimal strings,
+/// counts as numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LimitValues {
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub risk_per_trade_pct: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_position_pct: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_strategy_share_pct: Decimal,
+    pub max_open_positions: u32,
+    pub max_trades_per_day: u32,
+    pub max_orders_per_minute: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_daily_loss_pct: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_drawdown_pct: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_overnight_exposure_pct: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_order_value_cad: Decimal,
+    pub max_holding_days: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min_price_usd: Decimal,
+    pub max_spread_bps: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_participation_pct: Decimal,
+    pub allow_weekend_holds: bool,
+    pub hold_through_earnings: bool,
+    pub entry_cutoff_minutes: u32,
+}
+
+/// One saved set of limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LimitSet {
+    pub limit_set_id: Uuid,
+    pub values: LimitValues,
+    /// When it starts (or started), by the database's clock.
+    pub effective_from_utc: DateTime<Utc>,
+    pub created_utc: DateTime<Utc>,
+    pub created_by: String,
+    pub reason: Option<String>,
+}
+
+/// One account's limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct AccountLimits {
+    pub account_id: Uuid,
+    pub account_name: String,
+    /// None until the first set is saved; until then the engine refuses every entry.
+    pub effective: Option<LimitSet>,
+    /// Sets waiting to start, oldest first. Saving any new change replaces them (Doc 7, 7.7).
+    pub pending: Vec<LimitSet>,
+    /// Doc 7, 7.2's defaults for this account when it has no limits yet; none when they need an equity that isn't
+    /// known yet (Paper and Live take it from IBKR).
+    pub defaults: Option<LimitValues>,
+}
+
+/// What a limit's value is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum LimitKind {
+    /// A decimal string, with at most `decimals` places.
+    Decimal,
+    /// A whole number.
+    Count,
+    /// On or off.
+    Flag,
+}
+
+/// Which way a limit takes more risk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum Looser {
+    /// A higher number, or on for a flag, takes more risk (most limits).
+    Higher,
+    /// A lower number takes more risk (the minimum price and the entry cutoff).
+    Lower,
+}
+
+/// How the Settings page shows and checks one limit, in the order it shows them. The ranges are the database's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LimitField {
+    /// The name in [`LimitValues`], such as `maxOpenPositions`.
+    pub key: String,
+    pub label: String,
+    pub unit: Option<String>,
+    pub note: Option<String>,
+    pub kind: LimitKind,
+    /// The range as decimal strings; none for a flag.
+    pub min: Option<String>,
+    /// The value must be above `min`, not equal to it.
+    pub min_exclusive: bool,
+    pub max: Option<String>,
+    pub decimals: u32,
+    pub looser: Looser,
+}
+
+/// `GET /api/v1/env/{env}/limits`: every account of the environment with the limits in effect and any waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LimitsView {
+    pub env: Env,
+    /// The database's clock, for the countdown to a waiting set.
+    pub db_now_utc: DateTime<Utc>,
+    /// How long a raise waits here: 15 minutes and 5 seconds in Paper and Live, 0 in Virtual.
+    #[ts(type = "number")]
+    pub cooling_off_ms: i64,
+    pub fields: Vec<LimitField>,
+    pub accounts: Vec<AccountLimits>,
+}
+
+/// `POST /api/v1/env/{env}/limits`: a change to one account's limits. `changes` holds only the limits that change,
+/// applied to the set in effect when the change is saved; with no set in effect yet it must hold all 17. Raising any
+/// limit in Paper or Live needs the PIN; lowering needs none, even while PIN actions are locked.
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LimitsChange {
+    pub account_id: Uuid,
+    #[ts(type = "Partial<LimitValues>")]
+    pub changes: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+/// What a limit change saved: 200 when it all applies now, 202 when some of it waits (Doc 4, 4.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LimitsSaved {
+    pub account_id: Uuid,
+    /// One set, or two for a change that tightens some limits and loosens others in Paper or Live: the tightenings
+    /// now, the whole change when the wait ends.
+    pub sets: Vec<LimitSet>,
+    /// The keys of the limits this change lowers and raises, in [`LimitField`] order.
+    pub tightened: Vec<String>,
+    pub loosened: Vec<String>,
+    /// Some of it waits.
+    pub cooling_off: bool,
+    /// When the whole change applies.
+    pub effective_from_utc: DateTime<Utc>,
+    /// It replaced a set that was waiting.
+    pub replaced_pending: bool,
 }

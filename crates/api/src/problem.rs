@@ -34,6 +34,8 @@ pub enum ApiError {
     Validation {
         status: StatusCode,
         detail: String,
+        /// The body's fields at fault, when the refusal is about some of them.
+        fields: Vec<String>,
     },
     NotFound(&'static str),
     RateLimited {
@@ -120,6 +122,10 @@ impl ApiError {
             status: self.status().as_u16(),
             code: self.code().into(),
             detail,
+            fields: match self {
+                ApiError::Validation { fields, .. } if !fields.is_empty() => Some(fields.clone()),
+                _ => None,
+            },
         }
     }
 
@@ -134,6 +140,16 @@ impl ApiError {
         ApiError::Validation {
             status,
             detail: detail.into(),
+            fields: Vec::new(),
+        }
+    }
+
+    /// A body whose `fields` were refused (422), with what is wrong with each in `detail`.
+    pub fn fields(detail: impl Into<String>, fields: Vec<String>) -> ApiError {
+        ApiError::Validation {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            detail: detail.into(),
+            fields,
         }
     }
 }

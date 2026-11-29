@@ -1,6 +1,7 @@
 //! Serves the built dashboard and the API to a real browser, for the Playwright tests in `ui/e2e` (Doc 13; Stage 5,
 //! B41). Not the service: the backend is the in-memory one, with one user, `tester`, whose password and PIN the test
-//! run generates, one account in each environment, and a health board this program reports into.
+//! run generates, one account in each environment with Doc 7, 7.2's default limits, and a health board this program
+//! reports into.
 //!
 //! - 127.0.0.1:18740: the dashboard (`ui/dist`) and the API behind the Host allowlist, as tradingd serves them.
 //! - 127.0.0.1:18741: the same API without the Host allowlist, to show what the allowlist stops.
@@ -10,7 +11,7 @@
 //!
 //! The ports are tradingd's 8740 plus 10000, so the tests run beside an installed service. The password and PIN come
 //! from TRADING_E2E_PASSWORD and TRADING_E2E_PIN; TRADING_E2E_UI names another dashboard folder.
-use api::backend::MemoryBackend;
+use api::backend::{MemoryBackend, StoredSet};
 use api::types::{Account, Env};
 use api::{Api, Config, Monitor};
 use axum::extract::{Request, State};
@@ -149,6 +150,22 @@ async fn main() {
         let mut m = backend.0.lock().unwrap();
         for (n, env) in [(1, Env::Virtual), (2, Env::Paper), (3, Env::Live)] {
             let a = account(n, env);
+            // Doc 7, 7.2's defaults, in effect since the account was opened.
+            let limits = match env {
+                Env::Virtual => risk::Limits::virtual_defaults(Decimal::from(25_000)),
+                Env::Paper | Env::Live => risk::Limits::broker_defaults(Decimal::from(100_000)),
+            };
+            m.limit_sets.push(StoredSet {
+                seq: i64::try_from(n).unwrap(),
+                limit_set_id: Uuid::from_u128(0x100 + n),
+                account_id: a.account_id,
+                env,
+                limits,
+                effective_from_utc: a.created_utc,
+                created_utc: a.created_utc,
+                created_by: "setup".into(),
+                reason: None,
+            });
             m.accounts.insert(a.account_id, a);
         }
     }

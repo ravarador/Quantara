@@ -168,6 +168,10 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             get(routes::account::<B>),
         )
         .route("/v1/env/{env}/orders/{intent_id}", get(routes::order::<B>))
+        .route(
+            "/v1/env/{env}/limits",
+            get(routes::limits::<B>).post(routes::change_limits::<B>),
+        )
         .route("/v1/status", get(routes::status::<B>))
         .route("/v1/audit", get(routes::audit::<B>))
         .route("/v1/audit/verify", post(routes::audit_verify::<B>))

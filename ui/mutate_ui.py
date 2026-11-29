@@ -24,6 +24,20 @@ MUTANTS = [
     ("P15 a broken chain marks only its first row", "src/pages/Audit.tsx", "bad={bad !== null && r.seq >= bad}", "bad={bad !== null && r.seq === bad}"),
     ("P16 money through a float", "src/format.ts", "  return `${groupDigits(amount)} ${currency}`", "  return `${Number(amount).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${currency}`"),
     ("P17 a wrong password keeps the password typed", "src/pages/SignIn.tsx", "      setPassword('')\n", ""),
+    # The Settings page's limits (B42).
+    ("P18 a Paper raise without the PIN box", "src/pages/Settings.tsx", "const needsPin = broker && (raises.length > 0 || effective === null)", "const needsPin = broker && effective === null"),
+    ("P19 Live saves without asking", "src/pages/Settings.tsx", "    if (env === 'live' && !confirming) {", "    if (env === 'paper' && !confirming) {"),
+    ("P20 a lower minimum price shown as lowering risk", "src/limits.ts", "return higher === (f.looser === 'higher') ? 'raise' : 'lower'", "return higher ? 'raise' : 'lower'"),
+    ("P21 decimals compared as floats", "src/limits.ts", "  if (aw.length !== bw.length) return aw.length < bw.length ? -1 : 1\n", "  if (a !== b) return Math.sign(Number(a) - Number(b))\n  if (aw.length !== bw.length) return aw.length < bw.length ? -1 : 1\n"),
+    ("P22 an exclusive minimum allowed", "src/limits.ts", "(low === 0 && f.minExclusive)", "(low === 0 && f.minExclusive && false)"),
+    ("P23 one decimal place too many allowed", "src/limits.ts", "if (places > f.decimals) return", "if (places > f.decimals + 1) return"),
+    ("P24 a waiting change that started not asked for again", "src/pages/Settings.tsx", "if (done) onDoneNow.current()", "if (done && false) onDoneNow.current()"),
+    ("P25 cancelling sends the form", "src/pages/Settings.tsx", "const cancelWaiting = () => save.mutate({ changes: {} })", "const cancelWaiting = () => send()"),
+    ("P26 the PIN sent with every change", "src/pages/Settings.tsx", "if (showPin && pin !== '') body.pin = pin", "body.pin = pin"),
+    ("P27 the form doesn't follow the limits in effect", "src/pages/Settings.tsx", "if (!dirty) setDraft(start())", "if (dirty) setDraft(start())"),
+    ("P28 refused fields not marked", "src/pages/Settings.tsx", "setRefused(e.problem.fields ?? [])", "setRefused([])"),
+    ("P29 the client drops the refused fields", "src/api/client.ts", "  fields: z.array(z.string()).optional(),\n", ""),
+    ("P30 the 202's time not shown", "src/pages/Settings.tsx", "raises apply at ${when(s.effectiveFromUtc)}, after the 15-minute wait.", "raises apply after the 15-minute wait."),
 ]
 def run():
     out = ""
