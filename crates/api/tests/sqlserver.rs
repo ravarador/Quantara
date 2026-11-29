@@ -1266,3 +1266,421 @@ async fn the_journal_and_the_review_on_real_rows_agree_for_every_filter() {
     assert_eq!(e["accounts"][0]["days"][1]["equityCad"], "25012.35");
     db.drop_db().await;
 }
+
+const STOCK_FIXTURES: &str = "
+INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, Name) VALUES
+ ('00000000-0000-0000-0001-000000000002', 'SHOP', 'NYSE', 'USD', N'Shopify Inc'),
+ ('00000000-0000-0000-0001-000000000003', 'SHOP', 'TSX',  'CAD', N'Shopify Inc'),
+ ('00000000-0000-0000-0001-000000000004', 'MSFT', 'NASDAQ', 'USD', N'Microsoft Corp');
+INSERT trd.Bot (BotId, AccountId, Env, Name, Status)
+SELECT '00000000-0000-0000-0003-00000000000' + RIGHT(AccountId, 1), AccountId, Env, Name + N' momentum', 'RUNNING'
+FROM trd.Account WHERE Env <> 'LIVE';
+INSERT trd.Bot (BotId, AccountId, Env, Name, Status, PromotedFromBotId, PromotedFromEnv) VALUES
+ ('00000000-0000-0000-0003-000000000003', '00000000-0000-0000-0002-000000000003', 'LIVE', N'Live momentum', 'PAUSED',
+  '00000000-0000-0000-0003-000000000002', 'PAPER');
+INSERT md.Bar1m (InstrumentId, BarStartUtc, [Open], High, Low, [Close], Volume, Source, PriceLabel)
+SELECT '00000000-0000-0000-0001-000000000001', DATEADD(MINUTE, n, '2026-11-27T14:30:00'), 230 + n, 231 + n, 229 + n,
+    230.5 + n, 1000 * (n + 1), 'IBKR_HIST', 'HISTORICAL'
+FROM (SELECT TOP (60) ROW_NUMBER() OVER (ORDER BY object_id) - 1 AS n FROM sys.all_objects) AS v;
+INSERT md.BarDaily (InstrumentId, TradingDate, [Open], High, Low, [Close], Volume, Source) VALUES
+ ('00000000-0000-0000-0001-000000000003', '2026-11-26', 150, 152, 149, 151, 900000, 'IBKR_HIST'),
+ ('00000000-0000-0000-0001-000000000003', '2026-11-27', 151, 155, 150, 154, 700000, 'IBKR_HIST');";
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_stock_routes_on_real_rows_keep_each_environment_apart_and_touch_no_order() {
+    let db = TestDb::create("stocks").await;
+    let mut admin = db.admin().await;
+    batch(&mut admin, FIXTURES).await;
+    batch(&mut admin, STOCK_FIXTURES).await;
+    drop(admin);
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let pool = db.engine_pool().await;
+    let st = api::Api::new(SqlBackend::new(pool.clone()), config());
+    let c = signed_in(&api::router(st.clone(), true)).await;
+    // Each request on a router of its own, sharing the sessions: the API takes 20 requests a second (Doc 4, 4.8).
+    let fresh = || {
+        let mut f = api::Api::new(SqlBackend::new(pool.clone()), config());
+        f.sessions = st.sessions.clone();
+        api::router(f, true)
+    };
+    let call = |method: &'static str, uri: String, body: String| {
+        let (app, c) = (fresh(), c.clone());
+        async move { send(&app, browser(method, &uri, Some(&c), &body)).await }
+    };
+    let untouched = "SELECT (SELECT COUNT(*) FROM trd.OrderIntent) * 100 + (SELECT COUNT(*) FROM trd.Position) * 10
+        + (SELECT COUNT(*) FROM trd.RiskLimitSet)";
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.admin()
+                .await
+                .simple_query(sql)
+                .await
+                .unwrap()
+                .into_row()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i32, _>(0)
+                .unwrap()
+        }
+    };
+    let before = count(untouched).await;
+
+    let a = call("GET", "/api/v1/instruments?q=sh".into(), String::new()).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let found: Vec<String> = a.json["stocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            format!(
+                "{}/{}",
+                s["symbol"].as_str().unwrap(),
+                s["exchange"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(found, ["SHOP/NYSE", "SHOP/TSX"]);
+    let a = call("GET", "/api/v1/instruments?q=apple".into(), String::new()).await;
+    assert_eq!(a.json["stocks"][0]["name"], "Apple Inc", "{}", a.text);
+    let nvda = r#"{"symbol":"nvda","exchange":"NASDAQ","currency":"USD","name":"NVIDIA Corp"}"#;
+    let a = call("POST", "/api/v1/instruments".into(), nvda.into()).await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    let nvda_id = a.json["instrumentId"].as_str().unwrap().to_string();
+    let a = call("POST", "/api/v1/instruments".into(), nvda.into()).await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+
+    let a = call(
+        "POST",
+        "/api/v1/watchlists".into(),
+        r#"{"name":"Tech"}"#.into(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    let tech = a.json["watchlistId"].as_str().unwrap().to_string();
+    let a = call(
+        "POST",
+        "/api/v1/watchlists".into(),
+        r#"{"name":"TECH"}"#.into(),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    let aapl = "00000000-0000-0000-0001-000000000001";
+    for id in [aapl, nvda_id.as_str()] {
+        let a = call(
+            "POST",
+            format!("/api/v1/watchlists/{tech}/items"),
+            format!(r#"{{"instrumentId":"{id}"}}"#),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    }
+    let a = call(
+        "DELETE",
+        format!("/api/v1/watchlists/{tech}/items/{aapl}"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    let a = call(
+        "POST",
+        format!("/api/v1/watchlists/{tech}/items"),
+        r#"{"instrumentId":"00000000-0000-0000-0001-000000000099"}"#.into(),
+    )
+    .await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+    let a = call("GET", "/api/v1/watchlists".into(), String::new()).await;
+    assert_eq!(
+        a.json[0]["items"].as_array().unwrap().len(),
+        1,
+        "{}",
+        a.text
+    );
+    assert_eq!(a.json[0]["items"][0]["stock"]["symbol"], "NVDA");
+    assert_eq!(
+        count(untouched).await,
+        before,
+        "a watchlist changes no order, position or limit"
+    );
+
+    let a = call("GET", "/api/v1/env/virtual/universe".into(), String::new()).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["bots"][0]["name"], "Virtual momentum");
+    let today = a.json["today"].as_str().unwrap().to_string();
+    let approval = |bot: &str, stock: &str, scope: &str, date: Option<&str>| {
+        let mut v = serde_json::json!({"botId": bot, "instrumentId": stock, "scope": scope, "canMonitor": true, "canTrade": true});
+        if let Some(d) = date {
+            v["date"] = serde_json::json!(d);
+        }
+        v.to_string()
+    };
+    let (vbot, pbot) = (
+        "00000000-0000-0000-0003-000000000001",
+        "00000000-0000-0000-0003-000000000002",
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(vbot, aapl, "standing", None),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    assert_eq!(
+        (&a.json["env"], &a.json["botName"]),
+        (
+            &serde_json::json!("virtual"),
+            &serde_json::json!("Virtual momentum")
+        )
+    );
+    let entry = a.json["entryId"].as_str().unwrap().to_string();
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(vbot, aapl, "standing", None),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "already: {}",
+        a.text
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(pbot, aapl, "standing", None),
+    )
+    .await;
+    assert!(a.is(StatusCode::CONFLICT, "ENV_MISMATCH"), "{}", a.text);
+    assert_eq!(a.json["detail"], "It belongs to paper");
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(
+            vbot,
+            "00000000-0000-0000-0001-000000000003",
+            "day",
+            Some(&today),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (a.status, &a.json["tradingDate"]),
+        (StatusCode::CREATED, &serde_json::json!(today)),
+        "{}",
+        a.text
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(
+            vbot,
+            "00000000-0000-0000-0001-000000000004",
+            "day",
+            Some("2026-01-02"),
+        ),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "a past day: {}",
+        a.text
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/paper/universe".into(),
+        approval(pbot, aapl, "standing", None),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "Paper's own: {}", a.text);
+
+    let perms = r#"{"canMonitor":true,"canTrade":false}"#;
+    let a = call(
+        "PUT",
+        format!("/api/v1/env/virtual/universe/{entry}"),
+        perms.into(),
+    )
+    .await;
+    assert_eq!(
+        (a.status, &a.json["canTrade"]),
+        (StatusCode::OK, &serde_json::json!(false)),
+        "{}",
+        a.text
+    );
+    let a = call(
+        "PUT",
+        format!("/api/v1/env/paper/universe/{entry}"),
+        perms.into(),
+    )
+    .await;
+    assert!(a.is(StatusCode::CONFLICT, "ENV_MISMATCH"), "{}", a.text);
+    let a = call(
+        "DELETE",
+        format!("/api/v1/env/live/universe/{entry}"),
+        String::new(),
+    )
+    .await;
+    assert!(a.is(StatusCode::CONFLICT, "ENV_MISMATCH"), "{}", a.text);
+    assert_eq!(a.json["detail"], "It belongs to virtual");
+    let a = call(
+        "DELETE",
+        format!("/api/v1/env/virtual/universe/{entry}"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    let a = call(
+        "DELETE",
+        format!("/api/v1/env/virtual/universe/{entry}"),
+        String::new(),
+    )
+    .await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+    let a = call("GET", "/api/v1/env/virtual/universe".into(), String::new()).await;
+    let shown: Vec<String> = a.json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{}/{} {}",
+                e["stock"]["symbol"].as_str().unwrap(),
+                e["stock"]["currency"].as_str().unwrap(),
+                e["scope"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(shown, ["SHOP/CAD day"], "{}", a.text);
+    let a = call("GET", "/api/v1/env/paper/universe".into(), String::new()).await;
+    assert_eq!(a.json["entries"].as_array().unwrap().len(), 1, "{}", a.text);
+    assert_eq!(
+        count(untouched).await,
+        before,
+        "no order, position or limit moved"
+    );
+
+    let a = call(
+        "GET",
+        "/api/v1/market/AAPL/bars?interval=1m&from=2026-11-27&to=2026-11-27".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let bars = a.json["bars"].as_array().unwrap();
+    assert_eq!(
+        (bars.len(), &a.json["more"]),
+        (60, &serde_json::json!(false))
+    );
+    assert_eq!(
+        (&bars[0]["startUtc"], &bars[0]["close"]),
+        (
+            &serde_json::json!("2026-11-27T14:30:00Z"),
+            &serde_json::json!("230.5")
+        )
+    );
+    assert_eq!(
+        (&bars[18]["sma20"], &bars[19]["sma20"]),
+        (&serde_json::Value::Null, &serde_json::json!("240")),
+        "closes 230.5 to 249.5"
+    );
+    assert_eq!(bars[59]["sma50"], "265", "closes 240.5 to 289.5");
+    let a = call(
+        "GET",
+        "/api/v1/market/SHOP/bars?from=2026-11-01&to=2026-11-27".into(),
+        String::new(),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "two listings: {}",
+        a.text
+    );
+    let a = call(
+        "GET",
+        "/api/v1/market/SHOP/bars?from=2026-11-01&to=2026-11-27&currency=CAD".into(),
+        String::new(),
+    )
+    .await;
+    let days: Vec<&str> = a.json["bars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["startUtc"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        days,
+        ["2026-11-26T00:00:00Z", "2026-11-27T00:00:00Z"],
+        "{}",
+        a.text
+    );
+    assert_eq!(a.json["bars"][1]["label"], "HISTORICAL");
+    let a = call("GET", "/api/v1/market/AAPL/quote".into(), String::new()).await;
+    assert_eq!(a.json["available"], false, "{}", a.text);
+
+    let a = call("GET", "/api/v1/audit?limit=50".into(), String::new()).await;
+    let mut actions: Vec<String> = a.json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {}",
+                e["action"].as_str().unwrap(),
+                e["env"].as_str().unwrap_or("-")
+            )
+        })
+        .filter(|a| !a.starts_with("SIGN_IN") && !a.starts_with("USER_CREATED"))
+        .collect();
+    actions.reverse();
+    assert_eq!(
+        actions,
+        [
+            "INSTRUMENT_ADDED -",
+            "WATCHLIST_CREATED -",
+            "WATCHLIST_ITEM_ADDED -",
+            "WATCHLIST_ITEM_ADDED -",
+            "WATCHLIST_ITEM_REMOVED -",
+            "UNIVERSE_APPROVED virtual",
+            "UNIVERSE_APPROVED virtual",
+            "UNIVERSE_APPROVED paper",
+            "UNIVERSE_CHANGED virtual",
+            "UNIVERSE_REVOKED virtual",
+        ],
+        "{}",
+        a.text
+    );
+    let added = a.json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["action"] == "WATCHLIST_ITEM_ADDED" && r["details"].as_str().unwrap().contains("NVDA")
+        })
+        .unwrap();
+    let details: serde_json::Value =
+        serde_json::from_str(added["details"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        details["instrumentId"], nvda_id,
+        "ids as the API spells them"
+    );
+    let a = call("POST", "/api/v1/audit/verify".into(), String::new()).await;
+    assert_eq!(
+        (&a.json["firstBadSeq"], &a.json["rowsChecked"]),
+        (&serde_json::Value::Null, &serde_json::json!(12)),
+        "the chain is whole: {}",
+        a.text
+    );
+    db.drop_db().await;
+}

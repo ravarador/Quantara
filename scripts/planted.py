@@ -174,6 +174,11 @@ SL = "crates/store/src/limits.rs"
 # The journal and the review (B42): the store's queries, the money and the figures, and the routes.
 SJ = "crates/store/src/journal.rs"
 RV = "crates/api/src/review.rs"
+# The stocks, watchlists and approvals (B42): the store's queries, the routes, and the chart's figures.
+SS = "crates/store/src/stocks.rs"
+AK = "crates/api/src/stocks.rs"
+# The store's queries are checked by the store's own SQL Server test and by the API's, so both run.
+STOCKS_TEST = ["cargo", "test", "-q", "-p", "store", "-p", "api", "--", "--include-ignored"]
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -833,6 +838,54 @@ CASES = {
         case("RV29 dates the wrong way round taken", [(AR, "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n", "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n        && false\n")], API_TEST),
         case("RV30 a lower-case filter refused instead of raised", [(AR, "    let up = text.to_ascii_uppercase();", "    let up = text.to_string();")], API_TEST),
         case("RV31 the export's file name ends on the first day", [(AR, '        span(filters.to, "now")', '        span(filters.from, "now")')], API_TEST),
+        # The stocks, watchlists and approvals (B42; UNI-1 to UNI-3, UNI-6): what the search finds, what a watchlist
+        # may touch (nothing but itself), each approval kept to its environment and its day, the audit rows, and the
+        # chart's bars and averages.
+        case('UN1 the search finds delisted stocks', [(SS, "WHERE i.SecType = 'STK' AND i.IsActive = 1\n           AND (i.Symbol LIKE", "WHERE i.SecType = 'STK'\n           AND (i.Symbol LIKE")], STOCKS_TEST),
+        case('UN2 the search finds currencies, in memory', [(AB, '                .filter(|s| s.sec_type == "STK" && s.active)\n                .filter_map(', '                .filter(|s| s.active)\n                .filter_map(')], API_TEST),
+        case('UN3 a name matched only from its start', [(SS, "OR i.Name LIKE '%' + @P1 + '%' ESCAPE", "OR i.Name LIKE @P1 + '%' ESCAPE")], STOCKS_TEST),
+        case('UN4 a % in the search matches anything', [(SS, "        if matches!(c, '\\\\' | '%' | '_' | '[') {", "        if matches!(c, '\\\\' | '_' | '[') {")], STOCKS_TEST),
+        case('UN5 names before symbols that start with the text', [(AB, '                    } else if symbol.starts_with(&lower) {\n                        1\n', '                    } else if symbol.starts_with(&lower) {\n                        3\n')], API_TEST),
+        case('UN6 more matches never said', [(AK, '    let more = stocks.len() > SEARCH_LIMIT;', '    let more = false;')], API_TEST),
+        case('UN7 a search of any length', [(AK, '    if text.chars().count() > MAX_QUERY {', '    if text.chars().count() > MAX_QUERY * 4 {')], API_TEST),
+        case('UN8 a stock in euros added', [(AK, '    if !matches!(currency.as_str(), "USD" | "CAD") {', '    if currency.len() != 3 {')], API_TEST),
+        case('UN9 the same stock added twice, in memory', [(AB, '            if taken {\n                return Ok(None);\n            }\n            let stock = Stock {', '            if taken && false {\n                return Ok(None);\n            }\n            let stock = Stock {')], API_TEST),
+        case('UN10 a stock added with no audit row in the database', [(SS, "         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'INSTRUMENT_ADDED', @EntityType = 'Instrument',\n             @EntityId = @id, @DetailsJson = @d;\n", '')], STOCKS_TEST),
+        case('UN11 two watchlists whose names differ only in case', [(AB, 'fn same_name(a: &str, b: &str) -> bool {\n    a.to_lowercase() == b.to_lowercase()', 'fn same_name(a: &str, b: &str) -> bool {\n    a == b')], API_TEST),
+        case("UN12 taking off a stock that isn't on the list refused", [(AK, '        ListChange::Done | ListChange::Unchanged => Ok(StatusCode::NO_CONTENT),', '        ListChange::Done => Ok(StatusCode::NO_CONTENT),\n        ListChange::Unchanged => Err(ApiError::NotFound("stock")),')], API_TEST),
+        case('UN13 taking a stock off a list revokes its approvals', [(AB, '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n', '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n            m.universe.retain(|e| e.instrument_id != instrument);\n')], API_TEST),
+        case("UN14 another environment's approvals listed, from the database", [(SS, '         WHERE u.Env = @P1 AND u.RevokedUtc IS NULL\n', '         WHERE u.RevokedUtc IS NULL\n')], STOCKS_TEST),
+        case("UN15 a day's approval shown on every day", [(SS, "AND (u.Scope = 'STANDING' OR u.TradingDate = @day)", "AND (u.Scope = 'STANDING' OR u.TradingDate IS NOT NULL)")], STOCKS_TEST),
+        case('UN16 revoked approvals still listed, in memory', [(AB, '                        && e.revoked_utc.is_none()\n                        && e.day.is_none_or(|d| d == day)', '                        && e.day.is_none_or(|d| d == day)')], API_TEST),
+        case('UN17 Trade without Monitor let through to the database', [(AK, '    if can_trade && !can_monitor {\n        return Err(refused(vec![(', '    if can_trade && !can_monitor && false {\n        return Err(refused(vec![(')], API_TEST),
+        case("UN18 another environment's bot approved for, in the database", [(SS, 'IF NOT EXISTS (SELECT 1 FROM trd.Bot WHERE BotId = @P3 AND Env = @P2) THROW', 'IF NOT EXISTS (SELECT 1 FROM trd.Bot WHERE BotId = @P3) THROW')], STOCKS_TEST),
+        case("UN19 another environment's bot approved for, in memory", [(AB, '                .any(|b| b.bot_id == a.bot_id && b.env == a.env)', '                .any(|b| b.bot_id == a.bot_id)')], API_TEST),
+        case("UN20 another environment's bot called missing", [(AK, '        Approved::NoSuchBot => Err(missing(&st, env, IdKind::Bot, req.bot_id, "bot").await),', '        Approved::NoSuchBot => Err(ApiError::NotFound("bot")),')], API_TEST),
+        case('UN21 a day that has passed approved, in the database', [(SS, 'IF @P5 IS NOT NULL AND @P5 < {TODAY} THROW', 'IF @P5 IS NOT NULL AND @P5 < DATEADD(DAY, -1, {TODAY}) THROW')], STOCKS_TEST),
+        case('UN22 a day that has passed approved, in memory', [(AB, '            if a.day.is_some_and(|d| d < crate::review::session_date(t)) {', '            if a.day.is_some_and(|d| d < crate::review::session_date(t).pred_opt().unwrap()) {')], API_TEST),
+        case("UN23 New York's date taken as UTC's in the database", [(SS, 'format!("CAST({utc} AT TIME ZONE \'UTC\' AT TIME ZONE \'Eastern Standard Time\' AS DATE)")', 'format!("CAST({utc} AS DATE)")')], STOCKS_TEST),
+        case('UN24 the same approval twice, in memory', [(AB, '            if in_force {\n                return Ok(Approved::Already);', '            if in_force && false {\n                return Ok(Approved::Already);')], API_TEST),
+        case('UN25 a revoked approval still counted as in force', [(AB, '                    && e.day == a.day\n                    && e.revoked_utc.is_none()', '                    && e.day == a.day')], API_TEST),
+        case("UN26 another environment's approval changed, in the database", [(SS, 'WHERE u.UniverseEntryId = @P3 AND u.Env = @P2 AND u.RevokedUtc IS NULL;', 'WHERE u.UniverseEntryId = @P3 AND u.RevokedUtc IS NULL;')], STOCKS_TEST),
+        case("UN27 another environment's approval revoked, in memory", [(AB, '                .find(|e| e.entry_id == entry && e.env == env && e.revoked_utc.is_none())', '                .find(|e| e.entry_id == entry && e.revoked_utc.is_none())')], API_TEST),
+        case('UN28 a revoked approval revoked again, in the database', [(SS, 'WHERE u.UniverseEntryId = @P3 AND u.Env = @P2 AND u.RevokedUtc IS NULL);', 'WHERE u.UniverseEntryId = @P3 AND u.Env = @P2);')], STOCKS_TEST),
+        case("UN29 the audit row's 'from' is the new value", [(SS, '@m AS [canMonitor.from], CAST(@P4 AS BIT) AS [canMonitor.to],', 'CAST(@P4 AS BIT) AS [canMonitor.from], CAST(@P4 AS BIT) AS [canMonitor.to],')], STOCKS_TEST),
+        case('UN30 an unchanged permission audited', [(SS, '         IF @m <> @P4 OR @t <> @P5\n', '         IF 1 = 1\n')], STOCKS_TEST),
+        case("UN31 an approval's environment not looked up for a mismatch", [(SV, '        Kind::UniverseEntry => "SELECT Env FROM trd.UniverseEntry WHERE UniverseEntryId = @P1;",', '        Kind::UniverseEntry => "SELECT Env FROM trd.UniverseEntry WHERE 1 = 0 AND UniverseEntryId = @P1;",')], API_TEST),
+        case('UN32 the averages never drop the oldest close', [(AK, '        if i >= n {\n            sum -= closes[i - n];\n        }\n', '')], API_TEST),
+        case('UN33 only the shown bars fetched, so the first averages are missing', [(AK, '    let limit = i64::try_from(shown + SMA_LONG - 1).unwrap_or(i64::MAX);', '    let limit = i64::try_from(shown).unwrap_or(i64::MAX);')], API_TEST),
+        case('UN34 a 49-bar average called the 50', [(AK, 'const SMA_LONG: usize = 50;', 'const SMA_LONG: usize = 49;')], API_TEST),
+        case('UN35 each change measured from the first bar', [(AK, '            let before = i.checked_sub(1).map(|p| closes[p]);', '            let before = i.checked_sub(1).map(|_| closes[0]);')], API_TEST),
+        case('UN36 the oldest bars kept, in memory', [(AB, '            v.sort_by_key(|b| std::cmp::Reverse(b.start_utc));\n            v.truncate(', '            v.sort_by_key(|b| b.start_utc);\n            v.truncate(')], API_TEST),
+        case('UN37 the oldest bars kept, from the database', [(SS, '             ORDER BY {start} DESC) newest', '             ORDER BY {start}) newest')], STOCKS_TEST),
+        case("UN38 the last day's bars left out", [(AK, '        Some(d) => start(d.succ_opt().unwrap_or(d)),\n        None => match i {', '        Some(d) => start(d),\n        None => match i {')], API_TEST),
+        case("UN39 today's daily bar left out", [(AK, '            Interval::OneDay => start(review::session_date(now).succ_opt().unwrap_or_default()),', '            Interval::OneDay => start(review::session_date(now)),')], API_TEST),
+        case("UN40 minute bars by UTC's day", [(AK, '        _ => review::day_start(d),\n    };', '        _ => d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),\n    };')], API_TEST),
+        case('UN41 dates the wrong way round give an empty chart', [(AK, '        && f > t\n    {\n        return Err(ApiError::Validation {\n            status: StatusCode::BAD_REQUEST,\n            detail: format!("from ({f}) is after to ({t})"),', '        && f > t\n        && false\n    {\n        return Err(ApiError::Validation {\n            status: StatusCode::BAD_REQUEST,\n            detail: format!("from ({f}) is after to ({t})"),')], API_TEST),
+        case('UN42 a symbol with two listings charted from its first', [(AK, '    match all.len() {\n        0 => Err(ApiError::NotFound("stock")),', '    match all.len().min(1) {\n        0 => Err(ApiError::NotFound("stock")),')], API_TEST),
+        case('UN43 the exchange asked for ignored', [(AK, '            .is_none_or(|e| s.exchange.eq_ignore_ascii_case(e))', '            .is_none_or(|_| true)')], API_TEST),
+        case('UN44 a quote said to be there', [(AK, '        available: false,\n        reason: Some(NO_QUOTES.into()),', '        available: true,\n        reason: Some(NO_QUOTES.into()),')], API_TEST),
+        case('UN45 more bars never said', [(AK, '        more: stored.len() > shown,', '        more: false,')], API_TEST),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -913,6 +966,18 @@ CASES = {
         case("BR17 the charts' height capped, so the drawing no longer fills its box", [(CSS, "  height: auto;\n  touch-action: pan-y;", "  height: auto;\n  max-height: 160px;\n  touch-action: pan-y;")], BROWSER_TEST, expect="the charts draw under the Content-Security-Policy"),
         case("BR18 the menu doesn't wrap on a phone", [(CSS, ".menu {\n  flex-wrap: wrap;\n}", ".menu {\n  flex-wrap: nowrap;\n}")], BROWSER_TEST, expect="at phone width neither page scrolls sideways"),
         case("BR19 the chart drawn at a fixed width, so its text shrinks on a phone", [("ui/src/components/Charts.tsx", "      if (w > 0) setWidth(Math.max(280, w))", "      if (w > 0) setWidth(WIDTH)")], BROWSER_TEST, expect="at phone width neither page scrolls sideways"),
+        # The stock screens (B42).
+        case('BR20 the search finds currencies', [(AB, '                .filter(|s| s.sec_type == "STK" && s.active)\n                .filter_map(', '                .filter(|s| s.active)\n                .filter_map(')], BROWSER_TEST, expect='the search finds stocks by symbol and by name, and never a delisted stock or a currency'),
+        case('BR21 the same stock added twice', [(AB, '            if taken {\n                return Ok(None);\n            }\n            let stock = Stock {', '            if taken && false {\n                return Ok(None);\n            }\n            let stock = Stock {')], BROWSER_TEST, expect='a stock added by hand is found by the search at once, and a second time is refused'),
+        case('BR22 taking a stock off a list revokes its approvals', [(AB, '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n', '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n            m.universe.retain(|e| e.instrument_id != instrument);\n')], BROWSER_TEST, expect='a watchlist takes stocks on and off, and taking one off changes no approval, trade or account'),
+        case('BR23 the Trade box flicks back while its change is on its way', [('ui/src/pages/Stocks.tsx', '  const shown = asked ?? entry\n', '  const shown = entry\n')], BROWSER_TEST, expect='an approval is made, its Trade permission changed, and revoked'),
+        case("BR24 another environment's approvals listed", [(AB, '                    (m.ignore_env || e.env == env)\n', '                    (m.ignore_env || e.env == env || e.env != env)\n')], BROWSER_TEST, expect='an approval is made, its Trade permission changed, and revoked, each in its own environment'),
+        case('BR25 a Live revoke without asking', [('ui/src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => revoke.mutate()}')], BROWSER_TEST, expect='revoking in Live asks first'),
+        case("BR26 a candle colour's token misnamed, so rising candles are black", [('ui/src/components/Charts.tsx', "                      fill={up ? 'var(--viz-up)' : 'var(--viz-down)'}\n", "                      fill={up ? 'var(--viz-rise)' : 'var(--viz-down)'}\n")], BROWSER_TEST, expect='Apple’s chart draws its stored bars under the Content-Security-Policy'),
+        case('BR27 the bars fetched for the averages charted too', [(AK, '        bars: chart(&stored, shown),', '        bars: chart(&stored, stored.len()),')], BROWSER_TEST, expect='Apple’s chart draws its stored bars under the Content-Security-Policy'),
+        case("BR28 minute bars at UTC's time", [('ui/src/components/Charts.tsx', "  return interval === '1d' ? utc.slice(0, 10) : newYork(utc).slice(0, interval === '5s' ? 19 : 16)", "  return interval === '1d' ? utc.slice(0, 10) : utc.replace('T', ' ').slice(0, interval === '5s' ? 19 : 16)")], BROWSER_TEST, expect='Apple’s chart draws its stored bars under the Content-Security-Policy'),
+        case('BR29 a symbol with two listings charted from its first', [(AK, '    match all.len() {\n        0 => Err(ApiError::NotFound("stock")),', '    match all.len().min(1) {\n        0 => Err(ApiError::NotFound("stock")),')], BROWSER_TEST, expect='a symbol with two listings asks which one'),
+        case("BR30 the stock forms don't wrap on a phone", [(CSS, '.stock form.inline {\n  display: flex;\n  flex-wrap: wrap;', '.stock form.inline {\n  display: flex;\n  flex-wrap: nowrap;')], BROWSER_TEST, expect='at phone width neither stock page scrolls sideways'),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.

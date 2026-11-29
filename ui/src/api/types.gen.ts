@@ -62,6 +62,38 @@ firstBadSeq: number | null, rowsChecked: number,
 lastHash: string | null, checkedUtc: string, };
 
 /**
+ * One stored bar, with the 20- and 50-bar simple moving averages of the close up to it (null until there are that
+ * many bars) and its change from the bar before. A daily bar starts at midnight UTC of its New York trading date.
+ */
+export type BarRow = { startUtc: string, open: string, high: string, low: string, close: string, volume: string, 
+/**
+ * `LIVE`, `DELAYED` or `HISTORICAL`.
+ */
+label: string, sma20: string | null, sma50: string | null, 
+/**
+ * The close less the bar before's close, and that as a percentage to 2 places; null for the first stored bar.
+ */
+change: string | null, changePct: string | null, };
+
+/**
+ * `GET /api/v1/market/{symbol}/bars?interval=&from=&to=`: the newest stored bars in the window, oldest first.
+ */
+export type Bars = { stock: Stock, interval: Interval, 
+/**
+ * The New York dates asked for, both included; null for the latest bars.
+ */
+from: string | null, to: string | null, bars: Array<BarRow>, 
+/**
+ * The window has more bars than the chart shows: these are its newest.
+ */
+more: boolean, };
+
+/**
+ * An environment's bot, which approvals belong to.
+ */
+export type BotRef = { botId: string, name: string, status: string, };
+
+/**
  * A new password; the current PIN goes with it (Doc 4, 4.3).
  */
 export type ChangePassword = { newPassword: string, pin?: string, };
@@ -160,6 +192,11 @@ export type GroupBy = "strategy" | "stock" | "regime" | "weekday" | "overnight";
  * `GET /api/v1/health`: up or down only, for the watchdog, with no login and no details.
  */
 export type Health = { status: string, };
+
+/**
+ * A chart's bar size (Doc 4: `interval=5s`, `1m` or `1d`).
+ */
+export type Interval = "5s" | "1m" | "1d";
 
 /**
  * `GET /api/v1/env/{env}/trades`: the closed trades that match, oldest close first, and their totals.
@@ -262,10 +299,25 @@ export type Looser = "higher" | "lower";
 export type Me = { username: string, pinLockedUntilUtc: string | null, };
 
 /**
+ * `POST /api/v1/env/{env}/universe`: approve a stock yourself, for one day (`date`, today or later) or standing.
+ */
+export type NewApproval = { botId: string, instrumentId: string, scope: Scope, date?: string, canMonitor: boolean, canTrade: boolean, };
+
+/**
+ * `POST /api/v1/instruments`: a stock entered by hand, until IBKR's contract search fills them in (Phase 3).
+ */
+export type NewStock = { symbol: string, exchange: string, currency: string, name?: string, };
+
+/**
  * One order intent (`trd.OrderIntent`), as `GET /api/v1/env/{env}/orders/{intentId}` returns it. Its risk decision
  * and events join it in B42.
  */
 export type Order = { intentId: string, accountId: string, env: Env, symbol: string, purpose: string, side: string, qty: string, orderType: string, limitPrice: string | null, stopPrice: string | null, timeInForce: string, reason: string | null, createdUtc: string, };
+
+/**
+ * `PUT /api/v1/env/{env}/universe/{entryId}`: the approval's two permissions (UNI-3).
+ */
+export type Permissions = { canMonitor: boolean, canTrade: boolean, };
 
 /**
  * RFC 9457 problem details, with a stable machine code the UI switches on (Doc 4, 4.7).
@@ -277,10 +329,24 @@ export type Problem = { type: string, title: string, status: number, code: strin
 fields?: Array<string>, };
 
 /**
+ * `GET /api/v1/market/{symbol}/quote`: the latest quote with its age, once there is market data.
+ */
+export type Quote = { stock: Stock, available: boolean, 
+/**
+ * Why there is no quote.
+ */
+reason: string | null, };
+
+/**
  * `GET /api/v1/env/{env}/performance`: the figures for every trade the filters keep, the same for each group, and
  * the result of each day. `total.totals` equals the journal's `totals` for the same filters (criterion 10).
  */
 export type Review = { env: Env, filters: TradeFilters, groupBy: GroupBy, total: Stats, groups: Array<Group>, daily: Array<DayPnl>, };
+
+/**
+ * How long an approval lasts: one New York trading day, or until you revoke it.
+ */
+export type Scope = "day" | "standing";
 
 /**
  * The review's figures for a set of trades (JRN-3). Amounts in CAD to the cent; losses are negative. A figure that
@@ -322,6 +388,24 @@ checks: Array<CheckRow>,
 environments: Array<EnvGates>, };
 
 /**
+ * A stock (`ref.Instrument`, UNI-1): one listing, on one exchange in one currency.
+ */
+export type Stock = { instrumentId: string, symbol: string, 
+/**
+ * The primary exchange, as IBKR names it: `NASDAQ`, `NYSE`, `TSX`…
+ */
+exchange: string, currency: string, name: string | null, };
+
+/**
+ * `GET /api/v1/instruments?q=`: active stocks whose symbol starts with `q` or whose name contains it, ignoring case.
+ */
+export type StockSearch = { q: string, stocks: Array<Stock>, 
+/**
+ * More stocks match than these: type more of the name.
+ */
+more: boolean, };
+
+/**
  * The totals the journal shows and the review repeats for the same filters (criterion 10). Amounts in CAD add the
  * trades' amounts to the cent, as the rows show them; a trade with no CAD result counts in `trades` and
  * `withoutCad` only.
@@ -355,6 +439,43 @@ netCad: string | null, feesCad: string | null, holdingMinutes: number | null, he
  * A Virtual trade: simulated fills, never at IBKR (criterion 8).
  */
 simulated: boolean, };
+
+/**
+ * One approved stock (`trd.UniverseEntry`, UNI-3): the bot may watch it when `canMonitor` and trade it when
+ * `canTrade`, which needs `canMonitor`.
+ */
+export type UniverseEntry = { entryId: string, env: Env, botId: string, botName: string, stock: Stock, scope: Scope, 
+/**
+ * The New York trading date of a day's approval.
+ */
+tradingDate: string | null, canMonitor: boolean, canTrade: boolean, approvedUtc: string, };
+
+/**
+ * `GET /api/v1/env/{env}/universe?date=`: the environment's bots, and the approvals in force on `date` (today in New
+ * York unless asked): the standing ones and that day's.
+ */
+export type UniverseView = { env: Env, date: string, 
+/**
+ * The New York date today, by the database's clock: a day's approval can't be for a day before it.
+ */
+today: string, bots: Array<BotRef>, entries: Array<UniverseEntry>, };
+
+export type WatchItem = { stock: Stock, addedUtc: string, };
+
+/**
+ * One watchlist (UNI-2) and its stocks, oldest addition first. Watchlists are yours, not an environment's.
+ */
+export type Watchlist = { watchlistId: string, name: string, createdUtc: string, items: Array<WatchItem>, };
+
+/**
+ * `POST /api/v1/watchlists/{id}/items`.
+ */
+export type WatchlistAdd = { instrumentId: string, };
+
+/**
+ * `POST /api/v1/watchlists` and `PUT /api/v1/watchlists/{id}`.
+ */
+export type WatchlistName = { name: string, };
 
 /**
  * What the UI may send over the WebSocket.

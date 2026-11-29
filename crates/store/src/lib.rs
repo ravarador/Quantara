@@ -7,6 +7,7 @@ pub mod conn;
 pub mod journal;
 pub mod limits;
 pub mod migrate;
+pub mod stocks;
 pub mod tables;
 pub mod views;
 

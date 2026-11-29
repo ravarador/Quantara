@@ -1,10 +1,10 @@
-// The review's two charts, drawn as plain SVG: each account's equity by day (a line), and the result of each day's
-// closed trades (columns up and down from zero). Positions on the screen use numbers; every value the page shows is
-// the API's string, so no amount is rounded through a float. Each chart has a tooltip on hover and on focus (the
-// arrow keys move it), and a table with the same values.
+// The charts, drawn as plain SVG: the review's equity by day (a line) and the result of each day's closed trades
+// (columns up and down from zero), and a stock's stored bars with their moving averages and volume. Positions on the
+// screen use numbers; every value the page shows is the API's string, so no amount is rounded through a float. Each
+// chart has a tooltip on hover and on focus (the arrow keys move it), and a table with the same values.
 import { useCallback, useId, useState, type KeyboardEvent, type PointerEvent, type RefCallback } from 'react'
-import type { AccountEquity, DayPnl } from '../api/types.gen'
-import { groupDigits } from '../format'
+import type { AccountEquity, BarRow, DayPnl, Interval } from '../api/types.gen'
+import { groupDigits, newYork } from '../format'
 import { signed, trades } from '../trades'
 
 /** The drawing's width before its box is measured (and in tests, where nothing is laid out); its height is fixed. */
@@ -347,4 +347,230 @@ export function DailyChart({ days }: { days: DayPnl[] }) {
       </details>
     </figure>
   )
+}
+
+const PRICE_H = 220
+const VOLUME_H = 64
+const GAP = 22
+
+/** Shows a bar's start: New York's date for a daily bar, its date and time for a shorter one. */
+export function barTime(utc: string, interval: Interval): string {
+  return interval === '1d' ? utc.slice(0, 10) : newYork(utc).slice(0, interval === '5s' ? 19 : 16)
+}
+
+/** A stock's stored bars: candles (or the close as a line, when they'd be thinner than 3 pixels) with the 20- and
+ * 50-bar moving averages over the price, and the volume in a panel of its own below it, each on its own scale. */
+export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; interval: Interval; currency: string }) {
+  const id = useId()
+  const [at, setAt] = useState<number | null>(null)
+  const [plot, W] = useWidth()
+  if (bars.length === 0) return <p className="quiet">No stored bars for these dates.</p>
+  const H = PRICE_H + GAP + VOLUME_H
+  const prices = bars.flatMap((b) => [Number(b.low), Number(b.high), ...[b.sma20, b.sma50].filter((v): v is string => v !== null).map(Number)])
+  const [lo, hi] = [Math.min(...prices), Math.max(...prices)]
+  const pad = (hi - lo) * 0.05 || hi * 0.01 || 1
+  const yTicks = ticks(lo - pad, hi + pad)
+  const y = scale(yTicks[0] ?? lo - pad, yTicks[yTicks.length - 1] ?? hi + pad, PRICE_H - PAD.bottom + 16, PAD.top)
+  const vMax = Math.max(...bars.map((b) => Number(b.volume)), 1)
+  const vTop = PRICE_H + GAP
+  const vy = (v: number) => H - 4 - (v / vMax) * (VOLUME_H - 8)
+  const band = (W - PAD.left - PAD.right) / bars.length
+  const cx = (i: number) => PAD.left + band * (i + 0.5)
+  const candles = band >= 3
+  const body = Math.max(1, Math.min(8, band - 2))
+  const line = (pick: (b: BarRow) => string | null) =>
+    bars
+      .map((b, i) => ({ i, v: pick(b) }))
+      .filter((p): p is { i: number; v: string } => p.v !== null)
+      .map((p, k) => `${k === 0 ? 'M' : 'L'}${cx(p.i).toFixed(1)},${y(Number(p.v)).toFixed(1)}`)
+      .join(' ')
+  const nearest = (e: PointerEvent<SVGSVGElement>) => {
+    const box = e.currentTarget.getBoundingClientRect()
+    const px = ((e.clientX - box.left) / (box.width || W)) * W
+    setAt(Math.max(0, Math.min(bars.length - 1, Math.floor((px - PAD.left) / band))))
+  }
+  const hovered = at === null ? null : (bars[at] ?? null)
+  const first = bars[0]
+  const last = bars[bars.length - 1]
+  const tickText = (t: number) => groupDigits(String(Number(t.toPrecision(10))))
+  const series = [
+    { key: 'sma20', label: '20-bar average', color: 'var(--series-2)', d: line((b) => b.sma20) },
+    { key: 'sma50', label: '50-bar average', color: 'var(--series-3)', d: line((b) => b.sma50) },
+  ]
+
+  return (
+    <figure className="chart price-chart">
+      <ul className="legend" aria-label="Lines">
+        <li>
+          {candles ? (
+            <>
+              <span className="swatch" style={{ background: 'var(--viz-up)' }} aria-hidden="true" />
+              closed up
+              <span className="swatch" style={{ background: 'var(--viz-down)' }} aria-hidden="true" />
+              closed down
+            </>
+          ) : (
+            <>
+              <svg width="16" height="4" aria-hidden="true">
+                <line x1="0" y1="2" x2="16" y2="2" stroke="var(--series-1)" strokeWidth="2" />
+              </svg>
+              close
+            </>
+          )}
+        </li>
+        {series.map((s) => (
+          <li key={s.key}>
+            <svg width="16" height="4" aria-hidden="true">
+              <line x1="0" y1="2" x2="16" y2="2" stroke={s.color} strokeWidth="2" />
+            </svg>
+            {s.label}
+          </li>
+        ))}
+      </ul>
+      <div className="plot" ref={plot}>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          role="img"
+          aria-labelledby={`${id}-title`}
+          tabIndex={0}
+          onPointerMove={nearest}
+          onPointerLeave={() => setAt(null)}
+          onFocus={() => setAt((v) => v ?? bars.length - 1)}
+          onBlur={() => setAt(null)}
+          onKeyDown={(e) => setAt(stepWith(e, at, bars.length))}
+          data-testid="price-chart"
+          data-drawn={candles ? 'candles' : 'line'}
+        >
+          <title id={`${id}-title`}>
+            Price in {currency} and volume, {barTime(first?.startUtc ?? '', interval)} to {barTime(last?.startUtc ?? '', interval)}
+          </title>
+          {yTicks.map((t) => (
+            <g key={t}>
+              <line className="grid" x1={PAD.left} x2={W - PAD.right} y1={y(t)} y2={y(t)} />
+              <text className="tick" x={PAD.left - 8} y={y(t) + 4} textAnchor="end">
+                {tickText(t)}
+              </text>
+            </g>
+          ))}
+          <text className="tick" x={PAD.left - 8} y={vTop + 10} textAnchor="end">
+            Volume
+          </text>
+          <line className="baseline" x1={PAD.left} x2={W - PAD.right} y1={H - 4} y2={H - 4} />
+          {[0, bars.length - 1].filter((v, i, all) => all.indexOf(v) === i).map((i) => (
+            <text key={i} className="tick" x={cx(i)} y={PRICE_H + 12} textAnchor={i === 0 && bars.length > 1 ? 'start' : 'end'}>
+              {barTime(bars[i]?.startUtc ?? '', interval)}
+            </text>
+          ))}
+          {hovered !== null && at !== null && <line className="crosshair" x1={cx(at)} x2={cx(at)} y1={PAD.top} y2={H - 4} />}
+          {bars.map((b, i) => {
+            const up = Number(b.close) >= Number(b.open)
+            const v = Number(b.volume)
+            return (
+              <g key={b.startUtc} className={at === i ? 'hovered' : undefined}>
+                {candles && (
+                  <>
+                    <line x1={cx(i)} x2={cx(i)} y1={y(Number(b.high))} y2={y(Number(b.low))} stroke={up ? 'var(--viz-up)' : 'var(--viz-down)'} strokeWidth="1" />
+                    <rect
+                      x={cx(i) - body / 2}
+                      width={body}
+                      y={Math.min(y(Number(b.open)), y(Number(b.close)))}
+                      height={Math.max(1, Math.abs(y(Number(b.open)) - y(Number(b.close))))}
+                      fill={up ? 'var(--viz-up)' : 'var(--viz-down)'}
+                    />
+                  </>
+                )}
+                {v > 0 && (
+                  <rect className="volume" x={cx(i) - Math.max(1, band - 1) / 2} width={Math.max(1, band - 1)} y={vy(v)} height={H - 4 - vy(v)} />
+                )}
+              </g>
+            )
+          })}
+          {!candles && <path d={line((b) => b.close)} fill="none" stroke="var(--series-1)" strokeWidth="2" strokeLinejoin="round" />}
+          {series.map((s) => s.d !== '' && <path key={s.key} d={s.d} fill="none" stroke={s.color} strokeWidth="2" strokeLinejoin="round" data-testid={s.key} />)}
+          {hovered !== null && at !== null && !candles && (
+            <circle className="end-dot" cx={cx(at)} cy={y(Number(hovered.close))} r="4" fill="var(--series-1)" />
+          )}
+        </svg>
+        {hovered !== null && at !== null && (
+          <div className="tooltip" role="status" style={tipPlace(cx(at), W)}>
+            <div className="quiet">
+              {barTime(hovered.startUtc, interval)}
+              {interval !== '1d' && ' New York'}
+            </div>
+            <div>
+              <strong>{groupDigits(hovered.close)}</strong> {currency}
+              {hovered.change !== null && <span className="quiet"> {signedChange(hovered)}</span>}
+            </div>
+            <div className="quiet">
+              open {groupDigits(hovered.open)} · high {groupDigits(hovered.high)} · low {groupDigits(hovered.low)}
+            </div>
+            <div className="quiet">volume {groupDigits(hovered.volume)}</div>
+            {(hovered.sma20 !== null || hovered.sma50 !== null) && (
+              <div className="quiet">
+                averages {hovered.sma20 === null ? '—' : groupDigits(hovered.sma20)} (20) · {hovered.sma50 === null ? '—' : groupDigits(hovered.sma50)} (50)
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      <details>
+        <summary>Show as a table</summary>
+        <div className="scroll">
+          <table className="grid" data-testid="bars-table">
+            <thead>
+              <tr>
+                <th scope="col">{interval === '1d' ? 'Day' : 'Bar (New York)'}</th>
+                <th scope="col" className="number">
+                  Open
+                </th>
+                <th scope="col" className="number">
+                  High
+                </th>
+                <th scope="col" className="number">
+                  Low
+                </th>
+                <th scope="col" className="number">
+                  Close
+                </th>
+                <th scope="col" className="number">
+                  Change
+                </th>
+                <th scope="col" className="number">
+                  Volume
+                </th>
+                <th scope="col" className="number">
+                  20-bar
+                </th>
+                <th scope="col" className="number">
+                  50-bar
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {bars.map((b) => (
+                <tr key={b.startUtc}>
+                  <td className="nowrap">{barTime(b.startUtc, interval)}</td>
+                  <td className="number">{groupDigits(b.open)}</td>
+                  <td className="number">{groupDigits(b.high)}</td>
+                  <td className="number">{groupDigits(b.low)}</td>
+                  <td className="number">{groupDigits(b.close)}</td>
+                  <td className="number">{b.change === null ? '—' : signedChange(b)}</td>
+                  <td className="number">{groupDigits(b.volume)}</td>
+                  <td className="number">{b.sma20 === null ? '—' : groupDigits(b.sma20)}</td>
+                  <td className="number">{b.sma50 === null ? '—' : groupDigits(b.sma50)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </figure>
+  )
+}
+
+/** "+1.25 (+0.54 %)": a bar's change from the bar before, as the API worked it out. */
+export function signedChange(b: Pick<BarRow, 'change' | 'changePct'>): string {
+  if (b.change === null) return '—'
+  const plus = (v: string) => (v.startsWith('-') ? v : `+${v}`)
+  return b.changePct === null ? plus(groupDigits(b.change)) : `${plus(groupDigits(b.change))} (${plus(b.changePct)} %)`
 }

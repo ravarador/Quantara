@@ -2,5 +2,6 @@
 import { setupServer } from 'msw/node'
 import { handlers } from './fixtures'
 import { journalHandlers } from './journal'
+import { stockHandlers } from './stocks'
 
-export const server = setupServer(...handlers, ...journalHandlers)
+export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers)

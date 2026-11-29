@@ -1,12 +1,16 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
 use crate::backend::{
-    Backend, BackendError, ChainCheck, IdKind, LimitsSnapshot, LimitsWrite, Res, StoredDay,
-    StoredSet, StoredTrade, TradeQuery, UserRecord, WrittenSet,
+    ApprovalWrite, Approved, Backend, BackendError, ChainCheck, IdKind, LimitsSnapshot,
+    LimitsWrite, ListChange, PriceBar, Res, StockWrite, StoredDay, StoredSet, StoredTrade,
+    TradeQuery, UniverseSnapshot, UserRecord, WrittenSet,
 };
-use crate::types::{Account, AuditEntry, Env, Order};
+use crate::types::{
+    Account, AuditEntry, BotRef, Env, Interval, Order, Scope, Stock, UniverseEntry, WatchItem,
+    Watchlist,
+};
 use chrono::{DateTime, NaiveDate, Utc};
-use store::{Pool, StoreError, journal, limits, tables, views};
+use store::{Pool, StoreError, journal, limits, stocks, tables, views};
 use uuid::Uuid;
 
 pub struct SqlBackend {
@@ -36,6 +40,40 @@ fn env_from_db(text: &str) -> Res<Env> {
         .ok_or_else(|| {
             BackendError::Failed(format!("unknown environment {text:?} in the database"))
         })
+}
+
+fn stock_from(i: stocks::Instrument) -> Stock {
+    Stock {
+        instrument_id: Uuid::from_u128(i.instrument_id),
+        symbol: i.symbol,
+        exchange: i.exchange,
+        currency: i.currency,
+        name: i.name,
+    }
+}
+
+fn entry_from(e: stocks::Entry) -> Res<UniverseEntry> {
+    let scope = match e.scope.as_str() {
+        "DAY" => Scope::Day,
+        "STANDING" => Scope::Standing,
+        other => {
+            return Err(BackendError::Failed(format!(
+                "unknown approval scope {other:?} in the database"
+            )));
+        }
+    };
+    Ok(UniverseEntry {
+        entry_id: Uuid::from_u128(e.entry_id),
+        env: env_from_db(&e.env)?,
+        bot_id: Uuid::from_u128(e.bot_id),
+        bot_name: e.bot_name,
+        stock: stock_from(e.instrument),
+        scope,
+        trading_date: e.trading_date,
+        can_monitor: e.can_monitor,
+        can_trade: e.can_trade,
+        approved_utc: e.approved_utc,
+    })
 }
 
 fn account_from(a: views::Account) -> Res<Account> {
@@ -143,6 +181,8 @@ impl Backend for SqlBackend {
         let k = match kind {
             IdKind::Account => views::Kind::Account,
             IdKind::Intent => views::Kind::Intent,
+            IdKind::Bot => views::Kind::Bot,
+            IdKind::UniverseEntry => views::Kind::UniverseEntry,
         };
         let env = with_conn!(self, c => views::owner(c, k, id.as_u128()))?;
         env.as_deref().map(env_from_db).transpose()
@@ -292,5 +332,161 @@ impl Backend for SqlBackend {
                 })
             })
             .collect()
+    }
+
+    async fn search_stocks(&self, q: &str, limit: i64) -> Res<Vec<Stock>> {
+        let rows = with_conn!(self, c => stocks::search(c, q, limit))?;
+        Ok(rows.into_iter().map(stock_from).collect())
+    }
+
+    async fn listings(&self, symbol: &str) -> Res<Vec<Stock>> {
+        let rows = with_conn!(self, c => stocks::listings(c, symbol))?;
+        Ok(rows.into_iter().map(stock_from).collect())
+    }
+
+    async fn add_stock(&self, w: &StockWrite) -> Res<Option<Stock>> {
+        let n = stocks::NewInstrument {
+            username: &w.username,
+            symbol: &w.symbol,
+            exchange: &w.exchange,
+            currency: &w.currency,
+            name: w.name.as_deref(),
+        };
+        let row = with_conn!(self, c => stocks::add_instrument(c, &n))?;
+        Ok(row.map(stock_from))
+    }
+
+    async fn watchlists(&self) -> Res<Vec<Watchlist>> {
+        let rows = with_conn!(self, c => stocks::watchlists(c))?;
+        Ok(rows
+            .into_iter()
+            .map(|w| Watchlist {
+                watchlist_id: Uuid::from_u128(w.watchlist_id),
+                name: w.name,
+                created_utc: w.created_utc,
+                items: w
+                    .items
+                    .into_iter()
+                    .map(|i| WatchItem {
+                        stock: stock_from(i.instrument),
+                        added_utc: i.added_utc,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    async fn create_watchlist(&self, username: &str, name: &str) -> Res<Option<Uuid>> {
+        let id = with_conn!(self, c => stocks::create_watchlist(c, username, name))?;
+        Ok(id.map(Uuid::from_u128))
+    }
+
+    async fn rename_watchlist(&self, username: &str, list: Uuid, name: &str) -> Res<ListChange> {
+        with_conn!(self, c => stocks::rename_watchlist(c, username, list.as_u128(), name))
+    }
+
+    async fn add_to_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> Res<ListChange> {
+        with_conn!(self, c => stocks::add_to_watchlist(c, username, list.as_u128(), instrument.as_u128()))
+    }
+
+    async fn remove_from_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> Res<ListChange> {
+        with_conn!(self, c => stocks::remove_from_watchlist(c, username, list.as_u128(), instrument.as_u128()))
+    }
+
+    async fn universe(&self, env: Env, date: Option<NaiveDate>) -> Res<UniverseSnapshot> {
+        let u = with_conn!(self, c => stocks::universe(c, env.domain().as_str(), date))?;
+        Ok(UniverseSnapshot {
+            date: u.day,
+            today: u.today,
+            bots: u
+                .bots
+                .into_iter()
+                .map(|b| BotRef {
+                    bot_id: Uuid::from_u128(b.bot_id),
+                    name: b.name,
+                    status: b.status,
+                })
+                .collect(),
+            entries: u
+                .entries
+                .into_iter()
+                .map(entry_from)
+                .collect::<Res<Vec<_>>>()?,
+        })
+    }
+
+    async fn approve(&self, a: &ApprovalWrite) -> Res<Approved> {
+        let w = stocks::Approval {
+            username: &a.username,
+            env: a.env.domain().as_str(),
+            bot_id: a.bot_id.as_u128(),
+            instrument_id: a.instrument_id.as_u128(),
+            day: a.day,
+            can_monitor: a.can_monitor,
+            can_trade: a.can_trade,
+        };
+        Ok(match with_conn!(self, c => stocks::approve(c, &w))? {
+            stocks::Approved::Done(e) => Approved::Done(Box::new(entry_from(*e)?)),
+            stocks::Approved::Already => Approved::Already,
+            stocks::Approved::NoSuchBot => Approved::NoSuchBot,
+            stocks::Approved::NoSuchStock => Approved::NoSuchStock,
+            stocks::Approved::PastDay => Approved::PastDay,
+        })
+    }
+
+    async fn set_permissions(
+        &self,
+        username: &str,
+        env: Env,
+        entry: Uuid,
+        can_monitor: bool,
+        can_trade: bool,
+    ) -> Res<Option<UniverseEntry>> {
+        let e = with_conn!(self, c => stocks::set_permissions(
+            c, username, env.domain().as_str(), entry.as_u128(), can_monitor, can_trade))?;
+        e.map(entry_from).transpose()
+    }
+
+    async fn revoke(&self, username: &str, env: Env, entry: Uuid) -> Res<bool> {
+        with_conn!(self, c => stocks::revoke(c, username, env.domain().as_str(), entry.as_u128()))
+    }
+
+    async fn bars(
+        &self,
+        instrument: Uuid,
+        interval: Interval,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        limit: i64,
+    ) -> Res<Vec<PriceBar>> {
+        let i = match interval {
+            Interval::FiveSeconds => stocks::Interval::FiveSeconds,
+            Interval::OneMinute => stocks::Interval::OneMinute,
+            Interval::OneDay => stocks::Interval::OneDay,
+        };
+        let rows =
+            with_conn!(self, c => stocks::bars(c, instrument.as_u128(), i, from, to, limit))?;
+        Ok(rows
+            .into_iter()
+            .map(|b| PriceBar {
+                start_utc: b.start_utc,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: b.volume,
+                label: b.label,
+            })
+            .collect())
     }
 }

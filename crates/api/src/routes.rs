@@ -78,7 +78,7 @@ impl<B: Backend> FromRequestParts<Api<B>> for Authed {
     }
 }
 
-fn env_of(text: &str) -> Result<Env, ApiError> {
+pub(crate) fn env_of(text: &str) -> Result<Env, ApiError> {
     Env::parse(text).ok_or_else(|| {
         ApiError::validation(
             StatusCode::BAD_REQUEST,
@@ -87,7 +87,7 @@ fn env_of(text: &str) -> Result<Env, ApiError> {
     })
 }
 
-fn id_of(text: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn id_of(text: &str) -> Result<Uuid, ApiError> {
     match Uuid::try_parse(text) {
         Ok(id) if text.len() == 36 => Ok(id),
         _ => Err(ApiError::validation(
@@ -282,7 +282,7 @@ pub async fn change_pin<B: Backend>(
 
 /// The answer for an id the route's environment doesn't have: `ENV_MISMATCH` when another environment has it
 /// (ENV-2), else `NOT_FOUND`.
-async fn missing<B: Backend>(
+pub(crate) async fn missing<B: Backend>(
     st: &Api<B>,
     env: Env,
     kind: IdKind,
@@ -652,7 +652,7 @@ pub struct TradesQuery {
     group_by: Option<String>,
 }
 
-fn bad_query(name: &str, detail: String) -> ApiError {
+pub(crate) fn bad_query(name: &str, detail: String) -> ApiError {
     ApiError::Validation {
         status: StatusCode::BAD_REQUEST,
         detail,
@@ -660,11 +660,11 @@ fn bad_query(name: &str, detail: String) -> ApiError {
     }
 }
 
-fn given(v: Option<&String>) -> Option<&str> {
+pub(crate) fn given(v: Option<&String>) -> Option<&str> {
     v.map(|s| s.trim()).filter(|s| !s.is_empty())
 }
 
-fn date_of(name: &str, v: Option<&String>) -> Result<Option<NaiveDate>, ApiError> {
+pub(crate) fn date_of(name: &str, v: Option<&String>) -> Result<Option<NaiveDate>, ApiError> {
     let Some(text) = given(v) else {
         return Ok(None);
     };
@@ -679,7 +679,11 @@ fn date_of(name: &str, v: Option<&String>) -> Result<Option<NaiveDate>, ApiError
 
 /// A strategy's code or a symbol: capitals, digits and `_`, `.`, `-`, as `ref.Strategy` and `ref.Instrument` keep
 /// them. Lower case is taken and raised.
-fn code_of(name: &str, v: Option<&String>, max: usize) -> Result<Option<String>, ApiError> {
+pub(crate) fn code_of(
+    name: &str,
+    v: Option<&String>,
+    max: usize,
+) -> Result<Option<String>, ApiError> {
     let Some(text) = given(v) else {
         return Ok(None);
     };

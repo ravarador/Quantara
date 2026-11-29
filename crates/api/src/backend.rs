@@ -1,7 +1,10 @@
 //! What the API needs from the rest of the service. In the service it is [`crate::sql::SqlBackend`], on the
 //! database; the tests use [`MemoryBackend`], which keeps the same rules in memory.
 
-use crate::types::{Account, AuditEntry, Env, Order};
+use crate::types::{
+    Account, AuditEntry, BotRef, Env, Interval, Order, Scope, Stock, UniverseEntry, WatchItem,
+    Watchlist,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -51,6 +54,8 @@ impl UserRecord {
 pub enum IdKind {
     Account,
     Intent,
+    Bot,
+    UniverseEntry,
 }
 
 /// Each call is one short database step. Lookups that return a row take the route's environment and never return a
@@ -110,6 +115,186 @@ pub trait Backend: Send + Sync + 'static {
         from: Option<NaiveDate>,
         to: Option<NaiveDate>,
     ) -> impl Future<Output = Res<Vec<StoredDay>>> + Send;
+    /// Active stocks whose symbol starts with `q` or whose name contains it, ignoring case: the symbol itself first,
+    /// then symbols that start with it, then names; each by symbol, US dollars first. At most `limit`.
+    fn search_stocks(&self, q: &str, limit: i64) -> impl Future<Output = Res<Vec<Stock>>> + Send;
+    /// The active listings of one symbol, US dollars first.
+    fn listings(&self, symbol: &str) -> impl Future<Output = Res<Vec<Stock>>> + Send;
+    /// Adds a stock and its audit row; `None` when that listing is already there.
+    fn add_stock(&self, w: &StockWrite) -> impl Future<Output = Res<Option<Stock>>> + Send;
+    /// Every watchlist by name, each with its stocks.
+    fn watchlists(&self) -> impl Future<Output = Res<Vec<Watchlist>>> + Send;
+    /// The new list's id, or `None` when another list has that name, ignoring case.
+    fn create_watchlist(
+        &self,
+        username: &str,
+        name: &str,
+    ) -> impl Future<Output = Res<Option<Uuid>>> + Send;
+    fn rename_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        name: &str,
+    ) -> impl Future<Output = Res<ListChange>> + Send;
+    fn add_to_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> impl Future<Output = Res<ListChange>> + Send;
+    /// Takes the stock off the list. Nothing else changes: no order, no position (UNI-2).
+    fn remove_from_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> impl Future<Output = Res<ListChange>> + Send;
+    /// The environment's bots and its approvals in force on `date`, today in New York when `None`.
+    fn universe(
+        &self,
+        env: Env,
+        date: Option<NaiveDate>,
+    ) -> impl Future<Output = Res<UniverseSnapshot>> + Send;
+    /// Writes an approval and its audit row.
+    fn approve(&self, a: &ApprovalWrite) -> impl Future<Output = Res<Approved>> + Send;
+    /// Sets an approval's permissions, with an audit row when they change; `None` when the environment has no such
+    /// approval in force.
+    fn set_permissions(
+        &self,
+        username: &str,
+        env: Env,
+        entry: Uuid,
+        can_monitor: bool,
+        can_trade: bool,
+    ) -> impl Future<Output = Res<Option<UniverseEntry>>> + Send;
+    /// Revokes an approval and writes its audit row; `false` when the environment has no such approval in force.
+    /// Nothing else changes: an open position is still managed to its exit.
+    fn revoke(
+        &self,
+        username: &str,
+        env: Env,
+        entry: Uuid,
+    ) -> impl Future<Output = Res<bool>> + Send;
+    /// The stock's stored bars that start from `from` to before `to`: the newest `limit` of them, oldest first.
+    fn bars(
+        &self,
+        instrument: Uuid,
+        interval: Interval,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        limit: i64,
+    ) -> impl Future<Output = Res<Vec<PriceBar>>> + Send;
+}
+
+pub use store::stocks::ListChange;
+
+/// A stock to add by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockWrite {
+    pub username: String,
+    pub symbol: String,
+    pub exchange: String,
+    pub currency: String,
+    pub name: Option<String>,
+}
+
+/// [`Backend::universe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniverseSnapshot {
+    /// The day it read.
+    pub date: NaiveDate,
+    /// New York's date today, by the database's clock.
+    pub today: NaiveDate,
+    pub bots: Vec<BotRef>,
+    pub entries: Vec<UniverseEntry>,
+}
+
+/// An approval to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalWrite {
+    pub username: String,
+    pub env: Env,
+    pub bot_id: Uuid,
+    pub instrument_id: Uuid,
+    /// `None` for a standing approval.
+    pub day: Option<NaiveDate>,
+    pub can_monitor: bool,
+    pub can_trade: bool,
+}
+
+/// What [`Backend::approve`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approved {
+    Done(Box<UniverseEntry>),
+    /// The bot already has that stock approved for the same scope and day.
+    Already,
+    /// The environment has no such bot.
+    NoSuchBot,
+    /// No such active stock.
+    NoSuchStock,
+    /// The day is before today in New York.
+    PastDay,
+}
+
+/// One stored bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriceBar {
+    pub start_utc: DateTime<Utc>,
+    pub open: Decimal,
+    pub high: Decimal,
+    pub low: Decimal,
+    pub close: Decimal,
+    pub volume: Decimal,
+    pub label: String,
+}
+
+/// A stock as `ref.Instrument` keeps it, for the backend in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredStock {
+    pub stock: Stock,
+    /// `STK` or `CASH`.
+    pub sec_type: String,
+    pub active: bool,
+}
+
+/// A watchlist as the backend in memory keeps it: its stocks' ids with when each was added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredList {
+    pub watchlist_id: Uuid,
+    pub name: String,
+    pub created_utc: DateTime<Utc>,
+    pub items: Vec<(Uuid, DateTime<Utc>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBot {
+    pub bot_id: Uuid,
+    pub env: Env,
+    pub name: String,
+    pub status: String,
+}
+
+/// `trd.UniverseEntry`, for the backend in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEntry {
+    pub entry_id: Uuid,
+    pub bot_id: Uuid,
+    pub env: Env,
+    pub instrument_id: Uuid,
+    /// `None` for a standing approval.
+    pub day: Option<NaiveDate>,
+    pub can_monitor: bool,
+    pub can_trade: bool,
+    pub approved_utc: DateTime<Utc>,
+    pub revoked_utc: Option<DateTime<Utc>>,
+}
+
+/// One stored bar of one stock, for the backend in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBar {
+    pub instrument_id: Uuid,
+    pub interval: Interval,
+    pub bar: PriceBar,
 }
 
 pub use store::journal::TradeQuery;
@@ -258,10 +443,17 @@ pub struct Memory {
     pub trades: Vec<StoredTrade>,
     /// `trd.DailyAccountSnapshot`, in any order.
     pub days: Vec<StoredDay>,
+    /// `ref.Instrument`.
+    pub stocks: Vec<StoredStock>,
+    pub watchlists: Vec<StoredList>,
+    pub bots: Vec<StoredBot>,
+    /// `trd.UniverseEntry`.
+    pub universe: Vec<StoredEntry>,
+    pub bars: Vec<StoredBar>,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
-    /// When set, the trades and the days come from every environment, as a query that lost its `Env =` would give
-    /// them, so a test can see the routes refuse rows that aren't theirs.
+    /// When set, the trades, the days and the approvals come from every environment, as a query that lost its `Env =`
+    /// would give them, so a test can see the routes refuse rows that aren't theirs.
     pub ignore_env: bool,
 }
 
@@ -532,6 +724,10 @@ impl Backend for MemoryBackend {
             Ok(match kind {
                 IdKind::Account => m.accounts.get(&id).map(|a| a.env),
                 IdKind::Intent => m.orders.get(&id).map(|o| o.env),
+                IdKind::Bot => m.bots.iter().find(|b| b.bot_id == id).map(|b| b.env),
+                IdKind::UniverseEntry => {
+                    m.universe.iter().find(|e| e.entry_id == id).map(|e| e.env)
+                }
             })
         })
     }
@@ -717,4 +913,497 @@ impl Backend for MemoryBackend {
             Ok(v)
         })
     }
+
+    async fn search_stocks(&self, q: &str, limit: i64) -> Res<Vec<Stock>> {
+        self.with(|m| {
+            let lower = q.to_lowercase();
+            let mut v: Vec<(u8, Stock)> = m
+                .stocks
+                .iter()
+                .filter(|s| s.sec_type == "STK" && s.active)
+                .filter_map(|s| {
+                    let symbol = s.stock.symbol.to_lowercase();
+                    let named = s
+                        .stock
+                        .name
+                        .as_ref()
+                        .is_some_and(|n| n.to_lowercase().contains(&lower));
+                    let rank = if symbol == lower {
+                        0
+                    } else if symbol.starts_with(&lower) {
+                        1
+                    } else if named {
+                        2
+                    } else {
+                        return None;
+                    };
+                    Some((rank, s.stock.clone()))
+                })
+                .collect();
+            v.sort_by(|(ra, a), (rb, b)| {
+                (ra, &a.symbol, std::cmp::Reverse(&a.currency), &a.exchange).cmp(&(
+                    rb,
+                    &b.symbol,
+                    std::cmp::Reverse(&b.currency),
+                    &b.exchange,
+                ))
+            });
+            v.truncate(usize::try_from(limit).unwrap_or(0));
+            Ok(v.into_iter().map(|(_, s)| s).collect())
+        })
+    }
+
+    async fn listings(&self, symbol: &str) -> Res<Vec<Stock>> {
+        self.with(|m| Ok(listings_of(m, symbol)))
+    }
+
+    async fn add_stock(&self, w: &StockWrite) -> Res<Option<Stock>> {
+        self.with(|m| {
+            let taken = m.stocks.iter().any(|s| {
+                s.sec_type == "STK"
+                    && s.stock.symbol.eq_ignore_ascii_case(&w.symbol)
+                    && s.stock.exchange.eq_ignore_ascii_case(&w.exchange)
+                    && s.stock.currency.eq_ignore_ascii_case(&w.currency)
+            });
+            if taken {
+                return Ok(None);
+            }
+            let stock = Stock {
+                instrument_id: Uuid::new_v4(),
+                symbol: w.symbol.clone(),
+                exchange: w.exchange.clone(),
+                currency: w.currency.clone(),
+                name: w.name.clone(),
+            };
+            m.stocks.push(StoredStock {
+                stock: stock.clone(),
+                sec_type: "STK".into(),
+                active: true,
+            });
+            let details = serde_json::json!({
+                "symbol": w.symbol, "exchange": w.exchange, "currency": w.currency, "name": w.name,
+                "username": w.username,
+            });
+            let event = ops::audit::Event::new(ops::audit::Actor::User, "INSTRUMENT_ADDED")
+                .entity("Instrument", stock.instrument_id.as_u128())
+                .details(&details);
+            push_event(m, event, Some(&w.username));
+            Ok(Some(stock))
+        })
+    }
+
+    async fn watchlists(&self) -> Res<Vec<Watchlist>> {
+        self.with(|m| {
+            let mut lists: Vec<&StoredList> = m.watchlists.iter().collect();
+            lists.sort_by(|a, b| {
+                (a.name.to_lowercase(), a.watchlist_id)
+                    .cmp(&(b.name.to_lowercase(), b.watchlist_id))
+            });
+            Ok(lists
+                .into_iter()
+                .map(|l| {
+                    let mut items: Vec<WatchItem> = l
+                        .items
+                        .iter()
+                        .filter_map(|(id, added)| {
+                            stock_of(m, *id).map(|s| WatchItem {
+                                stock: s.stock.clone(),
+                                added_utc: *added,
+                            })
+                        })
+                        .collect();
+                    items.sort_by(|a, b| {
+                        (a.added_utc, &a.stock.symbol, a.stock.instrument_id).cmp(&(
+                            b.added_utc,
+                            &b.stock.symbol,
+                            b.stock.instrument_id,
+                        ))
+                    });
+                    Watchlist {
+                        watchlist_id: l.watchlist_id,
+                        name: l.name.clone(),
+                        created_utc: l.created_utc,
+                        items,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    async fn create_watchlist(&self, username: &str, name: &str) -> Res<Option<Uuid>> {
+        self.with(|m| {
+            if m.watchlists.iter().any(|l| same_name(&l.name, name)) {
+                return Ok(None);
+            }
+            let id = Uuid::new_v4();
+            let t = ops::audit::to_millis(now(m));
+            m.watchlists.push(StoredList {
+                watchlist_id: id,
+                name: name.into(),
+                created_utc: t,
+                items: Vec::new(),
+            });
+            let details = serde_json::json!({ "name": name, "username": username });
+            list_event(m, "WATCHLIST_CREATED", id, &details, username);
+            Ok(Some(id))
+        })
+    }
+
+    async fn rename_watchlist(&self, username: &str, list: Uuid, name: &str) -> Res<ListChange> {
+        self.with(|m| {
+            let Some(was) = m
+                .watchlists
+                .iter()
+                .find(|l| l.watchlist_id == list)
+                .map(|l| l.name.clone())
+            else {
+                return Ok(ListChange::NoSuchList);
+            };
+            if was == name {
+                return Ok(ListChange::Unchanged);
+            }
+            if m.watchlists
+                .iter()
+                .any(|l| l.watchlist_id != list && same_name(&l.name, name))
+            {
+                return Ok(ListChange::NameTaken);
+            }
+            if let Some(l) = m.watchlists.iter_mut().find(|l| l.watchlist_id == list) {
+                l.name = name.into();
+            }
+            let details = serde_json::json!({ "from": was, "to": name, "username": username });
+            list_event(m, "WATCHLIST_RENAMED", list, &details, username);
+            Ok(ListChange::Done)
+        })
+    }
+
+    async fn add_to_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> Res<ListChange> {
+        self.with(|m| {
+            if !m.watchlists.iter().any(|l| l.watchlist_id == list) {
+                return Ok(ListChange::NoSuchList);
+            }
+            let Some(symbol) = stock_of(m, instrument)
+                .filter(|s| s.sec_type == "STK")
+                .map(|s| s.stock.symbol.clone())
+            else {
+                return Ok(ListChange::NoSuchStock);
+            };
+            let t = ops::audit::to_millis(now(m));
+            let Some(l) = m.watchlists.iter_mut().find(|l| l.watchlist_id == list) else {
+                return Ok(ListChange::NoSuchList);
+            };
+            if l.items.iter().any(|(i, _)| *i == instrument) {
+                return Ok(ListChange::Unchanged);
+            }
+            l.items.push((instrument, t));
+            let details =
+                serde_json::json!({ "symbol": symbol, "instrumentId": instrument, "username": username });
+            list_event(m, "WATCHLIST_ITEM_ADDED", list, &details, username);
+            Ok(ListChange::Done)
+        })
+    }
+
+    async fn remove_from_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> Res<ListChange> {
+        self.with(|m| {
+            let symbol = stock_of(m, instrument).map(|s| s.stock.symbol.clone());
+            let Some(l) = m.watchlists.iter_mut().find(|l| l.watchlist_id == list) else {
+                return Ok(ListChange::NoSuchList);
+            };
+            let before = l.items.len();
+            l.items.retain(|(i, _)| *i != instrument);
+            if l.items.len() == before {
+                return Ok(ListChange::Unchanged);
+            }
+            let details =
+                serde_json::json!({ "symbol": symbol, "instrumentId": instrument, "username": username });
+            list_event(m, "WATCHLIST_ITEM_REMOVED", list, &details, username);
+            Ok(ListChange::Done)
+        })
+    }
+
+    async fn universe(&self, env: Env, date: Option<NaiveDate>) -> Res<UniverseSnapshot> {
+        self.with(|m| {
+            let today = crate::review::session_date(now(m));
+            let day = date.unwrap_or(today);
+            let mut bots: Vec<BotRef> = m
+                .bots
+                .iter()
+                .filter(|b| b.env == env)
+                .map(|b| BotRef {
+                    bot_id: b.bot_id,
+                    name: b.name.clone(),
+                    status: b.status.clone(),
+                })
+                .collect();
+            bots.sort_by(|a, b| (&a.name, a.bot_id).cmp(&(&b.name, b.bot_id)));
+            let mut entries: Vec<UniverseEntry> = m
+                .universe
+                .iter()
+                .filter(|e| {
+                    (m.ignore_env || e.env == env)
+                        && e.revoked_utc.is_none()
+                        && e.day.is_none_or(|d| d == day)
+                })
+                .filter_map(|e| entry_view(m, e))
+                .collect();
+            entries.sort_by(|a, b| {
+                (
+                    &a.stock.symbol,
+                    std::cmp::Reverse(&a.stock.currency),
+                    scope_text(a.scope),
+                    a.approved_utc,
+                )
+                    .cmp(&(
+                        &b.stock.symbol,
+                        std::cmp::Reverse(&b.stock.currency),
+                        scope_text(b.scope),
+                        b.approved_utc,
+                    ))
+            });
+            Ok(UniverseSnapshot {
+                date: day,
+                today,
+                bots,
+                entries,
+            })
+        })
+    }
+
+    async fn approve(&self, a: &ApprovalWrite) -> Res<Approved> {
+        self.with(|m| {
+            if !m
+                .bots
+                .iter()
+                .any(|b| b.bot_id == a.bot_id && b.env == a.env)
+            {
+                return Ok(Approved::NoSuchBot);
+            }
+            let Some(symbol) = stock_of(m, a.instrument_id)
+                .filter(|s| s.sec_type == "STK" && s.active)
+                .map(|s| s.stock.symbol.clone())
+            else {
+                return Ok(Approved::NoSuchStock);
+            };
+            let t = ops::audit::to_millis(now(m));
+            if a.day.is_some_and(|d| d < crate::review::session_date(t)) {
+                return Ok(Approved::PastDay);
+            }
+            if a.can_trade && !a.can_monitor {
+                return Err(BackendError::Failed(
+                    "547: CK_Universe_TradeNeedsMonitor".into(),
+                ));
+            }
+            let in_force = m.universe.iter().any(|e| {
+                e.bot_id == a.bot_id
+                    && e.instrument_id == a.instrument_id
+                    && e.day == a.day
+                    && e.revoked_utc.is_none()
+            });
+            if in_force {
+                return Ok(Approved::Already);
+            }
+            let e = StoredEntry {
+                entry_id: Uuid::new_v4(),
+                bot_id: a.bot_id,
+                env: a.env,
+                instrument_id: a.instrument_id,
+                day: a.day,
+                can_monitor: a.can_monitor,
+                can_trade: a.can_trade,
+                approved_utc: t,
+                revoked_utc: None,
+            };
+            m.universe.push(e.clone());
+            let details = serde_json::json!({
+                "symbol": symbol, "instrumentId": a.instrument_id, "botId": a.bot_id,
+                "scope": if a.day.is_some() { "DAY" } else { "STANDING" }, "tradingDate": a.day,
+                "canMonitor": a.can_monitor, "canTrade": a.can_trade, "username": a.username,
+            });
+            universe_event(
+                m,
+                "UNIVERSE_APPROVED",
+                a.env,
+                e.entry_id,
+                &details,
+                &a.username,
+            );
+            let view =
+                entry_view(m, &e).ok_or_else(|| BackendError::Failed("the new approval".into()))?;
+            Ok(Approved::Done(Box::new(view)))
+        })
+    }
+
+    async fn set_permissions(
+        &self,
+        username: &str,
+        env: Env,
+        entry: Uuid,
+        can_monitor: bool,
+        can_trade: bool,
+    ) -> Res<Option<UniverseEntry>> {
+        self.with(|m| {
+            let Some(i) = m
+                .universe
+                .iter()
+                .position(|e| e.entry_id == entry && e.env == env && e.revoked_utc.is_none())
+            else {
+                return Ok(None);
+            };
+            let was = m.universe[i].clone();
+            if was.can_monitor != can_monitor || was.can_trade != can_trade {
+                if can_trade && !can_monitor {
+                    return Err(BackendError::Failed(
+                        "547: CK_Universe_TradeNeedsMonitor".into(),
+                    ));
+                }
+                m.universe[i].can_monitor = can_monitor;
+                m.universe[i].can_trade = can_trade;
+                let symbol = stock_of(m, was.instrument_id).map(|s| s.stock.symbol.clone());
+                let details = serde_json::json!({
+                    "symbol": symbol,
+                    "canMonitor": { "from": was.can_monitor, "to": can_monitor },
+                    "canTrade": { "from": was.can_trade, "to": can_trade },
+                    "username": username,
+                });
+                universe_event(m, "UNIVERSE_CHANGED", env, entry, &details, username);
+            }
+            let now_entry = m.universe[i].clone();
+            Ok(entry_view(m, &now_entry))
+        })
+    }
+
+    async fn revoke(&self, username: &str, env: Env, entry: Uuid) -> Res<bool> {
+        self.with(|m| {
+            let t = ops::audit::to_millis(now(m));
+            let Some(e) = m
+                .universe
+                .iter_mut()
+                .find(|e| e.entry_id == entry && e.env == env && e.revoked_utc.is_none())
+            else {
+                return Ok(false);
+            };
+            e.revoked_utc = Some(t);
+            let instrument = e.instrument_id;
+            let symbol = stock_of(m, instrument).map(|s| s.stock.symbol.clone());
+            let details = serde_json::json!({ "symbol": symbol, "username": username });
+            universe_event(m, "UNIVERSE_REVOKED", env, entry, &details, username);
+            Ok(true)
+        })
+    }
+
+    async fn bars(
+        &self,
+        instrument: Uuid,
+        interval: Interval,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        limit: i64,
+    ) -> Res<Vec<PriceBar>> {
+        self.with(|m| {
+            let mut v: Vec<PriceBar> = m
+                .bars
+                .iter()
+                .filter(|b| {
+                    b.instrument_id == instrument
+                        && b.interval == interval
+                        && b.bar.start_utc >= from
+                        && b.bar.start_utc < to
+                })
+                .map(|b| b.bar.clone())
+                .collect();
+            v.sort_by_key(|b| std::cmp::Reverse(b.start_utc));
+            v.truncate(usize::try_from(limit).unwrap_or(0));
+            v.reverse();
+            Ok(v)
+        })
+    }
+}
+
+fn stock_of(m: &Memory, id: Uuid) -> Option<&StoredStock> {
+    m.stocks.iter().find(|s| s.stock.instrument_id == id)
+}
+
+fn listings_of(m: &Memory, symbol: &str) -> Vec<Stock> {
+    let mut v: Vec<Stock> = m
+        .stocks
+        .iter()
+        .filter(|s| s.sec_type == "STK" && s.active && s.stock.symbol.eq_ignore_ascii_case(symbol))
+        .map(|s| s.stock.clone())
+        .collect();
+    v.sort_by(|a, b| {
+        (std::cmp::Reverse(&a.currency), &a.exchange)
+            .cmp(&(std::cmp::Reverse(&b.currency), &b.exchange))
+    });
+    v
+}
+
+/// Watchlist names are unique ignoring case, as the database's collation compares them.
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+fn scope_text(s: Scope) -> &'static str {
+    match s {
+        Scope::Day => "DAY",
+        Scope::Standing => "STANDING",
+    }
+}
+
+fn entry_view(m: &Memory, e: &StoredEntry) -> Option<UniverseEntry> {
+    let bot = m.bots.iter().find(|b| b.bot_id == e.bot_id)?;
+    let stock = stock_of(m, e.instrument_id)?;
+    Some(UniverseEntry {
+        entry_id: e.entry_id,
+        env: e.env,
+        bot_id: e.bot_id,
+        bot_name: bot.name.clone(),
+        stock: stock.stock.clone(),
+        scope: if e.day.is_some() {
+            Scope::Day
+        } else {
+            Scope::Standing
+        },
+        trading_date: e.day,
+        can_monitor: e.can_monitor,
+        can_trade: e.can_trade,
+        approved_utc: e.approved_utc,
+    })
+}
+
+fn list_event(
+    m: &mut Memory,
+    action: &str,
+    list: Uuid,
+    details: &serde_json::Value,
+    username: &str,
+) {
+    let event = ops::audit::Event::new(ops::audit::Actor::User, action)
+        .entity("Watchlist", list.as_u128())
+        .details(details);
+    push_event(m, event, Some(username));
+}
+
+fn universe_event(
+    m: &mut Memory,
+    action: &str,
+    env: Env,
+    entry: Uuid,
+    details: &serde_json::Value,
+    username: &str,
+) {
+    let event = ops::audit::Event::new(ops::audit::Actor::User, action)
+        .env(audit_env(env))
+        .entity("UniverseEntry", entry.as_u128())
+        .details(details);
+    push_event(m, event, Some(username));
 }

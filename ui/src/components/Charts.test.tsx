@@ -1,6 +1,9 @@
-// The charts' arithmetic: clean ticks, labels two ticks never share, and tooltips that stay over the plot.
+// The charts' arithmetic: clean ticks, labels two ticks never share, tooltips that stay over the plot, and how a
+// stock's bars read and draw.
 import { expect, test } from 'vitest'
-import { tickLabels, ticks, tipPlace } from './Charts'
+import { cleanup, render, screen } from '@testing-library/react'
+import { dayBars } from '../test/stocks'
+import { barTime, PriceChart, signedChange, tickLabels, ticks, tipPlace } from './Charts'
 
 test('ticks are round steps from at or below the lowest value to at or above the highest', () => {
   expect(ticks(0, 100)).toEqual([0, 25, 50, 75, 100])
@@ -33,4 +36,26 @@ test('a tooltip is centred on its point, and kept inside the plot near either en
   expect(tipPlace(320, 640)).toEqual({ left: '50%', transform: 'translateX(-50%)' })
   expect(tipPlace(64, 640)).toEqual({ left: '10%', transform: 'translateX(0)' })
   expect(tipPlace(620, 640)).toEqual({ left: '96.875%', transform: 'translateX(-100%)' })
+})
+
+test('a bar reads in New York time within the day, and its change with a sign', () => {
+  expect(barTime('2026-11-27T00:00:00Z', '1d')).toBe('2026-11-27')
+  expect(barTime('2026-11-27T14:30:00Z', '1m')).toBe('2026-11-27 09:30')
+  expect(barTime('2026-07-02T13:30:05Z', '5s')).toBe('2026-07-02 09:30:05')
+  expect(signedChange({ change: '1.25', changePct: '0.54' })).toBe('+1.25 (+0.54 %)')
+  expect(signedChange({ change: '-1234.5', changePct: '-2' })).toBe('-1,234.5 (-2 %)')
+  expect(signedChange({ change: '0', changePct: null })).toBe('+0')
+  expect(signedChange({ change: null, changePct: null })).toBe('—')
+})
+
+test('bars too thin for candles are drawn as the close, and an empty chart says so', () => {
+  render(<PriceChart bars={dayBars(720, '5s')} interval="5s" currency="USD" />)
+  const chart = screen.getByTestId('price-chart')
+  expect(chart.getAttribute('data-drawn')).toBe('line')
+  expect(chart.querySelectorAll('rect:not(.volume)')).toHaveLength(0)
+  expect(screen.getByText('close')).toBeTruthy()
+  expect(chart.querySelector('title')?.textContent).toBe('Price in USD and volume, 2026-11-27 09:30:00 to 2026-11-27 10:29:55')
+  cleanup()
+  render(<PriceChart bars={[]} interval="1d" currency="CAD" />)
+  expect(screen.getByText('No stored bars for these dates.')).toBeTruthy()
 })

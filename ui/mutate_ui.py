@@ -1,6 +1,6 @@
 """Planted bugs for the dashboard (Doc 13, 13.11; Stage 5, B41). Each mutant edits one file, runs the type check and
 the Vitest tests, and restores the file. A mutant is caught when either fails. Run from anywhere: python3 mutate_ui.py
-The browser tests have their own planted bugs: python3 -I scripts/planted.py browser"""
+Only some, by id: python3 mutate_ui.py P53 P54. The browser tests have their own planted bugs: python3 -I scripts/planted.py browser"""
 import pathlib, shutil, subprocess, sys
 HERE = pathlib.Path(__file__).resolve().parent
 NPM = shutil.which("npm")
@@ -61,6 +61,38 @@ MUTANTS = [
     ("P50 journal times in UTC", "src/format.ts", "  timeZone: 'America/New_York',", "  timeZone: 'UTC',"),
     ("P51 an address changed from outside not shown in the form", "src/components/TradeFilters.tsx", "    if (params.toString() !== sent) {", "    if (false) {"),
     ("P52 the group heading follows the address, not the answer", "src/pages/Review.tsx", "const groupLabel = GROUP_BY.find((g) => g.key === data.groupBy)?.label ?? 'Strategy'", "const groupLabel = GROUP_BY.find((g) => g.key === groupByFrom(new URLSearchParams(window.location.search)))?.label ?? 'Strategy'"),
+    # The stocks screens (B42; UNI-1 to UNI-3, UNI-6): the search, the approvals' permissions and their days, Live's
+    # question before a revoke, the watchlists, and a stock's page and chart.
+    ('P53 the search asks on every key', 'src/pages/Stocks.tsx', '    }, SEARCH_DELAY_MS)\n', '    }, 0)\n'),
+    ('P54 a search in the address not shown in the box', 'src/pages/Stocks.tsx', '    setSeen(q)\n    setText(q)\n', '    setSeen(q)\n'),
+    ('P55 Trade starts on in Paper', 'src/pages/Stocks.tsx', "useState(env === 'virtual')", "useState(env !== 'live')"),
+    ("P56 Live's real-money warning shown in Paper instead", 'src/pages/Stocks.tsx', '{env === \'live\' && monitor && trade && <p className="warn">', '{env === \'paper\' && monitor && trade && <p className="warn">'),
+    # Sending `trade` alone in place of `monitor && trade` changed nothing, as unticking Monitor already clears Trade:
+    # this one stops the clearing, so Trade would come back ticked with Monitor.
+    ('P57 Trade comes back with Monitor', 'src/pages/Stocks.tsx', '                  if (!e.target.checked) setTrade(false)\n', ''),
+    ("P58 a day's approval sent without its day", 'src/pages/Stocks.tsx', "...(scope === 'day' ? { date } : {}),", "...(scope === 'day' ? {} : { date }),"),
+    ('P59 a Live revoke without asking', 'src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => revoke.mutate()}'),
+    ('P60 every revoke asks', 'src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => (env.length > 0 ? setConfirming(true) : revoke.mutate())}'),
+    ('P61 unticking Monitor keeps Trade', 'src/pages/Stocks.tsx', 'change({ canMonitor: e.target.checked, canTrade: e.target.checked && entry.canTrade })', 'change({ canMonitor: e.target.checked, canTrade: entry.canTrade })'),
+    ('P62 a refused change keeps its box ticked', 'src/pages/Stocks.tsx', '    onSettled: () => setAsked(null),\n', ''),
+    ("P63 another day's approvals asked for today", 'src/pages/Stocks.tsx', "`/api/v1/env/${env}/universe${day === '' ? '' : `?date=${day}`}`", '`/api/v1/env/${env}/universe`'),
+    ("P64 a stock's link without its listing", 'src/stocks.ts', 'const q = new URLSearchParams({ exchange: s.exchange, currency: s.currency })', 'const q = new URLSearchParams()'),
+    ("P65 a bar size's link without the size", 'src/stocks.ts', "  if (interval !== undefined && interval !== '1d') q.set('interval', interval)\n", ''),
+    ('P66 any bar size taken from the address', 'src/stocks.ts', "return INTERVALS.find((i) => i.key === text)?.key ?? '1d'", "return (text as Interval | null) ?? '1d'"),
+    ("P67 the first bar's close shown as the last", 'src/pages/Stock.tsx', '  const last = data.bars[data.bars.length - 1]\n', '  const last = data.bars[0]\n'),
+    ('P68 a fall in the rising colour', 'src/pages/Stock.tsx', "last.change.startsWith('-') ? 'pnl-down' : 'pnl-up'", "last.change.startsWith('-') ? 'pnl-up' : 'pnl-up'"),
+    ('P69 a rise without its plus', 'src/components/Charts.tsx', "  const plus = (v: string) => (v.startsWith('-') ? v : `+${v}`)\n", '  const plus = (v: string) => v\n'),
+    ('P70 the quote note shown once quotes come', 'src/pages/Stock.tsx', '  if (quote === undefined || quote.available) return null\n', '  if (quote === undefined) return null\n'),
+    ('P71 candles drawn however thin', 'src/components/Charts.tsx', '  const candles = band >= 3\n', '  const candles = true\n'),
+    ('P72 a missing average drawn as zero', 'src/components/Charts.tsx', '      .filter((p): p is { i: number; v: string } => p.v !== null)\n', '      .filter((p): p is { i: number; v: string } => true)\n'),
+    ("P73 minute bars at UTC's time", 'src/components/Charts.tsx', "  return interval === '1d' ? utc.slice(0, 10) : newYork(utc).slice(0, interval === '5s' ? 19 : 16)", "  return interval === '1d' ? utc.slice(0, 10) : utc.replace('T', ' ').slice(0, interval === '5s' ? 19 : 16)"),
+    ('P74 a stock added by hand not searched for', 'src/pages/Stocks.tsx', '<AddByHand onAdded={(s) => setText(s.symbol)} />', '<AddByHand onAdded={() => undefined} />'),
+    ('P75 a stock always added to the first list', 'src/pages/Stocks.tsx', "  const chosen = list === '' ? (lists[0]?.watchlistId ?? '') : list\n", "  const chosen = lists[0]?.watchlistId ?? ''\n"),
+    ('P76 every search result offered as a listing', 'src/pages/Stock.tsx', '  const same = (found.data?.stocks ?? []).filter((s) => s.symbol === symbol)\n', '  const same = found.data?.stocks ?? []\n'),
+    ("P77 the chart's first day not asked for", 'src/pages/Stock.tsx', "  if (from !== '') ask.set('from', from)\n", ''),
+    ('P78 more matches never said', 'src/pages/Stocks.tsx', '{found.data.more && <p className="quiet">More stocks match.', '{false && <p className="quiet">More stocks match.'),
+    ("P79 the scale left out of the stock's price", 'src/pages/Stock.tsx', '          {groupDigits(last.close)} {data.stock.currency}\n', '          {groupDigits(last.close)}\n'),
+    ("P80 a renamed list's old name kept in the box after Cancel", 'src/pages/Stocks.tsx', '              setRenaming(false)\n              setName(list.name)\n', '              setRenaming(false)\n'),
 ]
 def run():
     out = ""
@@ -73,8 +105,12 @@ def run():
 failed, out = run()
 if failed:
     sys.exit("the unmutated project must pass first:\n" + out[-3000:])
+only = set(sys.argv[1:])
+chosen = [m for m in MUTANTS if not only or m[0].split()[0] in only]
+if only and len(chosen) != len(only):
+    sys.exit(f"unknown mutant ids: {sorted(only - {m[0].split()[0] for m in chosen})}")
 caught = 0
-for name, rel, old, new in MUTANTS:
+for name, rel, old, new in chosen:
     p = HERE / rel
     orig = p.read_text()
     assert orig.count(old) == 1, f"{name}: anchor not found exactly once"
@@ -86,4 +122,4 @@ for name, rel, old, new in MUTANTS:
     caught += failed is not None
     first = next((l.strip() for l in out.splitlines() if "error TS" in l or "FAIL" in l or "AssertionError" in l or "Error:" in l), "")
     print(f"{name}: {'CAUGHT by ' + failed if failed else 'MISSED'} :: {first[:170]}")
-print(f"{caught} of {len(MUTANTS)} caught")
+print(f"{caught} of {len(chosen)} caught")

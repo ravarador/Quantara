@@ -757,3 +757,233 @@ pub struct EquityCurve {
     pub simulated: bool,
     pub accounts: Vec<AccountEquity>,
 }
+
+/// A stock (`ref.Instrument`, UNI-1): one listing, on one exchange in one currency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct Stock {
+    pub instrument_id: Uuid,
+    pub symbol: String,
+    /// The primary exchange, as IBKR names it: `NASDAQ`, `NYSE`, `TSX`…
+    pub exchange: String,
+    pub currency: String,
+    pub name: Option<String>,
+}
+
+/// `GET /api/v1/instruments?q=`: active stocks whose symbol starts with `q` or whose name contains it, ignoring case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StockSearch {
+    pub q: String,
+    pub stocks: Vec<Stock>,
+    /// More stocks match than these: type more of the name.
+    pub more: bool,
+}
+
+/// `POST /api/v1/instruments`: a stock entered by hand, until IBKR's contract search fills them in (Phase 3).
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct NewStock {
+    pub symbol: String,
+    pub exchange: String,
+    pub currency: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct WatchItem {
+    pub stock: Stock,
+    pub added_utc: DateTime<Utc>,
+}
+
+/// One watchlist (UNI-2) and its stocks, oldest addition first. Watchlists are yours, not an environment's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct Watchlist {
+    pub watchlist_id: Uuid,
+    pub name: String,
+    pub created_utc: DateTime<Utc>,
+    pub items: Vec<WatchItem>,
+}
+
+/// `POST /api/v1/watchlists` and `PUT /api/v1/watchlists/{id}`.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct WatchlistName {
+    pub name: String,
+}
+
+/// `POST /api/v1/watchlists/{id}/items`.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct WatchlistAdd {
+    pub instrument_id: Uuid,
+}
+
+/// An environment's bot, which approvals belong to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BotRef {
+    pub bot_id: Uuid,
+    pub name: String,
+    pub status: String,
+}
+
+/// How long an approval lasts: one New York trading day, or until you revoke it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum Scope {
+    Day,
+    Standing,
+}
+
+/// One approved stock (`trd.UniverseEntry`, UNI-3): the bot may watch it when `canMonitor` and trade it when
+/// `canTrade`, which needs `canMonitor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct UniverseEntry {
+    pub entry_id: Uuid,
+    pub env: Env,
+    pub bot_id: Uuid,
+    pub bot_name: String,
+    pub stock: Stock,
+    pub scope: Scope,
+    /// The New York trading date of a day's approval.
+    #[ts(type = "string | null")]
+    pub trading_date: Option<NaiveDate>,
+    pub can_monitor: bool,
+    pub can_trade: bool,
+    pub approved_utc: DateTime<Utc>,
+}
+
+/// `GET /api/v1/env/{env}/universe?date=`: the environment's bots, and the approvals in force on `date` (today in New
+/// York unless asked): the standing ones and that day's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct UniverseView {
+    pub env: Env,
+    #[ts(type = "string")]
+    pub date: NaiveDate,
+    /// The New York date today, by the database's clock: a day's approval can't be for a day before it.
+    #[ts(type = "string")]
+    pub today: NaiveDate,
+    pub bots: Vec<BotRef>,
+    pub entries: Vec<UniverseEntry>,
+}
+
+/// `POST /api/v1/env/{env}/universe`: approve a stock yourself, for one day (`date`, today or later) or standing.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct NewApproval {
+    pub bot_id: Uuid,
+    pub instrument_id: Uuid,
+    pub scope: Scope,
+    #[serde(default)]
+    #[ts(optional, type = "string")]
+    pub date: Option<NaiveDate>,
+    pub can_monitor: bool,
+    pub can_trade: bool,
+}
+
+/// `PUT /api/v1/env/{env}/universe/{entryId}`: the approval's two permissions (UNI-3).
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct Permissions {
+    pub can_monitor: bool,
+    pub can_trade: bool,
+}
+
+/// A chart's bar size (Doc 4: `interval=5s`, `1m` or `1d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum Interval {
+    #[serde(rename = "5s")]
+    FiveSeconds,
+    #[serde(rename = "1m")]
+    OneMinute,
+    #[serde(rename = "1d")]
+    OneDay,
+}
+
+/// One stored bar, with the 20- and 50-bar simple moving averages of the close up to it (null until there are that
+/// many bars) and its change from the bar before. A daily bar starts at midnight UTC of its New York trading date.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BarRow {
+    pub start_utc: DateTime<Utc>,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub open: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub high: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub low: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub close: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub volume: Decimal,
+    /// `LIVE`, `DELAYED` or `HISTORICAL`.
+    pub label: String,
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub sma20: Option<Decimal>,
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub sma50: Option<Decimal>,
+    /// The close less the bar before's close, and that as a percentage to 2 places; null for the first stored bar.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub change: Option<Decimal>,
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub change_pct: Option<Decimal>,
+}
+
+/// `GET /api/v1/market/{symbol}/bars?interval=&from=&to=`: the newest stored bars in the window, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct Bars {
+    pub stock: Stock,
+    pub interval: Interval,
+    /// The New York dates asked for, both included; null for the latest bars.
+    #[ts(type = "string | null")]
+    pub from: Option<NaiveDate>,
+    #[ts(type = "string | null")]
+    pub to: Option<NaiveDate>,
+    pub bars: Vec<BarRow>,
+    /// The window has more bars than the chart shows: these are its newest.
+    pub more: bool,
+}
+
+/// `GET /api/v1/market/{symbol}/quote`: the latest quote with its age, once there is market data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct Quote {
+    pub stock: Stock,
+    pub available: bool,
+    /// Why there is no quote.
+    pub reason: Option<String>,
+}

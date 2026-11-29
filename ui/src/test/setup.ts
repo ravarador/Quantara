@@ -4,11 +4,13 @@ import { afterAll, afterEach, beforeAll } from 'vitest'
 import { cleanup } from '@testing-library/react'
 import { resetFixtures } from './fixtures'
 import { server } from './server'
+import { resetStocks } from './stocks'
 
 beforeAll(() => server.listen({ onUnhandledFrame: 'error' }))
 afterEach(() => {
   cleanup()
   server.resetHandlers()
   resetFixtures()
+  resetStocks()
 })
 afterAll(() => server.close())

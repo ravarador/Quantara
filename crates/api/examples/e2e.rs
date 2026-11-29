@@ -1,7 +1,8 @@
 //! Serves the built dashboard and the API to a real browser, for the Playwright tests in `ui/e2e` (Doc 13; Stage 5,
 //! B41). Not the service: the backend is the in-memory one, with one user, `tester`, whose password and PIN the test
 //! run generates, one account in each environment with Doc 7, 7.2's default limits, closed trades and daily snapshots
-//! in Virtual and Paper for the journal and the review (B42), and a health board this program reports into.
+//! in Virtual and Paper for the journal and the review (B42), stocks to search with a bot in each environment to
+//! approve them for, stored bars for Apple's chart, and a health board this program reports into.
 //!
 //! - 127.0.0.1:18740: the dashboard (`ui/dist`) and the API behind the Host allowlist, as tradingd serves them.
 //! - 127.0.0.1:18741: the same API without the Host allowlist, to show what the allowlist stops.
@@ -11,14 +12,17 @@
 //!
 //! The ports are tradingd's 8740 plus 10000, so the tests run beside an installed service. The password and PIN come
 //! from TRADING_E2E_PASSWORD and TRADING_E2E_PIN; TRADING_E2E_UI names another dashboard folder.
-use api::backend::{MemoryBackend, StoredDay, StoredSet, StoredTrade};
-use api::types::{Account, Env};
+use api::backend::{
+    MemoryBackend, PriceBar, StoredBar, StoredBot, StoredDay, StoredSet, StoredStock, StoredTrade,
+};
+use api::types::{Account, Env, Interval, Stock};
 use api::{Api, Config, Monitor};
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{Html, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use chrono::{DateTime, Datelike, Utc, Weekday};
 use ops::health::{Check, Status};
 use ops::secrets::Secret;
 use rust_decimal::Decimal;
@@ -207,6 +211,101 @@ fn days() -> Vec<StoredDay> {
     v
 }
 
+/// Stocks to search, the same symbol on two exchanges, a delisted one and a currency, which search never shows.
+fn stocks() -> Vec<StoredStock> {
+    let stock =
+        |n: u128, symbol: &str, exchange: &str, currency: &str, name: Option<&str>| StoredStock {
+            stock: Stock {
+                instrument_id: Uuid::from_u128(0x5000 + n),
+                symbol: symbol.into(),
+                exchange: exchange.into(),
+                currency: currency.into(),
+                name: name.map(str::to_string),
+            },
+            sec_type: "STK".into(),
+            active: true,
+        };
+    vec![
+        stock(1, "AAPL", "NASDAQ", "USD", Some("Apple Inc")),
+        stock(2, "MSFT", "NASDAQ", "USD", Some("Microsoft Corp")),
+        stock(3, "NVDA", "NASDAQ", "USD", Some("NVIDIA Corp")),
+        stock(4, "SHOP", "NYSE", "USD", Some("Shopify Inc")),
+        stock(5, "SHOP", "TSX", "CAD", Some("Shopify Inc")),
+        stock(6, "SPY", "ARCA", "USD", Some("SPDR S&P 500 ETF Trust")),
+        StoredStock {
+            active: false,
+            ..stock(7, "OLDCO", "NYSE", "USD", Some("Old Apple Farms"))
+        },
+        StoredStock {
+            sec_type: "CASH".into(),
+            ..stock(8, "USD.CAD", "IDEALPRO", "CAD", None)
+        },
+    ]
+}
+
+/// Apple's stored bars: 320 trading days to today, and a minute bar for each minute of the last day's session.
+/// The prices wander by a fixed rule, so every run draws the same chart.
+fn bars() -> Vec<StoredBar> {
+    let apple = Uuid::from_u128(0x5001);
+    let today = api::review::session_date(Utc::now());
+    let mut days = Vec::new();
+    let mut d = today;
+    while days.len() < 320 {
+        if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+            days.push(d);
+        }
+        d = d.pred_opt().unwrap();
+    }
+    days.reverse();
+    let mut out = Vec::new();
+    let mut price = Decimal::new(18_000, 2);
+    for (i, d) in days.iter().enumerate() {
+        let step = i64::try_from((i * 7919) % 23).unwrap() - 10;
+        let open = price;
+        let close = (open + Decimal::new(step * 37, 2)).max(Decimal::new(5_000, 2));
+        let high = open.max(close) + Decimal::new(85 + step.abs() * 9, 2);
+        let low = open.min(close) - Decimal::new(70 + (step * 3).abs(), 2);
+        let volume = Decimal::from(40_000_000 + (i * 1_234_567) % 25_000_000);
+        out.push(StoredBar {
+            instrument_id: apple,
+            interval: Interval::OneDay,
+            bar: PriceBar {
+                start_utc: d.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+                open,
+                high,
+                low,
+                close,
+                volume,
+                label: "HISTORICAL".into(),
+            },
+        });
+        price = close;
+    }
+    let last = days[days.len() - 1];
+    let open: DateTime<Utc> = api::review::day_start(last) + chrono::Duration::minutes(9 * 60 + 30);
+    let mut price = price - Decimal::new(250, 2);
+    for m in 0..390i64 {
+        let step = (m * 31) % 13 - 6;
+        let o = price;
+        let c = o + Decimal::new(step * 3, 2);
+        out.push(StoredBar {
+            instrument_id: apple,
+            interval: Interval::OneMinute,
+            bar: PriceBar {
+                start_utc: open + chrono::Duration::minutes(m),
+                open: o,
+                high: o.max(c) + Decimal::new(4, 2),
+                low: o.min(c) - Decimal::new(5, 2),
+                close: c,
+                volume: Decimal::from(50_000 + (m * 7_919) % 90_000),
+                label: "HISTORICAL".into(),
+            },
+        });
+        price = c;
+    }
+    out
+}
+
 fn secret(name: &str) -> Secret {
     Secret::new(std::env::var(name).unwrap_or_else(|_| {
         panic!("set {name}; ui/playwright.config.ts generates it for each run")
@@ -278,6 +377,17 @@ async fn main() {
         }
         m.trades = trades();
         m.days = days();
+        m.stocks = stocks();
+        m.bars = bars();
+        m.bots = [(1, Env::Virtual), (2, Env::Paper), (3, Env::Live)]
+            .into_iter()
+            .map(|(n, env)| StoredBot {
+                bot_id: Uuid::from_u128(0x6000 + n),
+                env,
+                name: format!("{} momentum", env.as_path()),
+                status: "RUNNING".into(),
+            })
+            .collect();
     }
     let config = |port: u16| Config {
         allowed_hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")],

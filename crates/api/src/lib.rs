@@ -14,6 +14,7 @@ pub mod routes;
 pub mod server;
 pub mod sql;
 pub mod status;
+pub mod stocks;
 pub mod types;
 pub mod ws;
 
