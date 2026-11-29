@@ -655,3 +655,1032 @@ async fn the_audit_page_reads_the_log_and_checks_its_chain_as_the_service() {
     );
     db.drop_db().await;
 }
+
+/// The fixtures' limits for each account, as `trd.vEffectiveRiskLimits` has them now: (account's last digit,
+/// MaxOpenPositions, MaxTradesPerDay, HoldThroughEarnings).
+async fn effective_limits(db: &TestDb) -> Vec<(u8, i32, i32, bool)> {
+    let rows = db
+        .admin()
+        .await
+        .simple_query(
+            "SELECT RIGHT(CONVERT(VARCHAR(36), AccountId), 1), MaxOpenPositions, MaxTradesPerDay, HoldThroughEarnings
+             FROM trd.vEffectiveRiskLimits ORDER BY AccountId;",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|r| {
+            (
+                r.get::<&str, _>(0).unwrap().parse().unwrap(),
+                r.get(1).unwrap(),
+                r.get(2).unwrap(),
+                r.get(3).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Stands in for the 15 minutes passing: moves the account's waiting rows back by 906 seconds, as the administrator,
+/// past the append-only trigger, which the service's own login can't do.
+async fn wait_out_the_cooling_off(db: &TestDb) {
+    batch(
+        &mut db.admin().await,
+        "DISABLE TRIGGER trd.TR_RiskLimitSet_AppendOnly ON trd.RiskLimitSet;
+         UPDATE trd.RiskLimitSet SET EffectiveFromUtc = DATEADD(SECOND, -906, EffectiveFromUtc),
+             CreatedUtc = DATEADD(SECOND, -906, CreatedUtc)
+         WHERE EffectiveFromUtc > SYSUTCDATETIME();
+         ENABLE TRIGGER trd.TR_RiskLimitSet_AppendOnly ON trd.RiskLimitSet;",
+    )
+    .await;
+}
+
+const PAPER_ACCOUNT: &str = "00000000-0000-0000-0002-000000000002";
+
+fn limits_change(account: &str, changes: serde_json::Value, pin: Option<&str>) -> String {
+    let mut body = serde_json::json!({ "accountId": account, "changes": changes });
+    if let Some(p) = pin {
+        body["pin"] = serde_json::json!(p);
+    }
+    body.to_string()
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn limits_on_real_rows_lower_at_once_and_raise_after_the_databases_cooling_off() {
+    let db = TestDb::create("limits").await;
+    batch(&mut db.admin().await, FIXTURES).await;
+    let (st, app) = with_user(&db).await;
+    let c = signed_in(&app).await;
+    let get = |env: &'static str| {
+        let (app, c) = (app.clone(), c.clone());
+        async move {
+            let a = send(
+                &app,
+                browser("GET", &format!("/api/v1/env/{env}/limits"), Some(&c), ""),
+            )
+            .await;
+            assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+            a.json["accounts"][0].clone()
+        }
+    };
+    let p = get("paper").await;
+    assert_eq!(p["accountId"], PAPER_ACCOUNT);
+    assert_eq!(p["effective"]["values"]["riskPerTradePct"], "0.5");
+    assert_eq!(p["effective"]["values"]["maxOrderValueCad"], "5000");
+    assert_eq!(p["effective"]["createdBy"], "test");
+    assert_eq!(p["pending"], serde_json::json!([]));
+    assert_eq!(
+        effective_limits(&db).await,
+        [(1, 5, 20, false), (2, 5, 20, false), (3, 5, 20, false)]
+    );
+
+    // A lowering applies at once and takes no PIN.
+    let post = |body: String| {
+        let (app, c) = (app.clone(), c.clone());
+        async move {
+            send(
+                &app,
+                browser("POST", "/api/v1/env/paper/limits", Some(&c), &body),
+            )
+            .await
+        }
+    };
+    let a = post(limits_change(
+        PAPER_ACCOUNT,
+        serde_json::json!({"maxOpenPositions": 4}),
+        None,
+    ))
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(effective_limits(&db).await[1], (2, 4, 20, false));
+
+    // A raise takes the PIN and starts 905 seconds from the database's clock.
+    let raise = serde_json::json!({"maxTradesPerDay": 30, "maxOpenPositions": 3, "holdThroughEarnings": true});
+    let a = post(limits_change(PAPER_ACCOUNT, raise.clone(), None)).await;
+    assert!(a.is(StatusCode::FORBIDDEN, "PIN_REQUIRED"), "{}", a.text);
+    let a = post(limits_change(PAPER_ACCOUNT, raise, Some(PIN))).await;
+    assert_eq!(a.status, StatusCode::ACCEPTED, "{}", a.text);
+    assert_eq!(
+        a.json["sets"].as_array().unwrap().len(),
+        2,
+        "lowerings now, the whole change later: {}",
+        a.text
+    );
+    let waits = db
+        .admin()
+        .await
+        .simple_query(
+            "SELECT DATEDIFF(MILLISECOND, CreatedUtc, EffectiveFromUtc), DATEDIFF(MILLISECOND, SYSUTCDATETIME(), EffectiveFromUtc)
+             FROM trd.RiskLimitSet WHERE EffectiveFromUtc > SYSUTCDATETIME();",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(waits.len(), 1, "one set waits");
+    let (after_created, ahead) = (
+        waits[0].get::<i32, _>(0).unwrap(),
+        waits[0].get::<i32, _>(1).unwrap(),
+    );
+    assert!(
+        (904_000..=905_500).contains(&after_created),
+        "{after_created} ms after it was saved"
+    );
+    assert!(ahead > 900_000, "{ahead} ms from now");
+    assert_eq!(
+        effective_limits(&db).await[1],
+        (2, 3, 20, false),
+        "only the lowering applies now"
+    );
+    let p = get("paper").await;
+    assert_eq!(p["effective"]["values"]["maxOpenPositions"], 3);
+    assert_eq!(p["pending"][0]["values"]["maxTradesPerDay"], 30);
+    assert_eq!(p["pending"][0]["values"]["holdThroughEarnings"], true);
+
+    wait_out_the_cooling_off(&db).await;
+    assert_eq!(
+        effective_limits(&db).await[1],
+        (2, 3, 30, true),
+        "the whole change, once its time has come"
+    );
+    let p = get("paper").await;
+    assert_eq!(p["effective"]["values"]["maxTradesPerDay"], 30);
+    assert_eq!(p["pending"], serde_json::json!([]));
+
+    // A raise that waits, then any newer change, replaces it.
+    let a = post(limits_change(
+        PAPER_ACCOUNT,
+        serde_json::json!({"maxTradesPerDay": 40}),
+        Some(PIN),
+    ))
+    .await;
+    assert_eq!(a.status, StatusCode::ACCEPTED, "{}", a.text);
+    let a = post(limits_change(PAPER_ACCOUNT, serde_json::json!({}), None)).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["replacedPending"], true);
+    assert_eq!(
+        get("paper").await["pending"],
+        serde_json::json!([]),
+        "the replaced raise no longer waits, though its time hasn't come"
+    );
+    wait_out_the_cooling_off(&db).await;
+    assert_eq!(
+        effective_limits(&db).await[1],
+        (2, 3, 30, true),
+        "the replaced raise never applied"
+    );
+    assert_eq!(get("paper").await["pending"], serde_json::json!([]));
+
+    // Virtual and Live were untouched; the rows are written by the service's login with their audit rows.
+    let all = effective_limits(&db).await;
+    assert_eq!((all[0], all[2]), ((1, 5, 20, false), (3, 5, 20, false)));
+    let audit: Vec<_> = db
+        .audit()
+        .await
+        .into_iter()
+        .filter(|r| r.0 == "LIMITS_CHANGED")
+        .collect();
+    assert_eq!(audit.len(), 4, "{audit:?}");
+    assert!(audit.iter().all(|r| r.1), "each names its set");
+    let d = &audit[1].2;
+    assert_eq!(d["username"], USER);
+    assert_eq!(d["via"], "dashboard");
+    assert_eq!(d["accountId"], PAPER_ACCOUNT);
+    assert_eq!(d["tightened"], serde_json::json!(["maxOpenPositions"]));
+    assert_eq!(
+        d["loosened"],
+        serde_json::json!(["maxTradesPerDay", "holdThroughEarnings"])
+    );
+    assert_eq!(
+        d["changes"]["maxTradesPerDay"],
+        serde_json::json!({"from": 20, "to": 30})
+    );
+    assert_eq!(d["coolingOff"], true);
+    assert!(
+        d["effectiveFromUtc"].as_str().unwrap().ends_with('Z'),
+        "{d}"
+    );
+    let by = db
+        .admin()
+        .await
+        .simple_query("SELECT DISTINCT CreatedBy FROM trd.RiskLimitSet WHERE CreatedBy <> N'test';")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(by.len(), 1);
+    assert_eq!(by[0].get::<&str, _>(0), Some(USER));
+    let a = send(&app, browser("POST", "/api/v1/audit/verify", Some(&c), "")).await;
+    assert_eq!(a.json["firstBadSeq"], serde_json::Value::Null, "{}", a.text);
+
+    // The database is the backstop: a raise asked to start now is refused by its trigger (51010) and writes nothing,
+    // and a change worked out on limits that have moved since is refused before anything is written.
+    use api::Backend;
+    let snap = st.backend.limits(api::types::Env::Paper).await.unwrap();
+    let (cur, _) = snap.of(uuid::Uuid::parse_str(PAPER_ACCOUNT).unwrap());
+    let cur = cur.unwrap();
+    let mut up = cur.limits.clone();
+    up.max_trades_per_day += 1;
+    let write = |expected: Option<i64>| api::backend::LimitsWrite {
+        username: USER.into(),
+        env: api::types::Env::Paper,
+        account_id: cur.account_id,
+        expected_effective: expected,
+        expected_latest: expected,
+        now: Some(up.clone()),
+        later: None,
+        reason: None,
+        details: serde_json::Map::new(),
+    };
+    let before = db.audit().await.len();
+    let e = st
+        .backend
+        .save_limits(&write(Some(cur.seq)))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("cooling-off"), "{e}");
+    assert_eq!(
+        st.backend.save_limits(&write(Some(cur.seq - 1))).await,
+        Ok(None)
+    );
+    assert_eq!(db.audit().await.len(), before);
+    assert_eq!(effective_limits(&db).await[1], (2, 3, 30, true));
+    db.drop_db().await;
+}
+
+/// Closed trades for the journal test, as the in-memory backend keeps them: in all three environments, at the edges
+/// of New York's days (winter and summer, and the morning the clocks went back), in USD and CAD, one with no CAD
+/// result, with and without a strategy, a bot and a regime.
+fn journal_trades() -> Vec<api::backend::StoredTrade> {
+    use api::types::Env;
+    use chrono::{DateTime, Duration, Utc};
+    use rust_decimal::Decimal;
+    let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+    let closes = [
+        "2026-10-29T19:59:59.999Z",
+        "2026-10-30T03:59:59.999Z",
+        "2026-10-30T04:00:00.000Z",
+        "2026-11-01T05:30:00.000Z",
+        "2026-11-01T06:30:00.000Z",
+        "2026-11-20T15:00:00.000Z",
+        "2026-11-20T15:00:00.000Z",
+        "2026-11-27T20:59:00.123Z",
+        "2026-11-28T04:59:59.999Z",
+        "2026-11-28T05:00:00.000Z",
+    ];
+    let mut v = Vec::new();
+    for n in 0..60_u32 {
+        let i = usize::try_from(n).unwrap();
+        let (env, account, account_name) = match n % 4 {
+            0 | 1 => (Env::Virtual, 1_u128, "Virtual"),
+            2 => (Env::Paper, 2, "Paper"),
+            _ => (Env::Live, 3, "Live"),
+        };
+        let closed = at(closes[i % closes.len()]) + Duration::minutes(i64::from(n / 10) * 7);
+        let (symbol, currency) = [("AAPL", "USD"), ("SHOP", "CAD"), ("MSFT", "USD")][i % 3];
+        let strategy = [
+            Some(("ORB", 1)),
+            Some(("ORB", 2)),
+            Some(("VWAP_RECLAIM", 1)),
+            None,
+        ][(i / 3) % 4];
+        let cents = [
+            1_234_i64, -875, 4_210, 0, -1_590, 655, 2_005, -3_120, 991, -5,
+        ][i % 10];
+        let held = if n % 6 == 1 {
+            1_500
+        } else {
+            15 + i64::from(n % 9) * 20
+        };
+        v.push(api::backend::StoredTrade {
+            trade_id: uuid::Uuid::from_u128(
+                0x00AB_0000_0000_4000_8000_0000_0000_0000 + u128::from(n),
+            ),
+            account_id: uuid::Uuid::from_u128(0x0002_0000_0000_0000 + account),
+            account_name: account_name.into(),
+            env,
+            bot_name: (env == Env::Virtual).then(|| "Bot 1".to_string()),
+            symbol: symbol.into(),
+            currency: currency.into(),
+            strategy: strategy.map(|(c, _)| c.to_string()),
+            strategy_version: strategy.map(|(_, v)| v),
+            regime: [Some("TREND_UP"), Some("RANGE"), None][i % 3].map(str::to_string),
+            opened_utc: closed - Duration::minutes(held),
+            closed_utc: closed,
+            max_qty: Decimal::from(5 + n % 3 * 5),
+            avg_entry_price: Decimal::new(23_145 + i64::from(n), 2),
+            avg_exit_price: Decimal::new(23_145 + i64::from(n) + cents / 10, 2),
+            gross_pnl: Some(Decimal::new(cents + 207, 2)),
+            fees: Decimal::new(207 + i64::from(n % 4), 2),
+            net_pnl: Decimal::new(cents, 2),
+            // a CAD stock's own net P&L is its CAD result; trade 7 is a USD trade with neither a result nor a rate
+            trading_pnl_cad: (currency == "USD" && n != 7)
+                .then(|| Decimal::new(cents * 140 + 5, 4)),
+            fx_rate_at_close: (currency == "USD" && n != 7).then(|| Decimal::new(139_812_345, 8)),
+            holding_minutes: Some(i32::try_from(held).unwrap()),
+            held_overnight: held > 400,
+            entry_reason: format!("Entry {n}, with a comma, and a \"quote\""),
+            exit_reason: if cents < 0 { "STOP" } else { "TARGET" }.into(),
+            exit_note: (n % 5 == 0).then(|| "=1+1".to_string()),
+            mae_pct: Some(Decimal::new(-41 - i64::from(n), 4)),
+            mfe_pct: Some(Decimal::new(93 + i64::from(n), 4)),
+        });
+    }
+    v
+}
+
+fn journal_days() -> Vec<api::backend::StoredDay> {
+    use api::types::Env;
+    use rust_decimal::Decimal;
+    let mut v = Vec::new();
+    for (i, day) in ["2026-11-25", "2026-11-26", "2026-11-27"]
+        .iter()
+        .enumerate()
+    {
+        let i = i64::try_from(i).unwrap();
+        for (account, env, name) in [(1_u128, Env::Virtual, "Virtual"), (2, Env::Paper, "Paper")] {
+            v.push(api::backend::StoredDay {
+                account_id: uuid::Uuid::from_u128(0x0002_0000_0000_0000 + account),
+                account_name: name.into(),
+                env,
+                as_of: day.parse().unwrap(),
+                equity_cad: Decimal::new(250_000_000 + i * 123_457, 4),
+                realized_trading_pnl_cad: Decimal::new(12_345 - i * 10_000, 4),
+                unrealized_pnl_cad: Decimal::new(-12_350, 4),
+                fx_pnl_cad: Decimal::new(-505 + i, 4),
+                fees_cad: Decimal::new(35_000, 4),
+                high_water_mark_cad: Decimal::new(251_000_000, 4),
+                drawdown_pct: Decimal::new(4_050, 4),
+                open_positions: 1,
+                trades_closed: 2,
+            });
+        }
+    }
+    v
+}
+
+fn sql_text(s: &str) -> String {
+    format!("N'{}'", s.replace('\'', "''"))
+}
+
+fn sql_or_null<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| "NULL".into(), |x| x.to_string())
+}
+
+/// The rows behind [`journal_trades`] and [`journal_days`], with the instruments, strategies and bot they name, an
+/// open trade, which the journal leaves out, and a trade closing on 27 Nov in each environment's other accounts.
+fn journal_fixtures(
+    trades: &[api::backend::StoredTrade],
+    days: &[api::backend::StoredDay],
+) -> String {
+    let mut sql = String::from(
+        "INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency) VALUES
+          ('00000000-0000-0000-0001-000000000002', 'SHOP', 'TSX', 'CAD'),
+          ('00000000-0000-0000-0001-000000000003', 'MSFT', 'NASDAQ', 'USD');
+         INSERT ref.Strategy (StrategyId, Code, Version, Horizon, Description, EnvelopeJson, DefaultParamsJson, CodeHash) VALUES
+          ('00000000-0000-0000-0008-000000000001', 'ORB', 1, 'INTRADAY', N'ORB', N'{}', N'{}', 0x01),
+          ('00000000-0000-0000-0008-000000000002', 'ORB', 2, 'INTRADAY', N'ORB', N'{}', N'{}', 0x02),
+          ('00000000-0000-0000-0008-000000000003', 'VWAP_RECLAIM', 1, 'INTRADAY', N'VWAP', N'{}', N'{}', 0x03);
+         INSERT trd.Bot (BotId, AccountId, Env, Name) VALUES
+          ('00000000-0000-0000-0009-000000000001', '00000000-0000-0000-0002-000000000001', 'VIRTUAL', N'Bot 1');
+        ",
+    );
+    let instrument = |s: &str| match s {
+        "AAPL" => "'00000000-0000-0000-0001-000000000001'",
+        "SHOP" => "'00000000-0000-0000-0001-000000000002'",
+        _ => "'00000000-0000-0000-0001-000000000003'",
+    };
+    let strategy = |s: Option<&str>, v: Option<i32>| match (s, v) {
+        (Some("ORB"), Some(1)) => "'00000000-0000-0000-0008-000000000001'",
+        (Some("ORB"), Some(2)) => "'00000000-0000-0000-0008-000000000002'",
+        (Some(_), _) => "'00000000-0000-0000-0008-000000000003'",
+        (None, _) => "NULL",
+    };
+    let time =
+        |t: chrono::DateTime<chrono::Utc>| format!("'{}'", t.format("%Y-%m-%dT%H:%M:%S%.3f"));
+    for t in trades {
+        sql.push_str(&format!(
+            "INSERT trd.Trade (TradeId, AccountId, Env, BotId, InstrumentId, EntryStrategyId, RegimeAtEntry, Currency,
+                OpenedUtc, ClosedUtc, MaxQty, AvgEntryPrice, AvgExitPrice, GrossPnlNative, FeesNative, NetPnlNative,
+                TradingPnlCad, FxRateAtClose, HoldingMinutes, HeldOvernight, EntryReason, ExitReason, ExitNote, MaePct, MfePct)
+             VALUES ('{}', '{}', '{}', {}, {}, {}, {}, '{}', {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, '{}', {}, {}, {});\n",
+            t.trade_id,
+            t.account_id,
+            t.env.domain().as_str(),
+            if t.bot_name.is_some() { "'00000000-0000-0000-0009-000000000001'" } else { "NULL" },
+            instrument(&t.symbol),
+            strategy(t.strategy.as_deref(), t.strategy_version),
+            t.regime.as_deref().map_or_else(|| "NULL".into(), |r| format!("'{r}'")),
+            t.currency,
+            time(t.opened_utc),
+            time(t.closed_utc),
+            t.max_qty,
+            t.avg_entry_price,
+            t.avg_exit_price,
+            sql_or_null(t.gross_pnl),
+            t.fees,
+            t.net_pnl,
+            sql_or_null(t.trading_pnl_cad),
+            sql_or_null(t.fx_rate_at_close),
+            sql_or_null(t.holding_minutes),
+            u8::from(t.held_overnight),
+            sql_text(&t.entry_reason),
+            t.exit_reason,
+            t.exit_note.as_deref().map_or_else(|| "NULL".into(), sql_text),
+            sql_or_null(t.mae_pct),
+            sql_or_null(t.mfe_pct),
+        ));
+    }
+    // Still open: never in the journal, whatever the filters.
+    sql.push_str(
+        "INSERT trd.Trade (TradeId, AccountId, Env, InstrumentId, Currency, OpenedUtc, MaxQty, AvgEntryPrice, EntryReason)
+         VALUES ('00000000-0000-0000-000a-000000000001', '00000000-0000-0000-0002-000000000001', 'VIRTUAL',
+                 '00000000-0000-0000-0001-000000000001', 'USD', '2026-11-27T15:00:00', 10, 231.45, N'open');\n",
+    );
+    for d in days {
+        sql.push_str(&format!(
+            "INSERT trd.DailyAccountSnapshot (AccountId, Env, AsOfDate, CashCad, CashUsd, MarketValueUsd, UsdCadRate, RateSource,
+                EquityCad, RealizedTradingPnlCad, UnrealizedPnlCad, FxPnlCad, FeesCad, HighWaterMarkCad, DrawdownPct,
+                OpenPositions, TradesClosed, CalcVersion)
+             VALUES ('{}', '{}', '{}', 1000, 0, 0, 1.4, 'TEST', {}, {}, {}, {}, {}, {}, {}, {}, {}, 'test');\n",
+            d.account_id,
+            d.env.domain().as_str(),
+            d.as_of,
+            d.equity_cad,
+            d.realized_trading_pnl_cad,
+            d.unrealized_pnl_cad,
+            d.fx_pnl_cad,
+            d.fees_cad,
+            d.high_water_mark_cad,
+            d.drawdown_pct,
+            d.open_positions,
+            d.trades_closed,
+        ));
+    }
+    sql
+}
+
+/// Criterion 10 on real rows, read as the service's own login: for every filter, the SQL backend's journal, review,
+/// export and equity curve answer exactly as the in-memory backend does on the same trades (whose answers
+/// `tests/review.rs` checks), and the review's totals equal the journal's. The open trade never shows.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_journal_and_the_review_on_real_rows_agree_for_every_filter() {
+    let db = TestDb::create("journal").await;
+    let (trades, days) = (journal_trades(), journal_days());
+    let mut admin = db.admin().await;
+    batch(&mut admin, FIXTURES).await;
+    batch(&mut admin, &journal_fixtures(&trades, &days)).await;
+    drop(admin);
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let pool = db.engine_pool().await;
+    let sql = api::Api::new(SqlBackend::new(pool.clone()), config());
+    let sql_cookie = signed_in(&api::router(sql.clone(), true)).await;
+    let (memory, b) = setup();
+    {
+        let mut m = b.0.lock().unwrap();
+        m.trades = trades.clone();
+        m.days = days.clone();
+    }
+    let memory_cookie = signed_in(&app(&memory)).await;
+    // Each request on a router of its own, sharing the sessions: the API takes 20 requests a second (Doc 4, 4.8).
+    let ask_sql = |uri: String| {
+        let mut fresh = api::Api::new(SqlBackend::new(pool.clone()), config());
+        fresh.sessions = sql.sessions.clone();
+        let c = sql_cookie.clone();
+        async move {
+            send(
+                &api::router(fresh, true),
+                browser("GET", &uri, Some(&c), ""),
+            )
+            .await
+        }
+    };
+    let ask_memory = |uri: String| {
+        let mut fresh = api::Api::new(b.clone(), config());
+        fresh.sessions = memory.sessions.clone();
+        let c = memory_cookie.clone();
+        async move { send(&app(&fresh), browser("GET", &uri, Some(&c), "")).await }
+    };
+
+    let dates = [
+        (None, None),
+        (Some("2026-10-29"), Some("2026-10-29")),
+        (Some("2026-10-30"), None),
+        (Some("2026-11-01"), Some("2026-11-01")),
+        (None, Some("2026-11-27")),
+        (Some("2026-11-28"), None),
+    ];
+    let (mut checked, mut counted) = (0, 0);
+    for env in ["virtual", "paper", "live"] {
+        for (from, to) in dates {
+            for strategy in [None, Some("orb"), Some("VWAP_RECLAIM"), Some("NONE")] {
+                for symbol in [None, Some("AAPL"), Some("SHOP")] {
+                    let mut q = Vec::new();
+                    for (k, v) in [
+                        ("from", from),
+                        ("to", to),
+                        ("strategy", strategy),
+                        ("symbol", symbol),
+                    ] {
+                        if let Some(v) = v {
+                            q.push(format!("{k}={v}"));
+                        }
+                    }
+                    let q = q.join("&");
+                    let journal = format!("/api/v1/env/{env}/trades?{q}");
+                    let (s, m) = (
+                        ask_sql(journal.clone()).await,
+                        ask_memory(journal.clone()).await,
+                    );
+                    assert_eq!(s.status, StatusCode::OK, "{journal}: {}", s.text);
+                    assert_eq!(
+                        s.json, m.json,
+                        "{journal}: the database's journal and memory's differ"
+                    );
+                    counted += s.json["trades"].as_array().unwrap().len();
+                    for by in ["strategy", "stock", "regime", "weekday", "overnight"] {
+                        let review = format!("/api/v1/env/{env}/performance?{q}&groupBy={by}");
+                        let r = ask_sql(review.clone()).await;
+                        assert_eq!(r.status, StatusCode::OK, "{review}: {}", r.text);
+                        assert_eq!(
+                            r.json["total"]["totals"], s.json["totals"],
+                            "criterion 10: {review}"
+                        );
+                        assert_eq!(r.json, ask_memory(review.clone()).await.json, "{review}");
+                    }
+                    let csv = format!("/api/v1/env/{env}/trades.csv?{q}");
+                    let (s, m) = (ask_sql(csv.clone()).await, ask_memory(csv.clone()).await);
+                    assert_eq!(s.status, StatusCode::OK, "{csv}: {}", s.text);
+                    assert_eq!(s.text, m.text, "{csv}");
+                    checked += 1;
+                }
+            }
+            let curve = format!(
+                "/api/v1/env/{env}/equity-curve?{}",
+                [("from", from), ("to", to)]
+                    .iter()
+                    .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
+                    .collect::<Vec<_>>()
+                    .join("&")
+            );
+            let (s, m) = (
+                ask_sql(curve.clone()).await,
+                ask_memory(curve.clone()).await,
+            );
+            assert_eq!(s.status, StatusCode::OK, "{curve}: {}", s.text);
+            assert_eq!(s.json, m.json, "{curve}");
+        }
+    }
+    assert_eq!(checked, 3 * 6 * 4 * 3);
+    assert!(
+        counted > 300,
+        "not vacuous: {counted} trades across the filters"
+    );
+
+    // The whole of each environment: every closed trade once, the open one never.
+    let mut seen = 0;
+    for env in ["virtual", "paper", "live"] {
+        let j = ask_sql(format!("/api/v1/env/{env}/trades")).await.json;
+        let rows = j["trades"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .all(|t| t["tradeId"] != "00000000-0000-0000-000a-000000000001")
+        );
+        assert!(rows.iter().all(|t| t["simulated"] == (env == "virtual")));
+        seen += rows.len();
+    }
+    assert_eq!(seen, trades.len());
+    let e = ask_sql("/api/v1/env/virtual/equity-curve".into())
+        .await
+        .json;
+    assert_eq!(e["accounts"][0]["days"][0]["equityCad"], "25000.00");
+    assert_eq!(e["accounts"][0]["days"][1]["equityCad"], "25012.35");
+    db.drop_db().await;
+}
+
+const STOCK_FIXTURES: &str = "
+INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, Name) VALUES
+ ('00000000-0000-0000-0001-000000000002', 'SHOP', 'NYSE', 'USD', N'Shopify Inc'),
+ ('00000000-0000-0000-0001-000000000003', 'SHOP', 'TSX',  'CAD', N'Shopify Inc'),
+ ('00000000-0000-0000-0001-000000000004', 'MSFT', 'NASDAQ', 'USD', N'Microsoft Corp');
+INSERT trd.Bot (BotId, AccountId, Env, Name, Status)
+SELECT '00000000-0000-0000-0003-00000000000' + RIGHT(AccountId, 1), AccountId, Env, Name + N' momentum', 'RUNNING'
+FROM trd.Account WHERE Env <> 'LIVE';
+INSERT trd.Bot (BotId, AccountId, Env, Name, Status, PromotedFromBotId, PromotedFromEnv) VALUES
+ ('00000000-0000-0000-0003-000000000003', '00000000-0000-0000-0002-000000000003', 'LIVE', N'Live momentum', 'PAUSED',
+  '00000000-0000-0000-0003-000000000002', 'PAPER');
+INSERT md.Bar1m (InstrumentId, BarStartUtc, [Open], High, Low, [Close], Volume, Source, PriceLabel)
+SELECT '00000000-0000-0000-0001-000000000001', DATEADD(MINUTE, n, '2026-11-27T14:30:00'), 230 + n, 231 + n, 229 + n,
+    230.5 + n, 1000 * (n + 1), 'IBKR_HIST', 'HISTORICAL'
+FROM (SELECT TOP (60) ROW_NUMBER() OVER (ORDER BY object_id) - 1 AS n FROM sys.all_objects) AS v;
+INSERT md.BarDaily (InstrumentId, TradingDate, [Open], High, Low, [Close], Volume, Source) VALUES
+ ('00000000-0000-0000-0001-000000000003', '2026-11-26', 150, 152, 149, 151, 900000, 'IBKR_HIST'),
+ ('00000000-0000-0000-0001-000000000003', '2026-11-27', 151, 155, 150, 154, 700000, 'IBKR_HIST');";
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_stock_routes_on_real_rows_keep_each_environment_apart_and_touch_no_order() {
+    let db = TestDb::create("stocks").await;
+    let mut admin = db.admin().await;
+    batch(&mut admin, FIXTURES).await;
+    batch(&mut admin, STOCK_FIXTURES).await;
+    drop(admin);
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let pool = db.engine_pool().await;
+    let st = api::Api::new(SqlBackend::new(pool.clone()), config());
+    let c = signed_in(&api::router(st.clone(), true)).await;
+    // Each request on a router of its own, sharing the sessions: the API takes 20 requests a second (Doc 4, 4.8).
+    let fresh = || {
+        let mut f = api::Api::new(SqlBackend::new(pool.clone()), config());
+        f.sessions = st.sessions.clone();
+        api::router(f, true)
+    };
+    let call = |method: &'static str, uri: String, body: String| {
+        let (app, c) = (fresh(), c.clone());
+        async move { send(&app, browser(method, &uri, Some(&c), &body)).await }
+    };
+    let untouched = "SELECT (SELECT COUNT(*) FROM trd.OrderIntent) * 100 + (SELECT COUNT(*) FROM trd.Position) * 10
+        + (SELECT COUNT(*) FROM trd.RiskLimitSet)";
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.admin()
+                .await
+                .simple_query(sql)
+                .await
+                .unwrap()
+                .into_row()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i32, _>(0)
+                .unwrap()
+        }
+    };
+    let before = count(untouched).await;
+
+    let a = call("GET", "/api/v1/instruments?q=sh".into(), String::new()).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let found: Vec<String> = a.json["stocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            format!(
+                "{}/{}",
+                s["symbol"].as_str().unwrap(),
+                s["exchange"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(found, ["SHOP/NYSE", "SHOP/TSX"]);
+    let a = call("GET", "/api/v1/instruments?q=apple".into(), String::new()).await;
+    assert_eq!(a.json["stocks"][0]["name"], "Apple Inc", "{}", a.text);
+    let nvda = r#"{"symbol":"nvda","exchange":"NASDAQ","currency":"USD","name":"NVIDIA Corp"}"#;
+    let a = call("POST", "/api/v1/instruments".into(), nvda.into()).await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    let nvda_id = a.json["instrumentId"].as_str().unwrap().to_string();
+    let a = call("POST", "/api/v1/instruments".into(), nvda.into()).await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+
+    let a = call(
+        "POST",
+        "/api/v1/watchlists".into(),
+        r#"{"name":"Tech"}"#.into(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    let tech = a.json["watchlistId"].as_str().unwrap().to_string();
+    let a = call(
+        "POST",
+        "/api/v1/watchlists".into(),
+        r#"{"name":"TECH"}"#.into(),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    let aapl = "00000000-0000-0000-0001-000000000001";
+    for id in [aapl, nvda_id.as_str()] {
+        let a = call(
+            "POST",
+            format!("/api/v1/watchlists/{tech}/items"),
+            format!(r#"{{"instrumentId":"{id}"}}"#),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    }
+    let a = call(
+        "DELETE",
+        format!("/api/v1/watchlists/{tech}/items/{aapl}"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    let a = call(
+        "POST",
+        format!("/api/v1/watchlists/{tech}/items"),
+        r#"{"instrumentId":"00000000-0000-0000-0001-000000000099"}"#.into(),
+    )
+    .await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+    let a = call("GET", "/api/v1/watchlists".into(), String::new()).await;
+    assert_eq!(
+        a.json[0]["items"].as_array().unwrap().len(),
+        1,
+        "{}",
+        a.text
+    );
+    assert_eq!(a.json[0]["items"][0]["stock"]["symbol"], "NVDA");
+    assert_eq!(
+        count(untouched).await,
+        before,
+        "a watchlist changes no order, position or limit"
+    );
+
+    let a = call("GET", "/api/v1/env/virtual/universe".into(), String::new()).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["bots"][0]["name"], "Virtual momentum");
+    let today = a.json["today"].as_str().unwrap().to_string();
+    let approval = |bot: &str, stock: &str, scope: &str, date: Option<&str>| {
+        let mut v = serde_json::json!({"botId": bot, "instrumentId": stock, "scope": scope, "canMonitor": true, "canTrade": true});
+        if let Some(d) = date {
+            v["date"] = serde_json::json!(d);
+        }
+        v.to_string()
+    };
+    let (vbot, pbot) = (
+        "00000000-0000-0000-0003-000000000001",
+        "00000000-0000-0000-0003-000000000002",
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(vbot, aapl, "standing", None),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    assert_eq!(
+        (&a.json["env"], &a.json["botName"]),
+        (
+            &serde_json::json!("virtual"),
+            &serde_json::json!("Virtual momentum")
+        )
+    );
+    let entry = a.json["entryId"].as_str().unwrap().to_string();
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(vbot, aapl, "standing", None),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "already: {}",
+        a.text
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(pbot, aapl, "standing", None),
+    )
+    .await;
+    assert!(a.is(StatusCode::CONFLICT, "ENV_MISMATCH"), "{}", a.text);
+    assert_eq!(a.json["detail"], "It belongs to paper");
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(
+            vbot,
+            "00000000-0000-0000-0001-000000000003",
+            "day",
+            Some(&today),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (a.status, &a.json["tradingDate"]),
+        (StatusCode::CREATED, &serde_json::json!(today)),
+        "{}",
+        a.text
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/virtual/universe".into(),
+        approval(
+            vbot,
+            "00000000-0000-0000-0001-000000000004",
+            "day",
+            Some("2026-01-02"),
+        ),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "a past day: {}",
+        a.text
+    );
+    let a = call(
+        "POST",
+        "/api/v1/env/paper/universe".into(),
+        approval(pbot, aapl, "standing", None),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "Paper's own: {}", a.text);
+
+    let perms = r#"{"canMonitor":true,"canTrade":false}"#;
+    let a = call(
+        "PUT",
+        format!("/api/v1/env/virtual/universe/{entry}"),
+        perms.into(),
+    )
+    .await;
+    assert_eq!(
+        (a.status, &a.json["canTrade"]),
+        (StatusCode::OK, &serde_json::json!(false)),
+        "{}",
+        a.text
+    );
+    let a = call(
+        "PUT",
+        format!("/api/v1/env/paper/universe/{entry}"),
+        perms.into(),
+    )
+    .await;
+    assert!(a.is(StatusCode::CONFLICT, "ENV_MISMATCH"), "{}", a.text);
+    let a = call(
+        "DELETE",
+        format!("/api/v1/env/live/universe/{entry}"),
+        String::new(),
+    )
+    .await;
+    assert!(a.is(StatusCode::CONFLICT, "ENV_MISMATCH"), "{}", a.text);
+    assert_eq!(a.json["detail"], "It belongs to virtual");
+    let a = call(
+        "DELETE",
+        format!("/api/v1/env/virtual/universe/{entry}"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    let a = call(
+        "DELETE",
+        format!("/api/v1/env/virtual/universe/{entry}"),
+        String::new(),
+    )
+    .await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+    let a = call("GET", "/api/v1/env/virtual/universe".into(), String::new()).await;
+    let shown: Vec<String> = a.json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{}/{} {}",
+                e["stock"]["symbol"].as_str().unwrap(),
+                e["stock"]["currency"].as_str().unwrap(),
+                e["scope"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(shown, ["SHOP/CAD day"], "{}", a.text);
+    let a = call("GET", "/api/v1/env/paper/universe".into(), String::new()).await;
+    assert_eq!(a.json["entries"].as_array().unwrap().len(), 1, "{}", a.text);
+    assert_eq!(
+        count(untouched).await,
+        before,
+        "no order, position or limit moved"
+    );
+
+    let a = call(
+        "GET",
+        "/api/v1/market/AAPL/bars?interval=1m&from=2026-11-27&to=2026-11-27".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let bars = a.json["bars"].as_array().unwrap();
+    assert_eq!(
+        (bars.len(), &a.json["more"]),
+        (60, &serde_json::json!(false))
+    );
+    assert_eq!(
+        (&bars[0]["startUtc"], &bars[0]["close"]),
+        (
+            &serde_json::json!("2026-11-27T14:30:00Z"),
+            &serde_json::json!("230.5")
+        )
+    );
+    assert_eq!(
+        (&bars[18]["sma20"], &bars[19]["sma20"]),
+        (&serde_json::Value::Null, &serde_json::json!("240")),
+        "closes 230.5 to 249.5"
+    );
+    assert_eq!(bars[59]["sma50"], "265", "closes 240.5 to 289.5");
+    let a = call(
+        "GET",
+        "/api/v1/market/SHOP/bars?from=2026-11-01&to=2026-11-27".into(),
+        String::new(),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "two listings: {}",
+        a.text
+    );
+    let a = call(
+        "GET",
+        "/api/v1/market/SHOP/bars?from=2026-11-01&to=2026-11-27&currency=CAD".into(),
+        String::new(),
+    )
+    .await;
+    let days: Vec<&str> = a.json["bars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["startUtc"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        days,
+        ["2026-11-26T00:00:00Z", "2026-11-27T00:00:00Z"],
+        "{}",
+        a.text
+    );
+    assert_eq!(a.json["bars"][1]["label"], "HISTORICAL");
+    let a = call("GET", "/api/v1/market/AAPL/quote".into(), String::new()).await;
+    assert_eq!(a.json["available"], false, "{}", a.text);
+
+    let a = call("GET", "/api/v1/audit?limit=50".into(), String::new()).await;
+    let mut actions: Vec<String> = a.json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {}",
+                e["action"].as_str().unwrap(),
+                e["env"].as_str().unwrap_or("-")
+            )
+        })
+        .filter(|a| !a.starts_with("SIGN_IN") && !a.starts_with("USER_CREATED"))
+        .collect();
+    actions.reverse();
+    assert_eq!(
+        actions,
+        [
+            "INSTRUMENT_ADDED -",
+            "WATCHLIST_CREATED -",
+            "WATCHLIST_ITEM_ADDED -",
+            "WATCHLIST_ITEM_ADDED -",
+            "WATCHLIST_ITEM_REMOVED -",
+            "UNIVERSE_APPROVED virtual",
+            "UNIVERSE_APPROVED virtual",
+            "UNIVERSE_APPROVED paper",
+            "UNIVERSE_CHANGED virtual",
+            "UNIVERSE_REVOKED virtual",
+        ],
+        "{}",
+        a.text
+    );
+    let added = a.json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["action"] == "WATCHLIST_ITEM_ADDED" && r["details"].as_str().unwrap().contains("NVDA")
+        })
+        .unwrap();
+    let details: serde_json::Value =
+        serde_json::from_str(added["details"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        details["instrumentId"], nvda_id,
+        "ids as the API spells them"
+    );
+    let a = call("POST", "/api/v1/audit/verify".into(), String::new()).await;
+    assert_eq!(
+        (&a.json["firstBadSeq"], &a.json["rowsChecked"]),
+        (&serde_json::Value::Null, &serde_json::json!(12)),
+        "the chain is whole: {}",
+        a.text
+    );
+    db.drop_db().await;
+}

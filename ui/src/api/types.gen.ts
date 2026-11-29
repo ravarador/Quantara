@@ -5,6 +5,26 @@
  */
 export type Account = { accountId: string, env: Env, name: string, baseCurrency: string, brokerAccountCode: string | null, startingCapital: string | null, status: string, createdUtc: string, };
 
+export type AccountEquity = { accountId: string, accountName: string, days: Array<EquityDay>, };
+
+/**
+ * One account's limits.
+ */
+export type AccountLimits = { accountId: string, accountName: string, 
+/**
+ * None until the first set is saved; until then the engine refuses every entry.
+ */
+effective: LimitSet | null, 
+/**
+ * Sets waiting to start, oldest first. Saving any new change replaces them (Doc 7, 7.7).
+ */
+pending: Array<LimitSet>, 
+/**
+ * Doc 7, 7.2's defaults for this account when it has no limits yet; none when they need an equity that isn't
+ * known yet (Paper and Live take it from IBKR).
+ */
+defaults: LimitValues | null, };
+
 /**
  * One row of the audit log (`ops.AuditLog`), as the audit page shows it (Doc 10, 10.4).
  */
@@ -40,6 +60,38 @@ firstBadSeq: number | null, rowsChecked: number,
  * The newest row's hash in upper-case hex; none when the log is empty.
  */
 lastHash: string | null, checkedUtc: string, };
+
+/**
+ * One stored bar, with the 20- and 50-bar simple moving averages of the close up to it (null until there are that
+ * many bars) and its change from the bar before. A daily bar starts at midnight UTC of its New York trading date.
+ */
+export type BarRow = { startUtc: string, open: string, high: string, low: string, close: string, volume: string, 
+/**
+ * `LIVE`, `DELAYED` or `HISTORICAL`.
+ */
+label: string, sma20: string | null, sma50: string | null, 
+/**
+ * The close less the bar before's close, and that as a percentage to 2 places; null for the first stored bar.
+ */
+change: string | null, changePct: string | null, };
+
+/**
+ * `GET /api/v1/market/{symbol}/bars?interval=&from=&to=`: the newest stored bars in the window, oldest first.
+ */
+export type Bars = { stock: Stock, interval: Interval, 
+/**
+ * The New York dates asked for, both included; null for the latest bars.
+ */
+from: string | null, to: string | null, bars: Array<BarRow>, 
+/**
+ * The window has more bars than the chart shows: these are its newest.
+ */
+more: boolean, };
+
+/**
+ * An environment's bot, which approvals belong to.
+ */
+export type BotRef = { botId: string, name: string, status: string, };
 
 /**
  * A new password; the current PIN goes with it (Doc 4, 4.3).
@@ -82,6 +134,11 @@ ageMs: number | null, ttlMs: number, };
 export type CheckState = "healthy" | "degraded" | "down" | "missing" | "stale" | "fromTheFuture";
 
 /**
+ * The trades that closed on one New York session date.
+ */
+export type DayPnl = { date: string, trades: number, netCad: string, };
+
+/**
  * An environment, as the paths spell it (`/api/v1/env/{env}/...`).
  */
 export type Env = "virtual" | "paper" | "live";
@@ -93,21 +150,163 @@ export type Env = "virtual" | "paper" | "live";
 export type EnvGates = { env: Env, entries: GateView, sending: GateView, };
 
 /**
+ * `GET /api/v1/env/{env}/equity-curve`: each account's days from `from` to `to`, both included, oldest first. The
+ * whole account's, whatever strategy or stock the review shows.
+ */
+export type EquityCurve = { env: Env, from: string | null, to: string | null, 
+/**
+ * Virtual's money is simulated (criterion 8).
+ */
+simulated: boolean, accounts: Array<AccountEquity>, };
+
+/**
+ * One account's day (`trd.DailyAccountSnapshot`), in CAD to the cent.
+ */
+export type EquityDay = { date: string, equityCad: string, 
+/**
+ * The day's realized trading P&L, without currency moves.
+ */
+tradingPnlCad: string, unrealizedPnlCad: string, 
+/**
+ * What currency moves added or took away.
+ */
+fxPnlCad: string, feesCad: string, highWaterMarkCad: string, drawdownPct: string, openPositions: number, tradesClosed: number, };
+
+/**
  * A gate, open or blocked with every reason, not only the first.
  */
 export type GateView = { open: boolean, reasons: Array<string>, };
+
+/**
+ * One group of the review. `filter` is the value the journal's filter of the same name takes to show these trades,
+ * when there is one: a strategy's code or a symbol.
+ */
+export type Group = { key: string, label: string, filter: string | null, stats: Stats, };
+
+/**
+ * How `GET /api/v1/env/{env}/performance` groups the trades.
+ */
+export type GroupBy = "strategy" | "stock" | "regime" | "weekday" | "overnight";
 
 /**
  * `GET /api/v1/health`: up or down only, for the watchdog, with no login and no details.
  */
 export type Health = { status: string, };
 
+/**
+ * A chart's bar size (Doc 4: `interval=5s`, `1m` or `1d`).
+ */
+export type Interval = "5s" | "1m" | "1d";
+
+/**
+ * `GET /api/v1/env/{env}/trades`: the closed trades that match, oldest close first, and their totals.
+ */
+export type Journal = { env: Env, filters: TradeFilters, trades: Array<TradeRow>, totals: Totals, };
+
+/**
+ * How the Settings page shows and checks one limit, in the order it shows them. The ranges are the database's.
+ */
+export type LimitField = { 
+/**
+ * The name in [`LimitValues`], such as `maxOpenPositions`.
+ */
+key: string, label: string, unit: string | null, note: string | null, kind: LimitKind, 
+/**
+ * The range as decimal strings; none for a flag.
+ */
+min: string | null, 
+/**
+ * The value must be above `min`, not equal to it.
+ */
+minExclusive: boolean, max: string | null, decimals: number, looser: Looser, };
+
+/**
+ * What a limit's value is.
+ */
+export type LimitKind = "decimal" | "count" | "flag";
+
+/**
+ * One saved set of limits.
+ */
+export type LimitSet = { limitSetId: string, values: LimitValues, 
+/**
+ * When it starts (or started), by the database's clock.
+ */
+effectiveFromUtc: string, createdUtc: string, createdBy: string, reason: string | null, };
+
+/**
+ * The 17 risk limits of one set (`trd.RiskLimitSet`; Doc 7, 7.2): percentages, money and prices as decimal strings,
+ * counts as numbers.
+ */
+export type LimitValues = { riskPerTradePct: string, maxPositionPct: string, maxStrategySharePct: string, maxOpenPositions: number, maxTradesPerDay: number, maxOrdersPerMinute: number, maxDailyLossPct: string, maxDrawdownPct: string, maxOvernightExposurePct: string, maxOrderValueCad: string, maxHoldingDays: number, minPriceUsd: string, maxSpreadBps: number, maxParticipationPct: string, allowWeekendHolds: boolean, holdThroughEarnings: boolean, entryCutoffMinutes: number, };
+
+/**
+ * `POST /api/v1/env/{env}/limits`: a change to one account's limits. `changes` holds only the limits that change,
+ * applied to the set in effect when the change is saved; with no set in effect yet it must hold all 17. Raising any
+ * limit in Paper or Live needs the PIN; lowering needs none, even while PIN actions are locked.
+ */
+export type LimitsChange = { accountId: string, changes: Partial<LimitValues>, reason?: string, pin?: string, };
+
+/**
+ * What a limit change saved: 200 when it all applies now, 202 when some of it waits (Doc 4, 4.4).
+ */
+export type LimitsSaved = { accountId: string, 
+/**
+ * One set, or two for a change that tightens some limits and loosens others in Paper or Live: the tightenings
+ * now, the whole change when the wait ends.
+ */
+sets: Array<LimitSet>, 
+/**
+ * The keys of the limits this change lowers and raises, in [`LimitField`] order.
+ */
+tightened: Array<string>, loosened: Array<string>, 
+/**
+ * Some of it waits.
+ */
+coolingOff: boolean, 
+/**
+ * When the whole change applies.
+ */
+effectiveFromUtc: string, 
+/**
+ * It replaced a set that was waiting.
+ */
+replacedPending: boolean, };
+
+/**
+ * `GET /api/v1/env/{env}/limits`: every account of the environment with the limits in effect and any waiting.
+ */
+export type LimitsView = { env: Env, 
+/**
+ * The database's clock, for the countdown to a waiting set.
+ */
+dbNowUtc: string, 
+/**
+ * How long a raise waits here: 15 minutes and 5 seconds in Paper and Live, 0 in Virtual.
+ */
+coolingOffMs: number, fields: Array<LimitField>, accounts: Array<AccountLimits>, };
+
 export type LoginRequest = { username: string, password: string, };
+
+/**
+ * Which way a limit takes more risk.
+ */
+export type Looser = "higher" | "lower";
 
 /**
  * Who is signed in, and whether PIN actions are locked (Doc 4, 4.3).
  */
 export type Me = { username: string, pinLockedUntilUtc: string | null, };
+
+/**
+ * `POST /api/v1/env/{env}/universe`: approve a stock yourself, for one day (`date`, today or later) or standing.
+ */
+export type NewApproval = { botId: string, instrumentId: string, scope: Scope, date?: string, canMonitor: boolean, canTrade: boolean, };
+
+/**
+ * `POST /api/v1/instruments`: a stock entered by hand, until IBKR's contract search fills them in (Phase 3).
+ */
+export type NewStock = { symbol: string, exchange: string, currency: string, name?: string, };
 
 /**
  * One order intent (`trd.OrderIntent`), as `GET /api/v1/env/{env}/orders/{intentId}` returns it. Its risk decision
@@ -116,9 +315,60 @@ export type Me = { username: string, pinLockedUntilUtc: string | null, };
 export type Order = { intentId: string, accountId: string, env: Env, symbol: string, purpose: string, side: string, qty: string, orderType: string, limitPrice: string | null, stopPrice: string | null, timeInForce: string, reason: string | null, createdUtc: string, };
 
 /**
+ * `PUT /api/v1/env/{env}/universe/{entryId}`: the approval's two permissions (UNI-3).
+ */
+export type Permissions = { canMonitor: boolean, canTrade: boolean, };
+
+/**
  * RFC 9457 problem details, with a stable machine code the UI switches on (Doc 4, 4.7).
  */
-export type Problem = { type: string, title: string, status: number, code: string, detail: string | null, };
+export type Problem = { type: string, title: string, status: number, code: string, detail: string | null, 
+/**
+ * For `VALIDATION`, the body's fields that were refused, by their names in the body, so the page can mark them.
+ */
+fields?: Array<string>, };
+
+/**
+ * `GET /api/v1/market/{symbol}/quote`: the latest quote with its age, once there is market data.
+ */
+export type Quote = { stock: Stock, available: boolean, 
+/**
+ * Why there is no quote.
+ */
+reason: string | null, };
+
+/**
+ * `GET /api/v1/env/{env}/performance`: the figures for every trade the filters keep, the same for each group, and
+ * the result of each day. `total.totals` equals the journal's `totals` for the same filters (criterion 10).
+ */
+export type Review = { env: Env, filters: TradeFilters, groupBy: GroupBy, total: Stats, groups: Array<Group>, daily: Array<DayPnl>, };
+
+/**
+ * How long an approval lasts: one New York trading day, or until you revoke it.
+ */
+export type Scope = "day" | "standing";
+
+/**
+ * The review's figures for a set of trades (JRN-3). Amounts in CAD to the cent; losses are negative. A figure that
+ * needs a trade of a kind there isn't (an average loss with no losing trade) is null.
+ */
+export type Stats = { totals: Totals, 
+/**
+ * Winning trades in percent of the trades with a CAD result, to one decimal place.
+ */
+winRatePct: string | null, grossWinCad: string, grossLossCad: string, avgWinCad: string | null, avgLossCad: string | null, 
+/**
+ * Gross wins over gross losses, to two decimal places; null with no losing trade.
+ */
+profitFactor: string | null, 
+/**
+ * The average result of a trade.
+ */
+expectancyCad: string | null, 
+/**
+ * The deepest fall of the trades' running total from its highest point, in close order; 0 or more.
+ */
+maxDrawdownCad: string, avgHoldingMinutes: number | null, overnight: number, };
 
 /**
  * `GET /api/v1/status`: everything on the health page (Doc 4, 4.4; Doc 10, 10.5 and 10.9).
@@ -136,6 +386,96 @@ checks: Array<CheckRow>,
  * Each environment's gates, with every reason a gate is blocked.
  */
 environments: Array<EnvGates>, };
+
+/**
+ * A stock (`ref.Instrument`, UNI-1): one listing, on one exchange in one currency.
+ */
+export type Stock = { instrumentId: string, symbol: string, 
+/**
+ * The primary exchange, as IBKR names it: `NASDAQ`, `NYSE`, `TSX`…
+ */
+exchange: string, currency: string, name: string | null, };
+
+/**
+ * `GET /api/v1/instruments?q=`: active stocks whose symbol starts with `q` or whose name contains it, ignoring case.
+ */
+export type StockSearch = { q: string, stocks: Array<Stock>, 
+/**
+ * More stocks match than these: type more of the name.
+ */
+more: boolean, };
+
+/**
+ * The totals the journal shows and the review repeats for the same filters (criterion 10). Amounts in CAD add the
+ * trades' amounts to the cent, as the rows show them; a trade with no CAD result counts in `trades` and
+ * `withoutCad` only.
+ */
+export type Totals = { trades: number, withoutCad: number, wins: number, losses: number, netCad: string, feesCad: string, };
+
+/**
+ * The filters the journal, the review and the export share (Doc 4: `?from=&to=&strategy=&symbol=`), as the API
+ * applied them. Dates are New York session dates of the close, both included; a filter left out keeps every trade.
+ */
+export type TradeFilters = { from: string | null, to: string | null, 
+/**
+ * A strategy's code, every version.
+ */
+strategy: string | null, symbol: string | null, };
+
+/**
+ * One closed round trip (`trd.Trade`, JRN-1). Prices and P&L in the stock's currency, `netCad` and `feesCad` in CAD
+ * cents at the closing rate (Doc 3, 3.10).
+ */
+export type TradeRow = { tradeId: string, accountId: string, accountName: string, botName: string | null, symbol: string, currency: string, strategy: string | null, strategyVersion: number | null, regime: string | null, openedUtc: string, closedUtc: string, 
+/**
+ * The New York date of the close, which the date filters use.
+ */
+sessionDate: string, qty: string, avgEntryPrice: string, avgExitPrice: string, grossPnl: string | null, fees: string, netPnl: string, fxRateAtClose: string | null, 
+/**
+ * The trading P&L in CAD, to the cent; null when the trade has none yet (a USD trade with no closing rate).
+ */
+netCad: string | null, feesCad: string | null, holdingMinutes: number | null, heldOvernight: boolean, entryReason: string, exitReason: string, exitNote: string | null, maePct: string | null, mfePct: string | null, 
+/**
+ * A Virtual trade: simulated fills, never at IBKR (criterion 8).
+ */
+simulated: boolean, };
+
+/**
+ * One approved stock (`trd.UniverseEntry`, UNI-3): the bot may watch it when `canMonitor` and trade it when
+ * `canTrade`, which needs `canMonitor`.
+ */
+export type UniverseEntry = { entryId: string, env: Env, botId: string, botName: string, stock: Stock, scope: Scope, 
+/**
+ * The New York trading date of a day's approval.
+ */
+tradingDate: string | null, canMonitor: boolean, canTrade: boolean, approvedUtc: string, };
+
+/**
+ * `GET /api/v1/env/{env}/universe?date=`: the environment's bots, and the approvals in force on `date` (today in New
+ * York unless asked): the standing ones and that day's.
+ */
+export type UniverseView = { env: Env, date: string, 
+/**
+ * The New York date today, by the database's clock: a day's approval can't be for a day before it.
+ */
+today: string, bots: Array<BotRef>, entries: Array<UniverseEntry>, };
+
+export type WatchItem = { stock: Stock, addedUtc: string, };
+
+/**
+ * One watchlist (UNI-2) and its stocks, oldest addition first. Watchlists are yours, not an environment's.
+ */
+export type Watchlist = { watchlistId: string, name: string, createdUtc: string, items: Array<WatchItem>, };
+
+/**
+ * `POST /api/v1/watchlists/{id}/items`.
+ */
+export type WatchlistAdd = { instrumentId: string, };
+
+/**
+ * `POST /api/v1/watchlists` and `PUT /api/v1/watchlists/{id}`.
+ */
+export type WatchlistName = { name: string, };
 
 /**
  * What the UI may send over the WebSocket.

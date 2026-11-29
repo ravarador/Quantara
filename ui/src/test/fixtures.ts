@@ -1,7 +1,22 @@
 // A stand-in tradingd for the component tests: MSW answers the routes the pages call, with the shapes of the
 // generated types, and keeps whether someone is signed in.
 import { http, HttpResponse, type HttpHandler } from 'msw'
-import type { Account, AuditEntry, AuditPage, AuditVerdict, CheckRow, Env, Me, Problem, StatusReport } from '../api/types.gen'
+import type {
+  Account,
+  AccountLimits,
+  AuditEntry,
+  AuditPage,
+  AuditVerdict,
+  CheckRow,
+  Env,
+  LimitsSaved,
+  LimitsView,
+  LimitValues,
+  Me,
+  Problem,
+  StatusReport,
+} from '../api/types.gen'
+import { BROKER_DEFAULTS, FIELDS, VIRTUAL_DEFAULTS } from './limits'
 
 export const BASE = 'http://127.0.0.1:8740'
 export const USER = 'trader'
@@ -116,7 +131,7 @@ export function chainVerdict(v: AuditVerdict) {
 /** The routes the requests asked for, in order, so a test can see what the page fetched. */
 export const asked: string[] = []
 
-function needsSession(): Response | null {
+export function needsSession(): Response | null {
   return state.signedIn ? null : problem(401, 'AUTH_REQUIRED', 'Sign in first')
 }
 
@@ -160,8 +175,66 @@ export const handlers: HttpHandler[] = [
   http.post(`${BASE}/api/v1/audit/verify`, () => needsSession() ?? HttpResponse.json(verdict)),
 ]
 
+/** The database's clock in the limits answers. */
+export const DB_NOW = '2026-11-30T15:00:00Z'
+
+function inEffect(id: string, values: LimitValues): AccountLimits['effective'] {
+  return { limitSetId: id, values, effectiveFromUtc: '2026-11-27T14:30:00Z', createdUtc: '2026-11-27T14:30:00Z', createdBy: 'setup', reason: null }
+}
+
+/** Each environment's limits: one account each, with Doc 7, 7.2's defaults in effect. */
+export function limitsView(env: Env): LimitsView {
+  const account: Record<Env, AccountLimits> = {
+    virtual: { accountId: ACCOUNTS.virtual[0]!.accountId, accountName: 'Virtual main', effective: inEffect('v-1', VIRTUAL_DEFAULTS), pending: [], defaults: null },
+    paper: { accountId: ACCOUNTS.paper[0]!.accountId, accountName: 'Paper main', effective: inEffect('p-1', BROKER_DEFAULTS), pending: [], defaults: null },
+    live: { accountId: '33333333-3333-4333-8333-333333333333', accountName: 'Live main', effective: inEffect('l-1', BROKER_DEFAULTS), pending: [], defaults: null },
+  }
+  return { env, dbNowUtc: DB_NOW, coolingOffMs: env === 'virtual' ? 0 : 905_000, fields: structuredClone(FIELDS), accounts: [structuredClone(account[env])] }
+}
+
+let limits: Record<Env, LimitsView> = { virtual: limitsView('virtual'), paper: limitsView('paper'), live: limitsView('live') }
+/** Replaces an environment's limits answer. */
+export function setLimits(env: Env, view: LimitsView) {
+  limits[env] = view
+}
+
+/** Every change the page posted, as sent. */
+export const limitPosts: { env: string; body: { accountId: string; changes: Partial<LimitValues>; reason?: string; pin?: string } }[] = []
+
+/** The answer to a change that applies now: one set with the changes on top of the limits in effect. */
+export function savedNow(view: LimitsView, changes: Partial<LimitValues>): LimitsSaved {
+  const a = view.accounts[0]!
+  const values = { ...(a.effective?.values ?? BROKER_DEFAULTS), ...changes }
+  return {
+    accountId: a.accountId,
+    sets: [{ limitSetId: 'saved-1', values, effectiveFromUtc: DB_NOW, createdUtc: DB_NOW, createdBy: USER, reason: null }],
+    tightened: Object.keys(changes),
+    loosened: [],
+    coolingOff: false,
+    effectiveFromUtc: DB_NOW,
+    replacedPending: a.pending.length > 0,
+  }
+}
+
+export const limitHandlers: HttpHandler[] = [
+  http.get(`${BASE}/api/v1/env/:env/limits`, ({ params }) => {
+    asked.push(`limits ${String(params.env)}`)
+    return needsSession() ?? HttpResponse.json(limits[params.env as Env])
+  }),
+  http.post(`${BASE}/api/v1/env/:env/limits`, async ({ params, request }) => {
+    const refused = needsSession()
+    if (refused) return refused
+    const body = (await request.json()) as (typeof limitPosts)[number]['body']
+    limitPosts.push({ env: String(params.env), body })
+    return HttpResponse.json(savedNow(limits[params.env as Env], body.changes))
+  }),
+]
+handlers.push(...limitHandlers)
+
 export function resetFixtures() {
   state.signedIn = false
   verdict = verdicts.good
   asked.length = 0
+  limits = { virtual: limitsView('virtual'), paper: limitsView('paper'), live: limitsView('live') }
+  limitPosts.length = 0
 }

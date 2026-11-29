@@ -7,13 +7,14 @@ use crate::backend::Backend;
 use crate::problem::ApiError;
 use crate::routes;
 use crate::status::Monitor;
+use crate::stocks;
 use crate::ws::Hub;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post, put};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -168,6 +169,41 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             get(routes::account::<B>),
         )
         .route("/v1/env/{env}/orders/{intent_id}", get(routes::order::<B>))
+        .route(
+            "/v1/env/{env}/limits",
+            get(routes::limits::<B>).post(routes::change_limits::<B>),
+        )
+        .route("/v1/env/{env}/trades", get(routes::trades::<B>))
+        .route("/v1/env/{env}/trades.csv", get(routes::trades_csv::<B>))
+        .route("/v1/env/{env}/performance", get(routes::performance::<B>))
+        .route("/v1/env/{env}/equity-curve", get(routes::equity_curve::<B>))
+        .route(
+            "/v1/instruments",
+            get(stocks::search::<B>).post(stocks::add_stock::<B>),
+        )
+        .route(
+            "/v1/watchlists",
+            get(stocks::watchlists::<B>).post(stocks::create_watchlist::<B>),
+        )
+        .route("/v1/watchlists/{id}", put(stocks::rename_watchlist::<B>))
+        .route(
+            "/v1/watchlists/{id}/items",
+            post(stocks::add_to_watchlist::<B>),
+        )
+        .route(
+            "/v1/watchlists/{id}/items/{instrument_id}",
+            delete(stocks::remove_from_watchlist::<B>),
+        )
+        .route(
+            "/v1/env/{env}/universe",
+            get(stocks::universe::<B>).post(stocks::approve::<B>),
+        )
+        .route(
+            "/v1/env/{env}/universe/{entry_id}",
+            put(stocks::set_permissions::<B>).delete(stocks::revoke::<B>),
+        )
+        .route("/v1/market/{symbol}/bars", get(stocks::bars::<B>))
+        .route("/v1/market/{symbol}/quote", get(stocks::quote::<B>))
         .route("/v1/status", get(routes::status::<B>))
         .route("/v1/audit", get(routes::audit::<B>))
         .route("/v1/audit/verify", post(routes::audit_verify::<B>))

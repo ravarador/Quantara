@@ -799,3 +799,624 @@ async fn the_audit_chain_in_rust_is_the_databases_byte_for_byte() {
     drop(a);
     db.drop_db().await;
 }
+
+const STOCK_FIXTURES: &str = "
+INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, Name) VALUES
+ ('00000000-0000-0000-0001-000000000001', 'AAPL', 'NASDAQ', 'USD', N'Apple Inc'),
+ ('00000000-0000-0000-0001-000000000002', 'SHOP', 'TSX',    'CAD', N'Shopify Inc'),
+ ('00000000-0000-0000-0001-000000000003', 'SHOP', 'NYSE',   'USD', N'Shopify Inc'),
+ ('00000000-0000-0000-0001-000000000004', 'AB',   'NYSE',   'USD', N'AllianceBernstein 100% Units'),
+ ('00000000-0000-0000-0001-000000000005', 'OLD',  'NYSE',   'USD', N'Delisted Apple Farms');
+UPDATE ref.Instrument SET IsActive = 0 WHERE Symbol = 'OLD';
+INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, SecType) VALUES
+ ('00000000-0000-0000-0001-000000000009', 'USD.CAD', 'IDEALPRO', 'CAD', 'CASH');
+INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode, StartingCapital) VALUES
+ ('00000000-0000-0000-0002-000000000001', 'VIRTUAL', N'Virtual', NULL, 25000),
+ ('00000000-0000-0000-0002-000000000002', 'PAPER',   N'Paper',   'DU1234567', NULL);
+INSERT trd.Bot (BotId, AccountId, Env, Name, Status) VALUES
+ ('00000000-0000-0000-0003-000000000001', '00000000-0000-0000-0002-000000000001', 'VIRTUAL', N'Momentum', 'RUNNING'),
+ ('00000000-0000-0000-0003-000000000002', '00000000-0000-0000-0002-000000000002', 'PAPER', N'Paper momentum', 'PAUSED');
+INSERT md.Bar1m (InstrumentId, BarStartUtc, [Open], High, Low, [Close], Volume, Source, PriceLabel)
+SELECT '00000000-0000-0000-0001-000000000001', DATEADD(MINUTE, n, '2026-11-27T14:30:00'), 230 + n, 231 + n, 229 + n,
+    230.5 + n, 1000 * (n + 1), 'IBKR_HIST', 'HISTORICAL'
+FROM (VALUES (0), (1), (2), (3), (4)) AS v(n);
+INSERT md.Bar5s (InstrumentId, BarStartUtc, [Open], High, Low, [Close], Volume, PriceLabel) VALUES
+ ('00000000-0000-0000-0001-000000000001', '2026-11-27T14:30:00', 230, 230.2, 229.9, 230.1, 100, 'DELAYED'),
+ ('00000000-0000-0000-0001-000000000001', '2026-11-27T14:30:05', 230.1, 230.3, 230, 230.2, 120, 'DELAYED');
+INSERT md.BarDaily (InstrumentId, TradingDate, [Open], High, Low, [Close], Volume, Source) VALUES
+ ('00000000-0000-0000-0001-000000000001', '2026-11-25', 228, 232, 227, 231, 50000000, 'IBKR_HIST'),
+ ('00000000-0000-0000-0001-000000000001', '2026-11-26', 231, 233, 230, 232, 41000000, 'IBKR_HIST'),
+ ('00000000-0000-0000-0001-000000000001', '2026-11-27', 232, 236, 231, 235, 30000000, 'IBKR_HIST');";
+
+/// A day's approval is refused once its New York day has passed, and the approvals listed are today's in New York:
+/// both by the database's date, which must be New York's in the evening too, when UTC is already on the next day.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_databases_new_york_date_turns_at_new_york_midnight_summer_and_winter() {
+    use chrono::NaiveDate;
+    let db = TestDb::create("nydate").await;
+    let mut c = db.admin().await;
+    let sql = format!(
+        "SELECT {}",
+        store::stocks::ny_date("CAST(@P1 AS DATETIME2(0))")
+    );
+    for (utc, ny) in [
+        // Winter, UTC-5: 7 PM in New York is midnight UTC.
+        ("2026-11-28T00:00:00", "2026-11-27"),
+        ("2026-11-28T04:59:59", "2026-11-27"),
+        ("2026-11-28T05:00:00", "2026-11-28"),
+        // Summer, UTC-4.
+        ("2026-07-01T03:59:59", "2026-06-30"),
+        ("2026-07-01T04:00:00", "2026-07-01"),
+        // The day the clocks go back: midnight is still summer time.
+        ("2026-11-01T03:59:59", "2026-10-31"),
+        ("2026-11-01T04:00:00", "2026-11-01"),
+    ] {
+        let row = c
+            .query(sql.as_str(), &[&utc])
+            .await
+            .unwrap()
+            .into_row()
+            .await
+            .unwrap()
+            .unwrap();
+        let got: NaiveDate = row.get(0).unwrap();
+        assert_eq!(got.to_string(), ny, "{utc}");
+    }
+    drop(c);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn stocks_watchlists_and_approvals_as_the_service_each_with_its_audit_row() {
+    use chrono::{Duration, NaiveDate, TimeZone, Utc};
+    use rust_decimal::Decimal;
+    use store::stocks::{self, Approval, Approved, Interval, ListChange, NewInstrument};
+
+    let db = TestDb::create("stocks").await;
+    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+        .await
+        .unwrap();
+    db.admin()
+        .await
+        .simple_query(STOCK_FIXTURES)
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut e = db.engine_client().await;
+    let uuid = |kind: u32, n: u32| -> u128 {
+        format!("00000000-0000-0000-{kind:04}-{n:012}")
+            .parse::<tiberius::Uuid>()
+            .unwrap()
+            .as_u128()
+    };
+    let symbols = |v: &[stocks::Instrument]| -> Vec<String> {
+        v.iter()
+            .map(|i| format!("{}/{}", i.symbol, i.currency))
+            .collect()
+    };
+
+    // Search: the symbol first, then symbols that start with it, then names; never a delisted stock or a currency.
+    let found = stocks::search(&mut e, "sh", 20).await.unwrap();
+    assert_eq!(symbols(&found), ["SHOP/USD", "SHOP/CAD"]);
+    let found = stocks::search(&mut e, "AB", 20).await.unwrap();
+    assert_eq!(symbols(&found), ["AB/USD"]);
+    let found = stocks::search(&mut e, "in", 20).await.unwrap();
+    assert_eq!(
+        symbols(&found),
+        ["AAPL/USD", "AB/USD", "SHOP/USD", "SHOP/CAD"]
+    );
+    let found = stocks::search(&mut e, "apple", 20).await.unwrap();
+    assert_eq!(symbols(&found), ["AAPL/USD"], "not the delisted one");
+    assert_eq!(
+        symbols(&stocks::search(&mut e, "100%", 20).await.unwrap()),
+        ["AB/USD"]
+    );
+    assert!(
+        stocks::search(&mut e, "1_0", 20).await.unwrap().is_empty(),
+        "_ is only itself"
+    );
+    assert!(
+        stocks::search(&mut e, "[A]", 20).await.unwrap().is_empty(),
+        "[ is only itself"
+    );
+    assert!(stocks::search(&mut e, "USD", 20).await.unwrap().is_empty());
+    assert_eq!(stocks::search(&mut e, "in", 2).await.unwrap().len(), 2);
+    assert_eq!(
+        symbols(&stocks::listings(&mut e, "SHOP").await.unwrap()),
+        ["SHOP/USD", "SHOP/CAD"]
+    );
+
+    // A stock by hand, once.
+    let n = NewInstrument {
+        username: "trader",
+        symbol: "MSFT",
+        exchange: "NASDAQ",
+        currency: "USD",
+        name: Some("Microsoft Corp"),
+    };
+    let msft = stocks::add_instrument(&mut e, &n)
+        .await
+        .unwrap()
+        .expect("added");
+    assert_eq!(
+        (msft.symbol.as_str(), msft.name.as_deref()),
+        ("MSFT", Some("Microsoft Corp"))
+    );
+    assert_eq!(
+        stocks::add_instrument(&mut e, &n).await.unwrap(),
+        None,
+        "already there"
+    );
+
+    // Watchlists.
+    let unchanged =
+        "SELECT (SELECT COUNT(*) FROM trd.Position) + (SELECT COUNT(*) FROM trd.OrderIntent) * 100
+        + (SELECT COUNT(*) FROM trd.UniverseEntry) * 10000";
+    let list = stocks::create_watchlist(&mut e, "trader", "Tech")
+        .await
+        .unwrap()
+        .expect("created");
+    assert_eq!(
+        stocks::create_watchlist(&mut e, "trader", "tech")
+            .await
+            .unwrap(),
+        None,
+        "names ignore case"
+    );
+    let other = stocks::create_watchlist(&mut e, "trader", "Banks")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stocks::rename_watchlist(&mut e, "trader", other, "Tech")
+            .await
+            .unwrap(),
+        ListChange::NameTaken
+    );
+    assert_eq!(
+        stocks::rename_watchlist(&mut e, "trader", other, "Banks")
+            .await
+            .unwrap(),
+        ListChange::Unchanged
+    );
+    assert_eq!(
+        stocks::rename_watchlist(&mut e, "trader", other, "Canada")
+            .await
+            .unwrap(),
+        ListChange::Done
+    );
+    assert_eq!(
+        stocks::rename_watchlist(&mut e, "trader", uuid(9, 9), "X")
+            .await
+            .unwrap(),
+        ListChange::NoSuchList
+    );
+    let aapl = uuid(1, 1);
+    assert_eq!(
+        stocks::add_to_watchlist(&mut e, "trader", list, aapl)
+            .await
+            .unwrap(),
+        ListChange::Done
+    );
+    assert_eq!(
+        stocks::add_to_watchlist(&mut e, "trader", list, aapl)
+            .await
+            .unwrap(),
+        ListChange::Unchanged
+    );
+    assert_eq!(
+        stocks::add_to_watchlist(&mut e, "trader", list, msft.instrument_id)
+            .await
+            .unwrap(),
+        ListChange::Done
+    );
+    assert_eq!(
+        stocks::add_to_watchlist(&mut e, "trader", list, uuid(1, 9))
+            .await
+            .unwrap(),
+        ListChange::NoSuchStock,
+        "a currency"
+    );
+    assert_eq!(
+        stocks::add_to_watchlist(&mut e, "trader", list, uuid(1, 7))
+            .await
+            .unwrap(),
+        ListChange::NoSuchStock
+    );
+    assert_eq!(
+        stocks::add_to_watchlist(&mut e, "trader", uuid(9, 9), aapl)
+            .await
+            .unwrap(),
+        ListChange::NoSuchList
+    );
+    assert_eq!(
+        stocks::add_to_watchlist(&mut e, "trader", other, uuid(1, 2))
+            .await
+            .unwrap(),
+        ListChange::Done
+    );
+    let before = count(&mut e, unchanged).await;
+    assert_eq!(
+        stocks::remove_from_watchlist(&mut e, "trader", list, aapl)
+            .await
+            .unwrap(),
+        ListChange::Done
+    );
+    assert_eq!(
+        stocks::remove_from_watchlist(&mut e, "trader", list, aapl)
+            .await
+            .unwrap(),
+        ListChange::Unchanged
+    );
+    assert_eq!(
+        stocks::remove_from_watchlist(&mut e, "trader", uuid(9, 9), aapl)
+            .await
+            .unwrap(),
+        ListChange::NoSuchList
+    );
+    assert_eq!(
+        count(&mut e, unchanged).await,
+        before,
+        "taking a stock off a list changes nothing else"
+    );
+    let lists = stocks::watchlists(&mut e).await.unwrap();
+    let shown: Vec<(String, Vec<String>)> = lists
+        .iter()
+        .map(|w| {
+            (
+                w.name.clone(),
+                w.items
+                    .iter()
+                    .map(|i| i.instrument.symbol.clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Canada".to_string(), vec!["SHOP".to_string()]),
+            ("Tech".to_string(), vec!["MSFT".to_string()])
+        ]
+    );
+    assert_eq!(lists[0].items[0].instrument.currency, "CAD");
+
+    // Approvals, each environment its own.
+    let u = stocks::universe(&mut e, "VIRTUAL", None).await.unwrap();
+    let (today, bots, entries) = (u.day, u.bots, u.entries);
+    assert_eq!(u.today, today);
+    let ny_today = (Utc::now() - Duration::hours(5)).date_naive();
+    assert!(
+        (today - ny_today).num_days().abs() <= 1,
+        "{today} is New York's date"
+    );
+    assert_eq!(
+        bots.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+        ["Momentum"]
+    );
+    assert!(entries.is_empty());
+    let virtual_bot = uuid(3, 1);
+    let a = |bot, instrument, day, can_monitor, can_trade| Approval {
+        username: "trader",
+        env: "VIRTUAL",
+        bot_id: bot,
+        instrument_id: instrument,
+        day,
+        can_monitor,
+        can_trade,
+    };
+    let Approved::Done(standing) = stocks::approve(&mut e, &a(virtual_bot, aapl, None, true, true))
+        .await
+        .unwrap()
+    else {
+        panic!("approved")
+    };
+    assert_eq!(
+        (
+            standing.scope.as_str(),
+            standing.trading_date,
+            standing.bot_name.as_str()
+        ),
+        ("STANDING", None, "Momentum")
+    );
+    assert_eq!(
+        stocks::approve(&mut e, &a(virtual_bot, aapl, None, true, false))
+            .await
+            .unwrap(),
+        Approved::Already
+    );
+    let Approved::Done(day) = stocks::approve(
+        &mut e,
+        &a(virtual_bot, uuid(1, 2), Some(today), true, false),
+    )
+    .await
+    .unwrap() else {
+        panic!("approved for the day")
+    };
+    assert_eq!(
+        (day.scope.as_str(), day.trading_date, day.can_trade),
+        ("DAY", Some(today), false)
+    );
+    let tomorrow = today + Duration::days(1);
+    assert!(matches!(
+        stocks::approve(
+            &mut e,
+            &a(virtual_bot, uuid(1, 3), Some(tomorrow), true, true)
+        )
+        .await
+        .unwrap(),
+        Approved::Done(_)
+    ));
+    assert_eq!(
+        stocks::approve(
+            &mut e,
+            &a(
+                virtual_bot,
+                uuid(1, 3),
+                Some(today - Duration::days(1)),
+                true,
+                true
+            )
+        )
+        .await
+        .unwrap(),
+        Approved::PastDay
+    );
+    assert_eq!(
+        stocks::approve(&mut e, &a(uuid(3, 2), aapl, None, true, true))
+            .await
+            .unwrap(),
+        Approved::NoSuchBot,
+        "Paper's bot"
+    );
+    assert_eq!(
+        stocks::approve(&mut e, &a(virtual_bot, uuid(1, 5), None, true, true))
+            .await
+            .unwrap(),
+        Approved::NoSuchStock,
+        "delisted"
+    );
+    let err = stocks::approve(&mut e, &a(virtual_bot, uuid(1, 4), None, false, true))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(547),
+        "CK_Universe_TradeNeedsMonitor: {err}"
+    );
+    let entries = stocks::universe(&mut e, "VIRTUAL", None)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(
+        entries
+            .iter()
+            .map(|x| format!(
+                "{}/{} {}",
+                x.instrument.symbol, x.instrument.currency, x.scope
+            ))
+            .collect::<Vec<_>>(),
+        ["AAPL/USD STANDING", "SHOP/CAD DAY"],
+        "tomorrow's isn't in force today"
+    );
+    let later = stocks::universe(&mut e, "VIRTUAL", Some(tomorrow))
+        .await
+        .unwrap();
+    assert_eq!((later.day, later.today), (tomorrow, today));
+    let later = later.entries;
+    assert_eq!(
+        later
+            .iter()
+            .map(|x| x.instrument.currency.as_str())
+            .collect::<Vec<_>>(),
+        ["USD", "USD"]
+    );
+    let p = stocks::universe(&mut e, "PAPER", None).await.unwrap();
+    let (paper_bots, paper) = (p.bots, p.entries);
+    assert_eq!(
+        (paper_bots.len(), paper.len()),
+        (1, 0),
+        "Virtual's approvals aren't Paper's"
+    );
+
+    let before = count(&mut e, unchanged).await;
+    let changed =
+        stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, true, false)
+            .await
+            .unwrap()
+            .expect("changed");
+    assert_eq!((changed.can_monitor, changed.can_trade), (true, false));
+    let same = stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, true, false)
+        .await
+        .unwrap();
+    assert_eq!(same.map(|x| x.can_trade), Some(false));
+    let off = stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, false, false)
+        .await
+        .unwrap()
+        .expect("changed");
+    assert_eq!((off.can_monitor, off.can_trade), (false, false));
+    assert_eq!(
+        stocks::set_permissions(&mut e, "trader", "PAPER", standing.entry_id, true, true)
+            .await
+            .unwrap(),
+        None
+    );
+    let err = stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, false, true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(547), "{err}");
+    assert!(
+        !stocks::revoke(&mut e, "trader", "PAPER", standing.entry_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        stocks::revoke(&mut e, "trader", "VIRTUAL", standing.entry_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !stocks::revoke(&mut e, "trader", "VIRTUAL", standing.entry_id)
+            .await
+            .unwrap(),
+        "already revoked"
+    );
+    assert_eq!(
+        stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, true, true)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        count(&mut e, unchanged).await,
+        before,
+        "no order or position moved"
+    );
+    let revoked = stocks::entry_by_id(&mut e, standing.entry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(revoked.revoked_utc.is_some());
+    assert!(
+        matches!(
+            stocks::approve(&mut e, &a(virtual_bot, aapl, None, true, true))
+                .await
+                .unwrap(),
+            Approved::Done(_)
+        ),
+        "approved again after the revoke"
+    );
+    assert_eq!(stocks::entry_by_id(&mut e, uuid(9, 9)).await.unwrap(), None);
+
+    // Stored bars: the newest within the window, oldest first.
+    let t = |h, m, s| Utc.with_ymd_and_hms(2026, 11, 27, h, m, s).unwrap();
+    let bars = stocks::bars(
+        &mut e,
+        aapl,
+        Interval::OneMinute,
+        t(14, 31, 0),
+        t(15, 0, 0),
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bars.iter().map(|b| b.start_utc).collect::<Vec<_>>(),
+        [t(14, 33, 0), t(14, 34, 0)]
+    );
+    assert_eq!(
+        (bars[1].close, bars[1].volume, bars[1].label.as_str()),
+        (Decimal::new(2345, 1), Decimal::from(5000), "HISTORICAL")
+    );
+    let bars = stocks::bars(
+        &mut e,
+        aapl,
+        Interval::OneMinute,
+        t(14, 31, 0),
+        t(14, 33, 0),
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bars.len(), 2, "to is not included");
+    let bars = stocks::bars(
+        &mut e,
+        aapl,
+        Interval::FiveSeconds,
+        t(14, 0, 0),
+        t(15, 0, 0),
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!((bars.len(), bars[0].label.as_str()), (2, "DELAYED"));
+    let from = Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap();
+    let bars = stocks::bars(&mut e, aapl, Interval::OneDay, from, t(23, 0, 0), 100)
+        .await
+        .unwrap();
+    assert_eq!(
+        bars.iter()
+            .map(|b| (b.start_utc.date_naive(), b.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (NaiveDate::from_ymd_opt(2026, 11, 26).unwrap(), "HISTORICAL"),
+            (NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(), "HISTORICAL")
+        ]
+    );
+    assert!(
+        stocks::bars(&mut e, uuid(1, 2), Interval::OneDay, from, t(23, 0, 0), 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Every change has its audit row, and the chain is whole.
+    let actions = e
+        .simple_query("SELECT Action, ISNULL(Env, '-') FROM ops.AuditLog ORDER BY Seq")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}",
+                r.get::<&str, _>(0).unwrap(),
+                r.get::<&str, _>(1).unwrap()
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actions,
+        [
+            "INSTRUMENT_ADDED -",
+            "WATCHLIST_CREATED -",
+            "WATCHLIST_CREATED -",
+            "WATCHLIST_RENAMED -",
+            "WATCHLIST_ITEM_ADDED -",
+            "WATCHLIST_ITEM_ADDED -",
+            "WATCHLIST_ITEM_ADDED -",
+            "WATCHLIST_ITEM_REMOVED -",
+            "UNIVERSE_APPROVED VIRTUAL",
+            "UNIVERSE_APPROVED VIRTUAL",
+            "UNIVERSE_APPROVED VIRTUAL",
+            "UNIVERSE_CHANGED VIRTUAL",
+            "UNIVERSE_CHANGED VIRTUAL",
+            "UNIVERSE_REVOKED VIRTUAL",
+            "UNIVERSE_APPROVED VIRTUAL",
+        ]
+    );
+    let details = e
+        .simple_query("SELECT DetailsJson FROM ops.AuditLog WHERE Action IN ('UNIVERSE_CHANGED', 'WATCHLIST_RENAMED') ORDER BY Seq")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str::<serde_json::Value>(r.get::<&str, _>(0).unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        details[0],
+        serde_json::json!({"from": "Banks", "to": "Canada", "username": "trader"})
+    );
+    assert_eq!(
+        details[1],
+        serde_json::json!({"symbol": "AAPL", "canMonitor": {"from": true, "to": true}, "canTrade": {"from": true, "to": false}, "username": "trader"})
+    );
+    assert_eq!(
+        details[2],
+        serde_json::json!({"symbol": "AAPL", "canMonitor": {"from": true, "to": false}, "canTrade": {"from": false, "to": false}, "username": "trader"}),
+        "the unchanged call wrote no row"
+    );
+    assert_eq!(details.len(), 3);
+    let (first_bad, rows, _) = tables::audit_check(&mut e).await.unwrap();
+    assert_eq!((first_bad, rows), (None, 15), "the chain is whole");
+    drop(e);
+    db.drop_db().await;
+}

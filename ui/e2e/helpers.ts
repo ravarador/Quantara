@@ -30,16 +30,42 @@ export type Seen = {
   status: number
 }
 
-/** A fetch from inside the page. Only for answers the page is allowed to read (its own origin). */
+/** Collects every console error and uncaught exception the page reports, to fail the test on. One kind is left out: the
+ * browser's own "Failed to load resource" line for an API read the request rate turned away (429), because the
+ * dashboard asks again after its Retry-After (hooks.tsx) and the test then checks what the page shows. On a fast PC
+ * the tests ask faster than the 20 a second the API allows. */
+export function watchForErrors(page: Page): string[] {
+  const errors: string[] = []
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return
+    const rateLimited = /status of 429 \(Too Many Requests\)/.test(m.text()) && m.location().url.startsWith(`${DASH}/api/`)
+    if (!rateLimited) errors.push(m.text())
+  })
+  page.on('pageerror', (e) => errors.push(e.message))
+  return errors
+}
+
+/** A fetch from inside the page. Only for answers the page is allowed to read (its own origin). A request turned away
+ * by the API's request rate (20 a second) is sent again after its Retry-After, as the dashboard's own reads are: on a
+ * fast PC the tests ask faster than that. */
 export async function call(page: Page, method: string, url: string, body?: unknown): Promise<Reply> {
   return page.evaluate(
     async ({ method, url, body }) => {
-      const r = await fetch(url, {
-        method,
-        credentials: 'include',
-        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      })
+      const send = () =>
+        fetch(url, {
+          method,
+          credentials: 'include',
+          headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        })
+      let r = await send()
+      for (let tries = 1; r.status === 429 && tries <= 5; tries++) {
+        const wait = Number(r.headers.get('Retry-After')) || 1
+        // A long wait is a sign-in slow-down, which the caller wants to see.
+        if (wait > 5) break
+        await new Promise((done) => setTimeout(done, wait * 1000))
+        r = await send()
+      }
       const text = await r.text()
       let parsed: unknown = text
       try {

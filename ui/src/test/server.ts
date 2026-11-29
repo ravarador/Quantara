@@ -1,5 +1,7 @@
 // The one MSW server of a test file; tests add their own answers with server.use(...).
 import { setupServer } from 'msw/node'
 import { handlers } from './fixtures'
+import { journalHandlers } from './journal'
+import { stockHandlers } from './stocks'
 
-export const server = setupServer(...handlers)
+export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers)

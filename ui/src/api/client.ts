@@ -12,6 +12,7 @@ const ProblemSchema = z.object({
   status: z.number(),
   code: z.string(),
   detail: z.string().nullable(),
+  fields: z.array(z.string()).optional(),
 })
 
 export class ApiError extends Error {
@@ -64,6 +65,8 @@ export function createClient(base: string = window.location.origin) {
   return {
     get: <T>(path: string) => call<T>('GET', path),
     post: <T>(path: string, body?: unknown) => call<T>('POST', path, body),
+    put: <T>(path: string, body?: unknown) => call<T>('PUT', path, body),
+    del: <T>(path: string) => call<T>('DELETE', path),
   }
 }
 

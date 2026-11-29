@@ -168,6 +168,17 @@ AQ = "crates/api/src/sql.rs"
 AT = "crates/api/src/types.rs"
 SV = "crates/store/src/views.rs"
 AST = "crates/api/src/status.rs"
+# The limits (B42): the API's rules, the database calls, and the in-memory backend's copy of the trigger.
+AL = "crates/api/src/limits.rs"
+SL = "crates/store/src/limits.rs"
+# The journal and the review (B42): the store's queries, the money and the figures, and the routes.
+SJ = "crates/store/src/journal.rs"
+RV = "crates/api/src/review.rs"
+# The stocks, watchlists and approvals (B42): the store's queries, the routes, and the chart's figures.
+SS = "crates/store/src/stocks.rs"
+AK = "crates/api/src/stocks.rs"
+# The store's queries are checked by the store's own SQL Server test and by the API's, so both run.
+STOCKS_TEST = ["cargo", "test", "-q", "-p", "store", "-p", "api", "--", "--include-ignored"]
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -767,6 +778,114 @@ CASES = {
         case("AP7 hashes in lower case, unlike the 5:00 PM anchor", [(AQ, "                    row_hash: ops::audit::hex(&r.row_hash),", "                    row_hash: ops::audit::hex(&r.row_hash).to_lowercase(),")], API_TEST),
         case("AP8 the chain check a GET, which the CSRF layer lets through", [(AS, '.route("/v1/audit/verify", post(routes::audit_verify::<B>))', '.route("/v1/audit/verify", get(routes::audit_verify::<B>).post(routes::audit_verify::<B>))')], API_TEST),
         case("AP9 a broken chain reported as whole", [(AR, "        first_bad_seq: c.first_bad,", "        first_bad_seq: None,")], API_TEST),
+        # The limits (B42; Doc 7, 7.7): what waits, what takes the PIN, and what the database writes.
+        case("LM1 a Paper or Live raise applied at once", [(AL, "    let waits = broker && !loosened.is_empty();", "    let waits = false && !loosened.is_empty();")], API_TEST),
+        case("LM2 Live treated as Virtual", [(AL, "    let broker = env != Env::Virtual;", "    let broker = env == Env::Paper;")], API_TEST),
+        case("LM3 a mixed change waits whole, its lowerings too", [(AL, "    } else if tightened.is_empty() && !waiting {", "    } else if !waiting {")], API_TEST),
+        case("LM4 a raise saved while another waits leaves that one waiting", [(AL, "    } else if tightened.is_empty() && !waiting {", "    } else if tightened.is_empty() {")], API_TEST),
+        case("LM5 the set that starts now takes the raises too", [(AL, "        for key in &tightened {", "        for key in tightened.iter().chain(&loosened) {")], API_TEST),
+        case("LM6 the minimum price's column misnamed", [(AL, '"minPriceUsd", "MinPrice",', '"minPriceUsd", "MinPriceUsd",')], API_TEST),
+        case("LM7 one limit's value read from another's field", [(AL, "    spec!(dec max_drawdown_pct,", "    spec!(dec max_daily_loss_pct,")], API_TEST),
+        case("LM8 an exclusive minimum taken as inclusive", [(AL, "    let above = if s.min_exclusive { d > lo } else { d >= lo };", "    let above = d >= lo;")], API_TEST),
+        case("LM9 decimal places not checked", [(AL, "    if d.normalize().scale() > s.decimals {", "    if d.normalize().scale() > s.decimals + 6 {")], API_TEST),
+        case("LM10 decimals taken as JSON numbers", [(AL, "            .as_str()\n            .and_then(plain_decimal)", "            .as_str()\n            .map(str::to_string)\n            .or_else(|| v.as_f64().map(|f| f.to_string()))\n            .and_then(|t| plain_decimal(&t))")], API_TEST),
+        case("LM11 a raise without the PIN", [(AR, "        if plan.needs_pin && !pin_checked {", "        if false && plan.needs_pin && !pin_checked {")], API_TEST),
+        case("LM12 lowering asks for the PIN, so it fails while PIN actions are locked", [(AL, "        needs_pin: waits,", "        needs_pin: broker,")], API_TEST),
+        case("LM13 a first Paper set without the PIN", [(AL, "            needs_pin: broker,", "            needs_pin: false,")], API_TEST),
+        case("LM14 a raise waits exactly 15 minutes, which the trigger refuses 2% of the time", [(SL, "pub const COOLING_OFF_MS: i64 = 905_000;", "pub const COOLING_OFF_MS: i64 = 900_000;")], API_TEST),
+        case("LM15 a change worked out on limits that moved since is saved", [(SL, "IF ISNULL(@cur, 0) <> ISNULL(@P4, 0) OR ISNULL(@last, 0) <> ISNULL(@P5, 0)", "IF 1 = 0")], API_TEST),
+        case("LM16 no audit row in the database", [(SL, "         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'LIMITS_CHANGED', @Env = @P3,\n             @EntityType = 'RiskLimitSet', @EntityId = @entity, @DetailsJson = @d;\n", "")], API_TEST),
+        case("LM17 a replaced raise still shown as waiting, from the database", [(SL, "(r.Seq > ISNULL(cur.Seq, 0) AND r.EffectiveFromUtc > @now)", "(r.EffectiveFromUtc > @now)")], API_TEST),
+        case("LM18 every environment's limits read for one", [(SL, "WHERE r.Env = @P1 AND (", "WHERE @P1 = @P1 AND (")], API_TEST),
+        case("LM19 a replaced raise still shown as waiting, in memory", [(AB, "|| (s.seq > cur.unwrap_or(0) && s.effective_from_utc > db_now)", "|| s.effective_from_utc > db_now")], API_TEST),
+        case("LM20 a change that lost a race refused instead of worked out again", [(AR, "        let Some(written) = st.backend.save_limits(&write).await? else {\n            continue;\n        };", "        let Some(written) = st.backend.save_limits(&write).await? else {\n            return Err(ApiError::internal(\"raced\"));\n        };")], API_TEST),
+        case("LM21 a replaced raise not reported", [(AR, "            replaced_pending: !waiting.is_empty(),", "            replaced_pending: false,")], API_TEST),
+        case("LM22 202 for a change that applies now", [(AR, "        let status = if cooling_off {", "        let status = if true {")], API_TEST),
+        case("LM23 a reason of any length", [(AR, ".is_some_and(|r| r.chars().count() > REASON_MAX)", ".is_some_and(|r| r.chars().count() > REASON_MAX * 10)")], API_TEST),
+        case("LM24 the audit row without what changed", [(AR, '            "changes": changes,', '            "changes": serde_json::json!({}),')], API_TEST),
+        # The journal and the review (B42): what the SQL keeps, the in-memory backend's copy of it, the money to the
+        # cent, the figures, the groups and the days, the export, and the routes' checks. Criterion 10 is the first
+        # line of defence: the review's totals must equal the journal's for every filter.
+        case("RV1 the SQL keeps every strategy", [(SJ, "AND (@P4 IS NULL OR s.Code = @P4)", "AND (@P4 IS NULL OR s.Code = @P4 OR 1 = 1)")], API_TEST),
+        case("RV2 the SQL keeps the other stocks", [(SJ, "AND (@P5 IS NULL OR i.Symbol = @P5)", "AND (@P5 IS NULL OR i.Symbol <> @P5)")], API_TEST),
+        case("RV3 the SQL keeps open trades", [(SJ, "WHERE t.Env = @P1 AND t.ClosedUtc IS NOT NULL", "WHERE t.Env = @P1")], API_TEST),
+        case("RV4 the SQL's last day of equity left out", [(SJ, "d.AsOfDate <= @P3", "d.AsOfDate < @P3")], API_TEST),
+        case("RV5 the SQL's first close kept from the day before", [(SJ, "(@P2 IS NULL OR t.ClosedUtc >= @P2)", "(@P2 IS NULL OR t.ClosedUtc >= DATEADD(hour, -6, @P2))")], API_TEST),
+        case("RV6 the in-memory backend keeps every strategy", [(AB, ".is_none_or(|s| t.strategy.as_ref() == Some(s))", ".is_none_or(|_| true)")], API_TEST),
+        case("RV7 the in-memory backend keeps a close at midnight after the last day", [(AB, "q.closed_before.is_none_or(|b| t.closed_utc < b)", "q.closed_before.is_none_or(|b| t.closed_utc <= b)")], API_TEST),
+        case("RV8 session dates in UTC", [(RV, "    t.with_timezone(&New_York).date_naive()\n", "    t.date_naive()\n")], API_TEST),
+        case("RV9 the last day left out", [(RV, "to.map(|d| day_start(d.succ_opt().unwrap_or(d))),", "to.map(day_start),")], API_TEST),
+        case("RV10 days that start at midnight UTC", [(RV, "        .from_local_datetime(&midnight)\n        .earliest()\n        .map_or_else(|| midnight.and_utc(), |t| t.with_timezone(&Utc))", "        .from_local_datetime(&midnight)\n        .earliest()\n        .map_or_else(|| midnight.and_utc(), |_| midnight.and_utc())")], API_TEST),
+        case("RV11 halves rounded to even", [(RV, "    let mut r = d.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);", "    let mut r = d.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);")], API_TEST),
+        case("RV12 a trade's CAD result not rounded, so the totals add fractions of cents", [(RV, "        (Some(cad), _) => Some(cents(cad)),", "        (Some(cad), _) => Some(cad),")], API_TEST),
+        case("RV13 a trade that broke even counted as a loss", [(RV, "                } else if n < Decimal::ZERO {\n                    t.losses", "                } else {\n                    t.losses")], API_TEST),
+        case("RV14 a CAD stock with no CAD result", [(RV, '        (None, "CAD") => Some(cents(t.net_pnl)),', '        (None, "CAD") => None,')], API_TEST),
+        case("RV15 a USD trade's fees not converted", [(RV, "        (_, Some(rate)) => Some(cents(t.fees * rate)),", "        (_, Some(rate)) => Some(cents(t.fees + rate - rate)),")], API_TEST),
+        case("RV16 the drawdown measured from the first trade, not from zero", [(RV, "let (mut running, mut peak, mut deepest) = (Decimal::ZERO, Decimal::ZERO, cents(Decimal::ZERO));", "let (mut running, mut peak, mut deepest) = (Decimal::ZERO, Decimal::MIN, cents(Decimal::ZERO));")], API_TEST),
+        case("RV17 the profit factor upside down", [(RV, "        profit_factor: ratio(win, -loss, 2),", "        profit_factor: ratio(-loss, win, 2),")], API_TEST),
+        case("RV18 the win rate counts trades with no CAD result", [(RV, "    let priced = Decimal::from(totals.trades - totals.without_cad);", "    let priced = Decimal::from(totals.trades);")], API_TEST),
+        case("RV19 a strategy's versions in one group", [(RV, "            (Some(code), Some(v)) => (\n                0,\n                format!(\"{code} v{v}\"),", "            (Some(code), Some(v)) => (\n                0,\n                code.clone(),")], API_TEST),
+        case("RV20 the weekday of entry in UTC", [(RV, "            let day = r.opened_utc.with_timezone(&New_York).weekday();", "            let day = r.opened_utc.weekday();")], API_TEST),
+        case("RV21 each day's result by its UTC date", [(RV, "        days.entry(r.session_date).or_default().push(r);", "        days.entry(r.closed_utc.date_naive()).or_default().push(r);")], API_TEST),
+        case("RV22 trades in order of entry, not of close", [(RV, "    trades.sort_by_key(|t| (t.closed_utc, t.trade_id));", "    trades.sort_by_key(|t| (t.opened_utc, t.trade_id));")], API_TEST),
+        case("RV23 a formula in the CSV not defused", [(RV, "    let s = if s.starts_with(['=', '+', '-', '@', '\\t', '\\r']) {", "    let s = if s.starts_with(['+', '-', '@', '\\t', '\\r']) {")], API_TEST),
+        case("RV24 quotes in the CSV not doubled", [(RV, "        format!(\"\\\"{}\\\"\", s.replace('\"', \"\\\"\\\"\"))", "        format!(\"\\\"{}\\\"\", s.replace('\"', \"'\"))")], API_TEST),
+        case("RV25 more than 20,000 trades cut short instead of refused", [(AR, "    if trades.len() > MAX_TRADES {\n        return Err(ApiError::Validation {", "    trades.truncate(MAX_TRADES);\n    if trades.len() > MAX_TRADES {\n        return Err(ApiError::Validation {")], API_TEST),
+        case("RV26 another environment's trades passed on", [(AR, "    if let Some(t) = trades.iter().find(|t| t.env != env) {", "    if let Some(t) = trades.iter().find(|t| t.env != env && false) {")], API_TEST),
+        case("RV32 another environment's days passed on", [(AR, "    if let Some(d) = days.iter().find(|d| d.env != env) {", "    if let Some(d) = days.iter().find(|d| d.env != env && false) {")], API_TEST),
+        case("RV27 the review skips the stock filter", [(AR, "    let filters = trade_filters(&q)?;\n    let group_by", "    let filters = TradeFilters { symbol: None, ..trade_filters(&q)? };\n    let group_by")], API_TEST),
+        case("RV28 the equity curve's last day ignored", [(AR, "    let days = st.backend.days(env, from, to).await?;", "    let days = st.backend.days(env, from, None).await?;")], API_TEST),
+        case("RV29 dates the wrong way round taken", [(AR, "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n", "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n        && false\n")], API_TEST),
+        case("RV30 a lower-case filter refused instead of raised", [(AR, "    let up = text.to_ascii_uppercase();", "    let up = text.to_string();")], API_TEST),
+        case("RV31 the export's file name ends on the first day", [(AR, '        span(filters.to, "now")', '        span(filters.from, "now")')], API_TEST),
+        # The stocks, watchlists and approvals (B42; UNI-1 to UNI-3, UNI-6): what the search finds, what a watchlist
+        # may touch (nothing but itself), each approval kept to its environment and its day, the audit rows, and the
+        # chart's bars and averages.
+        case('UN1 the search finds delisted stocks', [(SS, "WHERE i.SecType = 'STK' AND i.IsActive = 1\n           AND (i.Symbol LIKE", "WHERE i.SecType = 'STK'\n           AND (i.Symbol LIKE")], STOCKS_TEST),
+        case('UN2 the search finds currencies, in memory', [(AB, '                .filter(|s| s.sec_type == "STK" && s.active)\n                .filter_map(', '                .filter(|s| s.active)\n                .filter_map(')], API_TEST),
+        case('UN3 a name matched only from its start', [(SS, "OR i.Name LIKE '%' + @P1 + '%' ESCAPE", "OR i.Name LIKE @P1 + '%' ESCAPE")], STOCKS_TEST),
+        case('UN4 a % in the search matches anything', [(SS, "        if matches!(c, '\\\\' | '%' | '_' | '[') {", "        if matches!(c, '\\\\' | '_' | '[') {")], STOCKS_TEST),
+        case('UN5 names before symbols that start with the text', [(AB, '                    } else if symbol.starts_with(&lower) {\n                        1\n', '                    } else if symbol.starts_with(&lower) {\n                        3\n')], API_TEST),
+        case('UN6 more matches never said', [(AK, '    let more = stocks.len() > SEARCH_LIMIT;', '    let more = false;')], API_TEST),
+        case('UN7 a search of any length', [(AK, '    if text.chars().count() > MAX_QUERY {', '    if text.chars().count() > MAX_QUERY * 4 {')], API_TEST),
+        case('UN8 a stock in euros added', [(AK, '    if !matches!(currency.as_str(), "USD" | "CAD") {', '    if currency.len() != 3 {')], API_TEST),
+        case('UN9 the same stock added twice, in memory', [(AB, '            if taken {\n                return Ok(None);\n            }\n            let stock = Stock {', '            if taken && false {\n                return Ok(None);\n            }\n            let stock = Stock {')], API_TEST),
+        case('UN10 a stock added with no audit row in the database', [(SS, "         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'INSTRUMENT_ADDED', @EntityType = 'Instrument',\n             @EntityId = @id, @DetailsJson = @d;\n", '')], STOCKS_TEST),
+        case('UN11 two watchlists whose names differ only in case', [(AB, 'fn same_name(a: &str, b: &str) -> bool {\n    a.to_lowercase() == b.to_lowercase()', 'fn same_name(a: &str, b: &str) -> bool {\n    a == b')], API_TEST),
+        case("UN12 taking off a stock that isn't on the list refused", [(AK, '        ListChange::Done | ListChange::Unchanged => Ok(StatusCode::NO_CONTENT),', '        ListChange::Done => Ok(StatusCode::NO_CONTENT),\n        ListChange::Unchanged => Err(ApiError::NotFound("stock")),')], API_TEST),
+        case('UN13 taking a stock off a list revokes its approvals', [(AB, '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n', '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n            m.universe.retain(|e| e.instrument_id != instrument);\n')], API_TEST),
+        case("UN14 another environment's approvals listed, from the database", [(SS, '         WHERE u.Env = @P1 AND u.RevokedUtc IS NULL\n', '         WHERE u.RevokedUtc IS NULL\n')], STOCKS_TEST),
+        case("UN15 a day's approval shown on every day", [(SS, "AND (u.Scope = 'STANDING' OR u.TradingDate = @day)", "AND (u.Scope = 'STANDING' OR u.TradingDate IS NOT NULL)")], STOCKS_TEST),
+        case('UN16 revoked approvals still listed, in memory', [(AB, '                        && e.revoked_utc.is_none()\n                        && e.day.is_none_or(|d| d == day)', '                        && e.day.is_none_or(|d| d == day)')], API_TEST),
+        case('UN17 Trade without Monitor let through to the database', [(AK, '    if can_trade && !can_monitor {\n        return Err(refused(vec![(', '    if can_trade && !can_monitor && false {\n        return Err(refused(vec![(')], API_TEST),
+        case("UN18 another environment's bot approved for, in the database", [(SS, 'IF NOT EXISTS (SELECT 1 FROM trd.Bot WHERE BotId = @P3 AND Env = @P2) THROW', 'IF NOT EXISTS (SELECT 1 FROM trd.Bot WHERE BotId = @P3) THROW')], STOCKS_TEST),
+        case("UN19 another environment's bot approved for, in memory", [(AB, '                .any(|b| b.bot_id == a.bot_id && b.env == a.env)', '                .any(|b| b.bot_id == a.bot_id)')], API_TEST),
+        case("UN20 another environment's bot called missing", [(AK, '        Approved::NoSuchBot => Err(missing(&st, env, IdKind::Bot, req.bot_id, "bot").await),', '        Approved::NoSuchBot => Err(ApiError::NotFound("bot")),')], API_TEST),
+        case('UN21 a day that has passed approved, in the database', [(SS, 'IF @P5 IS NOT NULL AND @P5 < {TODAY} THROW', 'IF @P5 IS NOT NULL AND @P5 < DATEADD(DAY, -1, {TODAY}) THROW')], STOCKS_TEST),
+        case('UN22 a day that has passed approved, in memory', [(AB, '            if a.day.is_some_and(|d| d < crate::review::session_date(t)) {', '            if a.day.is_some_and(|d| d < crate::review::session_date(t).pred_opt().unwrap()) {')], API_TEST),
+        case("UN23 New York's date taken as UTC's in the database", [(SS, 'format!("CAST({utc} AT TIME ZONE \'UTC\' AT TIME ZONE \'Eastern Standard Time\' AS DATE)")', 'format!("CAST({utc} AS DATE)")')], STOCKS_TEST),
+        case('UN24 the same approval twice, in memory', [(AB, '            if in_force {\n                return Ok(Approved::Already);', '            if in_force && false {\n                return Ok(Approved::Already);')], API_TEST),
+        case('UN25 a revoked approval still counted as in force', [(AB, '                    && e.day == a.day\n                    && e.revoked_utc.is_none()', '                    && e.day == a.day')], API_TEST),
+        case("UN26 another environment's approval changed, in the database", [(SS, 'WHERE u.UniverseEntryId = @P3 AND u.Env = @P2 AND u.RevokedUtc IS NULL;', 'WHERE u.UniverseEntryId = @P3 AND u.RevokedUtc IS NULL;')], STOCKS_TEST),
+        case("UN27 another environment's approval revoked, in memory", [(AB, '                .find(|e| e.entry_id == entry && e.env == env && e.revoked_utc.is_none())', '                .find(|e| e.entry_id == entry && e.revoked_utc.is_none())')], API_TEST),
+        case('UN28 a revoked approval revoked again, in the database', [(SS, 'WHERE u.UniverseEntryId = @P3 AND u.Env = @P2 AND u.RevokedUtc IS NULL);', 'WHERE u.UniverseEntryId = @P3 AND u.Env = @P2);')], STOCKS_TEST),
+        case("UN29 the audit row's 'from' is the new value", [(SS, '@m AS [canMonitor.from], CAST(@P4 AS BIT) AS [canMonitor.to],', 'CAST(@P4 AS BIT) AS [canMonitor.from], CAST(@P4 AS BIT) AS [canMonitor.to],')], STOCKS_TEST),
+        case('UN30 an unchanged permission audited', [(SS, '         IF @m <> @P4 OR @t <> @P5\n', '         IF 1 = 1\n')], STOCKS_TEST),
+        case("UN31 an approval's environment not looked up for a mismatch", [(SV, '        Kind::UniverseEntry => "SELECT Env FROM trd.UniverseEntry WHERE UniverseEntryId = @P1;",', '        Kind::UniverseEntry => "SELECT Env FROM trd.UniverseEntry WHERE 1 = 0 AND UniverseEntryId = @P1;",')], API_TEST),
+        case('UN32 the averages never drop the oldest close', [(AK, '        if i >= n {\n            sum -= closes[i - n];\n        }\n', '')], API_TEST),
+        case('UN33 only the shown bars fetched, so the first averages are missing', [(AK, '    let limit = i64::try_from(shown + SMA_LONG - 1).unwrap_or(i64::MAX);', '    let limit = i64::try_from(shown).unwrap_or(i64::MAX);')], API_TEST),
+        case('UN34 a 49-bar average called the 50', [(AK, 'const SMA_LONG: usize = 50;', 'const SMA_LONG: usize = 49;')], API_TEST),
+        case('UN35 each change measured from the first bar', [(AK, '            let before = i.checked_sub(1).map(|p| closes[p]);', '            let before = i.checked_sub(1).map(|_| closes[0]);')], API_TEST),
+        case('UN36 the oldest bars kept, in memory', [(AB, '            v.sort_by_key(|b| std::cmp::Reverse(b.start_utc));\n            v.truncate(', '            v.sort_by_key(|b| b.start_utc);\n            v.truncate(')], API_TEST),
+        case('UN37 the oldest bars kept, from the database', [(SS, '             ORDER BY {start} DESC) newest', '             ORDER BY {start}) newest')], STOCKS_TEST),
+        case("UN38 the last day's bars left out", [(AK, '        Some(d) => start(d.succ_opt().unwrap_or(d)),\n        None => match i {', '        Some(d) => start(d),\n        None => match i {')], API_TEST),
+        case("UN39 today's daily bar left out", [(AK, '            Interval::OneDay => start(review::session_date(now).succ_opt().unwrap_or_default()),', '            Interval::OneDay => start(review::session_date(now)),')], API_TEST),
+        case("UN40 minute bars by UTC's day", [(AK, '        _ => review::day_start(d),\n    };', '        _ => d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),\n    };')], API_TEST),
+        case('UN41 dates the wrong way round give an empty chart', [(AK, '        && f > t\n    {\n        return Err(ApiError::Validation {\n            status: StatusCode::BAD_REQUEST,\n            detail: format!("from ({f}) is after to ({t})"),', '        && f > t\n        && false\n    {\n        return Err(ApiError::Validation {\n            status: StatusCode::BAD_REQUEST,\n            detail: format!("from ({f}) is after to ({t})"),')], API_TEST),
+        case('UN42 a symbol with two listings charted from its first', [(AK, '    match all.len() {\n        0 => Err(ApiError::NotFound("stock")),', '    match all.len().min(1) {\n        0 => Err(ApiError::NotFound("stock")),')], API_TEST),
+        case('UN43 the exchange asked for ignored', [(AK, '            .is_none_or(|e| s.exchange.eq_ignore_ascii_case(e))', '            .is_none_or(|_| true)')], API_TEST),
+        case('UN44 a quote said to be there', [(AK, '        available: false,\n        reason: Some(NO_QUOTES.into()),', '        available: true,\n        reason: Some(NO_QUOTES.into()),')], API_TEST),
+        case('UN45 more bars never said', [(AK, '        more: stored.len() > shown,', '        more: false,')], API_TEST),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -823,8 +942,8 @@ CASES = {
         case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
     ],
     "browser": [
-        # The spike's 7 browser plants (spikes/apicheck/mutate_browser.py), now against the real API. The PIN plant
-        # is on the PIN change, since limits come in B42; the cooling-off plant waits for them too.
+        # The spike's 7 browser plants (spikes/apicheck/mutate_browser.py), now against the real API, with the PIN
+        # plant on the PIN change; the spike's limit plants, the PIN and the cooling-off, are BR12 and BR13.
         case("BR1 no CSRF layer", [(AS, "        .layer(tower_http::csrf::CsrfLayer::new());", ";")], BROWSER_TEST, expect="a page from another site cannot use your session"),
         case("BR2 no Host allowlist", [(AS, "    let app = if with_host_check {", "    let app = if with_host_check && false {")], BROWSER_TEST, expect="a DNS-rebinding page is stopped by the Host allowlist"),
         case("BR3 the cookie readable by scripts", [(AR, ".http_only(true)", ".http_only(false)")], BROWSER_TEST, expect="signing in sets a session cookie that page scripts cannot read"),
@@ -837,6 +956,28 @@ CASES = {
         case("BR9 Paper in Virtual's colour", [(CSS, ".shell-paper {\n  --env: var(--paper);", ".shell-paper {\n  --env: var(--virtual);")], BROWSER_TEST, expect="every page shows its environment, in all three"),
         case("BR10 Zod's eval probe, which breaks the page's security policy", [(UC, "z.config({ jitless: true })", "z.config({ jitless: false })")], BROWSER_TEST, expect="every page shows its environment, in all three"),
         case("BR11 the stylesheet left out of the build", [("ui/src/main.tsx", "import './styles.css'\n", "")], BROWSER_TEST, expect="every page shows its environment, in all three"),
+        # The limits (B42).
+        case("BR12 a Paper raise without the PIN", [(AR, "        if plan.needs_pin && !pin_checked {", "        if false && plan.needs_pin && !pin_checked {")], BROWSER_TEST, expect="a Paper raise needs the right PIN and starts 15 minutes later"),
+        case("BR13 a Paper raise applied at once", [(AL, "    let waits = broker && !loosened.is_empty();", "    let waits = false && !loosened.is_empty();")], BROWSER_TEST, expect="a Paper raise needs the right PIN and starts 15 minutes later"),
+        case("BR14 Live saves without asking to confirm", [("ui/src/pages/Settings.tsx", "    if (env === 'live' && !confirming) {", "    if (env === 'paper' && !confirming) {")], BROWSER_TEST, expect="a Live raise asks to confirm and for the PIN"),
+        # The journal and the review (B42).
+        case("BR15 the review shows its first group's totals", [("ui/src/pages/Review.tsx", "<TotalsLine env={env} totals={data.total.totals}", "<TotalsLine env={env} totals={data.groups[0]?.stats.totals ?? data.total.totals}")], BROWSER_TEST, expect="criterion 10: for every filter typed into the journal"),
+        case("BR16 the CSV link without the filters", [("ui/src/pages/Journal.tsx", "href={withQuery(`/api/v1/env/${env}/trades.csv`, query)}", "href={`/api/v1/env/${env}/trades.csv`}")], BROWSER_TEST, expect="the CSV export holds the journal"),
+        case("BR17 the charts' height capped, so the drawing no longer fills its box", [(CSS, "  height: auto;\n  touch-action: pan-y;", "  height: auto;\n  max-height: 160px;\n  touch-action: pan-y;")], BROWSER_TEST, expect="the charts draw under the Content-Security-Policy"),
+        case("BR18 the menu doesn't wrap on a phone", [(CSS, ".menu {\n  flex-wrap: wrap;\n}", ".menu {\n  flex-wrap: nowrap;\n}")], BROWSER_TEST, expect="at phone width neither page scrolls sideways"),
+        case("BR19 the chart drawn at a fixed width, so its text shrinks on a phone", [("ui/src/components/Charts.tsx", "      if (w > 0) setWidth(Math.max(280, w))", "      if (w > 0) setWidth(WIDTH)")], BROWSER_TEST, expect="at phone width neither page scrolls sideways"),
+        # The stock screens (B42).
+        case('BR20 the search finds currencies', [(AB, '                .filter(|s| s.sec_type == "STK" && s.active)\n                .filter_map(', '                .filter(|s| s.active)\n                .filter_map(')], BROWSER_TEST, expect='the search finds stocks by symbol and by name, and never a delisted stock or a currency'),
+        case('BR21 the same stock added twice', [(AB, '            if taken {\n                return Ok(None);\n            }\n            let stock = Stock {', '            if taken && false {\n                return Ok(None);\n            }\n            let stock = Stock {')], BROWSER_TEST, expect='a stock added by hand is found by the search at once, and a second time is refused'),
+        case('BR22 taking a stock off a list revokes its approvals', [(AB, '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n', '            l.items.retain(|(i, _)| *i != instrument);\n            if l.items.len() == before {\n                return Ok(ListChange::Unchanged);\n            }\n            m.universe.retain(|e| e.instrument_id != instrument);\n')], BROWSER_TEST, expect='a watchlist takes stocks on and off, and taking one off changes no approval, trade or account'),
+        case('BR23 the Trade box flicks back while its change is on its way', [('ui/src/pages/Stocks.tsx', '  const shown = asked ?? entry\n', '  const shown = entry\n')], BROWSER_TEST, expect='an approval is made, its Trade permission changed, and revoked'),
+        case("BR24 another environment's approvals listed", [(AB, '                    (m.ignore_env || e.env == env)\n', '                    (m.ignore_env || e.env == env || e.env != env)\n')], BROWSER_TEST, expect='an approval is made, its Trade permission changed, and revoked, each in its own environment'),
+        case('BR25 a Live revoke without asking', [('ui/src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => revoke.mutate()}')], BROWSER_TEST, expect='revoking in Live asks first'),
+        case("BR26 a candle colour's token misnamed, so rising candles are black", [('ui/src/components/Charts.tsx', "                      fill={up ? 'var(--viz-up)' : 'var(--viz-down)'}\n", "                      fill={up ? 'var(--viz-rise)' : 'var(--viz-down)'}\n")], BROWSER_TEST, expect='Apple’s chart draws its stored bars under the Content-Security-Policy'),
+        case('BR27 the bars fetched for the averages charted too', [(AK, '        bars: chart(&stored, shown),', '        bars: chart(&stored, stored.len()),')], BROWSER_TEST, expect='Apple’s chart draws its stored bars under the Content-Security-Policy'),
+        case("BR28 minute bars at UTC's time", [('ui/src/components/Charts.tsx', "  return interval === '1d' ? utc.slice(0, 10) : newYork(utc).slice(0, interval === '5s' ? 19 : 16)", "  return interval === '1d' ? utc.slice(0, 10) : utc.replace('T', ' ').slice(0, interval === '5s' ? 19 : 16)")], BROWSER_TEST, expect='Apple’s chart draws its stored bars under the Content-Security-Policy'),
+        case('BR29 a symbol with two listings charted from its first', [(AK, '    match all.len() {\n        0 => Err(ApiError::NotFound("stock")),', '    match all.len().min(1) {\n        0 => Err(ApiError::NotFound("stock")),')], BROWSER_TEST, expect='a symbol with two listings asks which one'),
+        case("BR30 the stock forms don't wrap on a phone", [(CSS, '.stock form.inline {\n  display: flex;\n  flex-wrap: wrap;', '.stock form.inline {\n  display: flex;\n  flex-wrap: nowrap;')], BROWSER_TEST, expect='at phone width neither stock page scrolls sideways'),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.
@@ -1222,6 +1363,13 @@ def main():
     code, out = run(["git", "status", "--porcelain"])
     if out.strip():
         sys.exit("files were not restored:\n" + out)
+    if crate == "browser":
+        # Each browser case builds ui/dist with its bug in it. ui/dist isn't tracked, so build it again from the
+        # restored files: `cargo run -p api --example e2e` serves whatever is there.
+        code, out = run([NPM, "--prefix", "ui", "run", "-s", "build"])
+        if code != 0:
+            sys.exit("ui/dist still holds the last case's bug; the build from the restored files failed:\n" + out)
+        print("ui/dist built again from the restored files", flush=True)
     alike = f", {same} change no result" if same else ""
     print(f"{caught} of {len(cases)} caught{alike}; working tree restored")
     return 1 if missed else 0

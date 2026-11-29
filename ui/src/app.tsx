@@ -3,7 +3,12 @@ import { Navigate, type RouteObject } from 'react-router'
 import { NoSuchPage, Shell } from './components/Shell'
 import { Audit } from './pages/Audit'
 import { Health } from './pages/Health'
+import { Journal } from './pages/Journal'
 import { Overview } from './pages/Overview'
+import { Review } from './pages/Review'
+import { Settings } from './pages/Settings'
+import { StockPage } from './pages/Stock'
+import { Stocks } from './pages/Stocks'
 
 export const routes: RouteObject[] = [
   // Nothing names an environment yet: start in Virtual, where no order can reach IBKR.
@@ -13,8 +18,13 @@ export const routes: RouteObject[] = [
     element: <Shell />,
     children: [
       { index: true, element: <Overview /> },
+      { path: 'stocks', element: <Stocks /> },
+      { path: 'stocks/:symbol', element: <StockPage /> },
+      { path: 'journal', element: <Journal /> },
+      { path: 'review', element: <Review /> },
       { path: 'health', element: <Health /> },
       { path: 'audit', element: <Audit /> },
+      { path: 'settings', element: <Settings /> },
       { path: '*', element: <NoSuchPage /> },
     ],
   },

@@ -1,9 +1,16 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
-use crate::backend::{Backend, BackendError, ChainCheck, IdKind, Res, UserRecord};
-use crate::types::{Account, AuditEntry, Env, Order};
-use chrono::{DateTime, Utc};
-use store::{Pool, StoreError, tables, views};
+use crate::backend::{
+    ApprovalWrite, Approved, Backend, BackendError, ChainCheck, IdKind, LimitsSnapshot,
+    LimitsWrite, ListChange, PriceBar, Res, StockWrite, StoredDay, StoredSet, StoredTrade,
+    TradeQuery, UniverseSnapshot, UserRecord, WrittenSet,
+};
+use crate::types::{
+    Account, AuditEntry, BotRef, Env, Interval, Order, Scope, Stock, UniverseEntry, WatchItem,
+    Watchlist,
+};
+use chrono::{DateTime, NaiveDate, Utc};
+use store::{Pool, StoreError, journal, limits, stocks, tables, views};
 use uuid::Uuid;
 
 pub struct SqlBackend {
@@ -33,6 +40,40 @@ fn env_from_db(text: &str) -> Res<Env> {
         .ok_or_else(|| {
             BackendError::Failed(format!("unknown environment {text:?} in the database"))
         })
+}
+
+fn stock_from(i: stocks::Instrument) -> Stock {
+    Stock {
+        instrument_id: Uuid::from_u128(i.instrument_id),
+        symbol: i.symbol,
+        exchange: i.exchange,
+        currency: i.currency,
+        name: i.name,
+    }
+}
+
+fn entry_from(e: stocks::Entry) -> Res<UniverseEntry> {
+    let scope = match e.scope.as_str() {
+        "DAY" => Scope::Day,
+        "STANDING" => Scope::Standing,
+        other => {
+            return Err(BackendError::Failed(format!(
+                "unknown approval scope {other:?} in the database"
+            )));
+        }
+    };
+    Ok(UniverseEntry {
+        entry_id: Uuid::from_u128(e.entry_id),
+        env: env_from_db(&e.env)?,
+        bot_id: Uuid::from_u128(e.bot_id),
+        bot_name: e.bot_name,
+        stock: stock_from(e.instrument),
+        scope,
+        trading_date: e.trading_date,
+        can_monitor: e.can_monitor,
+        can_trade: e.can_trade,
+        approved_utc: e.approved_utc,
+    })
 }
 
 fn account_from(a: views::Account) -> Res<Account> {
@@ -140,6 +181,8 @@ impl Backend for SqlBackend {
         let k = match kind {
             IdKind::Account => views::Kind::Account,
             IdKind::Intent => views::Kind::Intent,
+            IdKind::Bot => views::Kind::Bot,
+            IdKind::UniverseEntry => views::Kind::UniverseEntry,
         };
         let env = with_conn!(self, c => views::owner(c, k, id.as_u128()))?;
         env.as_deref().map(env_from_db).transpose()
@@ -165,6 +208,58 @@ impl Backend for SqlBackend {
             .collect()
     }
 
+    async fn limits(&self, env: Env) -> Res<LimitsSnapshot> {
+        let snap = with_conn!(self, c => limits::snapshot(c, env.domain().as_str()))?;
+        let sets = snap
+            .sets
+            .into_iter()
+            .map(|s| {
+                Ok(StoredSet {
+                    seq: s.seq,
+                    limit_set_id: Uuid::from_u128(s.limit_set_id),
+                    account_id: Uuid::from_u128(s.account_id),
+                    env: env_from_db(&s.env)?,
+                    limits: s.limits,
+                    effective_from_utc: s.effective_from_utc,
+                    created_utc: s.created_utc,
+                    created_by: s.created_by,
+                    reason: s.reason,
+                })
+            })
+            .collect::<Res<Vec<_>>>()?;
+        Ok(LimitsSnapshot {
+            db_now: snap.db_now,
+            sets,
+        })
+    }
+
+    async fn save_limits(&self, w: &LimitsWrite) -> Res<Option<Vec<WrittenSet>>> {
+        let details = serde_json::Value::Object(w.details.clone()).to_string();
+        let change = limits::Change {
+            username: &w.username,
+            account_id: w.account_id.as_u128(),
+            env: w.env.domain().as_str(),
+            expected_effective: w.expected_effective,
+            expected_latest: w.expected_latest,
+            now: w.now.as_ref(),
+            later: w.later.as_ref(),
+            reason: w.reason.as_deref(),
+            details_json: &details,
+        };
+        let saved = with_conn!(self, c => limits::save(c, &change))?;
+        Ok(saved.map(|rows| {
+            rows.into_iter()
+                .map(|r| WrittenSet {
+                    seq: r.seq,
+                    limit_set_id: Uuid::from_u128(r.limit_set_id),
+                    effective_from_utc: r.effective_from_utc,
+                    created_utc: r.created_utc,
+                    waits: r.waits,
+                })
+                .collect()
+        }))
+    }
+
     async fn audit_check(&self) -> Res<ChainCheck> {
         let (first_bad, rows_checked, last_hash) = with_conn!(self, c => tables::audit_check(c))?;
         Ok(ChainCheck {
@@ -172,5 +267,226 @@ impl Backend for SqlBackend {
             rows_checked,
             last_hash,
         })
+    }
+
+    async fn trades(&self, env: Env, q: &TradeQuery) -> Res<Vec<StoredTrade>> {
+        let rows = with_conn!(self, c => journal::trades(c, env.domain().as_str(), q))?;
+        rows.into_iter()
+            .map(|t| {
+                Ok(StoredTrade {
+                    trade_id: Uuid::from_u128(t.trade_id),
+                    account_id: Uuid::from_u128(t.account_id),
+                    account_name: t.account_name,
+                    env: env_from_db(&t.env)?,
+                    bot_name: t.bot_name,
+                    symbol: t.symbol,
+                    currency: t.currency,
+                    strategy: t.strategy,
+                    strategy_version: t.strategy_version,
+                    regime: t.regime,
+                    opened_utc: t.opened_utc,
+                    closed_utc: t.closed_utc,
+                    max_qty: t.max_qty,
+                    avg_entry_price: t.avg_entry_price,
+                    avg_exit_price: t.avg_exit_price,
+                    gross_pnl: t.gross_pnl,
+                    fees: t.fees,
+                    net_pnl: t.net_pnl,
+                    trading_pnl_cad: t.trading_pnl_cad,
+                    fx_rate_at_close: t.fx_rate_at_close,
+                    holding_minutes: t.holding_minutes,
+                    held_overnight: t.held_overnight,
+                    entry_reason: t.entry_reason,
+                    exit_reason: t.exit_reason,
+                    exit_note: t.exit_note,
+                    mae_pct: t.mae_pct,
+                    mfe_pct: t.mfe_pct,
+                })
+            })
+            .collect()
+    }
+
+    async fn days(
+        &self,
+        env: Env,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Res<Vec<StoredDay>> {
+        let rows = with_conn!(self, c => journal::days(c, env.domain().as_str(), from, to))?;
+        rows.into_iter()
+            .map(|d| {
+                Ok(StoredDay {
+                    account_id: Uuid::from_u128(d.account_id),
+                    account_name: d.account_name,
+                    env: env_from_db(&d.env)?,
+                    as_of: d.as_of,
+                    equity_cad: d.equity_cad,
+                    realized_trading_pnl_cad: d.realized_trading_pnl_cad,
+                    unrealized_pnl_cad: d.unrealized_pnl_cad,
+                    fx_pnl_cad: d.fx_pnl_cad,
+                    fees_cad: d.fees_cad,
+                    high_water_mark_cad: d.high_water_mark_cad,
+                    drawdown_pct: d.drawdown_pct,
+                    open_positions: d.open_positions,
+                    trades_closed: d.trades_closed,
+                })
+            })
+            .collect()
+    }
+
+    async fn search_stocks(&self, q: &str, limit: i64) -> Res<Vec<Stock>> {
+        let rows = with_conn!(self, c => stocks::search(c, q, limit))?;
+        Ok(rows.into_iter().map(stock_from).collect())
+    }
+
+    async fn listings(&self, symbol: &str) -> Res<Vec<Stock>> {
+        let rows = with_conn!(self, c => stocks::listings(c, symbol))?;
+        Ok(rows.into_iter().map(stock_from).collect())
+    }
+
+    async fn add_stock(&self, w: &StockWrite) -> Res<Option<Stock>> {
+        let n = stocks::NewInstrument {
+            username: &w.username,
+            symbol: &w.symbol,
+            exchange: &w.exchange,
+            currency: &w.currency,
+            name: w.name.as_deref(),
+        };
+        let row = with_conn!(self, c => stocks::add_instrument(c, &n))?;
+        Ok(row.map(stock_from))
+    }
+
+    async fn watchlists(&self) -> Res<Vec<Watchlist>> {
+        let rows = with_conn!(self, c => stocks::watchlists(c))?;
+        Ok(rows
+            .into_iter()
+            .map(|w| Watchlist {
+                watchlist_id: Uuid::from_u128(w.watchlist_id),
+                name: w.name,
+                created_utc: w.created_utc,
+                items: w
+                    .items
+                    .into_iter()
+                    .map(|i| WatchItem {
+                        stock: stock_from(i.instrument),
+                        added_utc: i.added_utc,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    async fn create_watchlist(&self, username: &str, name: &str) -> Res<Option<Uuid>> {
+        let id = with_conn!(self, c => stocks::create_watchlist(c, username, name))?;
+        Ok(id.map(Uuid::from_u128))
+    }
+
+    async fn rename_watchlist(&self, username: &str, list: Uuid, name: &str) -> Res<ListChange> {
+        with_conn!(self, c => stocks::rename_watchlist(c, username, list.as_u128(), name))
+    }
+
+    async fn add_to_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> Res<ListChange> {
+        with_conn!(self, c => stocks::add_to_watchlist(c, username, list.as_u128(), instrument.as_u128()))
+    }
+
+    async fn remove_from_watchlist(
+        &self,
+        username: &str,
+        list: Uuid,
+        instrument: Uuid,
+    ) -> Res<ListChange> {
+        with_conn!(self, c => stocks::remove_from_watchlist(c, username, list.as_u128(), instrument.as_u128()))
+    }
+
+    async fn universe(&self, env: Env, date: Option<NaiveDate>) -> Res<UniverseSnapshot> {
+        let u = with_conn!(self, c => stocks::universe(c, env.domain().as_str(), date))?;
+        Ok(UniverseSnapshot {
+            date: u.day,
+            today: u.today,
+            bots: u
+                .bots
+                .into_iter()
+                .map(|b| BotRef {
+                    bot_id: Uuid::from_u128(b.bot_id),
+                    name: b.name,
+                    status: b.status,
+                })
+                .collect(),
+            entries: u
+                .entries
+                .into_iter()
+                .map(entry_from)
+                .collect::<Res<Vec<_>>>()?,
+        })
+    }
+
+    async fn approve(&self, a: &ApprovalWrite) -> Res<Approved> {
+        let w = stocks::Approval {
+            username: &a.username,
+            env: a.env.domain().as_str(),
+            bot_id: a.bot_id.as_u128(),
+            instrument_id: a.instrument_id.as_u128(),
+            day: a.day,
+            can_monitor: a.can_monitor,
+            can_trade: a.can_trade,
+        };
+        Ok(match with_conn!(self, c => stocks::approve(c, &w))? {
+            stocks::Approved::Done(e) => Approved::Done(Box::new(entry_from(*e)?)),
+            stocks::Approved::Already => Approved::Already,
+            stocks::Approved::NoSuchBot => Approved::NoSuchBot,
+            stocks::Approved::NoSuchStock => Approved::NoSuchStock,
+            stocks::Approved::PastDay => Approved::PastDay,
+        })
+    }
+
+    async fn set_permissions(
+        &self,
+        username: &str,
+        env: Env,
+        entry: Uuid,
+        can_monitor: bool,
+        can_trade: bool,
+    ) -> Res<Option<UniverseEntry>> {
+        let e = with_conn!(self, c => stocks::set_permissions(
+            c, username, env.domain().as_str(), entry.as_u128(), can_monitor, can_trade))?;
+        e.map(entry_from).transpose()
+    }
+
+    async fn revoke(&self, username: &str, env: Env, entry: Uuid) -> Res<bool> {
+        with_conn!(self, c => stocks::revoke(c, username, env.domain().as_str(), entry.as_u128()))
+    }
+
+    async fn bars(
+        &self,
+        instrument: Uuid,
+        interval: Interval,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        limit: i64,
+    ) -> Res<Vec<PriceBar>> {
+        let i = match interval {
+            Interval::FiveSeconds => stocks::Interval::FiveSeconds,
+            Interval::OneMinute => stocks::Interval::OneMinute,
+            Interval::OneDay => stocks::Interval::OneDay,
+        };
+        let rows =
+            with_conn!(self, c => stocks::bars(c, instrument.as_u128(), i, from, to, limit))?;
+        Ok(rows
+            .into_iter()
+            .map(|b| PriceBar {
+                start_utc: b.start_utc,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: b.volume,
+                label: b.label,
+            })
+            .collect())
     }
 }

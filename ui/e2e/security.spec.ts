@@ -1,5 +1,6 @@
 // The API's security cases (Doc 4, 4.9) in a real browser, carried over from the apicheck spike to the real API:
-// the session cookie, the PIN, cross-site and same-site posts, DNS rebinding and the WebSocket Origin check.
+// the session cookie, the PIN (on the PIN change and on a limit raise), cross-site and same-site posts, DNS rebinding
+// and the WebSocket Origin check.
 import { expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { call, DASH, OTHER, openSocket, PASSWORD, PIN, postFrom, seen, signIn, UNGUARDED_PORT, USER } from './helpers'
@@ -32,6 +33,33 @@ test('changing the PIN needs the current PIN, and a wrong one is refused', async
   // The right PIN, changing it to itself, so the other tests keep it. It also clears the wrong one's count.
   r = await call(page, 'POST', '/api/v1/auth/pin', { newPin: PIN, pin: PIN })
   expect(r.status).toBe(204)
+})
+
+test('a Paper raise needs the right PIN and starts 15 minutes later, while a lowering applies at once', async ({ page }) => {
+  await signIn(page)
+  const view = await call(page, 'GET', '/api/v1/env/paper/limits')
+  const account = view.body.accounts[0]
+  const was = account.effective.values
+  const raise = { accountId: account.accountId, changes: { maxTradesPerDay: was.maxTradesPerDay + 2 } }
+  let r = await call(page, 'POST', '/api/v1/env/paper/limits', raise)
+  expect([r.status, r.body.code]).toEqual([403, 'PIN_REQUIRED'])
+  const wrong = String((Number(PIN) + 1) % 1_000_000).padStart(6, '0')
+  r = await call(page, 'POST', '/api/v1/env/paper/limits', { ...raise, pin: wrong })
+  expect([r.status, r.body.code]).toEqual([403, 'PIN_INVALID'])
+  r = await call(page, 'POST', '/api/v1/env/paper/limits', { ...raise, pin: PIN })
+  expect(r.status).toBe(202)
+  const waits = Date.parse(r.body.effectiveFromUtc) - Date.parse(view.body.dbNowUtc)
+  expect(waits).toBeGreaterThanOrEqual(905_000)
+  expect(waits).toBeLessThan(905_000 + 30_000)
+  r = await call(page, 'GET', '/api/v1/env/paper/limits')
+  expect(r.body.accounts[0].effective.values.maxTradesPerDay).toBe(was.maxTradesPerDay)
+  expect(r.body.accounts[0].pending[0].values.maxTradesPerDay).toBe(was.maxTradesPerDay + 2)
+  // A lowering takes no PIN, applies at once, and replaces the waiting raise.
+  r = await call(page, 'POST', '/api/v1/env/paper/limits', { accountId: account.accountId, changes: { maxDailyLossPct: '1.5' } })
+  expect([r.status, r.body.coolingOff, r.body.replacedPending]).toEqual([200, false, true])
+  r = await call(page, 'GET', '/api/v1/env/paper/limits')
+  expect(r.body.accounts[0].effective.values.maxDailyLossPct).toBe('1.5')
+  expect(r.body.accounts[0].pending).toEqual([])
 })
 
 test('a page from another site cannot use your session', async ({ page, context }) => {

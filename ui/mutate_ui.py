@@ -1,6 +1,6 @@
 """Planted bugs for the dashboard (Doc 13, 13.11; Stage 5, B41). Each mutant edits one file, runs the type check and
 the Vitest tests, and restores the file. A mutant is caught when either fails. Run from anywhere: python3 mutate_ui.py
-The browser tests have their own planted bugs: python3 -I scripts/planted.py browser"""
+Only some, by id: python3 mutate_ui.py P53 P54. The browser tests have their own planted bugs: python3 -I scripts/planted.py browser"""
 import pathlib, shutil, subprocess, sys
 HERE = pathlib.Path(__file__).resolve().parent
 NPM = shutil.which("npm")
@@ -24,6 +24,81 @@ MUTANTS = [
     ("P15 a broken chain marks only its first row", "src/pages/Audit.tsx", "bad={bad !== null && r.seq >= bad}", "bad={bad !== null && r.seq === bad}"),
     ("P16 money through a float", "src/format.ts", "  return `${groupDigits(amount)} ${currency}`", "  return `${Number(amount).toLocaleString('en-US', { minimumFractionDigits: 2 })} ${currency}`"),
     ("P17 a wrong password keeps the password typed", "src/pages/SignIn.tsx", "      setPassword('')\n", ""),
+    # The Settings page's limits (B42).
+    ("P18 a Paper raise without the PIN box", "src/pages/Settings.tsx", "const needsPin = broker && (raises.length > 0 || effective === null)", "const needsPin = broker && effective === null"),
+    ("P19 Live saves without asking", "src/pages/Settings.tsx", "    if (env === 'live' && !confirming) {", "    if (env === 'paper' && !confirming) {"),
+    ("P20 a lower minimum price shown as lowering risk", "src/limits.ts", "return higher === (f.looser === 'higher') ? 'raise' : 'lower'", "return higher ? 'raise' : 'lower'"),
+    ("P21 decimals compared as floats", "src/limits.ts", "  if (aw.length !== bw.length) return aw.length < bw.length ? -1 : 1\n", "  if (a !== b) return Math.sign(Number(a) - Number(b))\n  if (aw.length !== bw.length) return aw.length < bw.length ? -1 : 1\n"),
+    ("P22 an exclusive minimum allowed", "src/limits.ts", "(low === 0 && f.minExclusive)", "(low === 0 && f.minExclusive && false)"),
+    ("P23 one decimal place too many allowed", "src/limits.ts", "if (places > f.decimals) return", "if (places > f.decimals + 1) return"),
+    ("P24 a waiting change that started not asked for again", "src/pages/Settings.tsx", "if (done) onDoneNow.current()", "if (done && false) onDoneNow.current()"),
+    ("P25 cancelling sends the form", "src/pages/Settings.tsx", "const cancelWaiting = () => save.mutate({ changes: {} })", "const cancelWaiting = () => send()"),
+    ("P26 the PIN sent with every change", "src/pages/Settings.tsx", "if (showPin && pin !== '') body.pin = pin", "body.pin = pin"),
+    ("P27 the form doesn't follow the limits in effect", "src/pages/Settings.tsx", "if (!dirty) setDraft(start())", "if (dirty) setDraft(start())"),
+    ("P28 refused fields not marked", "src/pages/Settings.tsx", "setRefused(e.problem.fields ?? [])", "setRefused([])"),
+    ("P29 the client drops the refused fields", "src/api/client.ts", "  fields: z.array(z.string()).optional(),\n", ""),
+    ("P30 the 202's time not shown", "src/pages/Settings.tsx", "raises apply at ${when(s.effectiveFromUtc)}, after the 15-minute wait.", "raises apply after the 15-minute wait."),
+    # The journal and the review (B42): both pages show the API's totals for the same filters (criterion 10).
+    ("P31 the review shows its first group's totals", "src/pages/Review.tsx", "<TotalsLine env={env} totals={data.total.totals}", "<TotalsLine env={env} totals={data.groups[0]?.stats.totals ?? data.total.totals}"),
+    ("P32 the journal counts its own rows", "src/pages/Journal.tsx", "totals={journal.data.totals}", "totals={{ ...journal.data.totals, trades: journal.data.trades.length }}"),
+    ("P33 the review asks without the grouping", "src/pages/Review.tsx", "queryOf(filters, { groupBy })", "queryOf(filters)"),
+    ("P34 the review link drops the filters", "src/pages/Journal.tsx", "<Link to={withQuery(`/${env}/review`, query)}>", "<Link to={`/${env}/review`}>"),
+    ("P35 the CSV link drops the filters", "src/pages/Journal.tsx", "href={withQuery(`/api/v1/env/${env}/trades.csv`, query)}", "href={`/api/v1/env/${env}/trades.csv`}"),
+    ("P36 filters sent as typed, in lower case", "src/components/TradeFilters.tsx", "k === 'strategy' || k === 'symbol' ? v.toUpperCase() : v", "v"),
+    ("P37 the equity asked with the strategy and stock", "src/pages/Review.tsx", "const dates = queryOf({ from: filters.from, to: filters.to, strategy: '', symbol: '' })", "const dates = queryOf(filters)"),
+    ("P38 every row marked simulated", "src/pages/Journal.tsx", "{t.simulated && (", "{(t.simulated || true) && ("),
+    ("P39 Virtual's totals not marked simulated", "src/pages/Journal.tsx", "        {env === 'virtual' && <span className=\"tag\">simulated</span>}\n      </p>\n      {totals.withoutCad > 0", "      </p>\n      {totals.withoutCad > 0"),
+    ("P40 one trade with no CAD result not mentioned", "src/pages/Journal.tsx", "{totals.withoutCad > 0 && (", "{totals.withoutCad > 1 && ("),
+    ("P41 every row at once", "src/pages/Journal.tsx", "rows.slice(0, shown)", "rows"),
+    ("P42 a stock group links to a strategy", "src/pages/Review.tsx", "const filterKey = data.groupBy === 'stock' ? 'symbol' : 'strategy'", "const filterKey = 'strategy'"),
+    ("P43 a group's link drops the other filters", "src/pages/Review.tsx", "queryOf({ ...applied, [filterKey]: g.filter })", "queryOf({ from: '', to: '', strategy: '', symbol: '', [filterKey]: g.filter })"),
+    ("P44 the totals named for the address while the old answer shows", "src/pages/Journal.tsx", "what={describeFilters(appliedFilters(journal.data.filters))}", "what={describeFilters(filters)}"),
+    ("P45 no losses shown as a dash", "src/pages/Review.tsx", "return s.totals.wins > 0 ? 'No losses' : '—'", "return '—'"),
+    ("P46 the drawdown shown as a gain", "src/pages/Review.tsx", "`-${stats.maxDrawdownCad} CAD`", "`${stats.maxDrawdownCad} CAD`"),
+    ("P47 the left arrow doesn't move the tooltip", "src/components/Charts.tsx", "      return Math.max(0, i < 0 ? count - 1 : i - 1)", "      return i"),
+    ("P48 a large axis always in thousands, so ticks repeat", "src/components/Charts.tsx", "ts.every((t) => t % 1000 === 0)", "true"),
+    ("P49 ticks inside the data, not framing it", "src/components/Charts.tsx", "Math.floor(lo / step + 1e-9) * step", "Math.ceil(lo / step - 1e-9) * step"),
+    ("P50 journal times in UTC", "src/format.ts", "  timeZone: 'America/New_York',", "  timeZone: 'UTC',"),
+    ("P51 an address changed from outside not shown in the form", "src/components/TradeFilters.tsx", "    if (params.toString() !== sent) {", "    if (false) {"),
+    ("P52 the group heading follows the address, not the answer", "src/pages/Review.tsx", "const groupLabel = GROUP_BY.find((g) => g.key === data.groupBy)?.label ?? 'Strategy'", "const groupLabel = GROUP_BY.find((g) => g.key === groupByFrom(new URLSearchParams(window.location.search)))?.label ?? 'Strategy'"),
+    # The stocks screens (B42; UNI-1 to UNI-3, UNI-6): the search, the approvals' permissions and their days, Live's
+    # question before a revoke, the watchlists, and a stock's page and chart.
+    ('P53 the search asks on every key', 'src/pages/Stocks.tsx', '    }, SEARCH_DELAY_MS)\n', '    }, 0)\n'),
+    ('P54 a search in the address not shown in the box', 'src/pages/Stocks.tsx', '    setSeen(q)\n    setText(q)\n', '    setSeen(q)\n'),
+    ('P55 Trade starts on in Paper', 'src/pages/Stocks.tsx', "useState(env === 'virtual')", "useState(env !== 'live')"),
+    ("P56 Live's real-money warning shown in Paper instead", 'src/pages/Stocks.tsx', '{env === \'live\' && monitor && trade && <p className="warn">', '{env === \'paper\' && monitor && trade && <p className="warn">'),
+    # Sending `trade` alone in place of `monitor && trade` changed nothing, as unticking Monitor already clears Trade:
+    # this one stops the clearing, so Trade would come back ticked with Monitor.
+    ('P57 Trade comes back with Monitor', 'src/pages/Stocks.tsx', '                  if (!e.target.checked) setTrade(false)\n', ''),
+    ("P58 a day's approval sent without its day", 'src/pages/Stocks.tsx', "...(scope === 'day' ? { date } : {}),", "...(scope === 'day' ? {} : { date }),"),
+    ('P59 a Live revoke without asking', 'src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => revoke.mutate()}'),
+    ('P60 every revoke asks', 'src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => (env.length > 0 ? setConfirming(true) : revoke.mutate())}'),
+    ('P61 unticking Monitor keeps Trade', 'src/pages/Stocks.tsx', 'change({ canMonitor: e.target.checked, canTrade: e.target.checked && entry.canTrade })', 'change({ canMonitor: e.target.checked, canTrade: entry.canTrade })'),
+    ('P62 a refused change keeps its box ticked', 'src/pages/Stocks.tsx', '    onSettled: () => setAsked(null),\n', ''),
+    ("P63 another day's approvals asked for today", 'src/pages/Stocks.tsx', "`/api/v1/env/${env}/universe${day === '' ? '' : `?date=${day}`}`", '`/api/v1/env/${env}/universe`'),
+    ("P64 a stock's link without its listing", 'src/stocks.ts', 'const q = new URLSearchParams({ exchange: s.exchange, currency: s.currency })', 'const q = new URLSearchParams()'),
+    ("P65 a bar size's link without the size", 'src/stocks.ts', "  if (interval !== undefined && interval !== '1d') q.set('interval', interval)\n", ''),
+    ('P66 any bar size taken from the address', 'src/stocks.ts', "return INTERVALS.find((i) => i.key === text)?.key ?? '1d'", "return (text as Interval | null) ?? '1d'"),
+    ("P67 the first bar's close shown as the last", 'src/pages/Stock.tsx', '  const last = data.bars[data.bars.length - 1]\n', '  const last = data.bars[0]\n'),
+    ('P68 a fall in the rising colour', 'src/pages/Stock.tsx', "last.change.startsWith('-') ? 'pnl-down' : 'pnl-up'", "last.change.startsWith('-') ? 'pnl-up' : 'pnl-up'"),
+    ('P69 a rise without its plus', 'src/components/Charts.tsx', "  const plus = (v: string) => (v.startsWith('-') ? v : `+${v}`)\n", '  const plus = (v: string) => v\n'),
+    ('P70 the quote note shown once quotes come', 'src/pages/Stock.tsx', '  if (quote === undefined || quote.available) return null\n', '  if (quote === undefined) return null\n'),
+    ('P71 candles drawn however thin', 'src/components/Charts.tsx', '  const candles = band >= 3\n', '  const candles = true\n'),
+    ('P72 a missing average drawn as zero', 'src/components/Charts.tsx', '      .filter((p): p is { i: number; v: string } => p.v !== null)\n', '      .filter((p): p is { i: number; v: string } => true)\n'),
+    ("P73 minute bars at UTC's time", 'src/components/Charts.tsx', "  return interval === '1d' ? utc.slice(0, 10) : newYork(utc).slice(0, interval === '5s' ? 19 : 16)", "  return interval === '1d' ? utc.slice(0, 10) : utc.replace('T', ' ').slice(0, interval === '5s' ? 19 : 16)"),
+    ('P74 a stock added by hand not searched for', 'src/pages/Stocks.tsx', '<AddByHand onAdded={(s) => setText(s.symbol)} />', '<AddByHand onAdded={() => undefined} />'),
+    ('P75 a stock always added to the first list', 'src/pages/Stocks.tsx', "  const chosen = list === '' ? (lists[0]?.watchlistId ?? '') : list\n", "  const chosen = lists[0]?.watchlistId ?? ''\n"),
+    ('P76 every search result offered as a listing', 'src/pages/Stock.tsx', '  const same = (found.data?.stocks ?? []).filter((s) => s.symbol === symbol)\n', '  const same = found.data?.stocks ?? []\n'),
+    ("P77 the chart's first day not asked for", 'src/pages/Stock.tsx', "  if (from !== '') ask.set('from', from)\n", ''),
+    ('P78 more matches never said', 'src/pages/Stocks.tsx', '{found.data.more && <p className="quiet">More stocks match.', '{false && <p className="quiet">More stocks match.'),
+    ("P79 the scale left out of the stock's price", 'src/pages/Stock.tsx', '          {groupDigits(last.close)} {data.stock.currency}\n', '          {groupDigits(last.close)}\n'),
+    ("P80 a renamed list's old name kept in the box after Cancel", 'src/pages/Stocks.tsx', '              setRenaming(false)\n              setName(list.name)\n', '              setRenaming(false)\n'),
+    # Reads turned away by the API's request rate (the criterion 10 browser test on a fast PC).
+    ("P81 a read turned away for the request rate not asked again", "src/api/hooks.tsx", "retry: (count, e) => (brieflyLimited(e) ? count < 3 : !(e instanceof ApiError) && count < 2),", "retry: (count, e) => !(e instanceof ApiError) && count < 2,"),
+    ("P82 a two-minute slow-down waited out", "src/api/hooks.tsx", "return isProblem(e, 'RATE_LIMITED') && (e.retryAfter ?? 1) <= RATE_RETRY_MAX_S", "return isProblem(e, 'RATE_LIMITED')"),
+    ("P83 Retry-After not waited for", "src/api/hooks.tsx", "return brieflyLimited(e) ? (e.retryAfter ?? 1) * 1000 :", "return brieflyLimited(e) ? 0 :"),
+    ("P84 a change turned away for the request rate not sent again", "src/api/hooks.tsx", "retry: (count, e) => brieflyLimited(e) && count < 3,", "retry: false,"),
+    ("P85 a change sent again whatever refused it", "src/api/hooks.tsx", "retry: (count, e) => brieflyLimited(e) && count < 3,", "retry: (count) => count < 3,"),
 ]
 def run():
     out = ""
@@ -36,8 +111,12 @@ def run():
 failed, out = run()
 if failed:
     sys.exit("the unmutated project must pass first:\n" + out[-3000:])
+only = set(sys.argv[1:])
+chosen = [m for m in MUTANTS if not only or m[0].split()[0] in only]
+if only and len(chosen) != len(only):
+    sys.exit(f"unknown mutant ids: {sorted(only - {m[0].split()[0] for m in chosen})}")
 caught = 0
-for name, rel, old, new in MUTANTS:
+for name, rel, old, new in chosen:
     p = HERE / rel
     orig = p.read_text()
     assert orig.count(old) == 1, f"{name}: anchor not found exactly once"
@@ -49,4 +128,4 @@ for name, rel, old, new in MUTANTS:
     caught += failed is not None
     first = next((l.strip() for l in out.splitlines() if "error TS" in l or "FAIL" in l or "AssertionError" in l or "Error:" in l), "")
     print(f"{name}: {'CAUGHT by ' + failed if failed else 'MISSED'} :: {first[:170]}")
-print(f"{caught} of {len(MUTANTS)} caught")
+print(f"{caught} of {len(chosen)} caught")

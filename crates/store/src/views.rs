@@ -12,6 +12,8 @@ use tiberius::{Row, Uuid};
 pub enum Kind {
     Account,
     Intent,
+    Bot,
+    UniverseEntry,
 }
 
 /// `trd.Account`.
@@ -160,6 +162,8 @@ pub async fn owner(c: &mut Client, kind: Kind, id: u128) -> Result<Option<String
     let sql = match kind {
         Kind::Account => "SELECT Env FROM trd.Account WHERE AccountId = @P1;",
         Kind::Intent => "SELECT Env FROM trd.OrderIntent WHERE IntentId = @P1;",
+        Kind::Bot => "SELECT Env FROM trd.Bot WHERE BotId = @P1;",
+        Kind::UniverseEntry => "SELECT Env FROM trd.UniverseEntry WHERE UniverseEntryId = @P1;",
     };
     let row = c
         .query(sql, &[&Uuid::from_u128(id)])

@@ -43,8 +43,12 @@ function EnvShell({ env }: { env: Env }) {
             <NavLink to={`/${env}`} end>
               Overview
             </NavLink>
+            <NavLink to={`/${env}/stocks`}>Stocks</NavLink>
+            <NavLink to={`/${env}/journal`}>Journal</NavLink>
+            <NavLink to={`/${env}/review`}>Review</NavLink>
             <NavLink to={`/${env}/health`}>Health</NavLink>
             <NavLink to={`/${env}/audit`}>Audit</NavLink>
+            <NavLink to={`/${env}/settings`}>Settings</NavLink>
           </nav>
         )}
         <nav className="switcher" aria-label="Environment">
