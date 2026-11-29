@@ -822,6 +822,11 @@ async fn limits_on_real_rows_lower_at_once_and_raise_after_the_databases_cooling
     let a = post(limits_change(PAPER_ACCOUNT, serde_json::json!({}), None)).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.text);
     assert_eq!(a.json["replacedPending"], true);
+    assert_eq!(
+        get("paper").await["pending"],
+        serde_json::json!([]),
+        "the replaced raise no longer waits, though its time hasn't come"
+    );
     wait_out_the_cooling_off(&db).await;
     assert_eq!(
         effective_limits(&db).await[1],
