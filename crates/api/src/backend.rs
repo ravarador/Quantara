@@ -260,6 +260,9 @@ pub struct Memory {
     pub days: Vec<StoredDay>,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
+    /// When set, the trades and the days come from every environment, as a query that lost its `Env =` would give
+    /// them, so a test can see the routes refuse rows that aren't theirs.
+    pub ignore_env: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -671,7 +674,7 @@ impl Backend for MemoryBackend {
                 .trades
                 .iter()
                 .filter(|t| {
-                    t.env == env
+                    (m.ignore_env || t.env == env)
                         && q.closed_from.is_none_or(|f| t.closed_utc >= f)
                         && q.closed_before.is_none_or(|b| t.closed_utc < b)
                         && q.strategy
@@ -698,7 +701,7 @@ impl Backend for MemoryBackend {
                 .days
                 .iter()
                 .filter(|d| {
-                    d.env == env
+                    (m.ignore_env || d.env == env)
                         && from.is_none_or(|f| d.as_of >= f)
                         && to.is_none_or(|t| d.as_of <= t)
                 })

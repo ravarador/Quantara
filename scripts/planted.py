@@ -827,6 +827,7 @@ CASES = {
         case("RV24 quotes in the CSV not doubled", [(RV, "        format!(\"\\\"{}\\\"\", s.replace('\"', \"\\\"\\\"\"))", "        format!(\"\\\"{}\\\"\", s.replace('\"', \"'\"))")], API_TEST),
         case("RV25 more than 20,000 trades cut short instead of refused", [(AR, "    if trades.len() > MAX_TRADES {\n        return Err(ApiError::Validation {", "    trades.truncate(MAX_TRADES);\n    if trades.len() > MAX_TRADES {\n        return Err(ApiError::Validation {")], API_TEST),
         case("RV26 another environment's trades passed on", [(AR, "    if let Some(t) = trades.iter().find(|t| t.env != env) {", "    if let Some(t) = trades.iter().find(|t| t.env != env && false) {")], API_TEST),
+        case("RV32 another environment's days passed on", [(AR, "    if let Some(d) = days.iter().find(|d| d.env != env) {", "    if let Some(d) = days.iter().find(|d| d.env != env && false) {")], API_TEST),
         case("RV27 the review skips the stock filter", [(AR, "    let filters = trade_filters(&q)?;\n    let group_by", "    let filters = TradeFilters { symbol: None, ..trade_filters(&q)? };\n    let group_by")], API_TEST),
         case("RV28 the equity curve's last day ignored", [(AR, "    let days = st.backend.days(env, from, to).await?;", "    let days = st.backend.days(env, from, None).await?;")], API_TEST),
         case("RV29 dates the wrong way round taken", [(AR, "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n", "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n        && false\n")], API_TEST),

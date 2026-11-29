@@ -998,6 +998,33 @@ async fn every_route_needs_a_session_and_a_real_environment() {
 }
 
 #[tokio::test]
+async fn rows_of_another_environment_are_refused_never_shown() {
+    // A query that lost its environment would put Virtual's simulated trades on the Paper pages (criterion 8).
+    let w = World::new(all_trades()).await;
+    assert!(all_trades().iter().any(|t| t.env == Env::Paper));
+    w.b.0.lock().unwrap().ignore_env = true;
+    for env in ["virtual", "paper"] {
+        for route in ["trades", "trades.csv", "performance", "equity-curve"] {
+            let a = w.get(&format!("/api/v1/env/{env}/{route}")).await;
+            assert!(
+                a.is(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
+                "{env} {route}: {}",
+                a.text
+            );
+        }
+    }
+    // Rows of its own environment only, through the same switch: the check refuses nothing it shouldn't.
+    {
+        let mut m = w.b.0.lock().unwrap();
+        m.trades.retain(|t| t.env == Env::Paper);
+        m.days.retain(|d| d.env == Env::Paper);
+    }
+    for route in ["trades", "trades.csv", "performance", "equity-curve"] {
+        w.ok(&format!("/api/v1/env/paper/{route}")).await;
+    }
+}
+
+#[tokio::test]
 async fn more_trades_than_one_answer_covers_are_refused_not_cut() {
     let base = utc("2026-11-02T15:00:00Z");
     let many: Vec<StoredTrade> = (0..=u128::try_from(api::routes::MAX_TRADES).unwrap())
