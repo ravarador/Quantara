@@ -73,6 +73,14 @@ test('a halt from Telegram shows on every page of its environment, and only ther
   expect(banner()).toBeNull()
 })
 
+test('a halt sent from your phone shows on a page already open, without reloading it', async () => {
+  await open('virtual')
+  expect(banner()).toBeNull()
+  halted('all', 'telegram', '/halt from Telegram')
+  const b = await screen.findByTestId('halt-banner', {}, { timeout: 7_000 })
+  expect(b.textContent).toContain('Every environment is halted with /halt on Telegram since')
+}, 12_000)
+
 test('resuming takes the PIN and says what went wrong in words', async () => {
   halted('all')
   await open('live', '/settings')
