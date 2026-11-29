@@ -15,6 +15,20 @@ function alertsLink(page: Page) {
   return page.getByRole('navigation', { name: 'Pages' }).getByRole('link', { name: /^Alerts/ })
 }
 
+/**
+ * Acknowledges every event that still needs you. The server lives for the whole run, and check.ps1 runs these tests in
+ * Chrome and then in Edge against it, so an event the first browser's tests left (the removal test stores the token
+ * through the API, which raises one) would still be on the list in the second.
+ */
+async function acknowledgeEvents(page: Page): Promise<void> {
+  const list = await call(page, 'GET', '/api/v1/alerts')
+  expect(list.status).toBe(200)
+  const { active } = list.body as { active: { alertId: string; kind: string }[] }
+  for (const a of active.filter((x) => x.kind === 'event')) {
+    expect((await call(page, 'POST', `/api/v1/alerts/${a.alertId}/ack`)).status).toBe(200)
+  }
+}
+
 /** Every answer the API gave this page, as text, to check none of them holds the token. */
 function answers(page: Page): string[] {
   const bodies: string[] = []
@@ -52,8 +66,9 @@ test('Paper’s Gateway being down is an alert, counted in the header on every p
 
 test('storing the Telegram token takes the PIN, never comes back, and raises a security alert to acknowledge', async ({ page }) => {
   await signIn(page)
-  // Start from nothing stored, whatever an earlier run of this test left.
+  // Start from nothing stored and no event waiting, whatever the tests before this one left.
   await call(page, 'DELETE', '/api/v1/secrets/telegram_bot_token', { pin: PIN })
+  await acknowledgeEvents(page)
   const errors = watchForErrors(page)
   const bodies = answers(page)
   await page.goto(`${DASH}/paper/settings`)
