@@ -527,6 +527,15 @@ mod tests {
         assert_eq!(recent[0].key, "database");
         let gw = recent.iter().find(|a| a.key == "gateway.paper").unwrap();
         assert!(gw.earlier && !gw.is_active());
+
+        // The database answered a save before the history loaded, so the history holds an alert already on the
+        // list: it stays once, as it is now.
+        let now = c.event("security.pin_locked", None, "locked after the start");
+        let mut saved = now.clone();
+        saved.message = "as the database kept it".into();
+        c.seed(vec![saved]);
+        let same: Vec<Alert> = c.recent().into_iter().filter(|a| a.id == now.id).collect();
+        assert_eq!(same, vec![now]);
     }
 
     #[tokio::test]
