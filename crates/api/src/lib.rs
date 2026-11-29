@@ -5,6 +5,7 @@
 //! Environment-scoped routes live under `/api/v1/env/{env}/`, and each asks the backend for that environment only,
 //! so a Paper route can't read a Live row; an id from another environment is refused as `ENV_MISMATCH` (ENV-2).
 
+pub mod alerts;
 pub mod auth;
 pub mod backend;
 pub mod limits;

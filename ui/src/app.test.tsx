@@ -10,6 +10,7 @@ import type { Env } from './api/types.gen'
 /** Each page by its path after /{env}, and the heading that shows it has loaded. */
 const PAGES: [string, RegExp][] = [
   ['', /overview$/],
+  ['alerts', /^Alerts$/],
   ['journal', /journal$/],
   ['review', /review$/],
   ['health', /health$/],
@@ -83,5 +84,5 @@ test('the menu links stay inside the environment', async () => {
   renderAt('/live')
   await screen.findByRole('heading', { level: 1, name: 'Live overview' })
   const menu = screen.getByRole('navigation', { name: 'Pages' })
-  expect([...menu.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/live', '/live/stocks', '/live/journal', '/live/review', '/live/health', '/live/audit', '/live/settings'])
+  expect([...menu.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/live', '/live/alerts', '/live/stocks', '/live/journal', '/live/review', '/live/health', '/live/audit', '/live/settings'])
 })

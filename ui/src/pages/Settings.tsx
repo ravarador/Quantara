@@ -1,13 +1,15 @@
-// Settings: each account's risk limits (Doc 7, 7.7; RISK-5). Lowering a limit applies at once and needs no PIN, even
-// while PIN actions are locked. Raising one in Paper or Live takes the PIN and waits 15 minutes and 5 seconds by the
-// database's clock; a change that does both lowers now and raises when the wait ends. A change that waits shows with
-// its countdown, and any new change replaces it. Live asks once more before it saves (ENV-7).
+// Settings: each account's risk limits (Doc 7, 7.7; RISK-5), then the secrets all three environments share (Doc 10,
+// 10.3). Lowering a limit applies at once and needs no PIN, even while PIN actions are locked. Raising one in Paper or
+// Live takes the PIN and waits 15 minutes and 5 seconds by the database's clock; a change that does both lowers now
+// and raises when the wait ends. A change that waits shows with its countdown, and any new change replaces it. Live
+// asks once more before it saves (ENV-7).
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { AccountLimits, Env, LimitField, LimitSet, LimitsSaved, LimitsView, LimitValues } from '../api/types.gen'
 import { ApiError, isProblem } from '../api/client'
 import { useApi } from '../api/hooks'
 import { describeError, ProblemNote } from '../components/Problem'
+import { Secrets } from '../components/Secrets'
 import { ENV_NAME } from '../env'
 import { duration, when } from '../format'
 import { draftOf, edits, emptyDraft, problemWith, valueText, type Draft, type Edit, type LimitKey } from '../limits'
@@ -43,6 +45,7 @@ export function Settings() {
       ) : (
         q.data.accounts.map((a) => <AccountForm key={a.accountId} env={env} view={q.data} account={a} fetchedAt={q.dataUpdatedAt} />)
       )}
+      <Secrets />
     </section>
   )
 }

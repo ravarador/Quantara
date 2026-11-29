@@ -987,3 +987,113 @@ pub struct Quote {
     /// Why there is no quote.
     pub reason: Option<String>,
 }
+
+/// How serious an alert is (Doc 10, 10.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum AlertSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// A condition holds for a while and clears by itself; an event happened once and shows until you acknowledge it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum AlertKind {
+    Condition,
+    Event,
+}
+
+/// One alert on the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct AlertView {
+    pub alert_id: Uuid,
+    /// `gateway.paper`, `security.pin_locked`: its category, then what it is about.
+    pub key: String,
+    pub category: String,
+    pub severity: AlertSeverity,
+    pub kind: AlertKind,
+    pub env: Option<Env>,
+    pub message: String,
+    pub raised_utc: DateTime<Utc>,
+    /// When a condition stopped holding.
+    pub cleared_utc: Option<DateTime<Utc>>,
+    pub acknowledged_utc: Option<DateTime<Utc>>,
+    /// Raised before the service last started, so whether it still holds isn't known.
+    pub earlier: bool,
+    /// It needs you: a condition that holds, or an event not yet acknowledged.
+    pub active: bool,
+}
+
+/// `GET /api/v1/alerts` (Doc 4, 4.4): the alerts that need you, and the history, newest first. Both come from the
+/// service's memory, so they still show while the database is down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct AlertsView {
+    pub active: Vec<AlertView>,
+    pub recent: Vec<AlertView>,
+}
+
+/// One of the three secrets (Doc 10, 10.3), never with its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct SecretView {
+    /// `anthropic_api_key`, `telegram_bot_token` or `healthchecks_ping_url`.
+    pub name: String,
+    pub label: String,
+    /// What it is for, and what happens without it.
+    pub purpose: String,
+    /// When it was stored; null when it isn't.
+    pub set_utc: Option<DateTime<Utc>>,
+}
+
+/// `GET /api/v1/secrets`: the three names and when each was stored, never the values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct SecretsView {
+    pub secrets: Vec<SecretView>,
+    /// False when the service has no secrets file to keep them in, so nothing can be stored.
+    pub available: bool,
+}
+
+/// `PUT /api/v1/secrets/{name}`: the value, sent once and encrypted at once, with the PIN.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StoreSecret {
+    pub value: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+/// Never prints the value, even in a panic message or a log line.
+impl std::fmt::Debug for StoreSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreSecret { value: ***, pin: *** }")
+    }
+}
+
+/// `DELETE /api/v1/secrets/{name}`, with the PIN.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct RemoveSecret {
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+impl std::fmt::Debug for RemoveSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoveSecret { pin: *** }")
+    }
+}

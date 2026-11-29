@@ -2,6 +2,7 @@
 // nobody signed in and a clean page.
 import { afterAll, afterEach, beforeAll } from 'vitest'
 import { cleanup } from '@testing-library/react'
+import { resetAlerts } from './alerts'
 import { resetFixtures } from './fixtures'
 import { server } from './server'
 import { resetStocks } from './stocks'
@@ -12,5 +13,6 @@ afterEach(() => {
   server.resetHandlers()
   resetFixtures()
   resetStocks()
+  resetAlerts()
 })
 afterAll(() => server.close())

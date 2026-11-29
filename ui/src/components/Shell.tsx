@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Env } from '../api/types.gen'
 import { ApiError } from '../api/client'
 import { ME, useApi, useMe } from '../api/hooks'
+import { useAlerts, worst } from '../alerts'
 import { ENV_NAME, ENVS, parseEnv } from '../env'
 import { useEnv, usePageTitle } from '../page'
 import { EnvBadge, LiveBanner } from './EnvMarks'
@@ -32,6 +33,8 @@ function EnvShell({ env }: { env: Env }) {
     },
   })
   const user = me.data ?? null
+  const alerts = useAlerts(user !== null)
+  const needYou = alerts.data?.active ?? []
 
   return (
     <div className={`shell shell-${env}`} data-env={env}>
@@ -42,6 +45,10 @@ function EnvShell({ env }: { env: Env }) {
           <nav className="menu" aria-label="Pages">
             <NavLink to={`/${env}`} end>
               Overview
+            </NavLink>
+            <NavLink to={`/${env}/alerts`}>
+              Alerts
+              {needYou.length > 0 && <AlertCount count={needYou.length} severity={worst(needYou)} />}
             </NavLink>
             <NavLink to={`/${env}/stocks`}>Stocks</NavLink>
             <NavLink to={`/${env}/journal`}>Journal</NavLink>
@@ -85,6 +92,16 @@ function EnvShell({ env }: { env: Env }) {
         )}
       </main>
     </div>
+  )
+}
+
+/** How many alerts need you, in the colour of the worst of them. */
+function AlertCount({ count, severity }: { count: number; severity: string | null }) {
+  return (
+    <span className={`count count-${severity ?? 'info'}`} data-testid="alert-count">
+      <span aria-hidden="true">{count}</span>
+      <span className="visually-hidden">, {count === 1 ? '1 needs you' : `${count} need you`}</span>
+    </span>
   )
 }
 

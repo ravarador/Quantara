@@ -78,6 +78,22 @@ impl<B: Backend> FromRequestParts<Api<B>> for Authed {
     }
 }
 
+/// A request with a live session that isn't activity. Every page's header asks for the alerts every few seconds,
+/// and that mustn't keep a dashboard left open signed in past its 2 idle hours (Doc 10, 10.6), the same as the
+/// WebSocket's pings.
+pub struct Watching {
+    pub username: String,
+}
+
+impl<B: Backend> FromRequestParts<Api<B>> for Watching {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, st: &Api<B>) -> Result<Self, ApiError> {
+        let session = session_cookie(&parts.headers).ok_or(ApiError::AuthRequired)?;
+        let username = st.sessions.peek(&session).ok_or(ApiError::AuthRequired)?;
+        Ok(Watching { username })
+    }
+}
+
 pub(crate) fn env_of(text: &str) -> Result<Env, ApiError> {
     Env::parse(text).ok_or_else(|| {
         ApiError::validation(
@@ -149,6 +165,11 @@ pub async fn login<B: Backend>(
                 event = "SIGN_IN_SLOWED",
                 "too many wrong sign-ins: sign-ins are slowed"
             );
+            st.alerts.event(
+                "security.sign_in_slowed",
+                None,
+                "Too many wrong sign-ins in a row, so sign-ins are slowed down for a while.",
+            );
         }
         return Err(ApiError::LoginFailed);
     }
@@ -219,6 +240,13 @@ pub async fn require_pin<B: Backend>(
     {
         Some(until) => {
             tracing::warn!(event = "PIN_LOCKED", until = %until, "5 wrong PINs: PIN actions locked");
+            st.alerts.event(
+                "security.pin_locked",
+                None,
+                &format!(
+                    "{PIN_LOCK_AFTER} wrong PINs in a row, so PIN actions are locked for {PIN_LOCK_MINUTES} minutes."
+                ),
+            );
             Err(ApiError::PinLocked { until })
         }
         None => Err(ApiError::PinInvalid),

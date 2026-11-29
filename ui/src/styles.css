@@ -697,3 +697,160 @@ button.link {
   white-space: nowrap;
   border: 0;
 }
+
+/* Alerts and secrets (B43). A severity always reads as a word, never as a colour alone. */
+.menu .count {
+  display: inline-block;
+  margin-left: 6px;
+  min-width: 1.4em;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--quiet);
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.5;
+  text-align: center;
+}
+.menu .count-critical {
+  background: var(--bad);
+}
+.menu .count-warning {
+  background: var(--warn);
+}
+.severity {
+  font-weight: 700;
+}
+.severity-critical {
+  color: var(--bad);
+}
+.severity-warning {
+  color: var(--warn);
+}
+.severity-info {
+  color: var(--quiet);
+}
+.env-tag {
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--quiet);
+  border-radius: 3px;
+  font-size: 0.85rem;
+}
+.env-tag-virtual {
+  border-left-color: var(--virtual);
+}
+.env-tag-paper {
+  border-left-color: var(--paper);
+}
+.env-tag-live {
+  border-left-color: var(--live);
+}
+.alert-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.alert {
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--quiet);
+  border-radius: 6px;
+  padding: 10px 14px;
+}
+.alert-critical {
+  border-left-color: var(--bad);
+}
+.alert-warning {
+  border-left-color: var(--warn);
+}
+.alert-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.alert-message {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+.alert-note {
+  margin: 0;
+  font-size: 0.9rem;
+}
+.alert-history td:nth-child(4) {
+  min-width: 16em;
+  overflow-wrap: break-word;
+}
+/* On a phone each alert of the history stacks, what happened in full width, rather than squeezing it into a sliver.
+   The column names stay for screen readers, and each value says which it is. */
+@media (max-width: 640px) {
+  .alert-history thead tr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+  }
+  .alert-history,
+  .alert-history tbody,
+  .alert-history tr,
+  .alert-history td {
+    display: block;
+  }
+  .alert-history tr {
+    border-bottom: 1px solid var(--line);
+    padding: 6px 0;
+  }
+  .grid.alert-history td {
+    border: none;
+    padding: 1px 0;
+  }
+  .alert-history td:nth-child(4) {
+    min-width: 0;
+  }
+  .alert-history td[data-label]::before {
+    content: attr(data-label) ': ';
+    color: var(--quiet);
+    font-size: 0.85rem;
+  }
+}
+.secrets {
+  margin-top: 28px;
+  border-top: 1px solid var(--line);
+}
+.secret-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.secret {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 14px;
+}
+.secret-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+.secret-purpose {
+  margin: 4px 0 8px;
+}
+.secret form > label {
+  display: grid;
+  gap: 4px;
+  max-width: 420px;
+  margin: 8px 0;
+}
+.secret input {
+  width: 100%;
+  box-sizing: border-box;
+}
+.secret input[aria-invalid='true'] {
+  border-color: var(--bad);
+}

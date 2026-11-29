@@ -74,7 +74,7 @@ MUTANTS = [
     ('P59 a Live revoke without asking', 'src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => revoke.mutate()}'),
     ('P60 every revoke asks', 'src/pages/Stocks.tsx', "onClick={() => (env === 'live' ? setConfirming(true) : revoke.mutate())}", 'onClick={() => (env.length > 0 ? setConfirming(true) : revoke.mutate())}'),
     ('P61 unticking Monitor keeps Trade', 'src/pages/Stocks.tsx', 'change({ canMonitor: e.target.checked, canTrade: e.target.checked && entry.canTrade })', 'change({ canMonitor: e.target.checked, canTrade: entry.canTrade })'),
-    ('P62 a refused change keeps its box ticked', 'src/pages/Stocks.tsx', '    onSettled: () => setAsked(null),\n', ''),
+    ('P62 a refused change keeps its box ticked', 'src/pages/Stocks.tsx', '    onError: (e) => {\n      setAsked(null)\n', '    onError: (e) => {\n'),
     ("P63 another day's approvals asked for today", 'src/pages/Stocks.tsx', "`/api/v1/env/${env}/universe${day === '' ? '' : `?date=${day}`}`", '`/api/v1/env/${env}/universe`'),
     ("P64 a stock's link without its listing", 'src/stocks.ts', 'const q = new URLSearchParams({ exchange: s.exchange, currency: s.currency })', 'const q = new URLSearchParams()'),
     ("P65 a bar size's link without the size", 'src/stocks.ts', "  if (interval !== undefined && interval !== '1d') q.set('interval', interval)\n", ''),
@@ -99,6 +99,22 @@ MUTANTS = [
     ("P83 Retry-After not waited for", "src/api/hooks.tsx", "return brieflyLimited(e) ? (e.retryAfter ?? 1) * 1000 :", "return brieflyLimited(e) ? 0 :"),
     ("P84 a change turned away for the request rate not sent again", "src/api/hooks.tsx", "retry: (count, e) => brieflyLimited(e) && count < 3,", "retry: false,"),
     ("P85 a change sent again whatever refused it", "src/api/hooks.tsx", "retry: (count, e) => brieflyLimited(e) && count < 3,", "retry: (count) => count < 3,"),
+    # The alerts and the secrets (B43).
+    ("P86 the header asks for alerts while nobody is signed in", "src/components/Shell.tsx", "const alerts = useAlerts(user !== null)", "const alerts = useAlerts(true)"),
+    ("P87 the header counts the history", "src/components/Shell.tsx", "const needYou = alerts.data?.active ?? []", "const needYou = alerts.data?.recent ?? []"),
+    ("P88 a condition offered to acknowledge", "src/pages/Alerts.tsx", "{a.kind === 'event' ? (", "{a.active ? ("),
+    ("P89 a cleared condition said to hold still", "src/alerts.ts", "  if (a.clearedUtc !== null) return `Cleared ${when(a.clearedUtc)}`\n", ""),
+    ("P90 a condition from before the restart said to hold still", "src/alerts.ts", "  if (a.earlier) return 'Raised before the last restart'\n", ""),
+    ("P91 the alerts never asked for again", "src/alerts.ts", "    refetchInterval: ALERTS_POLL_MS,\n", ""),
+    ("P92 an alert for every environment shown as Virtual's", "src/pages/Alerts.tsx", "{a.env === null ? 'All' : ENV_NAME[a.env]}", "{ENV_NAME[a.env ?? 'virtual']}"),
+    ("P93 a stored secret left in its box", "src/components/Secrets.tsx", "    setMode(null)\n    setValue('')\n", "    setMode(null)\n"),
+    ("P94 a wrong PIN left in its box", "src/components/Secrets.tsx", "        setPin('')\n        setError('Wrong PIN.", "        setError('Wrong PIN."),
+    ("P95 a secret removed without the PIN", "src/components/Secrets.tsx", ": api.del<SecretsView>(`/api/v1/secrets/${s.name}`, { pin: c.pin }),", ": api.del<SecretsView>(`/api/v1/secrets/${s.name}`, {}),"),
+    ("P96 a refused value's reason shown away from its box", "src/components/Secrets.tsx", "        setValueProblem(e.problem.detail ?? e.problem.title)\n        setError(null)", "        setError(e.problem.detail ?? e.problem.title)"),
+    ("P97 a secret shown as it is typed", "src/components/Secrets.tsx", "              type=\"password\"\n              autoComplete=\"off\"\n              spellCheck", "              type=\"text\"\n              autoComplete=\"off\"\n              spellCheck"),
+    ("P98 storing offered with no secrets file", "src/components/Secrets.tsx", "{mode === null && available && (", "{mode === null && ("),
+    ("P99 the client's DELETE drops its body", "src/api/client.ts", "del: <T>(path: string, body?: unknown) => call<T>('DELETE', path, body),", "del: <T>(path: string, _body?: unknown) => call<T>('DELETE', path),"),
+    ("P100 a secret already removed shown as removed now", "src/components/Secrets.tsx", "        setError(`The ${s.label} was already removed.`)", "        setMessage(`Removed the ${s.label}.`)"),
 ]
 def run():
     out = ""

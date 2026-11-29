@@ -184,6 +184,25 @@ pub trait Backend: Send + Sync + 'static {
         to: DateTime<Utc>,
         limit: i64,
     ) -> impl Future<Output = Res<Vec<PriceBar>>> + Send;
+    /// The `Seq` of the newest `PIN_SET` audit row, which `tradingctl user set-pin` writes.
+    fn latest_pin_set(&self) -> impl Future<Output = Res<Option<i64>>> + Send;
+    /// A secret stored or removed from Settings: its audit row, with the name only (Doc 10, 10.3).
+    fn secret_changed(
+        &self,
+        username: &str,
+        name: &str,
+        stored: bool,
+    ) -> impl Future<Output = Res<()>> + Send;
+    /// A new alert, into `ops.AlertLog`. The same one twice changes nothing.
+    fn save_alert(&self, a: &notify::Alert) -> impl Future<Output = Res<()>> + Send;
+    /// You acknowledged an alert. One already acknowledged keeps its first time.
+    fn acknowledge_alert(
+        &self,
+        id: Uuid,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Res<()>> + Send;
+    /// The newest `limit` alerts saved, newest first.
+    fn recent_alerts(&self, limit: i64) -> impl Future<Output = Res<Vec<notify::Alert>>> + Send;
 }
 
 pub use store::stocks::ListChange;
@@ -450,6 +469,12 @@ pub struct Memory {
     /// `trd.UniverseEntry`.
     pub universe: Vec<StoredEntry>,
     pub bars: Vec<StoredBar>,
+    /// `ops.AlertLog`, in the order saved.
+    pub alerts: Vec<notify::Alert>,
+    /// How many times `tradingctl user set-pin` ran.
+    pub pin_sets: Option<i64>,
+    /// When set, a secret's audit row fails as a database gone away would, after the PIN was checked.
+    pub fail_secret_audit: bool,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
     /// When set, the trades, the days and the approvals come from every environment, as a query that lost its `Env =`
@@ -505,6 +530,23 @@ impl MemoryBackend {
         let name = u.username.clone();
         push_audit(&mut m, "USER_RESET", Some(&name));
         m.resets = Some(m.resets.unwrap_or(0) + 1);
+    }
+
+    /// What `tradingctl user set-pin` does: a new PIN hash, the count and the lockout cleared, and its audit row.
+    pub fn set_pin(&self, pin_hash: &str) {
+        let mut m = self.0.lock().unwrap();
+        let u = m.user.as_mut().expect("a user");
+        u.pin_hash = pin_hash.into();
+        u.failed_pins = 0;
+        u.pin_locked_until = None;
+        let name = u.username.clone();
+        push_audit(&mut m, "PIN_SET", Some(&name));
+        m.pin_sets = Some(m.pin_sets.unwrap_or(0) + 1);
+    }
+
+    /// The alerts saved, in the order saved.
+    pub fn alerts(&self) -> Vec<notify::Alert> {
+        self.0.lock().unwrap().alerts.clone()
     }
 
     pub fn audit(&self) -> Vec<AuditRow> {
@@ -1327,6 +1369,68 @@ impl Backend for MemoryBackend {
             Ok(v)
         })
     }
+
+    async fn latest_pin_set(&self) -> Res<Option<i64>> {
+        self.with(|m| Ok(m.pin_sets))
+    }
+
+    async fn secret_changed(&self, username: &str, name: &str, stored: bool) -> Res<()> {
+        self.with(|m| {
+            if m.fail_secret_audit {
+                return Err(BackendError::Unavailable("the audit row timed out".into()));
+            }
+            let action = if stored {
+                "SECRET_STORED"
+            } else {
+                "SECRET_REMOVED"
+            };
+            let details =
+                serde_json::json!({ "username": username, "via": "dashboard", "name": name });
+            let mut event =
+                ops::audit::Event::new(ops::audit::Actor::User, action).details(&details);
+            event.entity_type = Some("Secret".into());
+            push_event(m, event, Some(username));
+            Ok(())
+        })
+    }
+
+    async fn save_alert(&self, a: &notify::Alert) -> Res<()> {
+        self.with(|m| {
+            if !m.alerts.iter().any(|x| x.id == a.id) {
+                let mut row = a.clone();
+                // As ops.AlertLog keeps it: no clearing, and the time to the millisecond.
+                row.cleared_utc = None;
+                row.raised_utc = millis(row.raised_utc);
+                m.alerts.push(row);
+            }
+            Ok(())
+        })
+    }
+
+    async fn acknowledge_alert(&self, id: Uuid, at: DateTime<Utc>) -> Res<()> {
+        self.with(|m| {
+            if let Some(a) = m.alerts.iter_mut().find(|a| a.id == id) {
+                a.acknowledged_utc.get_or_insert(millis(at));
+            }
+            Ok(())
+        })
+    }
+
+    async fn recent_alerts(&self, limit: i64) -> Res<Vec<notify::Alert>> {
+        self.with(|m| {
+            Ok(m.alerts
+                .iter()
+                .rev()
+                .take(usize::try_from(limit).unwrap_or(0))
+                .cloned()
+                .collect())
+        })
+    }
+}
+
+/// A time as `DATETIME2(3)` keeps it.
+fn millis(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(t.timestamp_millis()).unwrap_or(t)
 }
 
 fn stock_of(m: &Memory, id: Uuid) -> Option<&StoredStock> {

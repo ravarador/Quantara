@@ -26,6 +26,43 @@ pending: Array<LimitSet>,
 defaults: LimitValues | null, };
 
 /**
+ * A condition holds for a while and clears by itself; an event happened once and shows until you acknowledge it.
+ */
+export type AlertKind = "condition" | "event";
+
+/**
+ * How serious an alert is (Doc 10, 10.9).
+ */
+export type AlertSeverity = "info" | "warning" | "critical";
+
+/**
+ * One alert on the dashboard.
+ */
+export type AlertView = { alertId: string, 
+/**
+ * `gateway.paper`, `security.pin_locked`: its category, then what it is about.
+ */
+key: string, category: string, severity: AlertSeverity, kind: AlertKind, env: Env | null, message: string, raisedUtc: string, 
+/**
+ * When a condition stopped holding.
+ */
+clearedUtc: string | null, acknowledgedUtc: string | null, 
+/**
+ * Raised before the service last started, so whether it still holds isn't known.
+ */
+earlier: boolean, 
+/**
+ * It needs you: a condition that holds, or an event not yet acknowledged.
+ */
+active: boolean, };
+
+/**
+ * `GET /api/v1/alerts` (Doc 4, 4.4): the alerts that need you, and the history, newest first. Both come from the
+ * service's memory, so they still show while the database is down.
+ */
+export type AlertsView = { active: Array<AlertView>, recent: Array<AlertView>, };
+
+/**
  * One row of the audit log (`ops.AuditLog`), as the audit page shows it (Doc 10, 10.4).
  */
 export type AuditEntry = { seq: number, auditId: string, occurredUtc: string, 
@@ -338,6 +375,11 @@ export type Quote = { stock: Stock, available: boolean,
 reason: string | null, };
 
 /**
+ * `DELETE /api/v1/secrets/{name}`, with the PIN.
+ */
+export type RemoveSecret = { pin?: string, };
+
+/**
  * `GET /api/v1/env/{env}/performance`: the figures for every trade the filters keep, the same for each group, and
  * the result of each day. `total.totals` equals the journal's `totals` for the same filters (criterion 10).
  */
@@ -347,6 +389,32 @@ export type Review = { env: Env, filters: TradeFilters, groupBy: GroupBy, total:
  * How long an approval lasts: one New York trading day, or until you revoke it.
  */
 export type Scope = "day" | "standing";
+
+/**
+ * One of the three secrets (Doc 10, 10.3), never with its value.
+ */
+export type SecretView = { 
+/**
+ * `anthropic_api_key`, `telegram_bot_token` or `healthchecks_ping_url`.
+ */
+name: string, label: string, 
+/**
+ * What it is for, and what happens without it.
+ */
+purpose: string, 
+/**
+ * When it was stored; null when it isn't.
+ */
+setUtc: string | null, };
+
+/**
+ * `GET /api/v1/secrets`: the three names and when each was stored, never the values.
+ */
+export type SecretsView = { secrets: Array<SecretView>, 
+/**
+ * False when the service has no secrets file to keep them in, so nothing can be stored.
+ */
+available: boolean, };
 
 /**
  * The review's figures for a set of trades (JRN-3). Amounts in CAD to the cent; losses are negative. A figure that
@@ -404,6 +472,11 @@ export type StockSearch = { q: string, stocks: Array<Stock>,
  * More stocks match than these: type more of the name.
  */
 more: boolean, };
+
+/**
+ * `PUT /api/v1/secrets/{name}`: the value, sent once and encrypted at once, with the PIN.
+ */
+export type StoreSecret = { value: string, pin?: string, };
 
 /**
  * The totals the journal shows and the review repeats for the same filters (criterion 10). Amounts in CAD add the

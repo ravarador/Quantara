@@ -1420,3 +1420,90 @@ async fn stocks_watchlists_and_approvals_as_the_service_each_with_its_audit_row(
     drop(e);
     db.drop_db().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn alerts_and_the_secrets_audit_rows_as_the_service() {
+    use chrono::{TimeZone, Utc};
+    use store::alerts::{self, AlertRow};
+
+    let db = TestDb::create("alerts").await;
+    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+        .await
+        .unwrap();
+    let mut e = db.engine_client().await;
+    let at = |s: u32| {
+        Utc.with_ymd_and_hms(2026, 11, 29, 18, 0, s).unwrap() + chrono::Duration::milliseconds(123)
+    };
+    let row = |n: u128, key: &str, sev: &str, env: Option<&str>, s: u32| AlertRow {
+        alert_id: n,
+        severity: sev.into(),
+        category: key.split('.').next().unwrap().into(),
+        env: env.map(str::to_string),
+        message: format!("message {n} — with a dash and “quotes”"),
+        dedup_key: Some(key.into()),
+        created_utc: at(s),
+        acknowledged_utc: None,
+    };
+    let first = row(1, "security.pin_locked", "WARN", None, 1);
+    let second = row(2, "gateway.paper", "CRITICAL", Some("PAPER"), 2);
+    alerts::save_alert(&mut e, &first).await.unwrap();
+    alerts::save_alert(&mut e, &second).await.unwrap();
+    // The same id again, after a lost answer, adds nothing.
+    alerts::save_alert(&mut e, &first).await.unwrap();
+    let back = alerts::recent_alerts(&mut e, 10).await.unwrap();
+    assert_eq!(back, vec![second.clone(), first.clone()]);
+    assert_eq!(
+        alerts::recent_alerts(&mut e, 1).await.unwrap(),
+        vec![second.clone()]
+    );
+
+    // Acknowledging fills the one column the service may change, and a second time keeps the first.
+    alerts::acknowledge_alert(&mut e, 1, at(30)).await.unwrap();
+    alerts::acknowledge_alert(&mut e, 1, at(40)).await.unwrap();
+    alerts::acknowledge_alert(&mut e, 99, at(40)).await.unwrap();
+    let back = alerts::recent_alerts(&mut e, 10).await.unwrap();
+    assert_eq!(back[1].acknowledged_utc, Some(at(30)));
+    assert_eq!(back[0].acknowledged_utc, None);
+
+    // The table's own rules still hold for the service: no other severity, and nothing deleted.
+    let mut bad = row(3, "x", "LOUD", None, 3);
+    assert!(alerts::save_alert(&mut e, &bad).await.is_err());
+    bad.severity = "INFO".into();
+    bad.env = Some("SANDBOX".into());
+    assert!(alerts::save_alert(&mut e, &bad).await.is_err());
+    assert!(e.execute("DELETE FROM ops.AlertLog;", &[]).await.is_err());
+    assert_eq!(
+        count(&mut db.admin().await, "SELECT COUNT(*) FROM ops.AlertLog").await,
+        2
+    );
+
+    // A secret's audit rows name it and who changed it, never its value, and keep the chain whole.
+    alerts::secret_changed(&mut e, "ravni", "telegram_bot_token", true)
+        .await
+        .unwrap();
+    alerts::secret_changed(&mut e, "ravni", "telegram_bot_token", false)
+        .await
+        .unwrap();
+    let rows = audit_rows(&mut db.admin().await).await;
+    let mine: Vec<_> = rows
+        .iter()
+        .filter(|(r, _, _)| r.event.action.starts_with("SECRET_"))
+        .collect();
+    assert_eq!(mine.len(), 2);
+    for (r, action) in mine.iter().zip(["SECRET_STORED", "SECRET_REMOVED"]) {
+        let (row, _, _) = r;
+        assert_eq!(row.event.action, action);
+        assert_eq!(row.event.entity_type.as_deref(), Some("Secret"));
+        assert_eq!(row.event.actor, ops::audit::Actor::User);
+        let d: serde_json::Value =
+            serde_json::from_str(row.event.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            d,
+            serde_json::json!({ "username": "ravni", "via": "dashboard", "name": "telegram_bot_token" })
+        );
+    }
+    let chain: Vec<ops::audit::Row> = rows.into_iter().map(|(r, _, _)| r).collect();
+    assert!(ops::audit::verify(&chain).is_whole());
+    db.drop_db().await;
+}

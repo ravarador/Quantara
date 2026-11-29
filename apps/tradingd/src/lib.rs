@@ -74,6 +74,8 @@ pub struct ApiWiring {
     /// `[server] listen`, a loopback address (ops::config checks it).
     pub listen: SocketAddr,
     pub config: api::Config,
+    /// `[paths] secrets`, under DPAPI in production (Doc 10, 10.3); `None` stores nothing.
+    pub vault: Option<std::sync::Arc<dyn api::alerts::Vault>>,
 }
 
 /// Why the service refused to keep running. Each is a fault a person must fix; retrying can't.
@@ -188,6 +190,7 @@ struct ApiServer {
     stop: tokio::sync::oneshot::Sender<()>,
     serve: tokio::task::JoinHandle<()>,
     resets: tokio::task::JoinHandle<()>,
+    alerts: tokio::task::JoinHandle<()>,
 }
 
 impl ApiServer {
@@ -205,8 +208,11 @@ impl ApiServer {
             }
         };
         let pool = store::pool(database.clone(), API_POOL_SIZE);
-        let state =
+        let mut state =
             api::Api::new(api::sql::SqlBackend::new(pool), a.config.clone()).with_monitor(monitor);
+        if let Some(v) = &a.vault {
+            state = state.with_vault(v.clone());
+        }
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let app = api::router(state.clone(), true);
         let serve = tokio::spawn(async move {
@@ -219,6 +225,8 @@ impl ApiServer {
             }
         });
         let resets = tokio::spawn(api::watch_resets(state.clone(), api::server::RESET_POLL));
+        // The alerts: saved in ops.AlertLog, shown on the dashboard, raised from the health board (Doc 10, 10.9).
+        let alerts = tokio::spawn(api::alerts::run(state.clone()));
         info!(
             event = "API_LISTENING",
             address = %a.listen,
@@ -230,12 +238,14 @@ impl ApiServer {
             stop,
             serve,
             resets,
+            alerts,
         })
     }
 
     /// Stops taking connections, ends every session so open WebSockets close, and gives open requests a moment.
     async fn stop(self) {
         self.resets.abort();
+        self.alerts.abort();
         let _ = self.stop.send(());
         self.state.sessions.end_all();
         let mut serve = self.serve;
@@ -518,6 +528,10 @@ pub fn production(
                 allowed_hosts: config.server.allowed_hosts.clone(),
                 ui_dir: Some(exe.parent().ok_or("tradingd.exe has no folder")?.join("ui")),
             },
+            vault: Some(std::sync::Arc::new(ops::secrets::SecretStore::new(
+                config.paths.secrets.clone(),
+                ops::secrets::dpapi::Dpapi::new(config.secrets.dpapi_scope, ops::secrets::ENTROPY),
+            ))),
         }),
     })
 }

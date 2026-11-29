@@ -10,7 +10,7 @@ use crate::types::{
     Watchlist,
 };
 use chrono::{DateTime, NaiveDate, Utc};
-use store::{Pool, StoreError, journal, limits, stocks, tables, views};
+use store::{Pool, StoreError, alerts, journal, limits, stocks, tables, views};
 use uuid::Uuid;
 
 pub struct SqlBackend {
@@ -489,4 +489,89 @@ impl Backend for SqlBackend {
             })
             .collect())
     }
+
+    async fn latest_pin_set(&self) -> Res<Option<i64>> {
+        with_conn!(self, c => tables::latest_audit_seq(c, "PIN_SET"))
+    }
+
+    async fn secret_changed(&self, username: &str, name: &str, stored: bool) -> Res<()> {
+        with_conn!(self, c => alerts::secret_changed(c, username, name, stored))
+    }
+
+    async fn save_alert(&self, a: &notify::Alert) -> Res<()> {
+        let row = alert_row(a);
+        with_conn!(self, c => alerts::save_alert(c, &row))
+    }
+
+    async fn acknowledge_alert(&self, id: Uuid, at: DateTime<Utc>) -> Res<()> {
+        with_conn!(self, c => alerts::acknowledge_alert(c, id.as_u128(), at))
+    }
+
+    async fn recent_alerts(&self, limit: i64) -> Res<Vec<notify::Alert>> {
+        let rows = with_conn!(self, c => alerts::recent_alerts(c, limit))?;
+        rows.into_iter().map(alert_from).collect()
+    }
+}
+
+fn severity_to_db(s: ops::alerts::Severity) -> &'static str {
+    match s {
+        ops::alerts::Severity::Info => "INFO",
+        ops::alerts::Severity::Warning => "WARN",
+        ops::alerts::Severity::Critical => "CRITICAL",
+    }
+}
+
+fn health_env_to_db(e: ops::health::Env) -> &'static str {
+    match e {
+        ops::health::Env::Virtual => "VIRTUAL",
+        ops::health::Env::Paper => "PAPER",
+        ops::health::Env::Live => "LIVE",
+    }
+}
+
+fn alert_row(a: &notify::Alert) -> alerts::AlertRow {
+    alerts::AlertRow {
+        alert_id: a.id.as_u128(),
+        severity: severity_to_db(a.severity).into(),
+        category: a.category().into(),
+        env: a.env.map(|e| health_env_to_db(e).into()),
+        message: a.message.clone(),
+        dedup_key: Some(a.key.clone()),
+        created_utc: a.raised_utc,
+        acknowledged_utc: a.acknowledged_utc,
+    }
+}
+
+fn alert_from(r: alerts::AlertRow) -> Res<notify::Alert> {
+    let severity = match r.severity.as_str() {
+        "INFO" => ops::alerts::Severity::Info,
+        "WARN" => ops::alerts::Severity::Warning,
+        "CRITICAL" => ops::alerts::Severity::Critical,
+        other => {
+            return Err(BackendError::Failed(format!(
+                "unknown alert severity {other:?} in the database"
+            )));
+        }
+    };
+    let env = match r.env.as_deref() {
+        None => None,
+        Some(text) => Some(match env_from_db(text)? {
+            Env::Virtual => ops::health::Env::Virtual,
+            Env::Paper => ops::health::Env::Paper,
+            Env::Live => ops::health::Env::Live,
+        }),
+    };
+    let key = r.dedup_key.unwrap_or(r.category);
+    Ok(notify::Alert {
+        id: Uuid::from_u128(r.alert_id),
+        kind: notify::kind_of(&key),
+        key,
+        severity,
+        env,
+        message: r.message,
+        raised_utc: r.created_utc,
+        cleared_utc: None,
+        acknowledged_utc: r.acknowledged_utc,
+        earlier: false,
+    })
 }
