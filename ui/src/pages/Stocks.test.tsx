@@ -266,12 +266,17 @@ test('the Monitor and Trade boxes of an approval change it, and Trade needs Moni
   fireEvent.click(screen.getByRole('checkbox', { name: 'Monitor AAPL for Virtual momentum' }))
   await waitFor(() => expect((screen.getByRole('checkbox', { name: 'Trade AAPL for Virtual momentum' }) as HTMLInputElement).disabled).toBe(true))
   expect((screen.getByRole('checkbox', { name: 'Trade AAPL for Virtual momentum' }) as HTMLInputElement).checked).toBe(false)
-  expect(stockCalls.filter((c) => c.startsWith('permissions'))).toEqual([
-    'permissions virtual {"canMonitor":true,"canTrade":true}',
-    'permissions virtual {"canMonitor":false,"canTrade":false}',
-  ])
-  // Revoking outside Live needs no second step.
-  fireEvent.click(within(screen.getAllByTestId('approval')[1]!).getByRole('button', { name: 'Revoke' }))
+  // The boxes change at the click; the request follows.
+  await waitFor(() =>
+    expect(stockCalls.filter((c) => c.startsWith('permissions'))).toEqual([
+      'permissions virtual {"canMonitor":true,"canTrade":true}',
+      'permissions virtual {"canMonitor":false,"canTrade":false}',
+    ]),
+  )
+  // Revoking outside Live needs no second step, once the row's change has its answer.
+  const revoke = within(screen.getAllByTestId('approval')[1]!).getByRole('button', { name: 'Revoke' }) as HTMLButtonElement
+  await waitFor(() => expect(revoke.disabled).toBe(false))
+  fireEvent.click(revoke)
   await waitFor(() => expect(approvals()).toEqual([['AAPL NASDAQ · USD', 'Virtual momentum', 'Standing']]))
 })
 
@@ -335,6 +340,98 @@ test('a database that is away shows on each part of the page', async () => {
     "The service can't reach its database right now. It keeps trying; this page will catch up when it answers.",
     "The service can't reach its database right now. It keeps trying; this page will catch up when it answers.",
   ])
+})
+
+test('a read turned away for the request rate asks again once its Retry-After has passed', async () => {
+  let asked = 0
+  const times: number[] = []
+  server.use(
+    // Each request's time, then the stand-in's own answer.
+    http.get(`${BASE}/api/v1/env/:env/universe`, () => {
+      times.push(Date.now())
+    }),
+    http.get(
+      `${BASE}/api/v1/env/:env/universe`,
+      () => {
+        asked++
+        return new HttpResponse(JSON.stringify({ type: 'about:blank', title: 'Too many requests', status: 429, code: 'RATE_LIMITED', detail: null }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/problem+json', 'Retry-After': '1' },
+        })
+      },
+      { once: true },
+    ),
+  )
+  await open('/virtual/stocks')
+  expect(await screen.findByText(`No stock is approved in Virtual for ${TODAY} (today).`, undefined, { timeout: 3000 })).toBeTruthy()
+  expect(asked).toBe(1)
+  expect(screen.queryByRole('alert')).toBeNull()
+  // Asked again once, a second later, as Retry-After says.
+  expect(times).toHaveLength(2)
+  expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(950)
+})
+
+test('a change turned away for the request rate is sent again once its Retry-After has passed, and happens once', async () => {
+  setEntries([entry('virtual', SHOP_CA, BOTS.virtual[0]!, { canTrade: false })])
+  const times: number[] = []
+  server.use(
+    http.put(`${BASE}/api/v1/env/:env/universe/:entryId`, () => {
+      times.push(Date.now())
+    }),
+    http.put(
+      `${BASE}/api/v1/env/:env/universe/:entryId`,
+      () =>
+        new HttpResponse(JSON.stringify({ type: 'about:blank', title: 'Too many requests', status: 429, code: 'RATE_LIMITED', detail: null }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/problem+json', 'Retry-After': '1' },
+        }),
+      { once: true },
+    ),
+  )
+  await open('/virtual/stocks')
+  await screen.findAllByTestId('approval')
+  const trade = () => screen.getByRole('checkbox', { name: 'Trade SHOP for Comparison' }) as HTMLInputElement
+  fireEvent.click(trade())
+  await waitFor(() => expect(trade().disabled).toBe(false), { timeout: 3000 })
+  expect(trade().checked).toBe(true)
+  expect(screen.queryByRole('alert')).toBeNull()
+  // Sent twice, a second apart, and done once.
+  expect(times).toHaveLength(2)
+  expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(950)
+  expect(stockCalls.filter((c) => c.startsWith('permissions'))).toEqual(['permissions virtual {"canMonitor":true,"canTrade":true}'])
+})
+
+test('a change refused for anything else is not sent again', async () => {
+  setEntries([entry('virtual', SHOP_CA, BOTS.virtual[0]!, { canTrade: false })])
+  let sent = 0
+  server.use(
+    http.put(`${BASE}/api/v1/env/:env/universe/:entryId`, () => {
+      sent++
+      return problem(503, 'DB_UNAVAILABLE', 'The database is not reachable')
+    }),
+  )
+  await open('/virtual/stocks')
+  await screen.findAllByTestId('approval')
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Trade SHOP for Comparison' }))
+  await screen.findByRole('alert')
+  await new Promise((done) => setTimeout(done, 1200))
+  expect(sent).toBe(1)
+})
+
+test('a read the API slows for two minutes says so and doesn’t wait', async () => {
+  let asked = 0
+  server.use(
+    http.get(`${BASE}/api/v1/watchlists`, () => {
+      asked++
+      return new HttpResponse(JSON.stringify({ type: 'about:blank', title: 'Too many requests', status: 429, code: 'RATE_LIMITED', detail: null }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/problem+json', 'Retry-After': '120' },
+      })
+    }),
+  )
+  await open('/virtual/stocks')
+  expect((await screen.findByRole('alert')).textContent).toBe('Too many requests. Wait 2 minutes and try again.')
+  expect(asked).toBe(1)
 })
 
 test('the menu has the stocks page in every environment', async () => {

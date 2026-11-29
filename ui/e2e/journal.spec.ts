@@ -3,18 +3,9 @@
 // Virtual's simulated marks, and the charts drawing under the Content-Security-Policy.
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page } from '@playwright/test'
-import { call, DASH, signIn } from './helpers'
+import { call, DASH, signIn, watchForErrors } from './helpers'
 
 type Totals = { trades: number; withoutCad: number; wins: number; losses: number; netCad: string; feesCad: string }
-
-function watchForErrors(page: Page): string[] {
-  const errors: string[] = []
-  page.on('console', (m) => {
-    if (m.type() === 'error') errors.push(m.text())
-  })
-  page.on('pageerror', (e) => errors.push(e.message))
-  return errors
-}
 
 /** "1234" cents → "+12.34 CAD", as the totals line reads. */
 function cad(amount: string): string {

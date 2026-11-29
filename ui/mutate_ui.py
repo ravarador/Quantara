@@ -93,6 +93,12 @@ MUTANTS = [
     ('P78 more matches never said', 'src/pages/Stocks.tsx', '{found.data.more && <p className="quiet">More stocks match.', '{false && <p className="quiet">More stocks match.'),
     ("P79 the scale left out of the stock's price", 'src/pages/Stock.tsx', '          {groupDigits(last.close)} {data.stock.currency}\n', '          {groupDigits(last.close)}\n'),
     ("P80 a renamed list's old name kept in the box after Cancel", 'src/pages/Stocks.tsx', '              setRenaming(false)\n              setName(list.name)\n', '              setRenaming(false)\n'),
+    # Reads turned away by the API's request rate (the criterion 10 browser test on a fast PC).
+    ("P81 a read turned away for the request rate not asked again", "src/api/hooks.tsx", "retry: (count, e) => (brieflyLimited(e) ? count < 3 : !(e instanceof ApiError) && count < 2),", "retry: (count, e) => !(e instanceof ApiError) && count < 2,"),
+    ("P82 a two-minute slow-down waited out", "src/api/hooks.tsx", "return isProblem(e, 'RATE_LIMITED') && (e.retryAfter ?? 1) <= RATE_RETRY_MAX_S", "return isProblem(e, 'RATE_LIMITED')"),
+    ("P83 Retry-After not waited for", "src/api/hooks.tsx", "return brieflyLimited(e) ? (e.retryAfter ?? 1) * 1000 :", "return brieflyLimited(e) ? 0 :"),
+    ("P84 a change turned away for the request rate not sent again", "src/api/hooks.tsx", "retry: (count, e) => brieflyLimited(e) && count < 3,", "retry: false,"),
+    ("P85 a change sent again whatever refused it", "src/api/hooks.tsx", "retry: (count, e) => brieflyLimited(e) && count < 3,", "retry: (count) => count < 3,"),
 ]
 def run():
     out = ""

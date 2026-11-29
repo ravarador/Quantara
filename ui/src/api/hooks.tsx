@@ -14,6 +14,19 @@ export function useApi(): Client {
 
 export const ME = ['me'] as const
 
+/** The longest Retry-After a read waits out by itself. A longer one (a sign-in slow-down) is shown instead. */
+export const RATE_RETRY_MAX_S = 5
+
+/** A request turned away by the API's request rate (20 a second, Doc 4, 4.8) that may ask again soon. */
+function brieflyLimited(e: unknown): e is ApiError {
+  return isProblem(e, 'RATE_LIMITED') && (e.retryAfter ?? 1) <= RATE_RETRY_MAX_S
+}
+
+/** Waits out a short Retry-After, else backs off. */
+function retryDelay(count: number, e: unknown): number {
+  return brieflyLimited(e) ? (e.retryAfter ?? 1) * 1000 : Math.min(1000 * 2 ** count, 30_000)
+}
+
 /** A query client that signs the page out when any answer says the session has ended (AUTH_REQUIRED). */
 export function makeQueryClient(): QueryClient {
   const qc: QueryClient = new QueryClient({
@@ -21,9 +34,17 @@ export function makeQueryClient(): QueryClient {
     mutationCache: new MutationCache({ onError: (e) => signedOutBy(qc, e) }),
     defaultOptions: {
       queries: {
-        // A refused request isn't worth repeating; the pages poll where they need fresh data.
-        retry: (count, e) => !(e instanceof ApiError) && count < 2,
+        // A refused request isn't worth repeating, except a read turned away for the request rate, which asks again
+        // once its Retry-After has passed; the pages poll where they need fresh data.
+        retry: (count, e) => (brieflyLimited(e) ? count < 3 : !(e instanceof ApiError) && count < 2),
+        retryDelay,
         refetchOnWindowFocus: false,
+      },
+      mutations: {
+        // A change is sent again only when the request rate turned it away: the API refuses those before doing
+        // anything (server.rs, rate_limit), so the change can't happen twice. Any other failure is shown.
+        retry: (count, e) => brieflyLimited(e) && count < 3,
+        retryDelay,
       },
     },
   })

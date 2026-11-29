@@ -2,16 +2,7 @@
 // watchlist filled and emptied, an approval made, changed and revoked with its audit rows, Live asking before a
 // revoke, and Apple's stored bars drawn under the Content-Security-Policy at desktop and phone width.
 import { expect, test, type Page } from '@playwright/test'
-import { call, DASH, signIn } from './helpers'
-
-function watchForErrors(page: Page): string[] {
-  const errors: string[] = []
-  page.on('console', (m) => {
-    if (m.type() === 'error') errors.push(m.text())
-  })
-  page.on('pageerror', (e) => errors.push(e.message))
-  return errors
-}
+import { call, DASH, signIn, watchForErrors } from './helpers'
 
 /** What each environment trades with: its approvals, its trades and its accounts, as the API reports them. */
 async function trading(page: Page) {

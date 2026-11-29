@@ -2,7 +2,7 @@
 // health and audit pages against the real API. What jsdom can't show is checked here: the stylesheet applies under
 // the Content-Security-Policy, the colours differ per environment, and the Live banner stays on screen.
 import { expect, test, type Page } from '@playwright/test'
-import { call, DASH, PASSWORD, signIn, signInWithForm, USER } from './helpers'
+import { call, DASH, PASSWORD, signIn, signInWithForm, USER, watchForErrors } from './helpers'
 
 type Env = 'virtual' | 'paper' | 'live'
 const ENVS: Env[] = ['virtual', 'paper', 'live']
@@ -19,16 +19,6 @@ const PAGES: [string, RegExp][] = [
   ['settings', /settings$/],
   ['not/a/page', /^No such page$/],
 ]
-
-/** Fails the test on any console error or Content-Security-Policy violation the page reports. */
-function watchForErrors(page: Page): string[] {
-  const errors: string[] = []
-  page.on('console', (m) => {
-    if (m.type() === 'error') errors.push(m.text())
-  })
-  page.on('pageerror', (e) => errors.push(e.message))
-  return errors
-}
 
 async function expectEnvironment(page: Page, env: Env) {
   const badge = page.getByTestId('env-badge')
