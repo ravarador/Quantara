@@ -2,7 +2,9 @@
 //! B41). Not the service: the backend is the in-memory one, with one user, `tester`, whose password and PIN the test
 //! run generates, one account in each environment with Doc 7, 7.2's default limits, closed trades and daily snapshots
 //! in Virtual and Paper for the journal and the review (B42), stocks to search with a bot in each environment to
-//! approve them for, stored bars for Apple's chart, and a health board this program reports into.
+//! approve them for, stored bars for Apple's chart, and a health board this program reports into. The alerts loop
+//! runs as in tradingd, so Paper's Gateway being down is an alert, and the Settings page can store secrets in a file
+//! in a temporary folder, scrambled by a stand-in for Windows DPAPI (B43).
 //!
 //! - 127.0.0.1:18740: the dashboard (`ui/dist`) and the API behind the Host allowlist, as tradingd serves them.
 //! - 127.0.0.1:18741: the same API without the Host allowlist, to show what the allowlist stops.
@@ -24,13 +26,14 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Datelike, Utc, Weekday};
 use ops::health::{Check, Status};
-use ops::secrets::Secret;
+use ops::secrets::{Protector, Secret, SecretError, SecretStore};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const GUARDED: u16 = 18740;
 const UNGUARDED: u16 = 18741;
@@ -306,6 +309,21 @@ fn bars() -> Vec<StoredBar> {
     out
 }
 
+/// DPAPI's stand-in, as in the API tests: the bytes turned round and flipped, so the file never holds a value as it
+/// was typed. DPAPI itself exists only on Windows.
+struct Scramble;
+
+impl Protector for Scramble {
+    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, SecretError> {
+        Ok(plain.iter().rev().map(|b| b ^ 0x5a).collect())
+    }
+    fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretError> {
+        Ok(Zeroizing::new(
+            blob.iter().rev().map(|b| b ^ 0x5a).collect(),
+        ))
+    }
+}
+
 fn secret(name: &str) -> Secret {
     Secret::new(std::env::var(name).unwrap_or_else(|_| {
         panic!("set {name}; ui/playwright.config.ts generates it for each run")
@@ -397,7 +415,19 @@ async fn main() {
     tokio::spawn(report(monitor.clone()));
     let log: Log = Arc::default();
     // The two APIs keep their own sessions and sign-in counts, so one test's wrong passwords don't slow another's.
-    let guarded = Api::new(backend.clone(), config(GUARDED)).with_monitor(monitor.clone());
+    // One folder for every run, emptied as the server starts: the tests stop the server by killing it, which would
+    // leave a fresh temporary folder behind each time.
+    let secrets = std::env::temp_dir().join("trading-e2e-secrets");
+    std::fs::create_dir_all(&secrets).expect("a folder for the secrets file");
+    let file = secrets.join("secrets.dpapi");
+    if file.exists() {
+        std::fs::remove_file(&file).expect("the last run's secrets file");
+    }
+    let vault = SecretStore::new(file, Scramble);
+    let guarded = Api::new(backend.clone(), config(GUARDED))
+        .with_monitor(monitor.clone())
+        .with_vault(Arc::new(vault));
+    tokio::spawn(api::alerts::run(guarded.clone()));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),

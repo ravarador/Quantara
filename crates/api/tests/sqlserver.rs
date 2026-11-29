@@ -1684,3 +1684,151 @@ async fn the_stock_routes_on_real_rows_keep_each_environment_apart_and_touch_no_
     );
     db.drop_db().await;
 }
+
+/// DPAPI's stand-in for the secrets tests: the bytes flipped, so the file never holds a value as typed.
+struct Flip;
+
+impl ops::secrets::Protector for Flip {
+    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ops::secrets::SecretError> {
+        Ok(plain.iter().map(|b| !b).collect())
+    }
+    fn unprotect(
+        &self,
+        blob: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, ops::secrets::SecretError> {
+        Ok(zeroize::Zeroizing::new(blob.iter().map(|b| !b).collect()))
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn alerts_and_secrets_on_real_rows_as_the_service() {
+    let db = TestDb::create("alerts").await;
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let pool = db.engine_pool().await;
+    let st = api::Api::new(SqlBackend::new(pool.clone()), config());
+    let dir = tempfile::tempdir().unwrap();
+    let st = st.with_vault(std::sync::Arc::new(ops::secrets::SecretStore::new(
+        dir.path().join("secrets.dpapi"),
+        Flip,
+    )));
+    let app = api::router(st.clone(), true);
+    let looping = tokio::spawn(api::alerts::run(st.clone()));
+    let watcher = tokio::spawn(api::watch_resets(st.clone(), Duration::from_millis(100)));
+    let cookie = signed_in(&app).await;
+
+    // A secret stored with the PIN: its audit row names it, and the security alert is saved in ops.AlertLog.
+    let token = "123456789:AAH-d1zZ9x_EXAMPLE-only-for-tests_00";
+    let body = serde_json::json!({ "value": token, "pin": PIN }).to_string();
+    let a = send(
+        &app,
+        browser(
+            "PUT",
+            "/api/v1/secrets/telegram_bot_token",
+            Some(&cookie),
+            &body,
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let audit = db.audit().await;
+    let (action, has_id, details) = audit.last().unwrap();
+    assert_eq!(action, "SECRET_STORED");
+    assert!(!has_id);
+    assert_eq!(
+        details,
+        &serde_json::json!({ "username": USER, "via": "dashboard", "name": "telegram_bot_token" })
+    );
+
+    // tradingctl user set-pin, on the PC: the watcher raises the security alert from its row.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    store::tables::set_pin(&mut db.admin().await, &hashes().1)
+        .await
+        .unwrap();
+
+    let saved = || async {
+        db.admin()
+            .await
+            .simple_query(
+                "SELECT DedupKey, Severity, Category, Message, IIF(AcknowledgedUtc IS NULL, 0, 1), CONVERT(NCHAR(36), AlertId)
+                 FROM ops.AlertLog ORDER BY Seq;",
+            )
+            .await
+            .unwrap()
+            .into_first_result()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r.get::<&str, _>(0).unwrap().to_string(),
+                    r.get::<&str, _>(1).unwrap().to_string(),
+                    r.get::<&str, _>(2).unwrap().to_string(),
+                    r.get::<&str, _>(3).unwrap().to_string(),
+                    r.get::<i32, _>(4).unwrap() == 1,
+                    r.get::<&str, _>(5).unwrap().to_lowercase(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let t0 = std::time::Instant::now();
+    let rows = loop {
+        let rows = saved().await;
+        if rows.len() == 2 {
+            break rows;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "{rows:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str(), r.4))
+            .collect::<Vec<_>>(),
+        [
+            ("security.secret", "WARN", "security", false),
+            ("security.pin_set", "WARN", "security", false),
+        ]
+    );
+    assert_eq!(
+        rows[0].3,
+        "The Telegram bot token was stored from Settings."
+    );
+    assert!(!rows.iter().any(|r| r.3.contains(token)));
+
+    // Acknowledged from the dashboard: saved too.
+    let id = rows[0].5.clone();
+    let a = send(
+        &app,
+        browser(
+            "POST",
+            &format!("/api/v1/alerts/{id}/ack"),
+            Some(&cookie),
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let t0 = std::time::Instant::now();
+    while !saved().await[0].4 {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // After a restart, the list has them back: the one acknowledged in the history only.
+    looping.abort();
+    watcher.abort();
+    let again = api::Api::new(SqlBackend::new(pool), config());
+    let looping = tokio::spawn(api::alerts::run(again.clone()));
+    let t0 = std::time::Instant::now();
+    while again.alerts.recent().len() < 2 {
+        assert!(t0.elapsed() < Duration::from_secs(15));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let active: Vec<String> = again.alerts.active().into_iter().map(|a| a.key).collect();
+    assert_eq!(active, ["security.pin_set"]);
+    looping.abort();
+    db.drop_db().await;
+}

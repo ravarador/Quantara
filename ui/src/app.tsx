@@ -1,6 +1,7 @@
 // The dashboard's pages. Every page lives under its environment, /virtual/..., /paper/... or /live/... (ENV-7).
 import { Navigate, type RouteObject } from 'react-router'
 import { NoSuchPage, Shell } from './components/Shell'
+import { Alerts } from './pages/Alerts'
 import { Audit } from './pages/Audit'
 import { Health } from './pages/Health'
 import { Journal } from './pages/Journal'
@@ -18,6 +19,7 @@ export const routes: RouteObject[] = [
     element: <Shell />,
     children: [
       { index: true, element: <Overview /> },
+      { path: 'alerts', element: <Alerts /> },
       { path: 'stocks', element: <Stocks /> },
       { path: 'stocks/:symbol', element: <StockPage /> },
       { path: 'journal', element: <Journal /> },

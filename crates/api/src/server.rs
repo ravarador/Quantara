@@ -2,6 +2,7 @@
 //! CSRF layer, the body limit, then under `/api` the rate limit and `Cache-Control: no-store`, and in each handler
 //! the session and, where Doc 4, 4.3 asks, the PIN. Everything that isn't `/api` is the dashboard's files.
 
+use crate::alerts::{self, Vault};
 use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
 use crate::problem::ApiError;
@@ -52,6 +53,12 @@ pub struct Api<B> {
     pub config: Arc<Config>,
     /// The health board the service reports into (Doc 10, 10.5).
     pub monitor: Monitor,
+    /// The service's alerts (NOT-1), in memory: the list still answers while the database is down.
+    pub alerts: notify::Center,
+    /// The changes to the alerts, until [`alerts::run`] takes them.
+    alert_changes: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<notify::Change>>>>,
+    /// The secrets file (Doc 10, 10.3); none in a service without one, which then can't store any.
+    pub vault: Option<Arc<dyn Vault>>,
     pub(crate) sign_ins: Arc<Mutex<SignInLimit>>,
     pub(crate) rate: Arc<RateLimit>,
 }
@@ -64,6 +71,9 @@ impl<B> Clone for Api<B> {
             hub: self.hub.clone(),
             config: self.config.clone(),
             monitor: self.monitor.clone(),
+            alerts: self.alerts.clone(),
+            alert_changes: self.alert_changes.clone(),
+            vault: self.vault.clone(),
             sign_ins: self.sign_ins.clone(),
             rate: self.rate.clone(),
         }
@@ -72,12 +82,16 @@ impl<B> Clone for Api<B> {
 
 impl<B: Backend> Api<B> {
     pub fn new(backend: B, config: Config) -> Api<B> {
+        let (alerts, changes) = notify::Center::new();
         Api {
             backend: Arc::new(backend),
             sessions: Arc::new(Sessions::default()),
             hub: Hub::default(),
             config: Arc::new(config),
             monitor: Monitor::new(concat!("api ", env!("CARGO_PKG_VERSION"))),
+            alerts,
+            alert_changes: Arc::new(Mutex::new(Some(changes))),
+            vault: None,
             sign_ins: Arc::new(Mutex::new(SignInLimit::default())),
             rate: Arc::new(RateLimit::default()),
         }
@@ -87,6 +101,19 @@ impl<B: Backend> Api<B> {
     pub fn with_monitor(mut self, monitor: Monitor) -> Api<B> {
         self.monitor = monitor;
         self
+    }
+
+    /// The secrets file the Settings page stores into.
+    pub fn with_vault(mut self, vault: Arc<dyn Vault>) -> Api<B> {
+        self.vault = Some(vault);
+        self
+    }
+
+    /// The changes to the alert list, for the one loop that saves and sends them; `None` once taken.
+    pub fn take_alert_changes(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<notify::Change>> {
+        self.alert_changes.lock().unwrap().take()
     }
 }
 
@@ -207,6 +234,13 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         .route("/v1/status", get(routes::status::<B>))
         .route("/v1/audit", get(routes::audit::<B>))
         .route("/v1/audit/verify", post(routes::audit_verify::<B>))
+        .route("/v1/alerts", get(alerts::list::<B>))
+        .route("/v1/alerts/{id}/ack", post(alerts::acknowledge::<B>))
+        .route("/v1/secrets", get(alerts::secrets::<B>))
+        .route(
+            "/v1/secrets/{name}",
+            put(alerts::store_secret::<B>).delete(alerts::remove_secret::<B>),
+        )
         .route("/v1/ws", get(routes::ws::<B>))
         .fallback(no_such_route)
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit::<B>))
@@ -251,27 +285,41 @@ pub async fn serve(
         .await
 }
 
-/// Ends every session after each new `tradingctl user reset`, from its audit row (Doc 10, 10.2). Runs until the
-/// service stops; a database that doesn't answer is asked again at the next poll.
+/// Watches the audit rows that `tradingctl user reset` and `user set-pin` write (Doc 10, 10.2). After each new reset
+/// every session ends; each raises the security alert. Rows from before the service started raise nothing. Runs
+/// until the service stops; a database that doesn't answer is asked again at the next poll.
 pub async fn watch_resets<B: Backend>(st: Api<B>, poll: Duration) {
-    let mut seen: Option<Option<i64>> = None;
+    let mut seen_reset: Option<Option<i64>> = None;
+    let mut seen_pin: Option<Option<i64>> = None;
     let mut tick = tokio::time::interval(poll);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let Ok(latest) = st.backend.latest_reset().await else {
-            continue;
-        };
-        match seen {
-            Some(before) if before != latest => {
+        if let Ok(latest) = st.backend.latest_reset().await {
+            if matches!(seen_reset, Some(before) if before != latest) {
                 st.sessions.end_all();
                 tracing::warn!(
                     event = "SESSIONS_ENDED",
                     "tradingctl user reset ran: every dashboard session ended"
                 );
+                st.alerts.event(
+                    "security.user_reset",
+                    None,
+                    "tradingctl user reset set a new password and PIN on the PC, and every dashboard session ended.",
+                );
             }
-            _ => {}
+            seen_reset = Some(latest);
         }
-        seen = Some(latest);
+        if let Ok(latest) = st.backend.latest_pin_set().await {
+            if matches!(seen_pin, Some(before) if before != latest) {
+                tracing::warn!(event = "PIN_SET_SEEN", "tradingctl user set-pin ran");
+                st.alerts.event(
+                    "security.pin_set",
+                    None,
+                    "tradingctl user set-pin set a new PIN on the PC.",
+                );
+            }
+            seen_pin = Some(latest);
+        }
     }
 }

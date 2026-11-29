@@ -875,6 +875,7 @@ fn api_on(port: u16, ui: Option<&Path>) -> tradingd::ApiWiring {
             allowed_hosts: vec![format!("127.0.0.1:{port}")],
             ui_dir: ui.map(Path::to_path_buf),
         },
+        vault: None,
     }
 }
 

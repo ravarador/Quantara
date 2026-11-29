@@ -12,6 +12,7 @@ axum-extra = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz = { workspace = true }
 domain = { workspace = true }
+notify = { workspace = true }
 ops = { workspace = true }
 risk = { workspace = true }
 rust_decimal = { workspace = true, features = ["serde-with-str"] }
@@ -32,6 +33,7 @@ http-body-util = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

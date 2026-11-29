@@ -464,21 +464,30 @@ function ApprovedRow({ env, entry }: { env: Env; entry: UniverseEntry }) {
   const [said, setSaid] = useState<string | null>(null)
   const refresh = () => qc.invalidateQueries({ queryKey: ['universe', env] })
   // While a change is on its way the boxes show what was asked; a refusal puts them back. This is set in the click
-  // itself, so the box never flicks back to the old value before the request starts.
+  // itself, so the box never flicks back to the old value before the request starts. Once the change is stored the
+  // boxes show the answer until the list holds it too: the list hears of it a moment later (TanStack Query tells
+  // its readers on the next turn), and the old value would show in between.
   const [asked, setAsked] = useState<Permissions | null>(null)
   const set = useMutation({
     mutationFn: (p: Permissions) => api.put<UniverseEntry>(`/api/v1/env/${env}/universe/${entry.entryId}`, p),
-    onSettled: () => setAsked(null),
     onSuccess: (changed) => {
       setSaid(null)
+      setAsked({ canMonitor: changed.canMonitor, canTrade: changed.canTrade })
       // The row shows the stored permissions at once, not the old ones until the list comes back.
       qc.setQueriesData<UniverseView>({ queryKey: ['universe', env] }, (v) =>
         v === undefined ? v : { ...v, entries: v.entries.map((e) => (e.entryId === changed.entryId ? changed : e)) },
       )
       void refresh()
     },
-    onError: (e) => setSaid(describeError(e)),
+    onError: (e) => {
+      setAsked(null)
+      setSaid(describeError(e))
+    },
   })
+  const listHasIt = asked !== null && !set.isPending && entry.canMonitor === asked.canMonitor && entry.canTrade === asked.canTrade
+  useEffect(() => {
+    if (listHasIt) setAsked(null)
+  }, [listHasIt])
   const shown = asked ?? entry
   const change = (p: Permissions) => {
     setAsked(p)

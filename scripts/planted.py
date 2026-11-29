@@ -179,6 +179,12 @@ SS = "crates/store/src/stocks.rs"
 AK = "crates/api/src/stocks.rs"
 # The store's queries are checked by the store's own SQL Server test and by the API's, so both run.
 STOCKS_TEST = ["cargo", "test", "-q", "-p", "store", "-p", "api", "--", "--include-ignored"]
+# The alerts and the secrets (B43): the API's routes and loop, ops.AlertLog's queries, and the alert center itself.
+ALR = "crates/api/src/alerts.rs"
+SAL = "crates/store/src/alerts.rs"
+ALERT_SQL_TEST = STOCKS_TEST
+NT = "crates/notify/src/lib.rs"
+NOTIFY_TEST = ["cargo", "test", "-q", "-p", "notify"]
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -886,6 +892,47 @@ CASES = {
         case('UN43 the exchange asked for ignored', [(AK, '            .is_none_or(|e| s.exchange.eq_ignore_ascii_case(e))', '            .is_none_or(|_| true)')], API_TEST),
         case('UN44 a quote said to be there', [(AK, '        available: false,\n        reason: Some(NO_QUOTES.into()),', '        available: true,\n        reason: Some(NO_QUOTES.into()),')], API_TEST),
         case('UN45 more bars never said', [(AK, '        more: stored.len() > shown,', '        more: false,')], API_TEST),
+        # The alerts and the secrets (B43; Doc 10, 10.3 and 10.9).
+        case("AL1 the header's alert checks keep a dashboard left open signed in", [(AR, "let username = st.sessions.peek(&session).ok_or(ApiError::AuthRequired)?;\n        Ok(Watching { username })", "let username = st.sessions.touch(&session).ok_or(ApiError::AuthRequired)?;\n        Ok(Watching { username })")], API_TEST),
+        case("AL2 an acknowledgement never saved", [(ALR, "let w = a.acknowledged_utc.map(|at| Write::Ack(a.id, at));", "let w: Option<Write> = None;")], API_TEST),
+        case("AL3 an alert dropped while the database is away", [(ALR, "Err(crate::backend::BackendError::Unavailable(_)) => return,", "Err(crate::backend::BackendError::Unavailable(_)) => {\n                pending.pop_front();\n            }")], API_TEST),
+        case("AL4 the history from before the start never loaded", [(ALR, "seeded = seed(&st).await;", "seeded = true;")], API_TEST),
+        case("AL5 a check gone quiet raises nothing", [(ALR, "        CheckState::Stale => (\n            key,\n            true,", "        CheckState::Stale => (\n            key,\n            false,")], API_TEST),
+        case("AL6 the market data alert under the check's own name, so its rule isn't found", [(ALR, '        "marketData" => "feed".to_string(),\n', '')], API_TEST),
+        case("AL7 a degraded check raises nothing", [(ALR, "let holds = row.state == CheckState::Degraded;", "let holds = false;")], API_TEST),
+        case("AL8 a secret stored without the PIN", [(ALR, "    let u = require_pin(&st, &a, req.pin).await?;\n    let before = in_vault(v.clone(), move |v| v.get(name)).await?;\n    let at", "    let _ = &req.pin;\n    let u = crate::routes::current_user(&st, &a).await?;\n    let before = in_vault(v.clone(), move |v| v.get(name)).await?;\n    let at"), (AR, "async fn current_user<B: Backend>", "pub(crate) async fn current_user<B: Backend>")], API_TEST),
+        case("AL9 a bot token too short to be one accepted", [(ALR, "&& rest.len() >= 30", "&& rest.len() >= 3")], API_TEST),
+        case("AL10 a secret with a space accepted", [(ALR, "value.chars().any(|c| c.is_whitespace() || c.is_control())", "value.chars().any(|c| c.is_control())")], API_TEST),
+        case("AL11 a stored secret kept when its audit row fails", [(ALR, "if let Err(e) = st.backend.secret_changed(&u.username, name, true).await {\n        restore(v, name, before).await;", "if let Err(e) = st.backend.secret_changed(&u.username, name, true).await {\n        let _ = (v, before);")], API_TEST),
+        case("AL12 no alert when a secret is stored", [(ALR, '    st.alerts\n        .event("security.secret", None, &changed_message(name, true));\n', '')], API_TEST),
+        case("AL13 removing a secret that isn't stored said done", [(ALR, '    if before.is_none() {\n        return Err(ApiError::NotFound("stored secret"));\n    }\n', '')], API_TEST),
+        case("AL14 a refused value repeated in the refusal", [(ALR, '        detail: m,\n        fields: vec!["value".into()],', '        detail: format!("{m} ({})", value.expose()),\n        fields: vec!["value".into()],')], API_TEST),
+        case("AL15 a reset alerted under another key", [(AS, '                st.alerts.event(\n                    "security.user_reset",', '                st.alerts.event(\n                    "security.pin_set",')], API_TEST),
+        case("AL16 a set-pin from before the start alerted", [(AS, "if matches!(seen_pin, Some(before) if before != latest) {", "if seen_pin.is_none_or(|before| before != latest) {")], API_TEST),
+        case("AL17 a PIN lockout alerted under another key", [(AR, '            st.alerts.event(\n                "security.pin_locked",', '            st.alerts.event(\n                "security.pin_wrong",')], API_TEST),
+        case("AL18 slowed sign-ins alerted under another key", [(AR, '            st.alerts.event(\n                "security.sign_in_slowed",', '            st.alerts.event(\n                "security.sign_in",')], API_TEST),
+        case("AL19 the same alert saved twice in the database", [(SAL, "IF NOT EXISTS (SELECT 1 FROM ops.AlertLog WHERE AlertId = @P1)", "IF 1 = 1")], ALERT_SQL_TEST),
+        case("AL20 a second acknowledgement moves the first one's time", [(SAL, "WHERE AlertId = @P1 AND AcknowledgedUtc IS NULL;", "WHERE AlertId = @P1;")], ALERT_SQL_TEST),
+        case("AL21 the oldest alerts loaded instead of the newest", [(SAL, "FROM ops.AlertLog ORDER BY Seq DESC;", "FROM ops.AlertLog ORDER BY Seq;")], ALERT_SQL_TEST),
+        case("AL22 a stored secret audited as removed", [(SAL, 'let action = if stored {\n        "SECRET_STORED"', 'let action = if !stored {\n        "SECRET_STORED"')], ALERT_SQL_TEST),
+    ],
+    "notify": [
+        # The alert center (B43; Doc 10, 10.9): what needs you, what reaches Telegram, and what the history keeps.
+        case("N1 a condition that holds forgotten, so it is raised again each time", [(NT, "                g.holding.insert(key.to_string(), a.id);\n", "")], NOTIFY_TEST),
+        case("N2 a security event never sent to Telegram", [(NT, "        if rule.telegram_after_ms.is_some() {", "        if false {")], NOTIFY_TEST),
+        case("N3 a second acknowledgement moves the time", [(NT, "        if a.acknowledged_utc.is_some() {\n            return Some(a.clone());\n        }\n", "")], NOTIFY_TEST),
+        case("N4 an acknowledged condition taken off the list while it holds", [(NT, "Kind::Condition => !self.earlier && self.cleared_utc.is_none(),", "Kind::Condition => !self.earlier && self.cleared_utc.is_none() && self.acknowledged_utc.is_none(),")], NOTIFY_TEST),
+        case("N5 the list by time only", [(NT, "            rank(b.severity)\n                .cmp(&rank(a.severity))\n                .then(b.raised_utc.cmp(&a.raised_utc))", "            b.raised_utc\n                .cmp(&a.raised_utc)\n                .then(rank(a.severity).cmp(&rank(a.severity)))")], NOTIFY_TEST),
+        case("N6 the history drops an alert that needs you", [(NT, "            // The oldest that no longer needs you goes; with every one active, the list grows instead.\n            match self.recent.iter().rposition(|a| !a.is_active()) {", "            // The oldest that no longer needs you goes; with every one active, the list grows instead.\n            match self.recent.iter().rposition(|_| true) {")], NOTIFY_TEST),
+        case("N7 a condition from before the restart still said to need you", [(NT, "            if a.kind == Kind::Condition {\n                a.earlier = true;\n            }\n", "")], NOTIFY_TEST),
+        case("N8 the alerts from before the restart put first", [(NT, "            g.recent.push_back(a);", "            g.recent.push_front(a);")], NOTIFY_TEST),
+        case("N9 a condition clearing not passed on", [(NT, "                if let Some(a) = &cleared {\n                    g.send(Change::Cleared(a.clone()));\n                }\n", "")], NOTIFY_TEST),
+        case("N10 Telegram never told a condition cleared", [(NT, "                g.telegram(notices, cleared.as_ref());", "                g.telegram(notices, None);")], NOTIFY_TEST),
+        case("N11 a long message kept whole", [(NT, "        message: clip(message),", "        message: message.to_string(),")], NOTIFY_TEST),
+        case("N12 a condition's new text kept whole", [(NT, "                let text = clip(message);", "                let text = message.to_string();")], NOTIFY_TEST),
+        case("N13 a condition's new text ignored", [(NT, "                    a.message = text;", "                    let _ = text;")], NOTIFY_TEST),
+        case("N14 an alert loaded twice after a restart", [(NT, "            if g.find(a.id).is_some() {\n                continue;\n            }\n", "")], NOTIFY_TEST),
+        case("N15 the kind the database gives trusted over the key's", [(NT, "            a.kind = kind_of(&a.key);\n", "")], NOTIFY_TEST),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -978,6 +1025,13 @@ CASES = {
         case("BR28 minute bars at UTC's time", [('ui/src/components/Charts.tsx', "  return interval === '1d' ? utc.slice(0, 10) : newYork(utc).slice(0, interval === '5s' ? 19 : 16)", "  return interval === '1d' ? utc.slice(0, 10) : utc.replace('T', ' ').slice(0, interval === '5s' ? 19 : 16)")], BROWSER_TEST, expect='Apple’s chart draws its stored bars under the Content-Security-Policy'),
         case('BR29 a symbol with two listings charted from its first', [(AK, '    match all.len() {\n        0 => Err(ApiError::NotFound("stock")),', '    match all.len().min(1) {\n        0 => Err(ApiError::NotFound("stock")),')], BROWSER_TEST, expect='a symbol with two listings asks which one'),
         case("BR30 the stock forms don't wrap on a phone", [(CSS, '.stock form.inline {\n  display: flex;\n  flex-wrap: wrap;', '.stock form.inline {\n  display: flex;\n  flex-wrap: nowrap;')], BROWSER_TEST, expect='at phone width neither stock page scrolls sideways'),
+        # The alerts and the secrets (B43).
+        case("BR31 the header never asks for the alerts", [("ui/src/components/Shell.tsx", "const alerts = useAlerts(user !== null)", "const alerts = useAlerts(false)")], BROWSER_TEST, expect="Paper’s Gateway being down is an alert, counted in the header on every page"),
+        case("BR32 a health check's alert without its environment", [(ALR, "        let env = row.env.map(health_env);\n        for (key, holds, message)", "        let env: Option<ops::health::Env> = row.env.map(health_env).filter(|_| false);\n        for (key, holds, message)")], BROWSER_TEST, expect="Paper’s Gateway being down is an alert, counted in the header on every page"),
+        case("BR33 a secret shown as it is typed", [("ui/src/components/Secrets.tsx", '              type="password"\n              autoComplete="off"\n              spellCheck', '              type="text"\n              autoComplete="off"\n              spellCheck')], BROWSER_TEST, expect="storing the Telegram token takes the PIN, never comes back"),
+        case("BR34 no alert when a secret is stored", [(ALR, '    st.alerts\n        .event("security.secret", None, &changed_message(name, true));\n', '')], BROWSER_TEST, expect="storing the Telegram token takes the PIN, never comes back"),
+        case("BR35 the history squeezed into a sliver on a phone", [(CSS, "  .alert-history,\n  .alert-history tbody,\n  .alert-history tr,\n  .alert-history td {\n    display: block;\n  }\n", "")], BROWSER_TEST, expect="the alerts and the secrets fit a phone"),
+        case("BR36 the secret boxes wider than a phone", [(CSS, ".secret input {\n  width: 100%;", ".secret input {\n  width: 420px;")], BROWSER_TEST, expect="the alerts and the secrets fit a phone"),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.

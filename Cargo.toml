@@ -63,6 +63,7 @@ calendar = { path = "crates/calendar" }
 domain = { path = "crates/domain" }
 execution = { path = "crates/execution" }
 gates = { path = "crates/gates" }
+notify = { path = "crates/notify" }
 ops = { path = "crates/ops" }
 ports = { path = "crates/ports" }
 risk = { path = "crates/risk" }

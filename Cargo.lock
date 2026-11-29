@@ -74,6 +74,7 @@ dependencies = [
  "futures-util",
  "gates",
  "http-body-util",
+ "notify",
  "ops",
  "risk",
  "rust_decimal",
@@ -88,6 +89,7 @@ dependencies = [
  "tracing",
  "ts-rs",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1396,6 +1398,12 @@ dependencies = [
 [[package]]
 name = "notify"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ops",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "nu-ansi-term"
