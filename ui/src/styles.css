@@ -12,6 +12,17 @@
   --virtual: #1f5fbf;
   --paper: #b86e00;
   --live: #c62828;
+  /* Charts (B42): the first three categorical slots and the blue/red diverging pair, checked with the dataviz
+     palette validator against the white surface, with recessive grid and axis greys. */
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --viz-up: #257de0;
+  --viz-down: #ec4647;
+  --viz-grid: #e7e7e7;
+  --viz-axis: #c2c2c2;
+  --viz-ink-2: #666666;
+  --gain: #006c10;
   color-scheme: light;
   font-family: system-ui, 'Segoe UI', sans-serif;
   font-size: 15px;
@@ -78,6 +89,9 @@ body {
 .switcher {
   display: flex;
   gap: 4px;
+}
+.menu {
+  flex-wrap: wrap;
 }
 .menu a,
 .switcher a {
@@ -168,7 +182,8 @@ button:disabled {
   opacity: 0.6;
 }
 
-input {
+input,
+select {
   font: inherit;
   padding: 6px 8px;
   border: 1px solid var(--line);
@@ -379,6 +394,189 @@ button.danger {
   background: var(--live);
   border-color: var(--live);
   color: #fff;
+}
+
+/* The journal and the review (B42). */
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+  margin: 12px 0;
+}
+.filters label {
+  display: grid;
+  gap: 2px;
+  font-size: 0.9rem;
+}
+.filters input {
+  width: 10em;
+}
+.grid td.number:not(.wraps) {
+  white-space: nowrap;
+}
+.filter-buttons {
+  display: flex;
+  gap: 8px;
+}
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+.totals {
+  margin: 12px 0;
+}
+.totals p {
+  margin: 4px 0;
+}
+.pnl-up {
+  color: var(--gain);
+}
+.pnl-down {
+  color: var(--bad);
+}
+.nowrap {
+  white-space: nowrap;
+}
+.scroll {
+  overflow-x: auto;
+}
+.journal tr.details td {
+  background: var(--page-bg);
+}
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 4px 0;
+}
+.facts dt {
+  color: var(--quiet);
+}
+.facts dd {
+  margin: 0;
+}
+button.link {
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--virtual);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.refreshing {
+  opacity: 0.6;
+}
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+.tile {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.tile dt {
+  font-size: 0.85rem;
+  color: var(--quiet);
+}
+.tile dd {
+  margin: 2px 0 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+.chart {
+  margin: 8px 0 16px;
+  /* The width caps the height (640 by 220), so the drawing always fills the box the pointer and the tooltip use. */
+  max-width: 760px;
+}
+.chart .plot {
+  position: relative;
+}
+.chart svg[role='img'] {
+  display: block;
+  width: 100%;
+  height: auto;
+  touch-action: pan-y;
+}
+.chart svg:focus-visible {
+  outline: 2px solid var(--virtual);
+  outline-offset: 2px;
+}
+.chart .grid {
+  stroke: var(--viz-grid);
+  stroke-width: 1;
+}
+.chart .baseline {
+  stroke: var(--viz-axis);
+  stroke-width: 1;
+}
+.chart .tick {
+  fill: var(--viz-ink-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.chart .crosshair {
+  stroke: var(--viz-axis);
+  stroke-width: 1;
+}
+.chart .end-dot {
+  stroke: #ffffff;
+  stroke-width: 2;
+}
+.chart .hit {
+  fill: transparent;
+}
+.chart .hovered path {
+  opacity: 0.8;
+}
+.chart .tooltip {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  background: var(--paper-bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 0.9rem;
+  pointer-events: none;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(11, 11, 11, 0.1);
+}
+.chart .tip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  list-style: none;
+  padding: 0;
+  margin: 0 0 4px;
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+.legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend-note {
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin: 0 4px 0 8px;
+  vertical-align: baseline;
 }
 
 @media (max-width: 640px) {

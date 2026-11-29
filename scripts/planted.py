@@ -171,6 +171,9 @@ AST = "crates/api/src/status.rs"
 # The limits (B42): the API's rules, the database calls, and the in-memory backend's copy of the trigger.
 AL = "crates/api/src/limits.rs"
 SL = "crates/store/src/limits.rs"
+# The journal and the review (B42): the store's queries, the money and the figures, and the routes.
+SJ = "crates/store/src/journal.rs"
+RV = "crates/api/src/review.rs"
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -795,6 +798,40 @@ CASES = {
         case("LM22 202 for a change that applies now", [(AR, "        let status = if cooling_off {", "        let status = if true {")], API_TEST),
         case("LM23 a reason of any length", [(AR, ".is_some_and(|r| r.chars().count() > REASON_MAX)", ".is_some_and(|r| r.chars().count() > REASON_MAX * 10)")], API_TEST),
         case("LM24 the audit row without what changed", [(AR, '            "changes": changes,', '            "changes": serde_json::json!({}),')], API_TEST),
+        # The journal and the review (B42): what the SQL keeps, the in-memory backend's copy of it, the money to the
+        # cent, the figures, the groups and the days, the export, and the routes' checks. Criterion 10 is the first
+        # line of defence: the review's totals must equal the journal's for every filter.
+        case("RV1 the SQL keeps every strategy", [(SJ, "AND (@P4 IS NULL OR s.Code = @P4)", "AND (@P4 IS NULL OR s.Code = @P4 OR 1 = 1)")], API_TEST),
+        case("RV2 the SQL keeps the other stocks", [(SJ, "AND (@P5 IS NULL OR i.Symbol = @P5)", "AND (@P5 IS NULL OR i.Symbol <> @P5)")], API_TEST),
+        case("RV3 the SQL keeps open trades", [(SJ, "WHERE t.Env = @P1 AND t.ClosedUtc IS NOT NULL", "WHERE t.Env = @P1")], API_TEST),
+        case("RV4 the SQL's last day of equity left out", [(SJ, "d.AsOfDate <= @P3", "d.AsOfDate < @P3")], API_TEST),
+        case("RV5 the SQL's first close kept from the day before", [(SJ, "(@P2 IS NULL OR t.ClosedUtc >= @P2)", "(@P2 IS NULL OR t.ClosedUtc >= DATEADD(hour, -6, @P2))")], API_TEST),
+        case("RV6 the in-memory backend keeps every strategy", [(AB, ".is_none_or(|s| t.strategy.as_ref() == Some(s))", ".is_none_or(|_| true)")], API_TEST),
+        case("RV7 the in-memory backend keeps a close at midnight after the last day", [(AB, "q.closed_before.is_none_or(|b| t.closed_utc < b)", "q.closed_before.is_none_or(|b| t.closed_utc <= b)")], API_TEST),
+        case("RV8 session dates in UTC", [(RV, "    t.with_timezone(&New_York).date_naive()\n", "    t.date_naive()\n")], API_TEST),
+        case("RV9 the last day left out", [(RV, "to.map(|d| day_start(d.succ_opt().unwrap_or(d))),", "to.map(day_start),")], API_TEST),
+        case("RV10 days that start at midnight UTC", [(RV, "        .from_local_datetime(&midnight)\n        .earliest()\n        .map_or_else(|| midnight.and_utc(), |t| t.with_timezone(&Utc))", "        .from_local_datetime(&midnight)\n        .earliest()\n        .map_or_else(|| midnight.and_utc(), |_| midnight.and_utc())")], API_TEST),
+        case("RV11 halves rounded to even", [(RV, "    let mut r = d.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);", "    let mut r = d.round_dp_with_strategy(2, RoundingStrategy::MidpointNearestEven);")], API_TEST),
+        case("RV12 a trade's CAD result not rounded, so the totals add fractions of cents", [(RV, "        (Some(cad), _) => Some(cents(cad)),", "        (Some(cad), _) => Some(cad),")], API_TEST),
+        case("RV13 a trade that broke even counted as a loss", [(RV, "                } else if n < Decimal::ZERO {\n                    t.losses", "                } else {\n                    t.losses")], API_TEST),
+        case("RV14 a CAD stock with no CAD result", [(RV, '        (None, "CAD") => Some(cents(t.net_pnl)),', '        (None, "CAD") => None,')], API_TEST),
+        case("RV15 a USD trade's fees not converted", [(RV, "        (_, Some(rate)) => Some(cents(t.fees * rate)),", "        (_, Some(rate)) => Some(cents(t.fees + rate - rate)),")], API_TEST),
+        case("RV16 the drawdown measured from the first trade, not from zero", [(RV, "let (mut running, mut peak, mut deepest) = (Decimal::ZERO, Decimal::ZERO, cents(Decimal::ZERO));", "let (mut running, mut peak, mut deepest) = (Decimal::ZERO, Decimal::MIN, cents(Decimal::ZERO));")], API_TEST),
+        case("RV17 the profit factor upside down", [(RV, "        profit_factor: ratio(win, -loss, 2),", "        profit_factor: ratio(-loss, win, 2),")], API_TEST),
+        case("RV18 the win rate counts trades with no CAD result", [(RV, "    let priced = Decimal::from(totals.trades - totals.without_cad);", "    let priced = Decimal::from(totals.trades);")], API_TEST),
+        case("RV19 a strategy's versions in one group", [(RV, "            (Some(code), Some(v)) => (\n                0,\n                format!(\"{code} v{v}\"),", "            (Some(code), Some(v)) => (\n                0,\n                code.clone(),")], API_TEST),
+        case("RV20 the weekday of entry in UTC", [(RV, "            let day = r.opened_utc.with_timezone(&New_York).weekday();", "            let day = r.opened_utc.weekday();")], API_TEST),
+        case("RV21 each day's result by its UTC date", [(RV, "        days.entry(r.session_date).or_default().push(r);", "        days.entry(r.closed_utc.date_naive()).or_default().push(r);")], API_TEST),
+        case("RV22 trades in order of entry, not of close", [(RV, "    trades.sort_by_key(|t| (t.closed_utc, t.trade_id));", "    trades.sort_by_key(|t| (t.opened_utc, t.trade_id));")], API_TEST),
+        case("RV23 a formula in the CSV not defused", [(RV, "    let s = if s.starts_with(['=', '+', '-', '@', '\\t', '\\r']) {", "    let s = if s.starts_with(['+', '-', '@', '\\t', '\\r']) {")], API_TEST),
+        case("RV24 quotes in the CSV not doubled", [(RV, "        format!(\"\\\"{}\\\"\", s.replace('\"', \"\\\"\\\"\"))", "        format!(\"\\\"{}\\\"\", s.replace('\"', \"'\"))")], API_TEST),
+        case("RV25 more than 20,000 trades cut short instead of refused", [(AR, "    if trades.len() > MAX_TRADES {\n        return Err(ApiError::Validation {", "    trades.truncate(MAX_TRADES);\n    if trades.len() > MAX_TRADES {\n        return Err(ApiError::Validation {")], API_TEST),
+        case("RV26 another environment's trades passed on", [(AR, "    if let Some(t) = trades.iter().find(|t| t.env != env) {", "    if let Some(t) = trades.iter().find(|t| t.env != env && false) {")], API_TEST),
+        case("RV27 the review skips the stock filter", [(AR, "    let filters = trade_filters(&q)?;\n    let group_by", "    let filters = TradeFilters { symbol: None, ..trade_filters(&q)? };\n    let group_by")], API_TEST),
+        case("RV28 the equity curve's last day ignored", [(AR, "    let days = st.backend.days(env, from, to).await?;", "    let days = st.backend.days(env, from, None).await?;")], API_TEST),
+        case("RV29 dates the wrong way round taken", [(AR, "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n", "    if let (Some(f), Some(t)) = (from, to)\n        && f > t\n        && false\n")], API_TEST),
+        case("RV30 a lower-case filter refused instead of raised", [(AR, "    let up = text.to_ascii_uppercase();", "    let up = text.to_string();")], API_TEST),
+        case("RV31 the export's file name ends on the first day", [(AR, '        span(filters.to, "now")', '        span(filters.from, "now")')], API_TEST),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -869,6 +906,12 @@ CASES = {
         case("BR12 a Paper raise without the PIN", [(AR, "        if plan.needs_pin && !pin_checked {", "        if false && plan.needs_pin && !pin_checked {")], BROWSER_TEST, expect="a Paper raise needs the right PIN and starts 15 minutes later"),
         case("BR13 a Paper raise applied at once", [(AL, "    let waits = broker && !loosened.is_empty();", "    let waits = false && !loosened.is_empty();")], BROWSER_TEST, expect="a Paper raise needs the right PIN and starts 15 minutes later"),
         case("BR14 Live saves without asking to confirm", [("ui/src/pages/Settings.tsx", "    if (env === 'live' && !confirming) {", "    if (env === 'paper' && !confirming) {")], BROWSER_TEST, expect="a Live raise asks to confirm and for the PIN"),
+        # The journal and the review (B42).
+        case("BR15 the review shows its first group's totals", [("ui/src/pages/Review.tsx", "<TotalsLine env={env} totals={data.total.totals}", "<TotalsLine env={env} totals={data.groups[0]?.stats.totals ?? data.total.totals}")], BROWSER_TEST, expect="criterion 10: for every filter typed into the journal"),
+        case("BR16 the CSV link without the filters", [("ui/src/pages/Journal.tsx", "href={withQuery(`/api/v1/env/${env}/trades.csv`, query)}", "href={`/api/v1/env/${env}/trades.csv`}")], BROWSER_TEST, expect="the CSV export holds the journal"),
+        case("BR17 the charts' height capped, so the drawing no longer fills its box", [(CSS, "  height: auto;\n  touch-action: pan-y;", "  height: auto;\n  max-height: 160px;\n  touch-action: pan-y;")], BROWSER_TEST, expect="the charts draw under the Content-Security-Policy"),
+        case("BR18 the menu doesn't wrap on a phone", [(CSS, ".menu {\n  flex-wrap: wrap;\n}", ".menu {\n  flex-wrap: nowrap;\n}")], BROWSER_TEST, expect="at phone width neither page scrolls sideways"),
+        case("BR19 the chart drawn at a fixed width, so its text shrinks on a phone", [("ui/src/components/Charts.tsx", "      if (w > 0) setWidth(Math.max(280, w))", "      if (w > 0) setWidth(WIDTH)")], BROWSER_TEST, expect="at phone width neither page scrolls sideways"),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.

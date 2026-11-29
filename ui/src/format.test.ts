@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { duration, groupDigits, money, shortHash, when } from './format'
+import { duration, groupDigits, money, newYork, shortHash, when } from './format'
 
 test('amounts are grouped without passing through a float', () => {
   expect(groupDigits('25000.00')).toBe('25,000.00')
@@ -26,6 +26,17 @@ test('durations round up to whole seconds, as the board counts', () => {
 test('times show in the local zone, which the tests set to UTC', () => {
   expect(when('2026-11-28T13:00:00Z')).toBe('2026-11-28 13:00:00')
   expect(when('not a time')).toBe('not a time')
+})
+
+test('journal times are New York’s whatever the PC’s zone (UTC here), in winter and in summer', () => {
+  expect(newYork('2026-11-28T04:59:59Z')).toBe('2026-11-27 23:59:59')
+  expect(newYork('2026-11-28T05:00:00Z')).toBe('2026-11-28 00:00:00')
+  expect(newYork('2026-07-01T03:59:59Z')).toBe('2026-06-30 23:59:59')
+  expect(newYork('2026-07-01T13:30:00Z')).toBe('2026-07-01 09:30:00')
+  // The hour the clocks go back happens twice; the second 1:30 is an hour after the first.
+  expect(newYork('2026-11-01T05:30:00Z')).toBe('2026-11-01 01:30:00')
+  expect(newYork('2026-11-01T06:30:00Z')).toBe('2026-11-01 01:30:00')
+  expect(newYork('not a time')).toBe('not a time')
 })
 
 test('hashes show their first 16 digits', () => {

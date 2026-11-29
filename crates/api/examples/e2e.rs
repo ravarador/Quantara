@@ -1,7 +1,7 @@
 //! Serves the built dashboard and the API to a real browser, for the Playwright tests in `ui/e2e` (Doc 13; Stage 5,
 //! B41). Not the service: the backend is the in-memory one, with one user, `tester`, whose password and PIN the test
-//! run generates, one account in each environment with Doc 7, 7.2's default limits, and a health board this program
-//! reports into.
+//! run generates, one account in each environment with Doc 7, 7.2's default limits, closed trades and daily snapshots
+//! in Virtual and Paper for the journal and the review (B42), and a health board this program reports into.
 //!
 //! - 127.0.0.1:18740: the dashboard (`ui/dist`) and the API behind the Host allowlist, as tradingd serves them.
 //! - 127.0.0.1:18741: the same API without the Host allowlist, to show what the allowlist stops.
@@ -11,7 +11,7 @@
 //!
 //! The ports are tradingd's 8740 plus 10000, so the tests run beside an installed service. The password and PIN come
 //! from TRADING_E2E_PASSWORD and TRADING_E2E_PIN; TRADING_E2E_UI names another dashboard folder.
-use api::backend::{MemoryBackend, StoredSet};
+use api::backend::{MemoryBackend, StoredDay, StoredSet, StoredTrade};
 use api::types::{Account, Env};
 use api::{Api, Config, Monitor};
 use axum::extract::{Request, State};
@@ -99,6 +99,114 @@ fn account(n: u128, env: Env) -> Account {
     }
 }
 
+/// 36 closed trades in Virtual and 12 in Paper from 2 to 27 November 2026, with every strategy, a trade with no
+/// strategy, stocks in USD and one in CAD, losses, a flat trade and an overnight hold, so each filter and grouping
+/// of the review has something to show. Live has none.
+fn trades() -> Vec<StoredTrade> {
+    const SYMBOLS: [(&str, &str); 4] = [
+        ("AAPL", "USD"),
+        ("MSFT", "USD"),
+        ("NVDA", "USD"),
+        ("SHOP", "CAD"),
+    ];
+    const STRATEGIES: [Option<(&str, i32)>; 5] = [
+        Some(("ORB", 1)),
+        Some(("VWAP_RECLAIM", 1)),
+        Some(("TREND_PULLBACK", 1)),
+        Some(("BREAKOUT_SWING", 1)),
+        None,
+    ];
+    const REGIMES: [Option<&str>; 3] = [Some("TREND_UP"), Some("RANGE"), None];
+    let start: chrono::DateTime<chrono::Utc> = "2026-11-02T15:00:00Z".parse().unwrap();
+    (0..48_u32)
+        .map(|n| {
+            let (env, account) = if n < 36 {
+                (Env::Virtual, 1)
+            } else {
+                (Env::Paper, 2)
+            };
+            let i = usize::try_from(n).unwrap();
+            let (symbol, currency) = SYMBOLS[i % 4];
+            let strategy = STRATEGIES[(i / 2) % 5];
+            let overnight = n % 7 == 3;
+            let held = if overnight {
+                1_110
+            } else {
+                25 + i64::from(n % 5) * 30
+            };
+            // 17 hours apart, so the closes walk through every weekday and hour of the session
+            let closed = start + chrono::Duration::hours(i64::from(n % 36) * 17);
+            let cents = [1_234_i64, -875, 4_210, 0, -1_590, 655, 2_005, -3_120, 990][i % 9];
+            let cad = Decimal::new(cents * 100 + i64::from(n % 3) * 25, 4);
+            StoredTrade {
+                trade_id: Uuid::from_u128(0x7000 + u128::from(n)),
+                account_id: Uuid::from_u128(account),
+                account_name: format!("{} test account", env.as_path()),
+                env,
+                bot_name: Some("Bot 1".into()),
+                symbol: symbol.into(),
+                currency: currency.into(),
+                strategy: strategy.map(|(c, _)| c.to_string()),
+                strategy_version: strategy.map(|(_, v)| v),
+                regime: REGIMES[i % 3].map(str::to_string),
+                opened_utc: closed - chrono::Duration::minutes(held),
+                closed_utc: closed,
+                max_qty: Decimal::from(10 + n % 4 * 5),
+                avg_entry_price: Decimal::new(23_145 + i64::from(n) * 100, 2),
+                avg_exit_price: Decimal::new(23_145 + i64::from(n) * 100 + cents / 10, 2),
+                gross_pnl: Some(Decimal::new(cents + 207, 2)),
+                fees: Decimal::new(207, 2),
+                net_pnl: Decimal::new(cents, 2),
+                trading_pnl_cad: (currency == "USD").then_some(cad),
+                fx_rate_at_close: (currency == "USD").then(|| Decimal::new(13_987, 4)),
+                holding_minutes: Some(i32::try_from(held).unwrap()),
+                held_overnight: overnight,
+                entry_reason: "Scripted for the browser tests".into(),
+                exit_reason: if cents < 0 { "STOP" } else { "TARGET" }.into(),
+                exit_note: None,
+                mae_pct: Some(Decimal::new(-41, 2)),
+                mfe_pct: Some(Decimal::new(93, 2)),
+            }
+        })
+        .collect()
+}
+
+/// Virtual's and Paper's equity for the weekdays from 23 to 27 November 2026.
+fn days() -> Vec<StoredDay> {
+    let mut v = Vec::new();
+    for (i, day) in [
+        "2026-11-23",
+        "2026-11-24",
+        "2026-11-25",
+        "2026-11-26",
+        "2026-11-27",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let i = i64::try_from(i).unwrap();
+        for (n, env, equity) in [(1_u128, Env::Virtual, 25_000_i64), (2, Env::Paper, 100_000)] {
+            let pnl = [12_340_i64, -8_750, 42_100, 0, -15_900][usize::try_from(i).unwrap()];
+            v.push(StoredDay {
+                account_id: Uuid::from_u128(n),
+                account_name: format!("{} test account", env.as_path()),
+                env,
+                as_of: day.parse().unwrap(),
+                equity_cad: Decimal::new(equity * 10_000 + i * 2_970_000, 4),
+                realized_trading_pnl_cad: Decimal::new(pnl, 4),
+                unrealized_pnl_cad: Decimal::ZERO,
+                fx_pnl_cad: Decimal::new(-1_250 + i * 300, 4),
+                fees_cad: Decimal::new(57_900, 4),
+                high_water_mark_cad: Decimal::new(equity * 10_000 + i * 2_970_000, 4),
+                drawdown_pct: Decimal::ZERO,
+                open_positions: 0,
+                trades_closed: 2,
+            });
+        }
+    }
+    v
+}
+
 fn secret(name: &str) -> Secret {
     Secret::new(std::env::var(name).unwrap_or_else(|_| {
         panic!("set {name}; ui/playwright.config.ts generates it for each run")
@@ -168,6 +276,8 @@ async fn main() {
             });
             m.accounts.insert(a.account_id, a);
         }
+        m.trades = trades();
+        m.days = days();
     }
     let config = |port: u16| Config {
         allowed_hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")],

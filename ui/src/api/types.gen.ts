@@ -5,6 +5,8 @@
  */
 export type Account = { accountId: string, env: Env, name: string, baseCurrency: string, brokerAccountCode: string | null, startingCapital: string | null, status: string, createdUtc: string, };
 
+export type AccountEquity = { accountId: string, accountName: string, days: Array<EquityDay>, };
+
 /**
  * One account's limits.
  */
@@ -100,6 +102,11 @@ ageMs: number | null, ttlMs: number, };
 export type CheckState = "healthy" | "degraded" | "down" | "missing" | "stale" | "fromTheFuture";
 
 /**
+ * The trades that closed on one New York session date.
+ */
+export type DayPnl = { date: string, trades: number, netCad: string, };
+
+/**
  * An environment, as the paths spell it (`/api/v1/env/{env}/...`).
  */
 export type Env = "virtual" | "paper" | "live";
@@ -111,14 +118,53 @@ export type Env = "virtual" | "paper" | "live";
 export type EnvGates = { env: Env, entries: GateView, sending: GateView, };
 
 /**
+ * `GET /api/v1/env/{env}/equity-curve`: each account's days from `from` to `to`, both included, oldest first. The
+ * whole account's, whatever strategy or stock the review shows.
+ */
+export type EquityCurve = { env: Env, from: string | null, to: string | null, 
+/**
+ * Virtual's money is simulated (criterion 8).
+ */
+simulated: boolean, accounts: Array<AccountEquity>, };
+
+/**
+ * One account's day (`trd.DailyAccountSnapshot`), in CAD to the cent.
+ */
+export type EquityDay = { date: string, equityCad: string, 
+/**
+ * The day's realized trading P&L, without currency moves.
+ */
+tradingPnlCad: string, unrealizedPnlCad: string, 
+/**
+ * What currency moves added or took away.
+ */
+fxPnlCad: string, feesCad: string, highWaterMarkCad: string, drawdownPct: string, openPositions: number, tradesClosed: number, };
+
+/**
  * A gate, open or blocked with every reason, not only the first.
  */
 export type GateView = { open: boolean, reasons: Array<string>, };
 
 /**
+ * One group of the review. `filter` is the value the journal's filter of the same name takes to show these trades,
+ * when there is one: a strategy's code or a symbol.
+ */
+export type Group = { key: string, label: string, filter: string | null, stats: Stats, };
+
+/**
+ * How `GET /api/v1/env/{env}/performance` groups the trades.
+ */
+export type GroupBy = "strategy" | "stock" | "regime" | "weekday" | "overnight";
+
+/**
  * `GET /api/v1/health`: up or down only, for the watchdog, with no login and no details.
  */
 export type Health = { status: string, };
+
+/**
+ * `GET /api/v1/env/{env}/trades`: the closed trades that match, oldest close first, and their totals.
+ */
+export type Journal = { env: Env, filters: TradeFilters, trades: Array<TradeRow>, totals: Totals, };
 
 /**
  * How the Settings page shows and checks one limit, in the order it shows them. The ranges are the database's.
@@ -231,6 +277,34 @@ export type Problem = { type: string, title: string, status: number, code: strin
 fields?: Array<string>, };
 
 /**
+ * `GET /api/v1/env/{env}/performance`: the figures for every trade the filters keep, the same for each group, and
+ * the result of each day. `total.totals` equals the journal's `totals` for the same filters (criterion 10).
+ */
+export type Review = { env: Env, filters: TradeFilters, groupBy: GroupBy, total: Stats, groups: Array<Group>, daily: Array<DayPnl>, };
+
+/**
+ * The review's figures for a set of trades (JRN-3). Amounts in CAD to the cent; losses are negative. A figure that
+ * needs a trade of a kind there isn't (an average loss with no losing trade) is null.
+ */
+export type Stats = { totals: Totals, 
+/**
+ * Winning trades in percent of the trades with a CAD result, to one decimal place.
+ */
+winRatePct: string | null, grossWinCad: string, grossLossCad: string, avgWinCad: string | null, avgLossCad: string | null, 
+/**
+ * Gross wins over gross losses, to two decimal places; null with no losing trade.
+ */
+profitFactor: string | null, 
+/**
+ * The average result of a trade.
+ */
+expectancyCad: string | null, 
+/**
+ * The deepest fall of the trades' running total from its highest point, in close order; 0 or more.
+ */
+maxDrawdownCad: string, avgHoldingMinutes: number | null, overnight: number, };
+
+/**
  * `GET /api/v1/status`: everything on the health page (Doc 4, 4.4; Doc 10, 10.5 and 10.9).
  */
 export type StatusReport = { 
@@ -246,6 +320,41 @@ checks: Array<CheckRow>,
  * Each environment's gates, with every reason a gate is blocked.
  */
 environments: Array<EnvGates>, };
+
+/**
+ * The totals the journal shows and the review repeats for the same filters (criterion 10). Amounts in CAD add the
+ * trades' amounts to the cent, as the rows show them; a trade with no CAD result counts in `trades` and
+ * `withoutCad` only.
+ */
+export type Totals = { trades: number, withoutCad: number, wins: number, losses: number, netCad: string, feesCad: string, };
+
+/**
+ * The filters the journal, the review and the export share (Doc 4: `?from=&to=&strategy=&symbol=`), as the API
+ * applied them. Dates are New York session dates of the close, both included; a filter left out keeps every trade.
+ */
+export type TradeFilters = { from: string | null, to: string | null, 
+/**
+ * A strategy's code, every version.
+ */
+strategy: string | null, symbol: string | null, };
+
+/**
+ * One closed round trip (`trd.Trade`, JRN-1). Prices and P&L in the stock's currency, `netCad` and `feesCad` in CAD
+ * cents at the closing rate (Doc 3, 3.10).
+ */
+export type TradeRow = { tradeId: string, accountId: string, accountName: string, botName: string | null, symbol: string, currency: string, strategy: string | null, strategyVersion: number | null, regime: string | null, openedUtc: string, closedUtc: string, 
+/**
+ * The New York date of the close, which the date filters use.
+ */
+sessionDate: string, qty: string, avgEntryPrice: string, avgExitPrice: string, grossPnl: string | null, fees: string, netPnl: string, fxRateAtClose: string | null, 
+/**
+ * The trading P&L in CAD, to the cent; null when the trade has none yet (a USD trade with no closing rate).
+ */
+netCad: string | null, feesCad: string | null, holdingMinutes: number | null, heldOvernight: boolean, entryReason: string, exitReason: string, exitNote: string | null, maePct: string | null, mfePct: string | null, 
+/**
+ * A Virtual trade: simulated fills, never at IBKR (criterion 8).
+ */
+simulated: boolean, };
 
 /**
  * What the UI may send over the WebSocket.

@@ -172,6 +172,10 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             "/v1/env/{env}/limits",
             get(routes::limits::<B>).post(routes::change_limits::<B>),
         )
+        .route("/v1/env/{env}/trades", get(routes::trades::<B>))
+        .route("/v1/env/{env}/trades.csv", get(routes::trades_csv::<B>))
+        .route("/v1/env/{env}/performance", get(routes::performance::<B>))
+        .route("/v1/env/{env}/equity-curve", get(routes::equity_curve::<B>))
         .route("/v1/status", get(routes::status::<B>))
         .route("/v1/audit", get(routes::audit::<B>))
         .route("/v1/audit/verify", post(routes::audit_verify::<B>))

@@ -12,6 +12,8 @@ const NAME: Record<Env, string> = { virtual: 'Virtual', paper: 'Paper', live: 'L
 const COLOUR: Record<Env, string> = { virtual: 'rgb(31, 95, 191)', paper: 'rgb(184, 110, 0)', live: 'rgb(198, 40, 40)' }
 const PAGES: [string, RegExp][] = [
   ['', /overview$/],
+  ['journal', /journal$/],
+  ['review', /review$/],
   ['health', /health$/],
   ['audit', /^Audit log$/],
   ['settings', /settings$/],

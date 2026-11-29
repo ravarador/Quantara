@@ -1,12 +1,12 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
 use crate::backend::{
-    Backend, BackendError, ChainCheck, IdKind, LimitsSnapshot, LimitsWrite, Res, StoredSet,
-    UserRecord, WrittenSet,
+    Backend, BackendError, ChainCheck, IdKind, LimitsSnapshot, LimitsWrite, Res, StoredDay,
+    StoredSet, StoredTrade, TradeQuery, UserRecord, WrittenSet,
 };
 use crate::types::{Account, AuditEntry, Env, Order};
-use chrono::{DateTime, Utc};
-use store::{Pool, StoreError, limits, tables, views};
+use chrono::{DateTime, NaiveDate, Utc};
+use store::{Pool, StoreError, journal, limits, tables, views};
 use uuid::Uuid;
 
 pub struct SqlBackend {
@@ -227,5 +227,70 @@ impl Backend for SqlBackend {
             rows_checked,
             last_hash,
         })
+    }
+
+    async fn trades(&self, env: Env, q: &TradeQuery) -> Res<Vec<StoredTrade>> {
+        let rows = with_conn!(self, c => journal::trades(c, env.domain().as_str(), q))?;
+        rows.into_iter()
+            .map(|t| {
+                Ok(StoredTrade {
+                    trade_id: Uuid::from_u128(t.trade_id),
+                    account_id: Uuid::from_u128(t.account_id),
+                    account_name: t.account_name,
+                    env: env_from_db(&t.env)?,
+                    bot_name: t.bot_name,
+                    symbol: t.symbol,
+                    currency: t.currency,
+                    strategy: t.strategy,
+                    strategy_version: t.strategy_version,
+                    regime: t.regime,
+                    opened_utc: t.opened_utc,
+                    closed_utc: t.closed_utc,
+                    max_qty: t.max_qty,
+                    avg_entry_price: t.avg_entry_price,
+                    avg_exit_price: t.avg_exit_price,
+                    gross_pnl: t.gross_pnl,
+                    fees: t.fees,
+                    net_pnl: t.net_pnl,
+                    trading_pnl_cad: t.trading_pnl_cad,
+                    fx_rate_at_close: t.fx_rate_at_close,
+                    holding_minutes: t.holding_minutes,
+                    held_overnight: t.held_overnight,
+                    entry_reason: t.entry_reason,
+                    exit_reason: t.exit_reason,
+                    exit_note: t.exit_note,
+                    mae_pct: t.mae_pct,
+                    mfe_pct: t.mfe_pct,
+                })
+            })
+            .collect()
+    }
+
+    async fn days(
+        &self,
+        env: Env,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Res<Vec<StoredDay>> {
+        let rows = with_conn!(self, c => journal::days(c, env.domain().as_str(), from, to))?;
+        rows.into_iter()
+            .map(|d| {
+                Ok(StoredDay {
+                    account_id: Uuid::from_u128(d.account_id),
+                    account_name: d.account_name,
+                    env: env_from_db(&d.env)?,
+                    as_of: d.as_of,
+                    equity_cad: d.equity_cad,
+                    realized_trading_pnl_cad: d.realized_trading_pnl_cad,
+                    unrealized_pnl_cad: d.unrealized_pnl_cad,
+                    fx_pnl_cad: d.fx_pnl_cad,
+                    fees_cad: d.fees_cad,
+                    high_water_mark_cad: d.high_water_mark_cad,
+                    drawdown_pct: d.drawdown_pct,
+                    open_positions: d.open_positions,
+                    trades_closed: d.trades_closed,
+                })
+            })
+            .collect()
     }
 }

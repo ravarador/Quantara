@@ -912,3 +912,357 @@ async fn limits_on_real_rows_lower_at_once_and_raise_after_the_databases_cooling
     assert_eq!(effective_limits(&db).await[1], (2, 3, 30, true));
     db.drop_db().await;
 }
+
+/// Closed trades for the journal test, as the in-memory backend keeps them: in all three environments, at the edges
+/// of New York's days (winter and summer, and the morning the clocks went back), in USD and CAD, one with no CAD
+/// result, with and without a strategy, a bot and a regime.
+fn journal_trades() -> Vec<api::backend::StoredTrade> {
+    use api::types::Env;
+    use chrono::{DateTime, Duration, Utc};
+    use rust_decimal::Decimal;
+    let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+    let closes = [
+        "2026-10-29T19:59:59.999Z",
+        "2026-10-30T03:59:59.999Z",
+        "2026-10-30T04:00:00.000Z",
+        "2026-11-01T05:30:00.000Z",
+        "2026-11-01T06:30:00.000Z",
+        "2026-11-20T15:00:00.000Z",
+        "2026-11-20T15:00:00.000Z",
+        "2026-11-27T20:59:00.123Z",
+        "2026-11-28T04:59:59.999Z",
+        "2026-11-28T05:00:00.000Z",
+    ];
+    let mut v = Vec::new();
+    for n in 0..60_u32 {
+        let i = usize::try_from(n).unwrap();
+        let (env, account, account_name) = match n % 4 {
+            0 | 1 => (Env::Virtual, 1_u128, "Virtual"),
+            2 => (Env::Paper, 2, "Paper"),
+            _ => (Env::Live, 3, "Live"),
+        };
+        let closed = at(closes[i % closes.len()]) + Duration::minutes(i64::from(n / 10) * 7);
+        let (symbol, currency) = [("AAPL", "USD"), ("SHOP", "CAD"), ("MSFT", "USD")][i % 3];
+        let strategy = [
+            Some(("ORB", 1)),
+            Some(("ORB", 2)),
+            Some(("VWAP_RECLAIM", 1)),
+            None,
+        ][(i / 3) % 4];
+        let cents = [
+            1_234_i64, -875, 4_210, 0, -1_590, 655, 2_005, -3_120, 991, -5,
+        ][i % 10];
+        let held = if n % 6 == 1 {
+            1_500
+        } else {
+            15 + i64::from(n % 9) * 20
+        };
+        v.push(api::backend::StoredTrade {
+            trade_id: uuid::Uuid::from_u128(
+                0x00AB_0000_0000_4000_8000_0000_0000_0000 + u128::from(n),
+            ),
+            account_id: uuid::Uuid::from_u128(0x0002_0000_0000_0000 + account),
+            account_name: account_name.into(),
+            env,
+            bot_name: (env == Env::Virtual).then(|| "Bot 1".to_string()),
+            symbol: symbol.into(),
+            currency: currency.into(),
+            strategy: strategy.map(|(c, _)| c.to_string()),
+            strategy_version: strategy.map(|(_, v)| v),
+            regime: [Some("TREND_UP"), Some("RANGE"), None][i % 3].map(str::to_string),
+            opened_utc: closed - Duration::minutes(held),
+            closed_utc: closed,
+            max_qty: Decimal::from(5 + n % 3 * 5),
+            avg_entry_price: Decimal::new(23_145 + i64::from(n), 2),
+            avg_exit_price: Decimal::new(23_145 + i64::from(n) + cents / 10, 2),
+            gross_pnl: Some(Decimal::new(cents + 207, 2)),
+            fees: Decimal::new(207 + i64::from(n % 4), 2),
+            net_pnl: Decimal::new(cents, 2),
+            // a CAD stock's own net P&L is its CAD result; trade 7 is a USD trade with neither a result nor a rate
+            trading_pnl_cad: (currency == "USD" && n != 7)
+                .then(|| Decimal::new(cents * 140 + 5, 4)),
+            fx_rate_at_close: (currency == "USD" && n != 7).then(|| Decimal::new(139_812_345, 8)),
+            holding_minutes: Some(i32::try_from(held).unwrap()),
+            held_overnight: held > 400,
+            entry_reason: format!("Entry {n}, with a comma, and a \"quote\""),
+            exit_reason: if cents < 0 { "STOP" } else { "TARGET" }.into(),
+            exit_note: (n % 5 == 0).then(|| "=1+1".to_string()),
+            mae_pct: Some(Decimal::new(-41 - i64::from(n), 4)),
+            mfe_pct: Some(Decimal::new(93 + i64::from(n), 4)),
+        });
+    }
+    v
+}
+
+fn journal_days() -> Vec<api::backend::StoredDay> {
+    use api::types::Env;
+    use rust_decimal::Decimal;
+    let mut v = Vec::new();
+    for (i, day) in ["2026-11-25", "2026-11-26", "2026-11-27"]
+        .iter()
+        .enumerate()
+    {
+        let i = i64::try_from(i).unwrap();
+        for (account, env, name) in [(1_u128, Env::Virtual, "Virtual"), (2, Env::Paper, "Paper")] {
+            v.push(api::backend::StoredDay {
+                account_id: uuid::Uuid::from_u128(0x0002_0000_0000_0000 + account),
+                account_name: name.into(),
+                env,
+                as_of: day.parse().unwrap(),
+                equity_cad: Decimal::new(250_000_000 + i * 123_457, 4),
+                realized_trading_pnl_cad: Decimal::new(12_345 - i * 10_000, 4),
+                unrealized_pnl_cad: Decimal::new(-12_350, 4),
+                fx_pnl_cad: Decimal::new(-505 + i, 4),
+                fees_cad: Decimal::new(35_000, 4),
+                high_water_mark_cad: Decimal::new(251_000_000, 4),
+                drawdown_pct: Decimal::new(4_050, 4),
+                open_positions: 1,
+                trades_closed: 2,
+            });
+        }
+    }
+    v
+}
+
+fn sql_text(s: &str) -> String {
+    format!("N'{}'", s.replace('\'', "''"))
+}
+
+fn sql_or_null<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| "NULL".into(), |x| x.to_string())
+}
+
+/// The rows behind [`journal_trades`] and [`journal_days`], with the instruments, strategies and bot they name, an
+/// open trade, which the journal leaves out, and a trade closing on 27 Nov in each environment's other accounts.
+fn journal_fixtures(
+    trades: &[api::backend::StoredTrade],
+    days: &[api::backend::StoredDay],
+) -> String {
+    let mut sql = String::from(
+        "INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency) VALUES
+          ('00000000-0000-0000-0001-000000000002', 'SHOP', 'TSX', 'CAD'),
+          ('00000000-0000-0000-0001-000000000003', 'MSFT', 'NASDAQ', 'USD');
+         INSERT ref.Strategy (StrategyId, Code, Version, Horizon, Description, EnvelopeJson, DefaultParamsJson, CodeHash) VALUES
+          ('00000000-0000-0000-0008-000000000001', 'ORB', 1, 'INTRADAY', N'ORB', N'{}', N'{}', 0x01),
+          ('00000000-0000-0000-0008-000000000002', 'ORB', 2, 'INTRADAY', N'ORB', N'{}', N'{}', 0x02),
+          ('00000000-0000-0000-0008-000000000003', 'VWAP_RECLAIM', 1, 'INTRADAY', N'VWAP', N'{}', N'{}', 0x03);
+         INSERT trd.Bot (BotId, AccountId, Env, Name) VALUES
+          ('00000000-0000-0000-0009-000000000001', '00000000-0000-0000-0002-000000000001', 'VIRTUAL', N'Bot 1');
+        ",
+    );
+    let instrument = |s: &str| match s {
+        "AAPL" => "'00000000-0000-0000-0001-000000000001'",
+        "SHOP" => "'00000000-0000-0000-0001-000000000002'",
+        _ => "'00000000-0000-0000-0001-000000000003'",
+    };
+    let strategy = |s: Option<&str>, v: Option<i32>| match (s, v) {
+        (Some("ORB"), Some(1)) => "'00000000-0000-0000-0008-000000000001'",
+        (Some("ORB"), Some(2)) => "'00000000-0000-0000-0008-000000000002'",
+        (Some(_), _) => "'00000000-0000-0000-0008-000000000003'",
+        (None, _) => "NULL",
+    };
+    let time =
+        |t: chrono::DateTime<chrono::Utc>| format!("'{}'", t.format("%Y-%m-%dT%H:%M:%S%.3f"));
+    for t in trades {
+        sql.push_str(&format!(
+            "INSERT trd.Trade (TradeId, AccountId, Env, BotId, InstrumentId, EntryStrategyId, RegimeAtEntry, Currency,
+                OpenedUtc, ClosedUtc, MaxQty, AvgEntryPrice, AvgExitPrice, GrossPnlNative, FeesNative, NetPnlNative,
+                TradingPnlCad, FxRateAtClose, HoldingMinutes, HeldOvernight, EntryReason, ExitReason, ExitNote, MaePct, MfePct)
+             VALUES ('{}', '{}', '{}', {}, {}, {}, {}, '{}', {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, '{}', {}, {}, {});\n",
+            t.trade_id,
+            t.account_id,
+            t.env.domain().as_str(),
+            if t.bot_name.is_some() { "'00000000-0000-0000-0009-000000000001'" } else { "NULL" },
+            instrument(&t.symbol),
+            strategy(t.strategy.as_deref(), t.strategy_version),
+            t.regime.as_deref().map_or_else(|| "NULL".into(), |r| format!("'{r}'")),
+            t.currency,
+            time(t.opened_utc),
+            time(t.closed_utc),
+            t.max_qty,
+            t.avg_entry_price,
+            t.avg_exit_price,
+            sql_or_null(t.gross_pnl),
+            t.fees,
+            t.net_pnl,
+            sql_or_null(t.trading_pnl_cad),
+            sql_or_null(t.fx_rate_at_close),
+            sql_or_null(t.holding_minutes),
+            u8::from(t.held_overnight),
+            sql_text(&t.entry_reason),
+            t.exit_reason,
+            t.exit_note.as_deref().map_or_else(|| "NULL".into(), sql_text),
+            sql_or_null(t.mae_pct),
+            sql_or_null(t.mfe_pct),
+        ));
+    }
+    // Still open: never in the journal, whatever the filters.
+    sql.push_str(
+        "INSERT trd.Trade (TradeId, AccountId, Env, InstrumentId, Currency, OpenedUtc, MaxQty, AvgEntryPrice, EntryReason)
+         VALUES ('00000000-0000-0000-000a-000000000001', '00000000-0000-0000-0002-000000000001', 'VIRTUAL',
+                 '00000000-0000-0000-0001-000000000001', 'USD', '2026-11-27T15:00:00', 10, 231.45, N'open');\n",
+    );
+    for d in days {
+        sql.push_str(&format!(
+            "INSERT trd.DailyAccountSnapshot (AccountId, Env, AsOfDate, CashCad, CashUsd, MarketValueUsd, UsdCadRate, RateSource,
+                EquityCad, RealizedTradingPnlCad, UnrealizedPnlCad, FxPnlCad, FeesCad, HighWaterMarkCad, DrawdownPct,
+                OpenPositions, TradesClosed, CalcVersion)
+             VALUES ('{}', '{}', '{}', 1000, 0, 0, 1.4, 'TEST', {}, {}, {}, {}, {}, {}, {}, {}, {}, 'test');\n",
+            d.account_id,
+            d.env.domain().as_str(),
+            d.as_of,
+            d.equity_cad,
+            d.realized_trading_pnl_cad,
+            d.unrealized_pnl_cad,
+            d.fx_pnl_cad,
+            d.fees_cad,
+            d.high_water_mark_cad,
+            d.drawdown_pct,
+            d.open_positions,
+            d.trades_closed,
+        ));
+    }
+    sql
+}
+
+/// Criterion 10 on real rows, read as the service's own login: for every filter, the SQL backend's journal, review,
+/// export and equity curve answer exactly as the in-memory backend does on the same trades (whose answers
+/// `tests/review.rs` checks), and the review's totals equal the journal's. The open trade never shows.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_journal_and_the_review_on_real_rows_agree_for_every_filter() {
+    let db = TestDb::create("journal").await;
+    let (trades, days) = (journal_trades(), journal_days());
+    let mut admin = db.admin().await;
+    batch(&mut admin, FIXTURES).await;
+    batch(&mut admin, &journal_fixtures(&trades, &days)).await;
+    drop(admin);
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let pool = db.engine_pool().await;
+    let sql = api::Api::new(SqlBackend::new(pool.clone()), config());
+    let sql_cookie = signed_in(&api::router(sql.clone(), true)).await;
+    let (memory, b) = setup();
+    {
+        let mut m = b.0.lock().unwrap();
+        m.trades = trades.clone();
+        m.days = days.clone();
+    }
+    let memory_cookie = signed_in(&app(&memory)).await;
+    // Each request on a router of its own, sharing the sessions: the API takes 20 requests a second (Doc 4, 4.8).
+    let ask_sql = |uri: String| {
+        let mut fresh = api::Api::new(SqlBackend::new(pool.clone()), config());
+        fresh.sessions = sql.sessions.clone();
+        let c = sql_cookie.clone();
+        async move {
+            send(
+                &api::router(fresh, true),
+                browser("GET", &uri, Some(&c), ""),
+            )
+            .await
+        }
+    };
+    let ask_memory = |uri: String| {
+        let mut fresh = api::Api::new(b.clone(), config());
+        fresh.sessions = memory.sessions.clone();
+        let c = memory_cookie.clone();
+        async move { send(&app(&fresh), browser("GET", &uri, Some(&c), "")).await }
+    };
+
+    let dates = [
+        (None, None),
+        (Some("2026-10-29"), Some("2026-10-29")),
+        (Some("2026-10-30"), None),
+        (Some("2026-11-01"), Some("2026-11-01")),
+        (None, Some("2026-11-27")),
+        (Some("2026-11-28"), None),
+    ];
+    let (mut checked, mut counted) = (0, 0);
+    for env in ["virtual", "paper", "live"] {
+        for (from, to) in dates {
+            for strategy in [None, Some("orb"), Some("VWAP_RECLAIM"), Some("NONE")] {
+                for symbol in [None, Some("AAPL"), Some("SHOP")] {
+                    let mut q = Vec::new();
+                    for (k, v) in [
+                        ("from", from),
+                        ("to", to),
+                        ("strategy", strategy),
+                        ("symbol", symbol),
+                    ] {
+                        if let Some(v) = v {
+                            q.push(format!("{k}={v}"));
+                        }
+                    }
+                    let q = q.join("&");
+                    let journal = format!("/api/v1/env/{env}/trades?{q}");
+                    let (s, m) = (
+                        ask_sql(journal.clone()).await,
+                        ask_memory(journal.clone()).await,
+                    );
+                    assert_eq!(s.status, StatusCode::OK, "{journal}: {}", s.text);
+                    assert_eq!(
+                        s.json, m.json,
+                        "{journal}: the database's journal and memory's differ"
+                    );
+                    counted += s.json["trades"].as_array().unwrap().len();
+                    for by in ["strategy", "stock", "regime", "weekday", "overnight"] {
+                        let review = format!("/api/v1/env/{env}/performance?{q}&groupBy={by}");
+                        let r = ask_sql(review.clone()).await;
+                        assert_eq!(r.status, StatusCode::OK, "{review}: {}", r.text);
+                        assert_eq!(
+                            r.json["total"]["totals"], s.json["totals"],
+                            "criterion 10: {review}"
+                        );
+                        assert_eq!(r.json, ask_memory(review.clone()).await.json, "{review}");
+                    }
+                    let csv = format!("/api/v1/env/{env}/trades.csv?{q}");
+                    let (s, m) = (ask_sql(csv.clone()).await, ask_memory(csv.clone()).await);
+                    assert_eq!(s.status, StatusCode::OK, "{csv}: {}", s.text);
+                    assert_eq!(s.text, m.text, "{csv}");
+                    checked += 1;
+                }
+            }
+            let curve = format!(
+                "/api/v1/env/{env}/equity-curve?{}",
+                [("from", from), ("to", to)]
+                    .iter()
+                    .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
+                    .collect::<Vec<_>>()
+                    .join("&")
+            );
+            let (s, m) = (
+                ask_sql(curve.clone()).await,
+                ask_memory(curve.clone()).await,
+            );
+            assert_eq!(s.status, StatusCode::OK, "{curve}: {}", s.text);
+            assert_eq!(s.json, m.json, "{curve}");
+        }
+    }
+    assert_eq!(checked, 3 * 6 * 4 * 3);
+    assert!(
+        counted > 300,
+        "not vacuous: {counted} trades across the filters"
+    );
+
+    // The whole of each environment: every closed trade once, the open one never.
+    let mut seen = 0;
+    for env in ["virtual", "paper", "live"] {
+        let j = ask_sql(format!("/api/v1/env/{env}/trades")).await.json;
+        let rows = j["trades"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .all(|t| t["tradeId"] != "00000000-0000-0000-000a-000000000001")
+        );
+        assert!(rows.iter().all(|t| t["simulated"] == (env == "virtual")));
+        seen += rows.len();
+    }
+    assert_eq!(seen, trades.len());
+    let e = ask_sql("/api/v1/env/virtual/equity-curve".into())
+        .await
+        .json;
+    assert_eq!(e["accounts"][0]["days"][0]["equityCad"], "25000.00");
+    assert_eq!(e["accounts"][0]["days"][1]["equityCad"], "25012.35");
+    db.drop_db().await;
+}

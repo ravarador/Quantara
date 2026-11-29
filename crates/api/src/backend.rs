@@ -2,7 +2,8 @@
 //! database; the tests use [`MemoryBackend`], which keeps the same rules in memory.
 
 use crate::types::{Account, AuditEntry, Env, Order};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -96,6 +97,71 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         w: &LimitsWrite,
     ) -> impl Future<Output = Res<Option<Vec<WrittenSet>>>> + Send;
+    /// The environment's closed trades that match `q`, at most `q.limit` of them, in no set order.
+    fn trades(
+        &self,
+        env: Env,
+        q: &TradeQuery,
+    ) -> impl Future<Output = Res<Vec<StoredTrade>>> + Send;
+    /// The environment's daily snapshots from `from` to `to`, both included, oldest first.
+    fn days(
+        &self,
+        env: Env,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> impl Future<Output = Res<Vec<StoredDay>>> + Send;
+}
+
+pub use store::journal::TradeQuery;
+
+/// One closed round trip (`trd.Trade`), with the names the journal shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTrade {
+    pub trade_id: Uuid,
+    pub account_id: Uuid,
+    pub account_name: String,
+    pub env: Env,
+    pub bot_name: Option<String>,
+    pub symbol: String,
+    pub currency: String,
+    pub strategy: Option<String>,
+    pub strategy_version: Option<i32>,
+    pub regime: Option<String>,
+    pub opened_utc: DateTime<Utc>,
+    pub closed_utc: DateTime<Utc>,
+    pub max_qty: Decimal,
+    pub avg_entry_price: Decimal,
+    pub avg_exit_price: Decimal,
+    pub gross_pnl: Option<Decimal>,
+    pub fees: Decimal,
+    pub net_pnl: Decimal,
+    pub trading_pnl_cad: Option<Decimal>,
+    pub fx_rate_at_close: Option<Decimal>,
+    pub holding_minutes: Option<i32>,
+    pub held_overnight: bool,
+    pub entry_reason: String,
+    pub exit_reason: String,
+    pub exit_note: Option<String>,
+    pub mae_pct: Option<Decimal>,
+    pub mfe_pct: Option<Decimal>,
+}
+
+/// One account's day (`trd.DailyAccountSnapshot`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDay {
+    pub account_id: Uuid,
+    pub account_name: String,
+    pub env: Env,
+    pub as_of: NaiveDate,
+    pub equity_cad: Decimal,
+    pub realized_trading_pnl_cad: Decimal,
+    pub unrealized_pnl_cad: Decimal,
+    pub fx_pnl_cad: Decimal,
+    pub fees_cad: Decimal,
+    pub high_water_mark_cad: Decimal,
+    pub drawdown_pct: Decimal,
+    pub open_positions: i32,
+    pub trades_closed: i32,
 }
 
 /// One stored limit set (`trd.RiskLimitSet`).
@@ -188,6 +254,10 @@ pub struct Memory {
     pub limit_sets: Vec<StoredSet>,
     /// Sets that another change writes just before the next saves, one each, to test a change that races another.
     pub racing: Vec<StoredSet>,
+    /// `trd.Trade`'s closed trades, in any order.
+    pub trades: Vec<StoredTrade>,
+    /// `trd.DailyAccountSnapshot`, in any order.
+    pub days: Vec<StoredDay>,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
 }
@@ -592,6 +662,56 @@ impl Backend for MemoryBackend {
                     })
                     .collect(),
             ))
+        })
+    }
+
+    async fn trades(&self, env: Env, q: &TradeQuery) -> Res<Vec<StoredTrade>> {
+        self.with(|m| {
+            let mut v: Vec<StoredTrade> = m
+                .trades
+                .iter()
+                .filter(|t| {
+                    t.env == env
+                        && q.closed_from.is_none_or(|f| t.closed_utc >= f)
+                        && q.closed_before.is_none_or(|b| t.closed_utc < b)
+                        && q.strategy
+                            .as_ref()
+                            .is_none_or(|s| t.strategy.as_ref() == Some(s))
+                        && q.symbol.as_ref().is_none_or(|s| &t.symbol == s)
+                })
+                .cloned()
+                .collect();
+            v.sort_by_key(|t| (t.closed_utc, t.trade_id));
+            v.truncate(usize::try_from(q.limit).unwrap_or(0));
+            Ok(v)
+        })
+    }
+
+    async fn days(
+        &self,
+        env: Env,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Res<Vec<StoredDay>> {
+        self.with(|m| {
+            let mut v: Vec<StoredDay> = m
+                .days
+                .iter()
+                .filter(|d| {
+                    d.env == env
+                        && from.is_none_or(|f| d.as_of >= f)
+                        && to.is_none_or(|t| d.as_of <= t)
+                })
+                .cloned()
+                .collect();
+            v.sort_by(|a, b| {
+                (a.as_of, &a.account_name, a.account_id).cmp(&(
+                    b.as_of,
+                    &b.account_name,
+                    b.account_id,
+                ))
+            });
+            Ok(v)
         })
     }
 }

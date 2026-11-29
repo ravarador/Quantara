@@ -131,7 +131,7 @@ export function chainVerdict(v: AuditVerdict) {
 /** The routes the requests asked for, in order, so a test can see what the page fetched. */
 export const asked: string[] = []
 
-function needsSession(): Response | null {
+export function needsSession(): Response | null {
   return state.signedIn ? null : problem(401, 'AUTH_REQUIRED', 'Sign in first')
 }
 

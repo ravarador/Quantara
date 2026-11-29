@@ -2,15 +2,16 @@
 
 use crate::auth::{COOKIE, PIN_LOCK_AFTER, PIN_LOCK_MINUTES};
 use crate::backend::{
-    Backend, BackendError, COOLING_OFF, IdKind, LimitsWrite, StoredSet, UserRecord,
+    Backend, BackendError, COOLING_OFF, IdKind, LimitsWrite, StoredSet, TradeQuery, UserRecord,
 };
 use crate::limits;
 use crate::problem::ApiError;
+use crate::review;
 use crate::server::Api;
 use crate::types::{
-    Account, AccountLimits, AuditPage, AuditVerdict, ChangePassword, ChangePin, Env, Health,
-    LimitSet, LimitValues, LimitsChange, LimitsSaved, LimitsView, LoginRequest, Me, Order,
-    StatusReport,
+    Account, AccountLimits, AuditPage, AuditVerdict, ChangePassword, ChangePin, Env, EquityCurve,
+    GroupBy, Health, Journal, LimitSet, LimitValues, LimitsChange, LimitsSaved, LimitsView,
+    LoginRequest, Me, Order, Review, StatusReport, TradeFilters, TradeRow,
 };
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -19,6 +20,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use chrono::NaiveDate;
 use ops::passwords;
 use ops::secrets::Secret;
 use serde::Deserialize;
@@ -632,4 +634,247 @@ pub async fn change_limits<B: Backend>(
     Err(ApiError::internal(
         "the limits kept changing while this change was saved",
     ))
+}
+
+/// The most closed trades one answer covers. Totals are never worked out on part of what matches: more than this
+/// is refused, and the page asks for a shorter range of dates.
+pub const MAX_TRADES: usize = 20_000;
+
+/// `?from=&to=&strategy=&symbol=` for the journal, the review and the export, and `groupBy` for the review. Empty
+/// values count as left out, as a form sends them; other parameters are ignored.
+#[derive(Debug, Default, Deserialize)]
+pub struct TradesQuery {
+    from: Option<String>,
+    to: Option<String>,
+    strategy: Option<String>,
+    symbol: Option<String>,
+    #[serde(rename = "groupBy")]
+    group_by: Option<String>,
+}
+
+fn bad_query(name: &str, detail: String) -> ApiError {
+    ApiError::Validation {
+        status: StatusCode::BAD_REQUEST,
+        detail,
+        fields: vec![name.to_string()],
+    }
+}
+
+fn given(v: Option<&String>) -> Option<&str> {
+    v.map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+fn date_of(name: &str, v: Option<&String>) -> Result<Option<NaiveDate>, ApiError> {
+    let Some(text) = given(v) else {
+        return Ok(None);
+    };
+    match NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+        Ok(d) if text.len() == 10 => Ok(Some(d)),
+        _ => Err(bad_query(
+            name,
+            format!("{name} must be a date such as 2026-11-27, not {text:?}"),
+        )),
+    }
+}
+
+/// A strategy's code or a symbol: capitals, digits and `_`, `.`, `-`, as `ref.Strategy` and `ref.Instrument` keep
+/// them. Lower case is taken and raised.
+fn code_of(name: &str, v: Option<&String>, max: usize) -> Result<Option<String>, ApiError> {
+    let Some(text) = given(v) else {
+        return Ok(None);
+    };
+    let up = text.to_ascii_uppercase();
+    let ok = up.len() <= max
+        && up
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
+    if ok {
+        Ok(Some(up))
+    } else {
+        Err(bad_query(
+            name,
+            format!("{name} must be up to {max} letters, digits, '_', '.' or '-', not {text:?}"),
+        ))
+    }
+}
+
+/// `from` and `to`, both included; `from` may not come after `to`.
+fn date_range(q: &TradesQuery) -> Result<(Option<NaiveDate>, Option<NaiveDate>), ApiError> {
+    let (from, to) = (
+        date_of("from", q.from.as_ref())?,
+        date_of("to", q.to.as_ref())?,
+    );
+    if let (Some(f), Some(t)) = (from, to)
+        && f > t
+    {
+        return Err(ApiError::Validation {
+            status: StatusCode::BAD_REQUEST,
+            detail: format!("from ({f}) is after to ({t})"),
+            fields: vec!["from".into(), "to".into()],
+        });
+    }
+    Ok((from, to))
+}
+
+fn trade_filters(q: &TradesQuery) -> Result<TradeFilters, ApiError> {
+    let (from, to) = date_range(q)?;
+    Ok(TradeFilters {
+        from,
+        to,
+        strategy: code_of("strategy", q.strategy.as_ref(), 32)?,
+        symbol: code_of("symbol", q.symbol.as_ref(), 16)?,
+    })
+}
+
+fn query_of(q: Result<Query<TradesQuery>, QueryRejection>) -> Result<TradesQuery, ApiError> {
+    q.map(|Query(q)| q)
+        .map_err(|e| ApiError::validation(StatusCode::BAD_REQUEST, e.body_text()))
+}
+
+/// The environment's closed trades the filters keep, in the journal's order, as the journal shows them.
+async fn journal_rows<B: Backend>(
+    st: &Api<B>,
+    env: Env,
+    f: &TradeFilters,
+) -> Result<Vec<TradeRow>, ApiError> {
+    let (closed_from, closed_before) = review::bounds(f.from, f.to);
+    let q = TradeQuery {
+        closed_from,
+        closed_before,
+        strategy: f.strategy.clone(),
+        symbol: f.symbol.clone(),
+        limit: i64::try_from(MAX_TRADES + 1).unwrap_or(i64::MAX),
+    };
+    let mut trades = st.backend.trades(env, &q).await?;
+    if let Some(t) = trades.iter().find(|t| t.env != env) {
+        return Err(ApiError::internal(format!(
+            "the backend returned trade {} of another environment",
+            t.trade_id
+        )));
+    }
+    if trades.len() > MAX_TRADES {
+        return Err(ApiError::Validation {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            detail: format!(
+                "More than {MAX_TRADES} trades match. Choose a shorter range of dates."
+            ),
+            fields: vec!["from".into(), "to".into()],
+        });
+    }
+    review::sort(&mut trades);
+    Ok(trades.iter().map(review::row).collect())
+}
+
+/// `GET /api/v1/env/{env}/trades`: the journal (JRN-1), every closed trade the filters keep with their totals.
+pub async fn trades<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    Path(env): Path<String>,
+    q: Result<Query<TradesQuery>, QueryRejection>,
+) -> Result<Json<Journal>, ApiError> {
+    let env = env_of(&env)?;
+    let filters = trade_filters(&query_of(q)?)?;
+    let rows = journal_rows(&st, env, &filters).await?;
+    Ok(Json(Journal {
+        env,
+        totals: review::totals(&rows),
+        filters,
+        trades: rows,
+    }))
+}
+
+fn group_by_of(v: Option<&String>) -> Result<GroupBy, ApiError> {
+    match given(v) {
+        None | Some("strategy") => Ok(GroupBy::Strategy),
+        Some("stock") => Ok(GroupBy::Stock),
+        Some("regime") => Ok(GroupBy::Regime),
+        Some("weekday") => Ok(GroupBy::Weekday),
+        Some("overnight") => Ok(GroupBy::Overnight),
+        Some(other) => Err(bad_query(
+            "groupBy",
+            format!("groupBy must be strategy, stock, regime, weekday or overnight, not {other:?}"),
+        )),
+    }
+}
+
+/// `GET /api/v1/env/{env}/performance`: the review (JRN-2, JRN-3) of the same trades the journal shows for the same
+/// filters, grouped by strategy unless `groupBy` says otherwise. Its totals are the journal's (criterion 10).
+pub async fn performance<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    Path(env): Path<String>,
+    q: Result<Query<TradesQuery>, QueryRejection>,
+) -> Result<Json<Review>, ApiError> {
+    let env = env_of(&env)?;
+    let q = query_of(q)?;
+    let filters = trade_filters(&q)?;
+    let group_by = group_by_of(q.group_by.as_ref())?;
+    let rows = journal_rows(&st, env, &filters).await?;
+    let (total, groups, daily) = review::review(&rows, group_by);
+    Ok(Json(Review {
+        env,
+        filters,
+        group_by,
+        total,
+        groups,
+        daily,
+    }))
+}
+
+/// `GET /api/v1/env/{env}/equity-curve?from=&to=`: each account's daily equity, trading P&L and FX P&L in CAD. It
+/// is the whole account's, so the strategy and symbol filters don't apply to it.
+pub async fn equity_curve<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    Path(env): Path<String>,
+    q: Result<Query<TradesQuery>, QueryRejection>,
+) -> Result<Json<EquityCurve>, ApiError> {
+    let env = env_of(&env)?;
+    let (from, to) = date_range(&query_of(q)?)?;
+    let days = st.backend.days(env, from, to).await?;
+    if let Some(d) = days.iter().find(|d| d.env != env) {
+        return Err(ApiError::internal(format!(
+            "the backend returned a day of account {} of another environment",
+            d.account_id
+        )));
+    }
+    Ok(Json(EquityCurve {
+        env,
+        from,
+        to,
+        simulated: env == Env::Virtual,
+        accounts: review::equity(&days),
+    }))
+}
+
+/// `GET /api/v1/env/{env}/trades.csv`: the journal's trades for the same filters, for your own analysis or your
+/// accountant (JRN-4). Its totals are the journal's.
+pub async fn trades_csv<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    Path(env): Path<String>,
+    q: Result<Query<TradesQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let env = env_of(&env)?;
+    let filters = trade_filters(&query_of(q)?)?;
+    let rows = journal_rows(&st, env, &filters).await?;
+    let span =
+        |d: Option<NaiveDate>, open: &str| d.map_or_else(|| open.to_string(), |d| d.to_string());
+    let name = format!(
+        "trades-{}-{}-to-{}.csv",
+        env.as_path(),
+        span(filters.from, "start"),
+        span(filters.to, "now")
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        review::csv(env, &rows),
+    )
+        .into_response())
 }

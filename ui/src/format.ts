@@ -21,6 +21,26 @@ export function when(utc: string): string {
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
 }
 
+const NEW_YORK = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+
+/** An instant from the API in New York's time, whatever this PC's zone: the clock of the trading session, which the
+ * journal's session dates are on too. "2026-11-28 09:30:05". */
+export function newYork(utc: string): string {
+  const d = new Date(utc)
+  if (Number.isNaN(d.getTime())) return utc
+  const part = Object.fromEntries(NEW_YORK.formatToParts(d).map((p) => [p.type, p.value]))
+  return `${part.year}-${part.month}-${part.day} ${part.hour}:${part.minute}:${part.second}`
+}
+
 /** A duration in milliseconds, rounded up the way the health board counts: "4 s", "2 min 5 s", "3 h 10 min". */
 export function duration(ms: number): string {
   const s = Math.ceil(ms / 1000)
