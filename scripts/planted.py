@@ -1254,6 +1254,13 @@ def main():
     code, out = run(["git", "status", "--porcelain"])
     if out.strip():
         sys.exit("files were not restored:\n" + out)
+    if crate == "browser":
+        # Each browser case builds ui/dist with its bug in it. ui/dist isn't tracked, so build it again from the
+        # restored files: `cargo run -p api --example e2e` serves whatever is there.
+        code, out = run([NPM, "--prefix", "ui", "run", "-s", "build"])
+        if code != 0:
+            sys.exit("ui/dist still holds the last case's bug; the build from the restored files failed:\n" + out)
+        print("ui/dist built again from the restored files", flush=True)
     alike = f", {same} change no result" if same else ""
     print(f"{caught} of {len(cases)} caught{alike}; working tree restored")
     return 1 if missed else 0
