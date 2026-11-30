@@ -1,5 +1,6 @@
 //! Reliability and security pieces of the service (Doc 10), testable without Windows or IBKR.
 //!
+//! * [`arming`]: Live's arming, in memory only, so every start is disarmed (ENV-5).
 //! * [`audit`]: the audit log's hash chain, the same bytes as the database's (V001), and its check.
 //! * [`health`]: the fail-closed health board behind NFR-2. Entries need every required check fresh and up;
 //!   sending any order needs the database first, because every intent is saved before it is sent.
@@ -17,6 +18,7 @@
 //! [`disk`].
 
 pub mod alerts;
+pub mod arming;
 pub mod audit;
 pub mod backoff;
 pub mod config;

@@ -1,5 +1,6 @@
 //! Halts (`ops.TradingHalt`, Doc 3; Doc 10, 10.5) and the Telegram chat you connected (the GLOBAL row of
-//! `ops.SettingsVersion`, Doc 10, 10.9), each change with its audit row in the same transaction.
+//! `ops.SettingsVersion`, Doc 10, 10.9), each change with its audit row in the same transaction; and Live's arming
+//! and disarming, which only the audit log records (ENV-5): nothing reads it back to decide whether Live is armed.
 //!
 //! Both tables are append-only. The newest `ops.TradingHalt` row per scope is that scope's state
 //! (`ops.vTradingHalt`); the newest GLOBAL settings row whose time has come holds the chat.
@@ -90,6 +91,23 @@ pub async fn record_halt(c: &mut Client, w: &HaltWrite) -> Result<DateTime<Utc>,
         .and_then(|r| r.get::<NaiveDateTime, _>(0))
         .map(|t| t.and_utc())
         .ok_or(StoreError::Shape("TradingHalt.CreatedUtc"))
+}
+
+/// Live armed (`LIVE_ARMED`) or disarmed (`LIVE_DISARMED`), by `USER` or `SYSTEM`: one audit row, Env `LIVE`.
+pub async fn record_arming(
+    c: &mut Client,
+    actor: &str,
+    action: &str,
+    details_json: &str,
+) -> Result<(), StoreError> {
+    c.execute(
+        "SET NOCOUNT ON; SET XACT_ABORT ON;
+         EXEC ops.usp_AppendAudit @Actor = @P1, @Action = @P2, @Env = 'LIVE', @EntityType = 'LiveArming',
+             @DetailsJson = @P3;",
+        &[&actor, &action, &details_json],
+    )
+    .await?;
+    Ok(())
 }
 
 /// The connected chat, from the newest GLOBAL settings row in effect.

@@ -173,6 +173,8 @@ pub enum WsType {
     Hello,
     Health,
     Halt,
+    /// Live armed or disarmed: the data is an [`ArmingView`].
+    Arming,
     Account,
     Position,
     Order,
@@ -1110,6 +1112,9 @@ pub struct SecretView {
     pub purpose: String,
     /// When it was stored; null when it isn't.
     pub set_utc: Option<DateTime<Utc>>,
+    /// Whether the service can decrypt it now, under its own account (Doc 11, 11.12's check 1: still true after the
+    /// service restarts and after Windows does); null when it isn't stored.
+    pub readable: Option<bool>,
 }
 
 /// `GET /api/v1/secrets`: the three names and when each was stored, never the values.
@@ -1289,5 +1294,41 @@ pub struct TelegramPin {
 impl std::fmt::Debug for TelegramPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TelegramPin { pin: *** }")
+    }
+}
+
+/// `GET /api/v1/env/live/arming` (ENV-5; Doc 4, 4.3): whether Live may open positions. Every start of the service is
+/// disarmed; arming lasts until `untilUtc`, the next 5:00 PM in New York, or the next restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ArmingView {
+    pub armed: bool,
+    /// Who armed it, while it is armed.
+    pub by: Option<String>,
+    pub since_utc: Option<DateTime<Utc>>,
+    /// When it disarms by itself: the first 5:00 PM in New York after arming.
+    pub until_utc: Option<DateTime<Utc>>,
+    /// False while a disarm waits to be saved because the database is away. It applies already.
+    pub saved: bool,
+    /// The service's clock, for the page's countdown.
+    pub now_utc: DateTime<Utc>,
+}
+
+/// `POST /api/v1/env/live/arm`: `ARM LIVE` typed out, and the PIN.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ArmRequest {
+    /// Exactly `ARM LIVE`.
+    pub confirm: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+impl std::fmt::Debug for ArmRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ArmRequest {{ confirm: {:?}, pin: *** }}", self.confirm)
     }
 }

@@ -30,10 +30,13 @@ uuid = { workspace = true }
 [dev-dependencies]
 ai = { workspace = true }
 engine = { workspace = true }
+execution = { workspace = true }
 futures-util = { workspace = true }
 gates = { workspace = true }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
+# The stand-in for the Live adapter, for criterion 9 (Stage 5, B44).
+testkit = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }
 tracing-subscriber = { workspace = true }

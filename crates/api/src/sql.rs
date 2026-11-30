@@ -1,9 +1,9 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
 use crate::backend::{
-    ApprovalWrite, Approved, Backend, BackendError, ChainCheck, HaltRecord, HaltWrite, IdKind,
-    LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Res, StockWrite, StoredDay, StoredSet,
-    StoredTrade, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot, UserRecord,
+    ApprovalWrite, Approved, ArmingWrite, Backend, BackendError, ChainCheck, HaltRecord, HaltWrite,
+    IdKind, LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Res, StockWrite, StoredDay,
+    StoredSet, StoredTrade, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot, UserRecord,
     WrittenSet,
 };
 use crate::types::{
@@ -549,6 +549,11 @@ impl Backend for SqlBackend {
             details_json: w.details().to_string(),
         };
         with_conn!(self, c => halts::record_halt(c, &row))
+    }
+
+    async fn record_arming(&self, w: &ArmingWrite) -> Res<()> {
+        let details = w.details().to_string();
+        with_conn!(self, c => halts::record_arming(c, w.actor.db_name(), w.action(), &details))
     }
 
     async fn telegram_chat(&self) -> Res<Option<TelegramChat>> {

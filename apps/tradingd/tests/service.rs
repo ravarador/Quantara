@@ -1131,3 +1131,212 @@ async fn refuses_to_start_when_the_dashboards_port_is_taken() {
     );
     drop(taken);
 }
+
+/// Signs in on the service's API and returns the `tsid=...` pair.
+async fn sign_in(port: u16, login: &str) -> Option<String> {
+    let (status, head, _) = http(port, "POST", "/api/v1/auth/login", None, login).await?;
+    if status != 200 {
+        return None;
+    }
+    head.lines()
+        .find_map(|l| l.strip_prefix("set-cookie: "))
+        .and_then(|c| c.split(';').next())
+        .map(str::to_string)
+}
+
+/// Live's entries gate on the health page: (open, reasons).
+fn live_gate(status: &Value) -> (bool, Vec<String>) {
+    let g = status["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["env"] == "live")
+        .unwrap();
+    (
+        g["entries"]["open"].as_bool().unwrap(),
+        g["entries"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap().to_string())
+            .collect(),
+    )
+}
+
+/// Criterion 9's restart (Stage 5, B44): Live armed through the service's own API, the service stopped and started
+/// again on the same database, and the new start is disarmed, with Live's entries gate closed, though the audit log's
+/// last word is the arming. Each arming and disarming is written as the service's own login, and the chain verifies.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn live_comes_back_disarmed_after_every_restart() {
+    let db = TestDb::create("arming", true).await;
+    let engine = db.engine_login().await;
+    let (password, pin) = ("correct horse battery", "482913");
+    let hash = |s: &str| ops::passwords::hash(&ops::secrets::Secret::new(s.into())).unwrap();
+    store::tables::create_user(&mut db.admin().await, "ravni", &hash(password), &hash(pin))
+        .await
+        .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let login = format!(r#"{{"username":"ravni","password":"{password}"}}"#);
+    let arm = format!(r#"{{"confirm":"ARM LIVE","pin":"{pin}"}}"#);
+
+    for start in 0..3 {
+        let logs = tempfile::tempdir().unwrap();
+        let mut w = wiring(
+            data.path(),
+            FakeDpapi(7),
+            on_test_server(&db.name, engine.clone()),
+            &repo_db(),
+        );
+        w.api = Some(api_on(port, None));
+        let seen = std::sync::Mutex::new(Vec::<(String, u16, Value)>::new());
+        let (r, _) = run_until(w, logs.path(), || async {
+            // This start's own events and a heartbeat after them: counting only the first start's would find the
+            // last start's heartbeat at once, before this start had written anything.
+            if !db.has_beaten_after_start(start + 1).await {
+                return false;
+            }
+            let Some(cookie) = sign_in(port, &login).await else {
+                return false;
+            };
+            let get = |path: &'static str| {
+                let cookie = cookie.clone();
+                async move {
+                    let (s, _, b) = http(port, "GET", path, Some(&cookie), "").await.unwrap();
+                    (s, serde_json::from_str::<Value>(&b).unwrap_or_default())
+                }
+            };
+            let (s, before) = get("/api/v1/env/live/arming").await;
+            let (_, status_before) = get("/api/v1/status").await;
+            let (armed_status, _, armed) =
+                http(port, "POST", "/api/v1/env/live/arm", Some(&cookie), &arm)
+                    .await
+                    .unwrap();
+            let (_, status_armed) = get("/api/v1/status").await;
+            let mut v: Vec<(String, u16, Value)> = vec![
+                ("before".into(), s, before),
+                ("status before".into(), 200, status_before),
+                (
+                    "armed".into(),
+                    armed_status,
+                    serde_json::from_str(&armed).unwrap_or_default(),
+                ),
+                ("status armed".into(), 200, status_armed),
+            ];
+            if start == 1 {
+                // The second start also disarms from the dashboard before it stops, then arms again.
+                let (s, _, b) = http(port, "POST", "/api/v1/env/live/disarm", Some(&cookie), "")
+                    .await
+                    .unwrap();
+                v.push((
+                    "disarmed".into(),
+                    s,
+                    serde_json::from_str(&b).unwrap_or_default(),
+                ));
+                let (s, _, b) = http(port, "POST", "/api/v1/env/live/arm", Some(&cookie), &arm)
+                    .await
+                    .unwrap();
+                v.push((
+                    "armed again".into(),
+                    s,
+                    serde_json::from_str(&b).unwrap_or_default(),
+                ));
+            }
+            seen.lock().unwrap().extend(v);
+            true
+        })
+        .await;
+        assert_eq!(r, Ok(()), "start {start}");
+        let seen = seen.into_inner().unwrap();
+        let (_, s, before) = &seen[0];
+        assert_eq!(*s, 200, "start {start}: {before}");
+        assert_eq!(
+            before["armed"], false,
+            "start {start} comes back disarmed: {before}"
+        );
+        let (open, reasons) = live_gate(&seen[1].2);
+        assert!(!open, "start {start}");
+        assert!(
+            reasons.iter().any(|r| r == api::arming::NOT_ARMED),
+            "start {start}: {reasons:?}"
+        );
+        let (_, s, armed) = &seen[2];
+        assert_eq!(
+            (*s, &armed["armed"]),
+            (200, &Value::Bool(true)),
+            "start {start}: {armed}"
+        );
+        let (_, reasons) = live_gate(&seen[3].2);
+        assert!(
+            !reasons.iter().any(|r| r == api::arming::NOT_ARMED),
+            "start {start}: {reasons:?}"
+        );
+        if start == 1 {
+            assert_eq!((seen[4].1, &seen[4].2["armed"]), (200, &Value::Bool(false)));
+            assert_eq!((seen[5].1, &seen[5].2["armed"]), (200, &Value::Bool(true)));
+        }
+        let ev = log_events(&log_lines(logs.path()));
+        assert!(names(&ev).contains(&"LIVE_ARMED"), "start {start}: {ev:?}");
+    }
+
+    // The log holds every arming and disarming, as the service's login wrote them, the last one an arming; nothing
+    // read it back. The chain verifies.
+    let rows = db
+        .admin()
+        .await
+        .simple_query(
+            "SELECT Action, Actor, Env, EntityType, DetailsJson FROM ops.AuditLog
+             WHERE Action LIKE 'LIVE[_]%' ORDER BY Seq",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let actions: Vec<String> = rows
+        .iter()
+        .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "LIVE_ARMED",
+            "LIVE_ARMED",
+            "LIVE_DISARMED",
+            "LIVE_ARMED",
+            "LIVE_ARMED"
+        ]
+    );
+    for r in &rows {
+        assert_eq!(
+            (
+                r.get::<&str, _>(1),
+                r.get::<&str, _>(2),
+                r.get::<&str, _>(3)
+            ),
+            (Some("USER"), Some("LIVE"), Some("LiveArming"))
+        );
+        let d: Value = serde_json::from_str(r.get::<&str, _>(4).unwrap()).unwrap();
+        assert_eq!(
+            (d["username"].as_str(), d["via"].as_str()),
+            (Some("ravni"), Some("dashboard"))
+        );
+    }
+    let check = db
+        .admin()
+        .await
+        .simple_query(
+            "DECLARE @b BIGINT, @n BIGINT, @h BINARY(32);
+             EXEC ops.usp_VerifyAuditChain @FirstBadSeq = @b OUTPUT, @RowsChecked = @n OUTPUT, @LastHash = @h OUTPUT;
+             SELECT @b, @n;",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    assert_eq!(check[0].get::<i64, _>(0), None, "the chain verifies");
+    assert!(check[0].get::<i64, _>(1).unwrap() >= 5);
+    db.drop_db().await;
+}

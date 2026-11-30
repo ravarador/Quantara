@@ -1,9 +1,11 @@
-//! The engine (Doc 5; Doc 10): one Virtual account's trading day, offline, on the simulator.
+//! The engine (Doc 5; Doc 10): one Virtual account's trading day, offline, on the simulator, and Live's way to the
+//! broker behind its arming ([`live`]).
 
 pub mod bot;
 pub mod desk;
 pub mod driver;
 pub mod engine;
+pub mod live;
 pub mod monitor;
 pub mod runner;
 pub mod schedule;

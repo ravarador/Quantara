@@ -280,14 +280,20 @@ async fn the_health_page_shows_a_halted_environment_s_entries_closed_and_why() {
             .unwrap()["entries"]
             .clone()
     };
-    // Every check healthy, so nothing but the halt closes a gate.
+    // Every check healthy, so nothing but the halt closes a gate (and, for Live, not being armed).
     for c in api::status::ALL_CHECKS {
         st.monitor.report(c, ops::health::Status::Healthy);
     }
     let a = send(&app, browser("GET", "/api/v1/status", Some(&cookie), "")).await;
-    for env in ["virtual", "paper", "live"] {
+    for env in ["virtual", "paper"] {
         assert_eq!(gate(&a.json, env)["open"], true, "{env}: {}", a.text);
     }
+    assert_eq!(
+        gate(&a.json, "live")["reasons"],
+        serde_json::json!([api::arming::NOT_ARMED]),
+        "{}",
+        a.text
+    );
     send(
         &app,
         browser("POST", "/api/v1/halts", Some(&cookie), &halt("paper")),

@@ -137,6 +137,8 @@ test('removing the token asks first, takes the PIN and says what stops working',
   expect(put.status).toBe(200)
   await page.goto(`${DASH}/live/settings`)
   const item = page.getByTestId('secret-telegram_bot_token')
+  // Doc 11's check 1 reads this line after a restart of the service, then of Windows.
+  await expect(item).toContainText('The service can read it.')
   await item.getByRole('button', { name: 'Remove' }).click()
   const confirm = page.getByRole('form', { name: 'Remove the Telegram bot token' })
   await expect(confirm).toContainText('Alerts stay on the dashboard, and /status and /halt stop answering.')

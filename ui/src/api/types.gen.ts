@@ -63,6 +63,37 @@ active: boolean, };
 export type AlertsView = { active: Array<AlertView>, recent: Array<AlertView>, };
 
 /**
+ * `POST /api/v1/env/live/arm`: `ARM LIVE` typed out, and the PIN.
+ */
+export type ArmRequest = { 
+/**
+ * Exactly `ARM LIVE`.
+ */
+confirm: string, pin?: string, };
+
+/**
+ * `GET /api/v1/env/live/arming` (ENV-5; Doc 4, 4.3): whether Live may open positions. Every start of the service is
+ * disarmed; arming lasts until `untilUtc`, the next 5:00 PM in New York, or the next restart.
+ */
+export type ArmingView = { armed: boolean, 
+/**
+ * Who armed it, while it is armed.
+ */
+by: string | null, sinceUtc: string | null, 
+/**
+ * When it disarms by itself: the first 5:00 PM in New York after arming.
+ */
+untilUtc: string | null, 
+/**
+ * False while a disarm waits to be saved because the database is away. It applies already.
+ */
+saved: boolean, 
+/**
+ * The service's clock, for the page's countdown.
+ */
+nowUtc: string, };
+
+/**
  * One row of the audit log (`ops.AuditLog`), as the audit page shows it (Doc 10, 10.4).
  */
 export type AuditEntry = { seq: number, auditId: string, occurredUtc: string, 
@@ -529,7 +560,12 @@ purpose: string,
 /**
  * When it was stored; null when it isn't.
  */
-setUtc: string | null, };
+setUtc: string | null, 
+/**
+ * Whether the service can decrypt it now, under its own account (Doc 11, 11.12's check 1: still true after the
+ * service restarts and after Windows does); null when it isn't stored.
+ */
+readable: boolean | null, };
 
 /**
  * `GET /api/v1/secrets`: the three names and when each was stored, never the values.
@@ -733,4 +769,4 @@ export type WsMessage = { type: WsType, env: Env | null, seq: number, ts: string
  * The kinds of WebSocket message (Doc 4, 4.5). `pong` answers a client's ping and `error` a message the server
  * couldn't read.
  */
-export type WsType = "hello" | "health" | "halt" | "account" | "position" | "order" | "fill" | "bot" | "assignment" | "ai" | "alert" | "quote" | "bar" | "pong" | "error";
+export type WsType = "hello" | "health" | "halt" | "arming" | "account" | "position" | "order" | "fill" | "bot" | "assignment" | "ai" | "alert" | "quote" | "bar" | "pong" | "error";

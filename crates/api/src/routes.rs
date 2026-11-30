@@ -392,6 +392,7 @@ pub async fn ws<B: Backend>(
 pub async fn status<B: Backend>(State(st): State<Api<B>>, _a: Authed) -> Json<StatusReport> {
     let mut r = st.monitor.status();
     crate::halts::close_gates(&mut r, &st.halts.current());
+    crate::arming::close_gate(&mut r, st.arming.is_armed(st.arming.now()));
     r.heartbeat = st.heartbeat.view();
     r.backup_copy = st.backups.view();
     r.backup_monitor = st.backups.monitor_view();

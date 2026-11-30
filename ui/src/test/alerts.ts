@@ -34,10 +34,11 @@ export function someAlerts(): AlertView[] {
   ]
 }
 
-const state: { alerts: AlertView[]; acks: string[]; secrets: Record<string, string | null>; available: boolean; changes: { method: string; name: string; body: unknown }[] } = {
+const state: { alerts: AlertView[]; acks: string[]; secrets: Record<string, string | null>; unreadable: string[]; available: boolean; changes: { method: string; name: string; body: unknown }[] } = {
   alerts: [],
   acks: [],
   secrets: {},
+  unreadable: [],
   available: true,
   changes: [],
 }
@@ -54,6 +55,11 @@ export const secretChanges = state.changes
 export function secretsAvailable(yes: boolean) {
   state.available = yes
 }
+/** A stored secret the service can no longer decrypt (DPAPI under another account, or a broken file). */
+export function unreadableSecret(name: string) {
+  state.unreadable.push(name)
+}
+
 export function storedSecret(name: string, at: string | null) {
   state.secrets[name] = at
 }
@@ -75,7 +81,13 @@ const LABELS: [string, string, string][] = [
 ]
 
 function secretsView(): SecretsView {
-  const secrets: SecretView[] = LABELS.map(([name, label, purpose]) => ({ name, label, purpose, setUtc: state.secrets[name] ?? null }))
+  const secrets: SecretView[] = LABELS.map(([name, label, purpose]) => ({
+    name,
+    label,
+    purpose,
+    setUtc: state.secrets[name] ?? null,
+    readable: (state.secrets[name] ?? null) === null ? null : !state.unreadable.includes(name),
+  }))
   return { secrets, available: state.available }
 }
 
@@ -121,6 +133,7 @@ export function resetAlerts() {
   state.alerts = []
   state.acks.length = 0
   state.secrets = {}
+  state.unreadable = []
   state.available = true
   state.changes.length = 0
 }

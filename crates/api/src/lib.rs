@@ -6,6 +6,7 @@
 //! so a Paper route can't read a Live row; an id from another environment is refused as `ENV_MISMATCH` (ENV-2).
 
 pub mod alerts;
+pub mod arming;
 pub mod auth;
 pub mod backend;
 pub mod backups;

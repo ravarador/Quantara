@@ -264,6 +264,7 @@ struct ApiServer {
     heartbeat: tokio::task::JoinHandle<()>,
     backups: tokio::task::JoinHandle<()>,
     backup_monitor: tokio::task::JoinHandle<()>,
+    arming: tokio::task::JoinHandle<()>,
 }
 
 impl ApiServer {
@@ -311,6 +312,8 @@ impl ApiServer {
         // msdb's backup history every 15 minutes, once it has a [backup] section (Doc 10, 10.8).
         let backups = tokio::spawn(api::backups::run(state.clone()));
         let backup_monitor = tokio::spawn(api::backups::run_monitor(state.clone()));
+        // Live starts disarmed, as after every start (ENV-5); this disarms it at 5:00 PM in New York.
+        let arming = tokio::spawn(api::arming::run(state.clone(), api::arming::LOOK_EVERY));
         info!(
             event = "API_LISTENING",
             address = %a.listen,
@@ -327,6 +330,7 @@ impl ApiServer {
             heartbeat,
             backups,
             backup_monitor,
+            arming,
         })
     }
 
@@ -338,6 +342,7 @@ impl ApiServer {
         self.heartbeat.abort();
         self.backups.abort();
         self.backup_monitor.abort();
+        self.arming.abort();
         let _ = self.stop.send(());
         self.state.sessions.end_all();
         let mut serve = self.serve;

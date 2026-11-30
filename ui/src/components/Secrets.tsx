@@ -142,9 +142,17 @@ function SecretItem({ secret: s, available }: { secret: SecretView; available: b
     <li className="secret" data-testid={id}>
       <div className="secret-head">
         <strong>{s.label}</strong>
-        <span className={`state ${stored ? 'state-healthy' : 'state-missing'}`}>{stored ? `Stored ${when(s.setUtc!)}` : 'Not stored'}</span>
+        <span className={`state ${!stored ? 'state-missing' : s.readable === false ? 'state-down' : 'state-healthy'}`}>
+          {stored ? `Stored ${when(s.setUtc!)}` : 'Not stored'}
+        </span>
       </div>
       <p className="quiet secret-purpose">{s.purpose}</p>
+      {s.readable === true && <p className="quiet secret-readable">The service can read it.</p>}
+      {s.readable === false && (
+        <p className="problem secret-readable" role="alert">
+          The service can't read it: Windows won't decrypt it under the service's account. Replace it to store it again.
+        </p>
+      )}
       {mode === null && available && (
         <div className="actions">
           <button type="button" onClick={() => open('store')}>
