@@ -123,6 +123,10 @@ test('check 9: a copy off the PC that keeps failing raises the backup alert, and
   // Each step waits for the service's read of the file (every second here) and then the page's next ask (every 5 s).
   test.setTimeout(60_000)
   await page.goto(`${DASH}/virtual/health`)
+  // The backups on the PC, as the monitor reads msdb, are running.
+  const backups = page.getByTestId('watch-backups')
+  await expect(backups.locator('.state')).toHaveText('Running', { timeout: 7_000 })
+  await expect(backups).toContainText('Last full backup 5 h ago, last log backup 6 min ago. The backup key expires on 2036-12-31.')
   const backup = page.getByTestId('watch-backup')
   await expect(backup.locator('.state')).toHaveText('Working', { timeout: 7_000 })
   await expect(backup).toContainText('2 files copied.')

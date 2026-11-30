@@ -191,3 +191,96 @@ async fn a_copy_that_stopped_running_or_a_status_file_that_cant_be_read_raises_t
     until("the alert clears", || alert(&st).is_none()).await;
     task.abort();
 }
+
+fn reading(log_minutes: Option<i32>) -> store::backups::Reading {
+    use store::backups::{BackupAge, CertificateState, Kind};
+    let age = |db: &str, kind, m| BackupAge {
+        database: db.into(),
+        kind,
+        age_minutes: m,
+    };
+    store::backups::Reading {
+        ages: vec![
+            age("Trading", Kind::Full, Some(300)),
+            age("master", Kind::Full, Some(300)),
+            age("msdb", Kind::Full, Some(300)),
+            age("Trading", Kind::Log, log_minutes),
+        ],
+        suspect_pages: 0,
+        certificate: Some(CertificateState {
+            expiry: "2036-12-31".into(),
+            days_left: 3_684,
+            exported: true,
+        }),
+    }
+}
+
+fn monitor_alert(st: &api::Api<api::backend::MemoryBackend>) -> Option<String> {
+    st.alerts
+        .active()
+        .into_iter()
+        .find(|a| a.key == backups::MONITOR_ALERT_KEY)
+        .map(|a| a.message)
+}
+
+#[tokio::test]
+async fn the_backup_monitor_raises_the_alert_when_the_log_backups_stop_and_clears_it_when_they_run_again()
+ {
+    let (st, b) = setup();
+    b.0.lock().unwrap().backups = reading(Some(4));
+    // A [backup] section with no copy off the PC yet: the monitor runs, and no copy is watched.
+    let st = st.with_backups(
+        Backups::default()
+            .monitoring("Trading")
+            .monitor_every(EVERY),
+    );
+    let app = app(&st);
+    let cookie = signed_in(&app).await;
+    let task = tokio::spawn(backups::run_monitor(st.clone()));
+    tokio::time::timeout(Duration::from_secs(1), backups::run(st.clone()))
+        .await
+        .expect("no copy is watched");
+
+    until("the first read", || {
+        st.backups.monitor_view().unwrap().checked_utc.is_some()
+    })
+    .await;
+    let a = send(&app, browser("GET", "/api/v1/status", Some(&cookie), "")).await;
+    assert!(a.json["backupCopy"].is_null(), "{}", a.json["backupCopy"]);
+    let v = &a.json["backupMonitor"];
+    assert_eq!(v["fullMinutesAgo"], 300, "{v}");
+    assert_eq!(v["logMinutesAgo"], 4);
+    assert_eq!(v["certificateExpiry"], "2036-12-31");
+    assert_eq!(v["problems"], serde_json::json!([]));
+    assert!(monitor_alert(&st).is_none());
+
+    // The log backup job stopped 50 minutes ago: the backup alert, as a warning on Telegram at once.
+    b.0.lock().unwrap().backups = reading(Some(50));
+    until("the alert", || monitor_alert(&st).is_some()).await;
+    assert_eq!(
+        monitor_alert(&st).unwrap(),
+        "The backups on this PC need you: the newest log backup of Trading is 50 min old (over 35)"
+    );
+    let rule = ops::alerts::rule_for(backups::MONITOR_ALERT_KEY);
+    assert_eq!(rule.severity, ops::alerts::Severity::Warning);
+    assert_eq!(rule.telegram_after_ms, Some(0));
+
+    // The database going away is the Database check's alert: this one stays as it was.
+    b.0.lock().unwrap().down = Some(api::backend::BackendError::Unavailable("gone".into()));
+    tokio::time::sleep(EVERY * 4).await;
+    assert!(monitor_alert(&st).is_some());
+    let v = st.backups.monitor_view().unwrap();
+    assert_eq!(
+        (v.log_minutes_ago, v.problems.len()),
+        (Some(50), 1),
+        "the last reading stands: {v:?}"
+    );
+    b.0.lock().unwrap().down = None;
+
+    // A log backup runs again: the alert clears on its own.
+    b.0.lock().unwrap().backups = reading(Some(2));
+    until("the alert clears", || monitor_alert(&st).is_none()).await;
+    let a = send(&app, browser("GET", "/api/v1/status", Some(&cookie), "")).await;
+    assert_eq!(a.json["backupMonitor"]["logMinutesAgo"], 2);
+    task.abort();
+}

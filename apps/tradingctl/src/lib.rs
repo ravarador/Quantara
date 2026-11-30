@@ -3,14 +3,18 @@
 //! adapter, the AI crate, the account actors or the notifier (Doc 14, 14.3). It stores no secrets, because the
 //! service couldn't read a DPAPI blob made under your account (Doc 10, 10.3).
 //!
-//! * [`migrate`](run): `tradingctl migrate` (Doc 3, 3.14).
+//! * [`migrate`](run): `tradingctl migrate` (Doc 3, 3.14), with a copy-only backup first (Doc 10, 10.8).
 //! * [`user`]: your dashboard user, password and PIN (Doc 10, 10.2), asked for through a [`terminal::Terminal`].
+//! * [`backup`]: the backup key and the restore to the latest moment (Doc 10, 10.7 and 10.8). `backup copy` and
+//!   `backup prune` are backupfiles' commands, run by [`files_command`] before anything else.
 
+pub mod backup;
 pub mod terminal;
 pub mod user;
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 pub const USAGE: &str = "\
 Usage:
@@ -23,11 +27,27 @@ Usage:
       Set a new password and PIN, for when you've forgotten one. Clears the failed sign-ins and the PIN lockout.
   tradingctl user set-pin [--config FILE]
       Set a new PIN only, and clear the PIN lockout.
+  tradingctl backup init-key KEYFOLDER [--config FILE]
+      Export the backup certificate and its private key to KEYFOLDER as TradingBackupCert.cer and .pvk, under a
+      password you choose, asked for twice. Makes the certificate first if SQL Server has none. Refuses if either
+      file is there already. Then checks that the files and the password open the key.
+  tradingctl backup check-key KEYFOLDER [--config FILE]
+      Check that the key files in KEYFOLDER are this server's backup certificate and that the password opens them.
+  tradingctl backup copy FROM TO [--settle-seconds N] [--status FILE] [--log FILE]
+      Copy the finished backups in FROM that TO lacks, each checked byte for byte before it gets its name. Never
+      deletes. --status writes the status file tradingd reads.
+  tradingctl backup prune FOLDER --keep-days N [--monthly-firsts M] [--dry-run] [--log FILE]
+      Delete the backups past N days, always keeping every moment of the last N days restorable, and the first full
+      backup of each of the last M months. --dry-run only lists them.
+  tradingctl restore --to-latest [--config FILE]
+      With tradingd stopped: a tail-log backup into [backup] backup_dir, then the latest full backup, every log after
+      it and the tail, restored in place, then CHECKDB and the audit chain check (Doc 10, 10.7, R3). Shows the plan
+      and asks you to type the database's name first.
   tradingctl --version
 
-FILE defaults to C:\\ProgramData\\Trading\\tradingd.toml, for the database's address. The user commands need a
-console window: the password and PIN are never shown as you type them, never read from a file, a pipe or the
-command line, and only their Argon2id hashes are kept.";
+FILE defaults to C:\\ProgramData\\Trading\\tradingd.toml, for the database's address. The user commands and the key
+commands need a console window: the password and PIN are never shown as you type them, never read from a file, a
+pipe or the command line, and only their Argon2id hashes are kept. backup copy and prune touch no database.";
 
 /// The build, for `--version`: the release script sets TRADING_COMMIT (Doc 14, 14.8).
 pub fn version() -> String {
@@ -66,14 +86,17 @@ fn parse_options(args: &[String], allow_db_dir: bool) -> Result<Options> {
 
 /// The database's address from tradingd.toml, and your Windows login.
 fn settings(config: &Path) -> Result<store::Settings> {
-    let c = ops::config::load(config)?;
-    Ok(store::Settings {
+    Ok(settings_from(&ops::config::load(config)?))
+}
+
+fn settings_from(c: &ops::config::Config) -> store::Settings {
+    store::Settings {
         host: c.database.host.clone(),
         port: c.database.port,
         database: c.database.database.clone(),
         login: login(),
         application_name: "tradingctl".into(),
-    })
+    }
 }
 
 /// Your Windows login. A debug build, and only a debug build, can be pointed at a test server's SQL login instead,
@@ -117,13 +140,32 @@ async fn connect(s: &store::Settings) -> Result<store::Client> {
 
 async fn migrate(args: &[String]) -> Result<()> {
     let o = parse_options(args, true)?;
-    let s = settings(&o.config)?;
+    let config = ops::config::load(&o.config)?;
+    let s = settings_from(&config);
     let dir = match o.db_dir {
         Some(d) => d,
         None => installed_db_dir()?,
     };
     println!("Database {}, migrations in {}", s.describe(), dir.display());
     let mut c = connect(&s).await?;
+    // The copy-only backup first, when there is something to apply (Doc 10, 10.8). A changed or missing file is
+    // refused by the run itself, before anything is applied, so it takes no backup.
+    let files = store::migrate::scan(&dir)?;
+    let before = store::migrate::applied(&mut c).await?;
+    let problems = store::migrate::compare(&files, &before);
+    if problems
+        .iter()
+        .all(|p| matches!(p, store::migrate::Problem::Pending { .. }))
+    {
+        backup::before_migrating(
+            &mut c,
+            &s.database,
+            config.backup.as_ref().map(|b| b.backup_dir.as_path()),
+            problems.len(),
+            before.len(),
+        )
+        .await?;
+    }
     let r = store::migrate::run(&mut c, &dir).await?;
     for (version, name, batches) in &r.applied {
         println!("V{version:03} {name}: applied, {batches} batches");
@@ -160,11 +202,71 @@ async fn user_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `tradingctl backup init-key | check-key KEYFOLDER`, on a connection to master. The console comes first.
+async fn key_command(args: &[String]) -> Result<()> {
+    let Some((which, rest)) = args.split_first() else {
+        bail!("backup needs init-key, check-key, copy or prune\n\n{USAGE}");
+    };
+    if !matches!(which.as_str(), "init-key" | "check-key") {
+        bail!("unknown backup command {which:?}\n\n{USAGE}");
+    }
+    let Some((folder, rest)) = rest.split_first().filter(|(f, _)| !f.starts_with("--")) else {
+        bail!("backup {which} needs the key folder, such as C:\\TradingKeys\\\n\n{USAGE}");
+    };
+    let o = parse_options(rest, false)?;
+    let mut t = terminal::Console::open()?;
+    let mut s = settings(&o.config)?;
+    s.database = "master".into();
+    println!("SQL Server {}", s.describe());
+    let mut c = connect(&s).await?;
+    if which == "init-key" {
+        backup::init_key(&mut c, &mut t, folder).await?;
+    } else {
+        backup::check_key(&mut c, &mut t, folder).await?;
+    }
+    Ok(())
+}
+
+/// `tradingctl restore --to-latest`, on a connection to master: the database itself may be what is damaged.
+async fn restore_command(args: &[String]) -> Result<()> {
+    let Some((how, rest)) = args.split_first().filter(|(h, _)| *h == "--to-latest") else {
+        bail!("restore needs --to-latest, the only restore it does (Doc 10, 10.7, R3)\n\n{USAGE}");
+    };
+    let _ = how;
+    let o = parse_options(rest, false)?;
+    let mut t = terminal::Console::open()?;
+    let config = ops::config::load(&o.config)?;
+    let Some(b) = config.backup.as_ref() else {
+        bail!(
+            "tradingd.toml has no [backup] section, so there is no backup folder for the tail-log backup (Doc 11, 11.10)"
+        );
+    };
+    let mut s = settings_from(&config);
+    let db = std::mem::replace(&mut s.database, "master".into());
+    println!("SQL Server {}", s.describe());
+    let mut c = connect(&s).await?;
+    backup::restore_to_latest(&mut c, &mut t, &db, &b.backup_dir).await?;
+    Ok(())
+}
+
+/// `tradingctl backup copy | prune`, which touch no database: backupfiles' command line, with its exit codes (0
+/// done, 1 something failed, 2 a usage error). `None` for every other command line.
+pub fn files_command(args: &[String]) -> Option<ExitCode> {
+    match args {
+        [b, cmd, ..] if b == "backup" && (cmd == "copy" || cmd == "prune") => {
+            Some(backupfiles::cli::exit_code(&args[1..], USAGE))
+        }
+        _ => None,
+    }
+}
+
 /// Runs one command line, without the program name.
 pub async fn run(args: Vec<String>) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("migrate") => migrate(&args[1..]).await,
         Some("user") => user_command(&args[1..]).await,
+        Some("backup") => key_command(&args[1..]).await,
+        Some("restore") => restore_command(&args[1..]).await,
         Some("--version") if args.len() == 1 => {
             println!("{}", version());
             Ok(())

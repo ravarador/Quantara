@@ -4,9 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The backup copy and clean-up for the scheduled tasks (Stage 5, B46). In Phase 0 it only names its build."
+description = "The backup copy and clean-up for the scheduled tasks (Doc 11, 11.9), with no console window."
 
 [dependencies]
+backupfiles = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

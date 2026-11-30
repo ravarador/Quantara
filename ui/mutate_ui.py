@@ -136,7 +136,12 @@ MUTANTS = [
     ('P117 the Settings link to Virtual from every page', 'src/pages/Health.tsx', '<Link to={`/${env}/settings`}>Settings</Link>', '<Link to="/virtual/settings">Settings</Link>'),
     ('P118 the backup alert hidden', 'src/pages/Health.tsx', '  if (b.problem !== null) {', "  if (b.problem === 'never') {"),
     ('P119 a failed copy shown as working', 'src/pages/Health.tsx', '  if (b.ok === false) {', '  if (b.ok === null) {'),
-    ('P120 the backup row never shown', 'src/pages/Health.tsx', '{s.backupCopy !== null && <WatchLine', '{s.backupCopy !== null && !s.heartbeat.configured && <WatchLine'),
+    ('P120 the copy row hidden until a copy runs', 'src/pages/Health.tsx', '<WatchLine name="Backup copy off the PC" w={backupWatch(s.backupCopy)} testId="watch-backup" />', '{s.backupCopy !== null && <WatchLine name="Backup copy off the PC" w={backupWatch(s.backupCopy)} testId="watch-backup" />}'),
+    # The backups on the PC (B46): the monitor's row, and the copy that isn't set up yet.
+    ('P121 the monitor\'s problems shown as running', 'src/pages/Health.tsx', '  if (m.problems.length > 0) {', '  if (m.problems.length > 5) {'),
+    ('P122 no backups shown as not read yet', 'src/pages/Health.tsx', "  if (m === null) {\n    return {\n      state: 'missing',\n      label: 'Not set up',", "  if (m === null) {\n    return {\n      state: 'missing',\n      label: 'Not read yet',"),
+    ('P123 a copy that is not set up shown as healthy', 'src/pages/Health.tsx', "  if (b === null) {\n    return {\n      state: 'missing',", "  if (b === null) {\n    return {\n      state: 'healthy',"),
+    ('P124 the log backup left out of the running row', 'src/pages/Health.tsx', "  const log = m.logMinutesAgo === null ? '' : `, last log backup ${minutesAgo(m.logMinutesAgo)}`", "  const log = ''"),
 ]
 def run():
     out = ""

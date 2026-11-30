@@ -58,6 +58,19 @@ TRADINGTASK_TEST = ["cargo", "test", "-q", "-p", "tradingtask"]
 TT = "apps/tradingtask/src/main.rs"
 
 
+# The backups (B46). backupfiles' own tests, and its command line as tradingctl and tradingtask carry it.
+BACKUPFILES_TEST = ["cargo", "test", "-q", "--no-fail-fast", "-p", "backupfiles", "-p", "tradingtask",
+                    "-p", "tradingctl", "--test", "backup_files", "--test", "cli", "--test", "files", "--test", "props",
+                    "--lib"]
+BF = "crates/backupfiles/src/lib.rs"
+BFC = "crates/backupfiles/src/cli.rs"
+# The backup key, the restore and the copy-only backup, on the test server, which these tests may treat as throw-away.
+CB = "apps/tradingctl/src/backup.rs"
+BPROCS = "db/ops/backup_procs.sql"
+BACKUP_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--test", "backup", "--", "--include-ignored"]
+THROWAWAY = {"TRADING_TEST_SQL_BACKUPS": "1"}
+
+
 DOMAIN_TEST = ["cargo", "test", "-q", "-p", "domain"]
 DENV = "crates/domain/src/env.rs"
 DIDS = "crates/domain/src/ids.rs"
@@ -1003,6 +1016,14 @@ CASES = {
         case('BK7 the backup alert never raised', [(ABK, '            .condition(ALERT_KEY, None, holds, v.problem.as_deref().unwrap_or(""));', '            .condition(ALERT_KEY, None, false, v.problem.as_deref().unwrap_or(""));')], WATCH_TEST, expect='check_9'),
         # Low disk (B43 part 3; Doc 10, 10.5 and 10.9): disk_low, on Telegram, not the dashboard-only warning.
         case('DL1 low disk only a dashboard warning', [(AAL, '        CheckState::Degraded if row.key == "disk" => (', '        CheckState::Degraded if row.key == "nothing" => (')], WATCH_TEST, expect='a_disk_under_15_percent'),
+        # The backup monitor (B46; Doc 10, 10.8): msdb's backups, the suspect pages and the certificate.
+        case('BM1 a log backup 35 minutes old alerts', [(ABK, '        Some(m) if m <= LOG_MAX_MINUTES => {}', '        Some(m) if m < LOG_MAX_MINUTES => {}')], WATCH_TEST, expect='the_monitor_is_quiet'),
+        case("BM2 master's and msdb's full backups not checked", [(ABK, '    for db in [database, "master", "msdb"] {', '    for db in [database] {')], WATCH_TEST, expect='the_monitor_is_quiet'),
+        case('BM3 suspect pages ignored', [(ABK, '    if r.suspect_pages > 0 {', '    if r.suspect_pages > 2 {')], WATCH_TEST, expect='the_monitor_is_quiet'),
+        case('BM4 a key never exported not named', [(ABK, '            if !c.exported {', '            if false {')], WATCH_TEST, expect='the_certificate_missing'),
+        case('BM5 before the first log backup, an alert', [(ABK, '    match log.or(full) {', '    match log {')], WATCH_TEST, expect='before_the_first_log_backup'),
+        case("BM6 a database that's down raises the backup alert too", [(ABK, '            Err(crate::backend::BackendError::Unavailable(_)) => {', '            Err(crate::backend::BackendError::Unavailable(_)) if false => {')], WATCH_TEST, expect='the_backup_monitor_raises_the_alert'),
+        case('BM7 the monitor never raises the alert', [(ABK, '            MONITOR_ALERT_KEY,\n            None,\n            holds,', '            MONITOR_ALERT_KEY,\n            None,\n            false,')], WATCH_TEST, expect='the_backup_monitor_raises_the_alert'),
     ],
     "notify": [
         # The alert center (B43; Doc 10, 10.9): what needs you, what reaches Telegram, and what the history keeps.
@@ -1059,6 +1080,8 @@ CASES = {
         case('TDK2 a disk nothing measures checked forever', [(TD, '"the Disk check isn\'t measured here");\n                return;\n', '"the Disk check isn\'t measured here");\n')], DISK_TEST, expect='where_nothing_measures'),
         case('TDK3 an unreadable disk only degraded', [(TD, '                    ops::health::Status::Down(format!(\n                        "the free space on {}\'s disk', '                    ops::health::Status::Degraded(format!(\n                        "the free space on {}\'s disk')], DISK_TEST, expect='the_disk_check_follows'),
         case("TDK4 Paper's Gateway setting read as Live's", [(TD, '    if config.ibkr.paper.enabled {', '    if config.ibkr.live.enabled {')], DISK_TEST, expect='the_heartbeat_watches_virtual'),
+        # The backups the service watches (B46).
+        case("TDB1 no backup monitor without a copy off the PC", [(TD, "        None => api::backups::Backups::default(),\n    };\n    watched.monitoring(&config.database.database)", "        None => return api::backups::Backups::default(),\n    };\n    watched.monitoring(&config.database.database)")], DISK_TEST, expect='the_backups_are_watched'),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.
@@ -1080,14 +1103,75 @@ CASES = {
         # Its build stamp (B11).
         case("T16 the version line ignores the release's commit", [(CL, 'option_env!("TRADING_COMMIT").unwrap_or("dev")', '"dev"')],
              ["cargo", "test", "-q", "-p", "tradingctl", "--test", "cli", "version"], env=STAMP),
+        # The backup key, the restore and the copy-only backup (B46), on the test server.
+        case("TB1 init-key asks for a password before checking for the files", [(CB, "    if !present.is_empty() {", "    if false {")], BACKUP_SQL_TEST, env=THROWAWAY, expect="init_key_writes_both_files"),
+        case("TB2 the key password shown", [(CB, 't.say(&format!("Wrote {f}"));', 't.say(&format!("Wrote {f} with {}", password.expose()));')], BACKUP_SQL_TEST, env=THROWAWAY, expect="a password was shown"),
+        case("TB3 the restore runs on any answer", [(CB, "    if typed.trim() != db {", "    if typed.trim() == \"never\" {")], BACKUP_SQL_TEST, env=THROWAWAY, expect="restore_to_latest_brings_back"),
+        case("TB4 no copy-only backup before a migration", [(CB, "    if pending == 0 {", "    if pending > 0 {")], BACKUP_SQL_TEST, env=THROWAWAY, expect="migrate_takes_a_copy_only_backup"),
+        case("TB5 a full backup before a migration, breaking nothing but the log chain's base", [(CB, "backups::backup(c, db, Kind::Copy, &dir)", "backups::backup(c, db, Kind::Full, &dir)")], BACKUP_SQL_TEST, env=THROWAWAY, expect="migrate_takes_a_copy_only_backup"),
+        case("TB6 a failed copy-only backup doesn't stop the migration", [(CB, '        .context("nothing was migrated: the copy-only backup before it failed")?;', '        .unwrap_or_default();')], BACKUP_SQL_TEST, env=THROWAWAY, expect="migrate_takes_a_copy_only_backup"),
+        case("TB7 the restore runs while tradingd uses the database", [(BPROCS, "    IF @users IS NOT NULL\n", "    IF @users IS NOT NULL AND 1 = 0\n")], BACKUP_SQL_TEST, env=THROWAWAY, expect="restore_to_latest_brings_back"),
+        case("TB8 the tail-log backup not restored, losing the last row", [(BPROCS, "        SET @n += 1;\n", "")], BACKUP_SQL_TEST, env=THROWAWAY, expect="restore_to_latest_brings_back"),
+        case("TB9 the tail named so the copy off the PC skips it", [(BPROCS, "SET @tail = CONCAT(@Dir, @Db, N'_LOG_',", "SET @tail = CONCAT(@Dir, @Db, N'_TAIL_',")], BACKUP_SQL_TEST, env=THROWAWAY, expect="restore_to_latest_brings_back"),
     ],
     "tradingtask": [
         # Phase 0's command line (B11): the version line the release script checks, and nothing else accepted.
         case("TT1 the version line ignores the release's commit", [(TT, 'option_env!("TRADING_COMMIT").unwrap_or("dev")', '"dev"')], TRADINGTASK_TEST, env=STAMP),
         case("TT2 the version line drops the features", [(TT, '"tradingtask {} (commit {}, features: none)",', '"tradingtask {} (commit {})",')], TRADINGTASK_TEST, env=STAMP),
         case("TT3 arguments after --version accepted", [(TT, 'if args.len() == 1 && args[0] == "--version" {', 'if args.first().is_some_and(|a| a == "--version") {')], TRADINGTASK_TEST, env=STAMP),
-        case("TT4 a refused command ends with success", [(TT, "    ExitCode::from(2)\n", "    ExitCode::SUCCESS\n")], TRADINGTASK_TEST, env=STAMP),
-        case("TT5 the usage printed as output, not as an error", [(TT, "    eprintln!(\n", "    println!(\n")], TRADINGTASK_TEST, env=STAMP),
+        # The backup commands (B46): backupfiles' command line, with the task's own usage.
+        case("TT4 the commands never reach backupfiles", [(TT, "backupfiles::cli::exit_code(&args, USAGE)", "backupfiles::cli::exit_code(&args[..0], USAGE)")], TRADINGTASK_TEST, env=STAMP),
+        case("TT5 the usage leaves out --version", [(TT, '  tradingtask prune <dir> --keep-days N [--monthly-firsts M] [--dry-run] [--log FILE]\n  tradingtask --version";', '  tradingtask prune <dir> --keep-days N [--monthly-firsts M] [--dry-run] [--log FILE]";')], TRADINGTASK_TEST, env=STAMP),
+    ],
+    "backupfiles": [
+        # The backupfiles spike's 45 planted bugs (spikes/backupfiles/mutate_backupfiles.py), now in the crate.
+        # Prune: the restore window, the cut-off, the monthly firsts, the order.
+        case("P1 the restore window starts at the oldest full backup", [(BF, "*e = (*e).max(b.utc_ms);", "*e = (*e).min(b.utc_ms);")], BACKUPFILES_TEST),
+        case("P2 the window starts at the newest full backup", [(BF, "            if b.utc_ms < cutoff {", "            if b.utc_ms < now_ms {")], BACKUPFILES_TEST),
+        case("P3 the last full backup of a month kept as its first", [(BF, "*f = (*f).min(b.utc_ms);", "*f = (*f).max(b.utc_ms);")], BACKUPFILES_TEST),
+        case("P4 a file exactly at the cut-off deleted", [(BF, "let young = b.utc_ms >= cutoff;", "let young = b.utc_ms > cutoff;")], BACKUPFILES_TEST),
+        case("P5 copy-only backups kept in the window", [(BF, "let in_window = b.kind != Kind::Copy\n", "let in_window = true\n")], BACKUPFILES_TEST),
+        case("P6 one database's window used for all", [(BF, "                    .get(b.db.as_str())\n                    .is_some_and(|&ws| b.utc_ms >= ws);", "                    .values()\n                    .max()\n                    .is_some_and(|&ws| b.utc_ms >= ws);")], BACKUPFILES_TEST),
+        case("P7 a 13th monthly first kept", [(BF, "&& now_month - b.month < i64::from(p.monthly_firsts)", "&& now_month - b.month <= i64::from(p.monthly_firsts)")], BACKUPFILES_TEST),
+        case("P8 every full backup of a kept month kept", [(BF, "&& first_in_month.get(&(b.db.as_str(), b.month)) == Some(&b.utc_ms);", "&& first_in_month.contains_key(&(b.db.as_str(), b.month));")], BACKUPFILES_TEST),
+        case("P9 deletions not oldest first", [(BF, "    out.sort();\n", "")], BACKUPFILES_TEST),
+        # Parsing.
+        case("N1 the 31st of every month accepted", [(BF, "d > days_in_month(y, mo)", "d > 31")], BACKUPFILES_TEST),
+        case("N2 hour 24 accepted", [(BF, "h > 23", "h > 24")], BACKUPFILES_TEST),
+        case("N3 a date with other characters accepted", [(BF, "|| !all_digits(date) ", "")], BACKUPFILES_TEST),
+        case("N4 a time with other characters accepted", [(BF, "|| !all_digits(time)", "")], BACKUPFILES_TEST),
+        case("N5 29 February 2100 accepted", [(BF, "2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,", "2 if y % 4 == 0 => 29,")], BACKUPFILES_TEST),
+        case("N6 29 February 2000 refused", [(BF, "2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,", "2 if y % 4 == 0 && y % 100 != 0 => 29,")], BACKUPFILES_TEST),
+        case("N7 the calendar off by a month", [(BF, "let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;", "let m = if mp < 9 { mp + 3 } else { mp - 9 } as u32;")], BACKUPFILES_TEST),
+        case("N8 a name without its Z accepted", [(BF, "let stem = stem.strip_suffix('Z')?;", "let stem = stem.strip_suffix('Z').unwrap_or(stem);")], BACKUPFILES_TEST),
+        case("N9 a copy-only backup with any extension accepted", [(BF, '("COPY", "bak") => Kind::Copy,', '("COPY", _) => Kind::Copy,')], BACKUPFILES_TEST),
+        # Copy.
+        case("C1 a backup still being written copied", [(BF, ".filter(|(_, f)| now_ms - f.modified_ms >= settle_ms)", ".filter(|(_, f)| now_ms - f.modified_ms >= 0)")], BACKUPFILES_TEST),
+        case("C2 a damaged copy of the wrong size never repaired", [(BF, ".filter(|(_, f)| have.get(f.name.as_str()) != Some(&f.len))", ".filter(|(_, f)| !have.contains_key(f.name.as_str()))")], BACKUPFILES_TEST),
+        case("C3 copies not oldest first", [(BF, "    v.sort();\n    v.into_iter().map(|(_, n)| n).collect()", "    v.into_iter().map(|(_, n)| n).collect()")], BACKUPFILES_TEST),
+        case("C4 folders listed as files", [(BF, "if !md.is_file() {", "if md.is_symlink() {")], BACKUPFILES_TEST),
+        case("C5 a copy never compared with its source", [(BF, "    if !same_content(&src, &part)? {", "    if false && !same_content(&src, &part)? {")], BACKUPFILES_TEST),
+        case("C6 the temporary copy left behind", [(BF, "    fs::rename(&part, &dst)?;", "    fs::copy(&part, &dst)?;")], BACKUPFILES_TEST),
+        case("C7 a file that can't be copied not reported", [(BF, "            Err(e) => r.errors.push(format!(\"{name}: {e}\")),\n        }\n    }\n    Ok(r)\n}\n\n/// Deletes", "            Err(_) => {}\n        }\n    }\n    Ok(r)\n}\n\n/// Deletes")], BACKUPFILES_TEST),
+        case("C8 a dry run deletes", [(BF, "        if dry_run {", "        if false {")], BACKUPFILES_TEST),
+        # The status file.
+        case("J1 a quote in an error breaks the JSON", [(BF, "'\"' => o.push_str(\"\\\\\\\"\"),", "'\"' => o.push('\"'),")], BACKUPFILES_TEST),
+        case("J2 a line break in an error breaks the JSON", [(BF, "c if (c as u32) < 0x20 =>", "c if (c as u32) < 0x0a =>")], BACKUPFILES_TEST),
+        case("J3 a failed copy written as ok", [(BF, "        errors.is_empty(),\n", "        true,\n")], BACKUPFILES_TEST),
+        # The command line.
+        case("M1 no settling time by default", [(BFC, ".unwrap_or(120)", ".unwrap_or(0)")], BACKUPFILES_TEST),
+        case("M2 a status file that can't be written not reported", [(BFC, 'out.errors.push(format!("status file {path}: {e}"));', "let _ = e;")], BACKUPFILES_TEST),
+        case("M3 --keep-days 0 accepted", [(BFC, "    if p.keep_days == 0 {", "    if false {")], BACKUPFILES_TEST),
+        case("M4 an unknown copy option ignored", [(BFC, 'a.check_known(&["--settle-seconds", "--status", "--log"])?;', 'let _ = a.check_known(&["--settle-seconds", "--status", "--log"]);')], BACKUPFILES_TEST),
+        case("M5 an unknown prune option ignored", [(BFC, 'a.check_known(&["--keep-days", "--monthly-firsts", "--dry-run", "--log"])?;', 'let _ = a.check_known(&["--keep-days", "--monthly-firsts", "--dry-run", "--log"]);')], BACKUPFILES_TEST),
+        case("M6 a failed run ends with success", [(BFC, "Ok(false) => ExitCode::from(1),", "Ok(false) => ExitCode::SUCCESS,")], BACKUPFILES_TEST),
+        case("M7 --dry-run ignored", [(BFC, 'let dry = a.flag("--dry-run");', "let dry = false;")], BACKUPFILES_TEST),
+        case("M8 an unplugged drive is a usage error", [(BFC, 'Err(e) => out.errors.push(format!("{dir}: {e}")),', 'Err(e) => return Err(e.to_string()),')], BACKUPFILES_TEST),
+        case("M9 the log overwritten", [(BFC, '.append(true)', '.append(false)')], BACKUPFILES_TEST),
+        case("M10 a log that can't be written not reported", [(BFC, 'out.errors.push(format!("log file {path}: {e}"));', "let _ = e;")], BACKUPFILES_TEST),
+        case("M11 errors left out of the log", [(BFC, '.chain(out.errors.iter().map(|e| format!("error {e}\\n")))', '.chain(std::iter::empty::<String>())')], BACKUPFILES_TEST),
+        # tradingctl's side of it.
+        case("BF1 tradingctl backup copy not run", [(CL, '[b, cmd, ..] if b == "backup" && (cmd == "copy" || cmd == "prune") => {', '[b, cmd, ..] if b == "backup" && cmd == "nothing" => {')], BACKUPFILES_TEST),
     ],
     "browser": [
         # The spike's 7 browser plants (spikes/apicheck/mutate_browser.py), now against the real API, with the PIN

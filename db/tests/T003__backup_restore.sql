@@ -27,7 +27,8 @@ SELECT CONCAT(DATEDIFF(SECOND, @stopAt, SYSUTCDATETIME()), ' s since stop point'
 GO
 /* SQL Server 2025 (major version 17) adds ZSTD backup compression; check it works on this edition. Earlier versions
    have no ZSTD and refuse the whole batch at compile time, which no TRY can catch, so the BACKUP runs through EXEC
-   and only on version 17 or later. The nightly backups that use ZSTD come with Stage 5's B46. */
+   and only on version 17 or later. The scheduled backups use the standard compression instead (B46), since the PC
+   runs SQL Server 2022. */
 IF CAST(SERVERPROPERTY('ProductMajorVersion') AS INT) >= 17
 BEGIN
     BEGIN TRY

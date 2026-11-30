@@ -82,6 +82,7 @@ impl Monitor {
             environments,
             heartbeat: crate::types::HeartbeatView::default(),
             backup_copy: None,
+            backup_monitor: None,
         }
     }
 

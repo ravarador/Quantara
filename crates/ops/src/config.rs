@@ -119,8 +119,10 @@ pub const COPY_STALE_MINUTES: u32 = 20;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Backup {
-    /// Written every 5 minutes by the copy task (Doc 11, 11.9), read by tradingd for the backup alert.
-    pub copy_status: PathBuf,
+    /// Written every 5 minutes by the copy task (Doc 11, 11.9), read by tradingd for the backup alert. Left out
+    /// until there is a copy off the PC: the health page then says nothing copies the backups off it.
+    #[serde(default)]
+    pub copy_status: Option<PathBuf>,
     #[serde(default = "copy_stale_minutes")]
     pub copy_stale_minutes: u32,
     /// The backups on this PC, whose disk the Disk check measures (Doc 10, 10.5).
@@ -340,9 +342,12 @@ impl Config {
         }
         if let Some(b) = &self.backup {
             for (key, p) in [
-                ("copy_status", &b.copy_status),
-                ("backup_dir", &b.backup_dir),
-            ] {
+                ("copy_status", b.copy_status.as_ref()),
+                ("backup_dir", Some(&b.backup_dir)),
+            ]
+            .into_iter()
+            .filter_map(|(k, p)| Some((k, p?)))
+            {
                 if !is_absolute(p) {
                     out.push(format!(
                         "[backup] {key} must be a full path such as C:\\TradingBackup, not {:?}",
@@ -421,7 +426,9 @@ mod tests {
         let b = c.backup.as_ref().unwrap();
         assert_eq!(
             b.copy_status,
-            PathBuf::from(r"C:\ProgramData\Trading\status\backup-copy.json")
+            Some(PathBuf::from(
+                r"C:\ProgramData\Trading\status\backup-copy.json"
+            ))
         );
         assert_eq!(b.copy_stale_minutes, 20);
         assert_eq!(c.disk_path(), Path::new(r"C:\TradingBackup"));
@@ -439,6 +446,28 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("[backup] backup_dir must be a full path"), "{e}");
+        // Before there is a copy off the PC: the backups' folder alone.
+        let no_copy = BACKUP.replace(
+            "copy_status = 'C:\\ProgramData\\Trading\\status\\backup-copy.json'\n",
+            "",
+        );
+        assert_ne!(no_copy, BACKUP);
+        let c = parse(&format!("{EXAMPLE}\n{no_copy}"), Path::new("tradingd.toml")).unwrap();
+        assert_eq!(c.backup.as_ref().unwrap().copy_status, None);
+        assert_eq!(c.disk_path(), Path::new(r"C:\TradingBackup"));
+        let e = parse(
+            &format!(
+                "{EXAMPLE}\n{}",
+                BACKUP.replace("'C:\\ProgramData\\Trading\\status", "'status")
+            ),
+            Path::new("tradingd.toml"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("[backup] copy_status must be a full path"),
+            "{e}"
+        );
         let typo = BACKUP.replace("backup_dir", "backups_dir");
         let e = parse(&format!("{EXAMPLE}\n{typo}"), Path::new("tradingd.toml"))
             .unwrap_err()

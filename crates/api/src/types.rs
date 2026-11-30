@@ -227,8 +227,28 @@ pub struct StatusReport {
     pub environments: Vec<EnvGates>,
     /// The heartbeat to healthchecks.io, which emails you when the service goes quiet (NOT-2).
     pub heartbeat: HeartbeatView,
-    /// The copy of the backups off the PC, once tradingd.toml has a `[backup]` section (Doc 11, 11.10).
+    /// The copy of the backups off the PC, once tradingd.toml's `[backup]` section names its status file (Doc 11,
+    /// 11.10).
     pub backup_copy: Option<BackupCopyView>,
+    /// The backups on this PC, as msdb records them, once tradingd.toml has a `[backup]` section (Doc 10, 10.8).
+    pub backup_monitor: Option<BackupMonitorView>,
+}
+
+/// What the backup monitor read last (Doc 10, 10.8): every 15 minutes, the newest backups in msdb, the suspect
+/// pages and the backup certificate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BackupMonitorView {
+    /// The newest full backup of the trading database, in minutes ago; `None` when there is none.
+    pub full_minutes_ago: Option<i32>,
+    /// The newest log backup of the trading database, in minutes ago.
+    pub log_minutes_ago: Option<i32>,
+    /// When the backup certificate expires, `yyyy-mm-dd`.
+    pub certificate_expiry: Option<String>,
+    /// Each reason the backup alert holds, in words; empty while it doesn't.
+    pub problems: Vec<String>,
+    pub checked_utc: Option<DateTime<Utc>>,
 }
 
 /// The heartbeat as of its last ping (Doc 10, 10.9).

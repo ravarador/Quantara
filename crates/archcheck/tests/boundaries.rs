@@ -208,6 +208,8 @@ const PRESENT: &[(&str, &str, &str)] = &[
     ("B29", "engine", "risk"),
     ("B29", "engine", "strategy"),
     // ("B40", "api", "engine"),
+    ("B46", "tradingctl", "backupfiles"),
+    ("B46", "tradingtask", "backupfiles"),
     ("B40", "tradingd", "api"),
     // ("B50", "broker-ibkr", "ibapi"),
     // ("B51", "marketdata", "store"),

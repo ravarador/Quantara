@@ -39,8 +39,9 @@ secrets = 'C:\ProgramData\Trading\secrets.dpapi'
 [secrets]
 dpapi_scope = "user"       # "machine" only if the DPAPI check fails under the service account (Doc 10, 10.3)
 
-# Added with the backups (Stage 5's B46; Doc 11, 11.10). Until then the service watches no backup copy.
+# Added with the backups (Stage 5's B46; Doc 11, 11.10). With it the service watches msdb's backups every 15 minutes
+# and tradingctl migrate takes a copy-only backup first. copy_status comes once the copy off the PC runs (Doc 11, 11.9).
 # [backup]
+# backup_dir = 'C:\TradingBackup'                                    # the backups; the Disk check measures its disk
 # copy_status = 'C:\ProgramData\Trading\status\backup-copy.json'   # written every 5 minutes by the copy task
 # copy_stale_minutes = 20                                            # older than this raises the backup alert
-# backup_dir = 'C:\TradingBackup'                                    # whose disk the Disk check measures
