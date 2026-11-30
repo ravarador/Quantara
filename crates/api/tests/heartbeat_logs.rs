@@ -91,17 +91,23 @@ async fn the_ping_url_is_in_no_answer_no_alert_no_audit_row_and_no_log_line() {
             fake.answer(500);
             let n = fake.pings().len();
             fake.wait_ping(n + 2, 3, |_| true).await;
-        } else {
-            tokio::time::sleep(every * 4).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
+        // The misses show on the dashboard: after 3 refused connections here, which Windows takes about 2 s each to
+        // refuse, so this waits for the warning rather than for a fixed time.
+        let warned = || {
             st.alerts
                 .active()
                 .iter()
-                .any(|a| a.key == heartbeat::ALERT_KEY),
-            "the misses show on the dashboard"
-        );
+                .any(|a| a.key == heartbeat::ALERT_KEY)
+        };
+        let end = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !warned() {
+            assert!(
+                tokio::time::Instant::now() < end,
+                "the misses never showed on the dashboard"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         for path in ["/api/v1/status", "/api/v1/alerts", "/api/v1/secrets"] {
             answers.push(
                 send(&app, browser("GET", path, Some(&cookie), ""))

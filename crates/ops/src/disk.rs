@@ -143,6 +143,14 @@ mod tests {
         assert_eq!(root(Path::new(r"C:\TradingBackup\x")), Path::new(r"C:\"));
     }
 
+    // The real call, which only the PC runs (check.ps1's tests): the drive that holds the temporary folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_drive_is_measured() {
+        let s = space(&std::env::temp_dir()).unwrap();
+        assert!(s.total > 0 && s.free <= s.total, "{s:?}");
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn other_systems_say_they_aren_t_measured() {
