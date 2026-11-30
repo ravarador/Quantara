@@ -403,6 +403,7 @@ dependencies = [
 name = "broker-ibkr"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "domain",
  "execution",
  "futures-util",
@@ -411,6 +412,7 @@ dependencies = [
  "proptest",
  "prost",
  "rust_decimal",
+ "time",
  "tokio",
  "trybuild",
 ]
@@ -715,6 +717,7 @@ dependencies = [
  "chrono-tz",
  "domain",
  "execution",
+ "marketdata",
  "ops",
  "ports",
  "proptest",
@@ -1456,6 +1459,17 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "marketdata"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "domain",
+ "ops",
+ "ports",
+ "rust_decimal",
+ "store",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "matchit"
@@ -1857,6 +1871,7 @@ checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 name = "ports"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "domain",
  "rust_decimal",
  "serde",

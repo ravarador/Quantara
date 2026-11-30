@@ -125,7 +125,45 @@ pub enum MarketEvent {
         symbol: Symbol,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
+        reason: GapReason,
     },
+}
+
+/// Why some prices are missing (`md.DataGap.Reason`, Doc 8, 8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GapReason {
+    /// The first minute after subscribing: trades before the first tick are unknown.
+    Subscribed,
+    /// Gateway lost IBKR's servers (1100), or a reconnect dropped the requests (1101).
+    LinkLost,
+    /// The socket to Gateway was reset and ibapi reconnected (1300, -8).
+    Reconnected,
+    /// The market data farm was down (2103).
+    FarmDown,
+    /// IBKR showed delayed prices, or none (10167, 354, 10197).
+    NoLiveData,
+    /// The day's cumulative volume went down, so a bar's volume is unknown.
+    VolumeReset,
+    /// No update for longer than the staleness window.
+    Stale,
+    /// Anything else that left a bar incomplete, such as volume reported before any price.
+    Incomplete,
+}
+
+impl GapReason {
+    /// How `md.DataGap.Reason` (VARCHAR(24)) writes it.
+    pub fn db_name(self) -> &'static str {
+        match self {
+            GapReason::Subscribed => "SUBSCRIBED",
+            GapReason::LinkLost => "LINK_LOST",
+            GapReason::Reconnected => "RECONNECTED",
+            GapReason::FarmDown => "FARM_DOWN",
+            GapReason::NoLiveData => "NO_LIVE_DATA",
+            GapReason::VolumeReset => "VOLUME_RESET",
+            GapReason::Stale => "STALE",
+            GapReason::Incomplete => "INCOMPLETE",
+        }
+    }
 }
 
 impl MarketEvent {
@@ -272,10 +310,30 @@ mod tests {
             MarketEvent::Gap {
                 symbol: s,
                 from: at,
-                to: later
+                to: later,
+                reason: GapReason::LinkLost,
             }
             .at(),
             later
+        );
+        let names = [
+            GapReason::Subscribed,
+            GapReason::LinkLost,
+            GapReason::Reconnected,
+            GapReason::FarmDown,
+            GapReason::NoLiveData,
+            GapReason::VolumeReset,
+            GapReason::Stale,
+            GapReason::Incomplete,
+        ]
+        .map(GapReason::db_name);
+        assert!(
+            names.iter().all(|n| n.len() <= 24),
+            "md.DataGap.Reason is VARCHAR(24)"
+        );
+        assert_eq!(
+            names.iter().collect::<std::collections::HashSet<_>>().len(),
+            names.len()
         );
     }
 }

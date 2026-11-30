@@ -24,6 +24,7 @@ tokio = { workspace = true }
 [dev-dependencies]
 chrono-tz = { workspace = true }
 proptest = { workspace = true }
+marketdata = { workspace = true }
 testkit = { workspace = true }
 
 [lints]

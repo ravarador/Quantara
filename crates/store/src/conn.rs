@@ -15,6 +15,9 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 pub type Client = tiberius::Client<Compat<TcpStream>>;
 pub type Pool = bb8::Pool<GuardedManager>;
 
+/// A connection taken from a [`Pool`]; it goes back when dropped.
+pub type Pooled<'a> = bb8::PooledConnection<'a, GuardedManager>;
+
 /// How long a new connection may take, from the TCP connect to the end of the login.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a task waits for a pooled connection.

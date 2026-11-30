@@ -7,6 +7,7 @@ publish.workspace = true
 description = "The traits the adapters implement: ExecutionAdapter<E>, MarketDataFeed and AiProvider (Doc 14, 14.2)."
 
 [dependencies]
+chrono = { workspace = true }
 domain = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
