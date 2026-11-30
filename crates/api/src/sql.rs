@@ -1,16 +1,17 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
 use crate::backend::{
-    ApprovalWrite, Approved, Backend, BackendError, ChainCheck, IdKind, LimitsSnapshot,
-    LimitsWrite, ListChange, PriceBar, Res, StockWrite, StoredDay, StoredSet, StoredTrade,
-    TradeQuery, UniverseSnapshot, UserRecord, WrittenSet,
+    ApprovalWrite, Approved, Backend, BackendError, ChainCheck, HaltRecord, HaltWrite, IdKind,
+    LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Res, StockWrite, StoredDay, StoredSet,
+    StoredTrade, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot, UserRecord,
+    WrittenSet,
 };
 use crate::types::{
     Account, AuditEntry, BotRef, Env, Interval, Order, Scope, Stock, UniverseEntry, WatchItem,
     Watchlist,
 };
 use chrono::{DateTime, NaiveDate, Utc};
-use store::{Pool, StoreError, alerts, journal, limits, stocks, tables, views};
+use store::{Pool, StoreError, alerts, halts, journal, limits, stocks, tables, views};
 use uuid::Uuid;
 
 pub struct SqlBackend {
@@ -510,6 +511,58 @@ impl Backend for SqlBackend {
     async fn recent_alerts(&self, limit: i64) -> Res<Vec<notify::Alert>> {
         let rows = with_conn!(self, c => alerts::recent_alerts(c, limit))?;
         rows.into_iter().map(alert_from).collect()
+    }
+
+    async fn alert_telegram(&self, id: Uuid, status: TelegramStatus) -> Res<()> {
+        with_conn!(self, c => halts::alert_telegram(c, id.as_u128(), status.db_name()))
+    }
+
+    async fn halts(&self) -> Res<Vec<HaltRecord>> {
+        let rows = with_conn!(self, c => halts::latest_halts(c))?;
+        rows.into_iter()
+            .map(|r| {
+                let bad = |what: &str| BackendError::Failed(format!("ops.vTradingHalt has {what}"));
+                Ok(HaltRecord {
+                    scope: ops::halts::Scope::from_db(&r.scope)
+                        .ok_or_else(|| bad("an unknown scope"))?,
+                    action: ops::halts::Action::from_db(&r.action)
+                        .ok_or_else(|| bad("an unknown action"))?,
+                    actor: ops::audit::Actor::from_db(&r.actor)
+                        .ok_or_else(|| bad("an unknown actor"))?,
+                    reason: r.reason,
+                    at: r.created_utc,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_halt(&self, w: &HaltWrite) -> Res<DateTime<Utc>> {
+        let row = halts::HaltWrite {
+            scope: w.scope.db_name().into(),
+            action: w.action.db_name().into(),
+            actor: w.actor.db_name().into(),
+            reason: w.reason.clone(),
+            details_json: w.details().to_string(),
+        };
+        with_conn!(self, c => halts::record_halt(c, &row))
+    }
+
+    async fn telegram_chat(&self) -> Res<Option<TelegramChat>> {
+        let row = with_conn!(self, c => halts::telegram_chat(c))?;
+        Ok(row.map(|r| TelegramChat {
+            chat_id: r.chat_id,
+            name: r.name,
+            connected_utc: r.connected_utc,
+        }))
+    }
+
+    async fn set_telegram_chat(&self, username: &str, chat: Option<&TelegramChat>) -> Res<()> {
+        let row = chat.map(|ch| halts::ChatRow {
+            chat_id: ch.chat_id,
+            name: ch.name.clone(),
+            connected_utc: ch.connected_utc,
+        });
+        with_conn!(self, c => halts::set_telegram_chat(c, username, row.as_ref()))
     }
 }
 

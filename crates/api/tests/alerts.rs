@@ -3,41 +3,14 @@
 //! security alerts, and the secrets stored with the PIN and never shown again.
 mod common;
 
-use api::Api;
 use api::alerts::{self, Vault};
-use api::backend::{BackendError, MemoryBackend};
+use api::backend::BackendError;
 use axum::http::StatusCode;
 use common::*;
 use ops::health::{Check, Status};
-use ops::secrets::{Protector, SecretError, SecretStore};
+use ops::secrets::SecretStore;
 use serde_json::Value;
-use std::sync::Arc;
 use std::time::Duration;
-use zeroize::Zeroizing;
-
-/// DPAPI's stand-in: the bytes turned round and flipped, so the file never holds a value as it was typed.
-struct Scramble;
-
-impl Protector for Scramble {
-    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, SecretError> {
-        Ok(plain.iter().rev().map(|b| b ^ 0x5a).collect())
-    }
-    fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretError> {
-        Ok(Zeroizing::new(
-            blob.iter().rev().map(|b| b ^ 0x5a).collect(),
-        ))
-    }
-}
-
-const TOKEN: &str = "123456789:AAH-d1zZ9x_EXAMPLE-only-for-tests_00";
-const URL: &str = "https://hc-ping.com/5f1c7c2e-tests-only";
-
-fn with_vault() -> (Api<MemoryBackend>, MemoryBackend, tempfile::TempDir) {
-    let (st, b) = setup();
-    let dir = tempfile::tempdir().unwrap();
-    let store = SecretStore::new(dir.path().join("secrets.dpapi"), Scramble);
-    (st.with_vault(Arc::new(store)), b, dir)
-}
 
 fn keys(v: &Value, list: &str) -> Vec<String> {
     v[list]

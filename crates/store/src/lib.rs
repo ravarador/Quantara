@@ -5,6 +5,7 @@
 
 pub mod alerts;
 pub mod conn;
+pub mod halts;
 pub mod journal;
 pub mod limits;
 pub mod migrate;

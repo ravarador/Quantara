@@ -12,6 +12,11 @@ pub enum Env {
     Live,
 }
 
+impl Env {
+    /// The three, in the order the dashboard lists them.
+    pub const ALL: [Env; 3] = [Env::Virtual, Env::Paper, Env::Live];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Check {
     /// A write and a read succeeded recently.

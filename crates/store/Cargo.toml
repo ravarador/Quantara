@@ -11,6 +11,7 @@ bb8 = { workspace = true }
 chrono = { workspace = true }
 risk = { workspace = true }
 rust_decimal = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tiberius = { workspace = true }
@@ -20,7 +21,6 @@ tokio-util = { workspace = true }
 [dev-dependencies]
 # The audit chain kept in Rust, checked byte for byte against the one SQL Server keeps.
 ops = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

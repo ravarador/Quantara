@@ -191,6 +191,7 @@ struct ApiServer {
     serve: tokio::task::JoinHandle<()>,
     resets: tokio::task::JoinHandle<()>,
     alerts: tokio::task::JoinHandle<()>,
+    telegram: tokio::task::JoinHandle<()>,
 }
 
 impl ApiServer {
@@ -227,6 +228,8 @@ impl ApiServer {
         let resets = tokio::spawn(api::watch_resets(state.clone(), api::server::RESET_POLL));
         // The alerts: saved in ops.AlertLog, shown on the dashboard, raised from the health board (Doc 10, 10.9).
         let alerts = tokio::spawn(api::alerts::run(state.clone()));
+        // Telegram: your alerts, and /status and /halt from your chat, once the token is in Settings (NOT-1).
+        let telegram = tokio::spawn(api::telegram::run(state.clone()));
         info!(
             event = "API_LISTENING",
             address = %a.listen,
@@ -239,6 +242,7 @@ impl ApiServer {
             serve,
             resets,
             alerts,
+            telegram,
         })
     }
 
@@ -246,6 +250,7 @@ impl ApiServer {
     async fn stop(self) {
         self.resets.abort();
         self.alerts.abort();
+        self.telegram.abort();
         let _ = self.stop.send(());
         self.state.sessions.end_all();
         let mut serve = self.serve;

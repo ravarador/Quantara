@@ -10,7 +10,10 @@
 //! - 127.0.0.1:18741: the same API without the Host allowlist, to show what the allowlist stops.
 //! - 127.0.0.1:18750: some other web page on this PC; every path returns the same small page.
 //! - 127.0.0.1:18760: `GET /log` lists what 18740 and 18741 received and answered. A browser hides the answer to a
-//!   refused cross-origin request from the page, so the tests read it here.
+//!   refused cross-origin request from the page, so the tests read it here. `POST /telegram/says` is a message typed
+//!   in a Telegram chat, and `GET /telegram/sent` what the bot sent (B43 part 2).
+//! - 127.0.0.1:18770: a stand-in for the Telegram Bot API, the one the API tests use, for the bot token the tests
+//!   store. The service's real Telegram loop talks to it.
 //!
 //! The ports are tradingd's 8740 plus 10000, so the tests run beside an installed service. The password and PIN come
 //! from TRADING_E2E_PASSWORD and TRADING_E2E_PIN; TRADING_E2E_UI names another dashboard folder.
@@ -39,6 +42,28 @@ const GUARDED: u16 = 18740;
 const UNGUARDED: u16 = 18741;
 const OTHER: u16 = 18750;
 const CONTROL: u16 = 18760;
+const TELEGRAM: u16 = 18770;
+/// The bot token `ui/e2e` stores, shaped like BotFather's.
+const TELEGRAM_TOKEN: &str = "123456789:AAH-d1zZ9x_EXAMPLE-only-for-e2e_000";
+
+#[path = "../tests/common/telegram.rs"]
+mod fake_telegram;
+
+/// A message typed in a chat with the bot.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Says {
+    chat_id: i64,
+    username: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Sent {
+    chat_id: i64,
+    text: String,
+}
 
 const OTHER_PAGE: &str =
     "<!doctype html><meta charset=\"utf-8\"><title>Another page</title><p>another page</p>";
@@ -424,10 +449,13 @@ async fn main() {
         std::fs::remove_file(&file).expect("the last run's secrets file");
     }
     let vault = SecretStore::new(file, Scramble);
+    let telegram = fake_telegram::FakeTelegram::start_on(TELEGRAM_TOKEN, TELEGRAM).await;
     let guarded = Api::new(backend.clone(), config(GUARDED))
         .with_monitor(monitor.clone())
-        .with_vault(Arc::new(vault));
+        .with_vault(Arc::new(vault))
+        .with_telegram(api::telegram::Telegram::at(&telegram.base));
     tokio::spawn(api::alerts::run(guarded.clone()));
+    tokio::spawn(api::telegram::run(guarded.clone()));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),
@@ -438,12 +466,33 @@ async fn main() {
         record,
     ));
     let other = Router::new().fallback(|| async { Html(OTHER_PAGE) });
-    let control = Router::new().route(
-        "/log",
-        get(move || async move { Json(log.lock().unwrap().clone()) }),
-    );
+    let says = telegram.clone();
+    let control = Router::new()
+        .route(
+            "/log",
+            get(move || async move { Json(log.lock().unwrap().clone()) }),
+        )
+        .route(
+            "/telegram/says",
+            axum::routing::post(move |Json(m): Json<Says>| async move {
+                says.says(m.chat_id, &m.username, &m.text);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/telegram/sent",
+            get(move || async move {
+                Json(
+                    telegram
+                        .sent()
+                        .into_iter()
+                        .map(|(chat_id, text)| Sent { chat_id, text })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        );
     println!(
-        "serving {} on 127.0.0.1:{GUARDED} (guarded), :{UNGUARDED} (no Host allowlist), :{OTHER} (another page), :{CONTROL} (log)",
+        "serving {} on 127.0.0.1:{GUARDED} (guarded), :{UNGUARDED} (no Host allowlist), :{OTHER} (another page), :{CONTROL} (log), :{TELEGRAM} (Telegram)",
         ui.display()
     );
     tokio::join!(

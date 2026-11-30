@@ -1,4 +1,5 @@
-// Every page's frame: the environment badge, the Live banner, the menu, and the sign-in page while nobody is signed in.
+// Every page's frame: the environment badge, the Live banner, the menu, the Halt button and the banner while a halt
+// stops this environment, and the sign-in page while nobody is signed in.
 import { Link, NavLink, Outlet, useLocation, useParams } from 'react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Env } from '../api/types.gen'
@@ -8,6 +9,7 @@ import { useAlerts, worst } from '../alerts'
 import { ENV_NAME, ENVS, parseEnv } from '../env'
 import { useEnv, usePageTitle } from '../page'
 import { EnvBadge, LiveBanner } from './EnvMarks'
+import { HaltBanner, HaltControl } from './Halt'
 import { ProblemNote } from './Problem'
 import { SignIn } from '../pages/SignIn'
 
@@ -65,6 +67,7 @@ function EnvShell({ env }: { env: Env }) {
             </Link>
           ))}
         </nav>
+        {user !== null && <HaltControl env={env} />}
         {user !== null && (
           <div className="who">
             <span>{user.username}</span>
@@ -74,6 +77,7 @@ function EnvShell({ env }: { env: Env }) {
           </div>
         )}
       </header>
+      {user !== null && <HaltBanner env={env} />}
       <main className="page">
         {me.isPending ? (
           <p className="quiet">Loading…</p>

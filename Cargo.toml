@@ -24,6 +24,8 @@ chrono-tz = "0.10.4"
 getrandom = "0.4.3"
 http-body-util = "0.1.5"
 proptest = "=1.12.0"
+# Telegram and healthchecks.io over HTTPS, with Windows' own TLS (SChannel) on the PC (Doc 2).
+reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls", "json"] }
 # Exact money and prices everywhere; never floating point (Doc 3, 3.3).
 rust_decimal = "1.43.0"
 # 7.5.5 puts the console back before Ctrl+C ends the program, so the console doesn't stay silent afterwards.
@@ -61,6 +63,7 @@ ai = { path = "crates/ai" }
 api = { path = "crates/api" }
 calendar = { path = "crates/calendar" }
 domain = { path = "crates/domain" }
+engine = { path = "crates/engine" }
 execution = { path = "crates/execution" }
 gates = { path = "crates/gates" }
 notify = { path = "crates/notify" }

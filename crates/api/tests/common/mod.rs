@@ -2,15 +2,19 @@
 //! a command-line tool would send.
 #![allow(dead_code)]
 
+pub mod service;
+pub mod telegram;
+
 use api::backend::MemoryBackend;
 use api::{Api, Config};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use ops::secrets::Secret;
-use std::sync::OnceLock;
+use ops::secrets::{Protector, Secret, SecretError, SecretStore};
+use std::sync::{Arc, OnceLock};
 use tower::ServiceExt;
+use zeroize::Zeroizing;
 
 pub const USER: &str = "ravni";
 pub const PASSWORD: &str = "correct horse battery";
@@ -18,6 +22,31 @@ pub const PIN: &str = "482913";
 pub const HOST: &str = "127.0.0.1:8740";
 pub const ORIGIN: &str = "http://127.0.0.1:8740";
 pub const LOGIN: &str = r#"{"username":"ravni","password":"correct horse battery"}"#;
+/// A bot token and a ping URL shaped like the real ones, for these tests alone.
+pub const TOKEN: &str = "123456789:AAH-d1zZ9x_EXAMPLE-only-for-tests_00";
+pub const URL: &str = "https://hc-ping.com/5f1c7c2e-tests-only";
+
+/// DPAPI's stand-in: the bytes turned round and flipped, so the file never holds a value as it was typed.
+pub struct Scramble;
+
+impl Protector for Scramble {
+    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, SecretError> {
+        Ok(plain.iter().rev().map(|b| b ^ 0x5a).collect())
+    }
+    fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, SecretError> {
+        Ok(Zeroizing::new(
+            blob.iter().rev().map(|b| b ^ 0x5a).collect(),
+        ))
+    }
+}
+
+/// [`setup`] with a secrets file in a folder of its own, gone when the test ends.
+pub fn with_vault() -> (Api<MemoryBackend>, MemoryBackend, tempfile::TempDir) {
+    let (st, b) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let store = SecretStore::new(dir.path().join("secrets.dpapi"), Scramble);
+    (st.with_vault(Arc::new(store)), b, dir)
+}
 
 /// Argon2id is slow on purpose, so the two hashes are made once per test binary.
 pub fn hashes() -> &'static (String, String) {

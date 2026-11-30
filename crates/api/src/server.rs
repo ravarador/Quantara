@@ -5,10 +5,12 @@
 use crate::alerts::{self, Vault};
 use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
+use crate::halts;
 use crate::problem::ApiError;
 use crate::routes;
 use crate::status::Monitor;
 use crate::stocks;
+use crate::telegram;
 use crate::ws::Hub;
 use axum::Router;
 use axum::extract::{Request, State};
@@ -59,6 +61,10 @@ pub struct Api<B> {
     alert_changes: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<notify::Change>>>>,
     /// The secrets file (Doc 10, 10.3); none in a service without one, which then can't store any.
     pub vault: Option<Arc<dyn Vault>>,
+    /// The halts in force (RISK-4), applied the moment they arrive.
+    pub halts: crate::halts::Halts,
+    /// Telegram: the chat, a connection waiting for its code, and what to send (Doc 10, 10.9).
+    pub telegram: crate::telegram::Telegram,
     pub(crate) sign_ins: Arc<Mutex<SignInLimit>>,
     pub(crate) rate: Arc<RateLimit>,
 }
@@ -74,6 +80,8 @@ impl<B> Clone for Api<B> {
             alerts: self.alerts.clone(),
             alert_changes: self.alert_changes.clone(),
             vault: self.vault.clone(),
+            halts: self.halts.clone(),
+            telegram: self.telegram.clone(),
             sign_ins: self.sign_ins.clone(),
             rate: self.rate.clone(),
         }
@@ -92,6 +100,8 @@ impl<B: Backend> Api<B> {
             alerts,
             alert_changes: Arc::new(Mutex::new(Some(changes))),
             vault: None,
+            halts: crate::halts::Halts::new(),
+            telegram: crate::telegram::Telegram::new(),
             sign_ins: Arc::new(Mutex::new(SignInLimit::default())),
             rate: Arc::new(RateLimit::default()),
         }
@@ -106,6 +116,12 @@ impl<B: Backend> Api<B> {
     /// The secrets file the Settings page stores into.
     pub fn with_vault(mut self, vault: Arc<dyn Vault>) -> Api<B> {
         self.vault = Some(vault);
+        self
+    }
+
+    /// Telegram at another address than the real Bot API: the tests' own server.
+    pub fn with_telegram(mut self, telegram: crate::telegram::Telegram) -> Api<B> {
+        self.telegram = telegram;
         self
     }
 
@@ -241,6 +257,14 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             "/v1/secrets/{name}",
             put(alerts::store_secret::<B>).delete(alerts::remove_secret::<B>),
         )
+        .route("/v1/halts", get(halts::list::<B>).post(halts::create::<B>))
+        .route("/v1/halts/resume", post(halts::resume::<B>))
+        .route(
+            "/v1/telegram",
+            get(telegram::get::<B>).delete(telegram::disconnect::<B>),
+        )
+        .route("/v1/telegram/connect", post(telegram::connect::<B>))
+        .route("/v1/telegram/test", post(telegram::test::<B>))
         .route("/v1/ws", get(routes::ws::<B>))
         .fallback(no_such_route)
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit::<B>))

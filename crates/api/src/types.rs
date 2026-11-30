@@ -1097,3 +1097,139 @@ impl std::fmt::Debug for RemoveSecret {
         f.write_str("RemoveSecret { pin: *** }")
     }
 }
+
+/// A halt's scope (`ops.TradingHalt.Scope`): every environment, which is the emergency stop, or one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum HaltScope {
+    All,
+    Virtual,
+    Paper,
+    Live,
+}
+
+/// Who halted: you on the dashboard, you on Telegram, or the service itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum HaltActor {
+    User,
+    Telegram,
+    System,
+}
+
+/// One halt in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct HaltView {
+    pub scope: HaltScope,
+    pub actor: HaltActor,
+    pub reason: String,
+    pub since_utc: DateTime<Utc>,
+}
+
+/// Whether new entries are halted in one environment, and by which halt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct EnvHalt {
+    pub env: Env,
+    pub halted: bool,
+    /// `all` when the emergency stop halts it, its own scope otherwise; null when it isn't halted.
+    pub by: Option<HaltScope>,
+}
+
+/// `GET /api/v1/halts` (Doc 4, 4.3): the halts in force and what they mean for each environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct HaltsView {
+    /// The halts in force, in scope order; empty when nothing is halted.
+    pub halts: Vec<HaltView>,
+    pub environments: Vec<EnvHalt>,
+    /// False while a halt waits to be saved because the database is away. It applies already.
+    pub saved: bool,
+}
+
+/// `POST /api/v1/halts`: halts a scope. It never needs the PIN.
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct HaltRequest {
+    pub scope: HaltScope,
+    /// Why, in your words; "Halted from the dashboard" when left out.
+    #[serde(default)]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/halts/resume`: resumes a scope, with the PIN.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ResumeRequest {
+    pub scope: HaltScope,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+impl std::fmt::Debug for ResumeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ResumeRequest {{ scope: {:?}, pin: *** }}", self.scope)
+    }
+}
+
+/// The chat alerts go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct TelegramChatView {
+    /// `@username`, or the first name.
+    pub name: String,
+    pub connected_utc: DateTime<Utc>,
+}
+
+/// A connection waiting for your message: send `/start <code>` to the bot, or open the link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PairingView {
+    pub code: String,
+    /// `https://t.me/<bot>?start=<code>`, which opens the bot with the code ready to send.
+    pub link: String,
+    pub expires_utc: DateTime<Utc>,
+}
+
+/// `GET /api/v1/telegram` (Doc 10, 10.9): the bot, the chat it talks to, and what is wrong, if anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct TelegramView {
+    /// Whether the bot token is stored in Secrets.
+    pub token_stored: bool,
+    /// The bot's `@username`, once Telegram has answered for the token.
+    pub bot: Option<String>,
+    pub chat: Option<TelegramChatView>,
+    pub pairing: Option<PairingView>,
+    /// What stops Telegram from working now, in words: a refused token, another program polling.
+    pub problem: Option<String>,
+}
+
+/// `POST /api/v1/telegram/connect` and `DELETE /api/v1/telegram`, with the PIN.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct TelegramPin {
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+impl std::fmt::Debug for TelegramPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TelegramPin { pin: *** }")
+    }
+}
