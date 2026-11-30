@@ -962,6 +962,12 @@ dependencies = [
 [[package]]
 name = "fx"
 version = "0.1.0"
+dependencies = [
+ "ops",
+ "ports",
+ "reqwest",
+ "tokio",
+]
 
 [[package]]
 name = "gates"

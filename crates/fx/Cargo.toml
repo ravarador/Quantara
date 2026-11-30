@@ -4,8 +4,15 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "Outside data over HTTP that isn't the broker's: Alpha Vantage's earnings calendar (Doc 8, 8.11)."
 
 [dependencies]
+ops = { workspace = true }
+ports = { workspace = true }
+reqwest = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [lints]
 workspace = true
