@@ -142,6 +142,17 @@ MUTANTS = [
     ('P122 no backups shown as not read yet', 'src/pages/Health.tsx', "  if (m === null) {\n    return {\n      state: 'missing',\n      label: 'Not set up',", "  if (m === null) {\n    return {\n      state: 'missing',\n      label: 'Not read yet',"),
     ('P123 a copy that is not set up shown as healthy', 'src/pages/Health.tsx', "  if (b === null) {\n    return {\n      state: 'missing',", "  if (b === null) {\n    return {\n      state: 'healthy',"),
     ('P124 the log backup left out of the running row', 'src/pages/Health.tsx', "  const log = m.logMinutesAgo === null ? '' : `, last log backup ${minutesAgo(m.logMinutesAgo)}`", "  const log = ''"),
+    # Live arming (B44): disarmed until ARM LIVE and the PIN, disarmed with a click, and Settings' readable secrets.
+    ("P125 arming shown on Paper too", 'src/components/Shell.tsx', "{user !== null && env === 'live' && <ArmingBanner />}", "{user !== null && env !== 'virtual' && <ArmingBanner />}"),
+    ("P126 arming with ARM LIVE in any case", 'src/components/Arming.tsx', "const ready = typed === CONFIRM && pin !== '' && !arm.isPending", "const ready = typed.toUpperCase() === CONFIRM && pin !== '' && !arm.isPending"),
+    ("P127 arming offered without the PIN", 'src/components/Arming.tsx', "const ready = typed === CONFIRM && pin !== '' && !arm.isPending", "const ready = typed === CONFIRM && !arm.isPending"),
+    ("P128 a wrong PIN left in its box", 'src/components/Arming.tsx', "if (p.clear) setPin('')", "if (p.clear && false) setPin('')"),
+    ("P129 a restart not shown on an open page", 'src/arming.ts', "refetchInterval: ARMING_POLL_MS", "refetchInterval: false"),
+    ("P130 the armed banner without the time here", 'src/components/Arming.tsx', "in New York ({when(a.untilUtc)} here), or", "in New York, or"),
+    ("P131 a disarm waiting for the database not said", 'src/components/Arming.tsx', "{!a.saved && ", "{false && "),
+    ("P132 disarming asks for the PIN", 'src/components/Arming.tsx', "mutationFn: () => api.post<ArmingView>('/api/v1/env/live/disarm'),", "mutationFn: () => api.post<ArmingView>('/api/v1/env/live/disarm', { pin: '' }),"),
+    ("P133 a secret the service can't read not said", 'src/components/Secrets.tsx', "{s.readable === false && (", "{s.readable === null && ("),
+    ("P134 the form sent with a typo by Enter", 'src/components/Arming.tsx', "if (!ready) return", "if (pin === '') return"),
 ]
 def run():
     out = ""

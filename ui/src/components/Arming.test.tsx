@@ -7,7 +7,8 @@ import type { Env } from '../api/types.gen'
 import { renderAt } from '../test/render'
 import { PIN } from '../test/alerts'
 import { signedIn } from '../test/fixtures'
-import { armed, armingDatabaseAway, armingPosts, disarmed } from '../test/arming'
+import { armed, armingDatabaseAway, armingPosts, disarmed, UNTIL } from '../test/arming'
+import { when } from '../format'
 
 async function open(env: Env = 'live', page = '') {
   signedIn(true)
@@ -27,6 +28,9 @@ test('Live starts disarmed, and arming takes ARM LIVE exactly and the PIN', asyn
   const f = form()
   const submit = within(f).getByRole('button', { name: 'Arm Live' }) as HTMLButtonElement
   expect(submit.disabled).toBe(true)
+  // ARM LIVE alone isn't enough: it takes the PIN too.
+  fireEvent.change(within(f).getByLabelText('Type ARM LIVE'), { target: { value: 'ARM LIVE' } })
+  expect(submit.disabled).toBe(true)
   fireEvent.change(within(f).getByLabelText('Your PIN'), { target: { value: PIN } })
   for (const typo of ['arm live', 'ARM  LIVE', 'ARM LIVE ', 'ARMLIVE']) {
     fireEvent.change(within(f).getByLabelText('Type ARM LIVE'), { target: { value: typo } })
@@ -39,7 +43,7 @@ test('Live starts disarmed, and arming takes ARM LIVE exactly and the PIN', asyn
   expect(submit.disabled).toBe(false)
   fireEvent.click(submit)
   await waitFor(() => expect(screen.getByTestId('arming').textContent).toContain('Live is armed until 5:00 PM in New York'))
-  expect(screen.getByTestId('arming').textContent).toContain('or until the service restarts')
+  expect(screen.getByTestId('arming').textContent).toContain(`(${when(UNTIL)} here), or until the service restarts`)
   expect(screen.getByTestId('arming').textContent).toContain('Armed by ravni')
   expect(armingPosts).toEqual([{ path: 'arm', body: { confirm: 'ARM LIVE', pin: PIN } }])
 })

@@ -49,10 +49,11 @@ export const armingHandlers: HttpHandler[] = [
     armed()
     return HttpResponse.json(state.view)
   }),
-  http.post(`${BASE}/api/v1/env/live/disarm`, () => {
+  http.post(`${BASE}/api/v1/env/live/disarm`, async ({ request }) => {
     const refused = needsSession()
     if (refused) return refused
-    state.posts.push({ path: 'disarm', body: null })
+    const text = await request.text()
+    state.posts.push({ path: 'disarm', body: text === '' ? null : JSON.parse(text) })
     disarmed(!state.dbAway)
     return HttpResponse.json(state.view)
   }),
