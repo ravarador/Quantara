@@ -1614,7 +1614,8 @@ CASES = {
         case("O7 the bracket's entry left GTC", [(BI_ORDERS, '    legs[0].tif = TimeInForce::Day;\n', '')], BI_TEST),
         case('O8 a stop moved down', [(BI_ORDERS, '    if new_stop < old {', '    if false {')], BI_TEST),
         case('O9 a value that changes on the wire sent', [(BI_ORDERS, 'Ok(back) if back == d => Ok(f),', 'Ok(_) => Ok(f),')], BI_TEST),
-        case('O10 an infinite number read from the wire', [(BI_ORDERS, '    if !f.is_finite() {\n        return None;\n    }\n', '')], BI_TEST),
+        case('O10 an infinite number read from the wire', [(BI_ORDERS, '    if !f.is_finite() {\n        return None;\n    }\n', '')], BI_TEST,
+             same="an infinite or NaN f64 prints as inf or NaN, which Decimal doesn't parse either, so from_wire gives None without the check (orders test wire_numbers_come_back_as_the_decimals_they_print_as); the check only says so in the code"),
         # Message codes (8.9).
         case('CD1 1101 read as data kept', [(BI_CODES, '        1101 => ResubscribeAll,\n        1102 => LinkRestored,', '        1101 | 1102 => LinkRestored,')], BI_TEST),
         case('CD2 2110 ignored', [(BI_CODES, '1100 | 2110 => LinkDown,', '1100 => LinkDown,')], BI_TEST),

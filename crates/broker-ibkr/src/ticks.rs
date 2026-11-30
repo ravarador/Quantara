@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn malformed_ticks_are_refused() {
         use TickError::*;
-        let cases: [(&str, TickError); 9] = [
+        let cases: [(&str, TickError); 10] = [
             ("701.28;1;1348075471534;67854;701.46", FieldCount(5)),
             ("701.28;1;1348075471534;67854;701.46;true;x", FieldCount(7)),
             ("abc;1;1348075471534;67854;701.46;true", Number("price")),
@@ -124,6 +124,7 @@ mod tests {
             ),
             ("701.28;1;1348075471534;67854;701.46;yes", Flag),
             ("701.28;1;12.5;67854;701.46;true", Number("time")),
+            ("701.28;1;0;67854;701.46;true", NotPositive("time")),
         ];
         for (s, e) in cases {
             assert_eq!(parse_rt_volume(s), Err(e), "{s}");

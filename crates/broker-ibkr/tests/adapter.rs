@@ -1007,7 +1007,11 @@ async fn a_reconnect_never_lowers_the_next_id() {
     let r = start(ScriptedGateway::paper()).await;
     r.adapter.submit(&entry(1)).await.unwrap();
     r.adapter.submit(&entry(2)).await.unwrap();
-    r.gw.with(|s| s.hello.as_mut().unwrap().next_order_id = 1);
+    // Both orders are done and IBKR lists them without their ids, so only the adapter remembers them.
+    r.gw.with(|s| {
+        s.hello.as_mut().unwrap().next_order_id = 1;
+        s.open.clear();
+    });
     r.code(-8).await;
     assert_eq!(r.adapter.next_order_id(), 3);
     r.gw.with(|s| s.hello.as_mut().unwrap().next_order_id = 40);

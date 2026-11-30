@@ -213,10 +213,12 @@ mod tests {
         assert_eq!(check(&Config::default(), PAPER), vec![NotReported("api")]);
         let mut c = good();
         settings(&mut c).master_client_id = None;
+        settings(&mut c).read_only_api = None;
         c.api.as_mut().unwrap().precautions = None;
         assert_eq!(
             check(&c, PAPER),
             vec![
+                NotReported("read-only API"),
                 NotReported("master client id"),
                 NotReported("bypass order precautions")
             ]
