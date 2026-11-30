@@ -319,7 +319,9 @@ fn stocks() -> Vec<StoredStock> {
 /// The prices wander by a fixed rule, so every run draws the same chart.
 fn bars() -> Vec<StoredBar> {
     let apple = Uuid::from_u128(0x5001);
-    let today = api::review::session_date(Utc::now());
+    // The last session that has closed: a chart shows bars only up to now, so before 4 PM in New York today's
+    // minute bars would still be in the future.
+    let today = api::review::session_date(Utc::now() - chrono::Duration::hours(16));
     let mut days = Vec::new();
     let mut d = today;
     while days.len() < 320 {
