@@ -1746,14 +1746,15 @@ def main():
         try:
             for f, old, new in c["edits"]:
                 p = ROOT / f
-                text = originals.get(p) or p.read_text(encoding="utf-8")
-                originals.setdefault(p, text)
-                current = p.read_text(encoding="utf-8")
+                # Byte for byte, with no newline translation: on Windows, text mode would write the LF files
+                # back as CRLF (the repository keeps every file as committed, see .gitattributes).
+                originals.setdefault(p, p.read_bytes())
+                current = p.read_bytes().decode("utf-8")
                 n = current.count(old)
                 if n != 1:
                     sys.exit(f"{c['name']}: expected the text once in {f}, found it {n} times")
-                p.write_text(current.replace(old, new), encoding="utf-8")
-            originals.setdefault(lock, lock.read_text(encoding="utf-8"))
+                p.write_bytes(current.replace(old, new).encode("utf-8"))
+            originals.setdefault(lock, lock.read_bytes())
             if any(f.endswith("Cargo.toml") for f, _, _ in c["edits"]):
                 # Let cargo record the planted dependency, so `--locked` in the test doesn't fail first.
                 code, out = run(["cargo", "metadata", "--format-version", "1", "-q"])
@@ -1771,8 +1772,8 @@ def main():
             else:
                 verdict = "CAUGHT"
         finally:
-            for p, text in originals.items():
-                p.write_text(text, encoding="utf-8")
+            for p, data in originals.items():
+                p.write_bytes(data)
         print(f"{verdict:8} {c['name']}", flush=True)
         if verdict == "SAME":
             print(f"    changes no result: {c['same']}")
