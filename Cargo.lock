@@ -1461,11 +1461,15 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "marketdata"
 version = "0.1.0"
 dependencies = [
+ "calendar",
  "chrono",
+ "chrono-tz",
  "domain",
  "ops",
  "ports",
  "rust_decimal",
+ "serde",
+ "serde_json",
  "store",
  "tempfile",
  "tokio",

@@ -260,6 +260,12 @@ impl<S: ScannerSource> ScannerSource for std::sync::Arc<S> {
     }
 }
 
+/// Where earnings dates come from (Doc 8, 8.11): Alpha Vantage's EARNINGS_CALENDAR in production, a stand-in in
+/// the tests. The answer is the calendar's CSV text as it came.
+pub trait EarningsSource: Send + Sync + 'static {
+    fn calendar(&self) -> impl Future<Output = Result<String, FeedError>> + Send;
+}
+
 impl<F: MarketDataFeed> MarketDataFeed for std::sync::Arc<F> {
     fn subscribe(
         &self,
