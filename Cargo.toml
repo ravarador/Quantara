@@ -24,6 +24,8 @@ chrono-tz = "0.10.4"
 getrandom = "0.4.3"
 http-body-util = "0.1.5"
 proptest = "=1.12.0"
+# The stand-in IB Gateway in broker-ibkr's tests writes IBKR's protobuf frames, at ibapi 5.8.0's version.
+prost = "0.14.6"
 # Telegram and healthchecks.io over HTTPS, with Windows' own TLS (SChannel) on the PC (Doc 2).
 reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls", "json"] }
 # Exact money and prices everywhere; never floating point (Doc 3, 3.3).

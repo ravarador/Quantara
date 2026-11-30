@@ -1,0 +1,43 @@
+error[E0277]: the trait bound `IbkrAdapter<domain::Paper, IbapiGateway>: ports::ExecutionAdapter<domain::Virtual>` is not satisfied
+ --> tests/ui/fail_virtual_account_with_ibkr_adapter.rs:9:18
+  |
+9 |     let _actor = AccountActor::new(AccountId::<Virtual>::from_u128(1), a);
+  |                  ^^^^^^^^^^^^ the trait `ports::ExecutionAdapter<domain::Virtual>` is not implemented for `IbkrAdapter<domain::Paper, IbapiGateway>`
+  |
+help: the trait `ExecutionAdapter<domain::Virtual>` is not implemented for `IbkrAdapter<domain::Paper, IbapiGateway>`
+      but trait `ExecutionAdapter<domain::Paper>` is implemented for it
+ --> src/adapter.rs
+  |
+  | impl<E: IbkrEnv, G: Gateway> ExecutionAdapter<E> for IbkrAdapter<E, G> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `domain::Paper`, found `domain::Virtual`
+  = note: required for `Arc<IbkrAdapter<domain::Paper, IbapiGateway>>` to implement `ports::ExecutionAdapter<domain::Virtual>`
+note: required by a bound in `AccountActor`
+ --> $WORKSPACE/crates/execution/src/actor.rs
+  |
+  | pub struct AccountActor<
+  |     E: EnvKind,
+  |     A: ExecutionAdapter<E>,
+  |        ^^^^^^^^^^^^^^^^^^^ required by this bound in `AccountActor`
+
+error[E0277]: the trait bound `IbkrAdapter<domain::Paper, IbapiGateway>: ports::ExecutionAdapter<domain::Virtual>` is not satisfied
+ --> tests/ui/fail_virtual_account_with_ibkr_adapter.rs:9:18
+  |
+9 |     let _actor = AccountActor::new(AccountId::<Virtual>::from_u128(1), a);
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `ports::ExecutionAdapter<domain::Virtual>` is not implemented for `IbkrAdapter<domain::Paper, IbapiGateway>`
+  |
+help: the trait `ExecutionAdapter<domain::Virtual>` is not implemented for `IbkrAdapter<domain::Paper, IbapiGateway>`
+      but trait `ExecutionAdapter<domain::Paper>` is implemented for it
+ --> src/adapter.rs
+  |
+  | impl<E: IbkrEnv, G: Gateway> ExecutionAdapter<E> for IbkrAdapter<E, G> {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: for that trait implementation, expected `domain::Paper`, found `domain::Virtual`
+  = note: required for `Arc<IbkrAdapter<domain::Paper, IbapiGateway>>` to implement `ports::ExecutionAdapter<domain::Virtual>`
+note: required by a bound in `AccountActor`
+ --> $WORKSPACE/crates/execution/src/actor.rs
+  |
+  | pub struct AccountActor<
+  |     E: EnvKind,
+  |     A: ExecutionAdapter<E>,
+  |        ^^^^^^^^^^^^^^^^^^^ required by this bound in `AccountActor`

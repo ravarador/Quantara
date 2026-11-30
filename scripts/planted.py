@@ -254,6 +254,25 @@ def dep(crate_toml, line):
     return (crate_toml, "[dependencies]\n", "[dependencies]\n" + line + "\n")
 
 
+# broker-ibkr (B50): the spike's adapter, its scripted-Gateway tests and the stand-in Gateway on 127.0.0.1.
+BI_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "adapter", "--test", "wire_gateway",
+           "--test", "bars_props", "--test", "pacing_props", "--test", "ticks_props"]
+BI_ADAPTER = "crates/broker-ibkr/src/adapter.rs"
+BI_BARS = "crates/broker-ibkr/src/bars.rs"
+BI_CASH = "crates/broker-ibkr/src/cash.rs"
+BI_CODES = "crates/broker-ibkr/src/codes.rs"
+BI_CONNECT = "crates/broker-ibkr/src/connect.rs"
+BI_ENV = "crates/broker-ibkr/src/env.rs"
+BI_HEALTH = "crates/broker-ibkr/src/health.rs"
+BI_LIVE_GATEWAY = "crates/broker-ibkr/src/live_gateway.rs"
+BI_ORDERS = "crates/broker-ibkr/src/orders.rs"
+BI_PACING = "crates/broker-ibkr/src/pacing.rs"
+BI_PROTECT = "crates/broker-ibkr/src/protect.rs"
+BI_RECONCILE = "crates/broker-ibkr/src/reconcile.rs"
+BI_SETTINGS = "crates/broker-ibkr/src/settings.rs"
+BI_TICKS = "crates/broker-ibkr/src/ticks.rs"
+
+
 CASES = {
     "archcheck": [
         # The checker itself (the spike's 11).
@@ -1528,6 +1547,128 @@ CASES = {
         case('ED3 a halt from before the start waits', [(EDRV, '    follow(&mut engine, &first, &clock).await;\n', '    let _ = first;\n')], ENGINE_TEST, expect='a_halt_from_before_the_start_applies_first'),
         case("ED4 any environment's halt halts Virtual", [(EDRV, '    match set.why(HealthEnv::Virtual) {', '    match set.iter().next() {')], ENGINE_TEST, expect='another_environment_s_halt_leaves_virtual_trading'),
         case('ED5 the halts never followed after the start', [(EDRV, '                let set = halts.borrow_and_update().clone();\n                follow(&mut engine, &set, &clock).await;', '                let _ = halts.borrow_and_update().clone();')], ENGINE_TEST, expect='a_halt_closes_entries_at_once'),
+    ],
+    "broker-ibkr": [
+        # The Stage 4 review's planted bugs, as the spike ran them (reconciliation, stops, cash).
+        case('M1 PreSubmitted read as unknown', [(BI_RECONCILE, 'K::PreSubmitted | K::PendingSubmit | K::Submitted => Status::Working,', 'K::PendingSubmit | K::Submitted => Status::Working,\n        K::PreSubmitted => Status::Unknown,')], BI_TEST),
+        case('M2 PendingCancel read as cancelled', [(BI_RECONCILE, 'K::PendingCancel => Status::Working,', 'K::PendingCancel => Status::Cancelled,')], BI_TEST),
+        case('M3 ApiCancelled in the open list read as cancelled', [(BI_RECONCILE, 'List::Open => Status::Working,', 'List::Open => Status::Cancelled,')], BI_TEST),
+        case('M4 an unreadable status read as working', [(BI_RECONCILE, 'K::ApiPending | K::Unknown(_) => Status::Unknown,', 'K::ApiPending | K::Unknown(_) => Status::Working,')], BI_TEST),
+        case('M5 grace boundary off by one', [(BI_RECONCILE, 'snap.started_ms - i.saved_ms < grace_ms', 'snap.started_ms - i.saved_ms <= grace_ms')], BI_TEST),
+        case('M6 no grace in periodic checks', [(BI_RECONCILE, 'snap.started_ms - i.saved_ms < grace_ms', 'snap.started_ms - i.saved_ms < 0 * grace_ms')], BI_TEST),
+        case('M7 a late take-profit or stop is cancelled', [(BI_RECONCILE, 'let entry_unfilled = i.parent.is_none() && !has_fills(&i.intent_id);', 'let entry_unfilled = !has_fills(&i.intent_id);')], BI_TEST),
+        case('M8 a late entry with fills is cancelled', [(BI_RECONCILE, 'let entry_unfilled = i.parent.is_none() && !has_fills(&i.intent_id);', 'let entry_unfilled = i.parent.is_none();')], BI_TEST),
+        case('M9 fills seen only in executions are missed', [(BI_RECONCILE, '|| snap.executions.iter().any(|e| e.order_ref == id)', '|| false')], BI_TEST),
+        case('M10 a fill between snapshots is ignored', [(BI_RECONCILE, ' && !filled_between.contains(&m.0)', '')], BI_TEST),
+        case('M11 one snapshot is enough', [(BI_RECONCILE, 'first.position_mismatches.contains(m) && ', '')], BI_TEST),
+        case('M12 your shares not expected at IBKR', [(BI_RECONCILE, 'copied().unwrap_or_default() + yours;', 'copied().unwrap_or_default();')], BI_TEST),
+        case('M13 the bot stops may cover your shares', [(BI_RECONCILE, 'let bots = theirs - yours;', 'let bots = theirs;')], BI_TEST),
+        case('M14 no answer from IBKR is ignored', [(BI_PROTECT, 'if !f.snapshot_ok {', 'if false && !f.snapshot_ok {')], BI_TEST),
+        case('M15 an unreadable stop is replaced', [(BI_PROTECT, 'Some(Status::Unknown) => StopAction::CancelThenWait,', 'Some(Status::Unknown) => StopAction::PlaceNewStop,')], BI_TEST),
+        case('M16 exit at once outside regular hours', [(BI_PROTECT, 'if f.regular_hours && f.bid <= f.stop_price {', 'if f.bid <= f.stop_price {')], BI_TEST),
+        case('M17 bid exactly at the stop gets a new stop', [(BI_PROTECT, 'f.bid <= f.stop_price', 'f.bid < f.stop_price')], BI_TEST),
+        case('M18 unreadable sells not counted as live', [(BI_PROTECT, 'matches!(o.status, Status::Working | Status::Unknown)', 'matches!(o.status, Status::Working)')], BI_TEST),
+        case('M19 a bracket counted twice', [(BI_PROTECT, '*e = (*e).max(left);', '*e += left;')], BI_TEST),
+        case('M20 the last share may not be covered', [(BI_PROTECT, '+ new_shares <= bot_shares', '+ new_shares < bot_shares')], BI_TEST),
+        case('M21 an empty sell allowed', [(BI_PROTECT, 'new_shares > Decimal::ZERO\n        && ', '')], BI_TEST),
+        case('M22 the higher cash figure used', [(BI_CASH, 'ledger_usd.min(b.usd)', 'ledger_usd.max(b.usd)')], BI_TEST),
+        case('M23 stale boundary off by one', [(BI_CASH, '(0..=max_age_ms)', '(0..max_age_ms)')], BI_TEST),
+        case('M24 a figure from the future accepted', [(BI_CASH, '(0..=max_age_ms)', '(i64::MIN..=max_age_ms)')], BI_TEST),
+        case('M25 negative cash allowed', [(BI_CASH, '(ledger_usd.min(b.usd) - reserved_usd).max(Decimal::ZERO)', '(ledger_usd.min(b.usd) - reserved_usd)')], BI_TEST),
+        case('M26 tolerance boundary off by one', [(BI_CASH, 'a.abs() > tolerance && b.abs() > tolerance', 'a.abs() >= tolerance && b.abs() >= tolerance')], BI_TEST),
+        case('M27 one check is enough', [(BI_CASH, 'a.abs() > tolerance && b.abs() > tolerance', 'b.abs() > tolerance')], BI_TEST),
+        case('M28 cash movement between checks ignored', [(BI_CASH, '!cash_moved_between && ', '')], BI_TEST),
+        case('M29 a waiting bracket stop counted as excess', [(BI_RECONCILE, '} else if firm > bots {', '} else if firm + waiting > bots {')], BI_TEST),
+        case('M30 every stop treated as firm', [(BI_RECONCILE, 'if o.parent_id.is_some_and(|p| entry_live.contains(&p)) {', 'if false {')], BI_TEST),
+        case('M31 a waiting bracket stop not counted as cover', [(BI_RECONCILE, 'if firm + waiting < bots {', 'if firm < bots {')], BI_TEST),
+        case('M32 an unreadable entry treated as finished', [(BI_RECONCILE, 'matches!(o.status, Status::Working | Status::Unknown)', 'matches!(o.status, Status::Working)')], BI_TEST),
+        case('M33 a dead stop counted as cover', [(BI_RECONCILE, 'o.order_type == "STP" && live(o);', 'o.order_type == "STP";')], BI_TEST),
+        # The tick parser (8.4).
+        case('T1 a line with extra fields accepted', [(BI_TICKS, 'if f.len() != 6 {', 'if f.len() < 6 {')], BI_TEST),
+        case('T2 a zero price accepted', [(BI_TICKS, 'if price.is_some_and(|p| p.is_zero()) {', 'if false {')], BI_TEST),
+        case('T3 time zero accepted', [(BI_TICKS, 'if time_ms <= 0 {', 'if time_ms < 0 {')], BI_TEST),
+        case('T4 an unreadable flag read as false', [(BI_TICKS, '_ => return Err(TickError::Flag),', '_ => false,')], BI_TEST),
+        case('T5 a negative number accepted', [(BI_TICKS, 'if d.is_sign_negative() && !d.is_zero() {', 'if false {')], BI_TEST),
+        # Five-second and one-minute bars (8.4).
+        case('B1 an unchanged total read as a reset', [(BI_BARS, 'Some(prev) if total >= prev =>', 'Some(prev) if total > prev =>')], BI_TEST),
+        case('B2 a gap leaves the open bar complete', [(BI_BARS, '        self.last_total = None;\n        if let Some(o) = self.open.as_mut() {\n            o.complete = false;\n        }\n', '        self.last_total = None;\n')], BI_TEST),
+        case('B3 a late trade loses its shares', [(BI_BARS, '                        o.volume += shares;\n                        if baseline {', '                        if baseline {')], BI_TEST),
+        case('B4 bars closed without the grace period', [(BI_BARS, 'bucket(now_ms - GRACE_MS)', 'bucket(now_ms)')], BI_TEST),
+        case('B5 a flat bar after a gap counted complete', [(BI_BARS, 'Some(c) => Bar::flat(ns, c, !self.gap),', 'Some(c) => Bar::flat(ns, c, true),')], BI_TEST),
+        case('B6 a minute with a bar missing counted complete', [(BI_BARS, 'complete: bars.len() == BARS_PER_MINUTE', 'complete: bars.len() >= BARS_PER_MINUTE - 1')], BI_TEST),
+        case("B7 the minute's high from its first bar", [(BI_BARS, 'high: bars.iter().map(|b| b.high).max()?,', 'high: first.high,')], BI_TEST),
+        case("B8 the minute's volume from its last bar", [(BI_BARS, 'volume: bars.iter().map(|b| b.volume).sum(),', 'volume: last.volume,')], BI_TEST),
+        # Historical-data pacing (8.5).
+        case('PC1 large requests not spaced', [(BI_PACING, 'pub const LARGE_SPACING_MS: i64 = 500;', 'pub const LARGE_SPACING_MS: i64 = 0;')], BI_TEST),
+        case('PC2 identical requests not held', [(BI_PACING, 'pub const IDENTICAL_MS: i64 = 15_000 + MARGIN_MS;', 'pub const IDENTICAL_MS: i64 = 0;')], BI_TEST),
+        case('PC3 a sixth request in the burst allowed', [(BI_PACING, 'if burst.len() >= MAX_IN_BURST {', 'if burst.len() > MAX_IN_BURST {')], BI_TEST),
+        case('PC4 the ten-minute window without its margin', [(BI_PACING, '.filter(|(t, _)| now_ms - t < WINDOW_MS)\n            .map(|(t, q)| (*t, q.weight()))', '.filter(|(t, _)| now_ms - t < WINDOW_MS - MARGIN_MS)\n            .map(|(t, q)| (*t, q.weight()))')], BI_TEST),
+        case('PC5 BID_ASK counts once', [(BI_PACING, 'if self.what == What::BidAsk { 2 } else { 1 }', 'if self.what == What::BidAsk { 1 } else { 1 }')], BI_TEST),
+        # Orders as IBKR receives them (8.6).
+        case('O1 an off-tick price sent', [(BI_ORDERS, '    if round_to_tick(p, tick, Direction::Down) != p {', '    if false {')], BI_TEST),
+        case('O2 part shares sent', [(BI_ORDERS, 'q.fract() != Decimal::ZERO || ', '')], BI_TEST),
+        case('O3 an order without its intent id', [(BI_ORDERS, '        order_ref: intent.id.to_string(),\n', '')], BI_TEST),
+        case('O4 an order without its account', [(BI_ORDERS, '        account: account.to_string(),\n        outside_rth: false,', '        outside_rth: false,')], BI_TEST),
+        case('O5 GTC sent as a day order', [(BI_ORDERS, 'Tif::Gtc => TimeInForce::GoodTillCanceled,', 'Tif::Gtc => TimeInForce::Day,')], BI_TEST),
+        case('O6 a stop-limit with the wrong type name', [(BI_ORDERS, '("STP LMT", Some(limit), Some(stop))', '("STPLMT", Some(limit), Some(stop))')], BI_TEST),
+        case("O7 the bracket's entry left GTC", [(BI_ORDERS, '    legs[0].tif = TimeInForce::Day;\n', '')], BI_TEST),
+        case('O8 a stop moved down', [(BI_ORDERS, '    if new_stop < old {', '    if false {')], BI_TEST),
+        case('O9 a value that changes on the wire sent', [(BI_ORDERS, 'Ok(back) if back == d => Ok(f),', 'Ok(_) => Ok(f),')], BI_TEST),
+        case('O10 an infinite number read from the wire', [(BI_ORDERS, '    if !f.is_finite() {\n        return None;\n    }\n', '')], BI_TEST),
+        # Message codes (8.9).
+        case('CD1 1101 read as data kept', [(BI_CODES, '        1101 => ResubscribeAll,\n        1102 => LinkRestored,', '        1101 | 1102 => LinkRestored,')], BI_TEST),
+        case('CD2 2110 ignored', [(BI_CODES, '1100 | 2110 => LinkDown,', '1100 => LinkDown,')], BI_TEST),
+        case("CD3 ibapi's reconnect ignored", [(BI_CODES, '1300 | IBAPI_TRANSPORT_RECONNECT => Reconnect,', '1300 => Reconnect,')], BI_TEST),
+        case('CD4 pacing text matched case by case', [(BI_CODES, 'text.to_ascii_lowercase().contains("pacing violation")', 'text.contains("pacing violation")')], BI_TEST),
+        case('CD5 every 399 a rejection', [(BI_CODES, '        399 if is_warning_text(text) => Warning,\n', '')], BI_TEST),
+        case('CD6 110 not an order bug', [(BI_CODES, '103 | 105 | 110 | 404 => OrderBug,', '103 | 105 | 404 => OrderBug,')], BI_TEST),
+        # The Gateway settings check (8.3).
+        case('S1 trusted IPs allowed', [(BI_SETTINGS, '            if !s.trusted_ips.is_empty() {', '            if false {')], BI_TEST),
+        case('S2 the port not checked', [(BI_SETTINGS, 'Some(p) if p == want.port => {}', 'Some(_) => {}\n                Some(p) if p == want.port => {}')], BI_TEST),
+        case('S3 the master client id not checked', [(BI_SETTINGS, 'Some(id) if id == want.order_client_id => {}', 'Some(_) => {}\n                Some(id) if id == want.order_client_id => {}')], BI_TEST),
+        case('S4 an unreported read-only setting passes', [(BI_SETTINGS, '                None => out.push(NotReported("read-only API")),', '                None => {}')], BI_TEST),
+        case('S5 unreported precautions pass', [(BI_SETTINGS, '        _ => out.push(NotReported("bypass order precautions")),', '        _ => {}')], BI_TEST),
+        # Environments and the connection check (8.1 to 8.3).
+        case('E1 a paper Gateway takes a live account', [(BI_ENV, 'code.strip_prefix("DU").is_some_and(all_digits)', 'code.strip_prefix("DU").or(code.strip_prefix(\'U\')).is_some_and(all_digits)')], BI_TEST),
+        case("E2 paper on the live Gateway's port", [(BI_ENV, 'const PORT: u16 = 4002;', 'const PORT: u16 = 4001;')], BI_TEST),
+        case("E3 live orders on paper's client id", [(BI_ENV, 'const ORDER_CLIENT_ID: i32 = 21;', 'const ORDER_CLIENT_ID: i32 = 11;')], BI_TEST),
+        case('E4 an account code with no digits', [(BI_ENV, '!rest.is_empty() && rest', 'rest')], BI_TEST),
+        case('CN1 version 219 refused', [(BI_CONNECT, 'if h.server_version < MIN_SERVER_VERSION {', 'if h.server_version <= MIN_SERVER_VERSION {')], BI_TEST),
+        case('CN2 a Gateway not logged in to the account accepted', [(BI_CONNECT, '    if !h.accounts.iter().any(|a| a == account) {', '    if false {')], BI_TEST),
+        case('CN3 a mixed login accepted', [(BI_CONNECT, '    if h.accounts.iter().any(|a| !E::account_matches(a)) {', '    if false {')], BI_TEST),
+        case("CN4 the account's kind not checked", [(BI_CONNECT, '    if !E::account_matches(account) {', '    if false {')], BI_TEST),
+        case('CN5 unreported settings pass', [(BI_CONNECT, 'None => vec![Problem::NotReported("settings")],', 'None => vec![],')], BI_TEST),
+        # What the adapter allows (8.9).
+        case("H1 1102 doesn't bring the link back", [(BI_HEALTH, '            ResubscribeAll | LinkRestored => {\n                self.link_up = true;', '            ResubscribeAll | LinkRestored => {\n                self.link_up = self.link_up;')], BI_TEST),
+        case('H2 order bugs allow entries', [(BI_HEALTH, '        } else if !self.order_bugs.is_empty() {', '        } else if false {')], BI_TEST),
+        case('H3 settings differences allow entries', [(BI_HEALTH, '        } else if !self.settings.is_empty() {', '        } else if false {')], BI_TEST),
+        case('H4 a refused connection allows exits', [(BI_HEALTH, '        if let Some(r) = &self.refused {\n            Some(format!("the connection check failed: {r}"))\n        } else if !self.link_up {', '        if !self.link_up {')], BI_TEST),
+        case("H5 a reconnect doesn't re-check", [(BI_HEALTH, '                Then::Recheck\n', '                Then::Reconcile\n')], BI_TEST),
+        case('H6 a failed connect keeps the link up', [(BI_HEALTH, '            ConnectRetry => {\n                self.link_up = false;', '            ConnectRetry => {\n                self.link_up = true;')], BI_TEST),
+        # The adapter (8.6 to 8.9).
+        case('AD1 the saved order id ignored', [(BI_ADAPTER, 'next_id: hello.next_order_id.max(first),', 'next_id: hello.next_order_id.max(first * 0),')], BI_TEST),
+        case('AD2 an intent sent twice', [(BI_ADAPTER, '            if book.at_ibkr.contains(&intent.id) {', '            if false {')], BI_TEST),
+        case("AD3 the order sent when its id wasn't saved", [(BI_ADAPTER, '        (self.save_order_id)(intent.id, id).map_err(|e| {\n            AdapterError::Unavailable(format!(\n                "the order id wasn\'t saved, so the order wasn\'t sent: {e}"\n            ))\n        })?;', '        let _ = (self.save_order_id)(intent.id, id);')], BI_TEST),
+        case('AD4 entries sent while suspended', [(BI_ADAPTER, '                if let Some(why) = h.why_no_entries() {', '                if let Some(why) = h.why_no_exits() {')], BI_TEST),
+        case('AD5 exits sent with the link down', [(BI_ADAPTER, '            } else if let Some(why) = h.why_no_exits() {\n                return Err(AdapterError::Unavailable(why));', '            } else if let Some(why) = None::<String> {\n                return Err(AdapterError::Unavailable(why));')], BI_TEST),
+        case('AD6 a fill reported twice', [(BI_ADAPTER, 'new.then_some(BrokerEvent::Fill(Execution { intent, ..fill }))', '{\n                            let _ = new;\n                            Some(BrokerEvent::Fill(Execution { intent, ..fill }))\n                        }')], BI_TEST),
+        case("AD7 another account's orders taken as ours", [(BI_ADAPTER, '        if o.order.account != self.account {\n            return None;\n        }\n', '')], BI_TEST),
+        case("AD8 another account's fills taken as ours", [(BI_ADAPTER, '        if e.execution.account_number != self.account {\n            return None;\n        }\n', '')], BI_TEST),
+        case('AD9 a completed order wins over an open one', [(BI_ADAPTER, '[(List::Completed, &completed), (List::Open, &open)]', '[(List::Open, &open), (List::Completed, &completed)]')], BI_TEST),
+        case('AD10 an inactive order reported as working', [(BI_ADAPTER, 'Status::Cancelled | Status::Inactive => BrokerStatus::Cancelled,', 'Status::Cancelled => BrokerStatus::Cancelled,\n        Status::Inactive => BrokerStatus::Working,')], BI_TEST),
+        case("AD11 ibapi's -1 taken as an order id", [(BI_ADAPTER, '        .find(|&id| id > 0)', '        .find(|&id| id != 0)')], BI_TEST),
+        case('AD12 an order known by its ref alone forgotten', [(BI_ADAPTER, '        self.at_ibkr.insert(intent);\n        if let Some(order_id) = order_id {', '        if let Some(order_id) = order_id {\n            self.at_ibkr.insert(intent);')], BI_TEST),
+        case("AD13 a reconnect doesn't read the settings again", [(BI_ADAPTER, '            h.settings = problems;\n', '            let _ = problems;\n')], BI_TEST),
+        case('AD14 a reconnect lowers the next order id', [(BI_ADAPTER, 'book.next_id = book.next_id.max(hello.next_order_id);', 'book.next_id = hello.next_order_id;')], BI_TEST),
+        case("AD15 the day's fills reported again after a restart", [(BI_ADAPTER, '            if self.intent_of_execution(e).is_some() {\n                book.reported.insert(e.execution.execution_id.clone());\n            }', '            let _ = e;')], BI_TEST),
+        case("AD16 another account's positions counted", [(BI_ADAPTER, 'for p in positions.iter().filter(|p| p.account == self.account) {', 'for p in positions.iter() {')], BI_TEST),
+        case('AD17 a parent id of 0 kept', [(BI_ADAPTER, 'parent_id: (o.order.parent_id != 0).then_some(o.order.parent_id),', 'parent_id: Some(o.order.parent_id),')], BI_TEST),
+        case("AD18 a refused reconnect doesn't stop orders", [(BI_ADAPTER, '            h.refused = refusal;\n', '            let _ = refusal;\n')], BI_TEST),
+        # The ibapi calls, against the stand-in Gateway.
+        case('LG1 API orders only in the completed list', [(BI_LIVE_GATEWAY, 'completed_orders(false)', 'completed_orders(true)')], BI_TEST),
+        case('LG2 positions without their end marker used', [(BI_LIVE_GATEWAY, '        if !matches!(items.last(), Some(PositionUpdate::PositionEnd)) {', '        if false {')], BI_TEST),
+        case('LG3 open orders of this client only', [(BI_LIVE_GATEWAY, 'self.client.all_open_orders()', 'self.client.open_orders()')], BI_TEST),
+        case('LG4 notices lose their codes', [(BI_LIVE_GATEWAY, '                let u = Update::Code {\n                    code: n.code,', '                let u = Update::Code {\n                    code: 0,')], BI_TEST),
     ],
     "audit": [
         # What each row hashes (Doc 10, 10.4), against the unit tests and against SQL Server itself.
