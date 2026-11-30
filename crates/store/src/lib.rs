@@ -6,11 +6,13 @@
 pub mod alerts;
 pub mod backups;
 pub mod conn;
+pub mod earnings;
 pub mod halts;
 pub mod journal;
 pub mod limits;
 pub mod md;
 pub mod migrate;
+pub mod scanner;
 pub mod stocks;
 pub mod tables;
 pub mod views;

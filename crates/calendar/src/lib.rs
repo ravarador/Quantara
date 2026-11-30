@@ -5,6 +5,7 @@
 //! cross-checks each morning against IBKR's trading hours. A date outside the file's range has no calendar: the
 //! engine allows no entries on it, rather than guess.
 
+pub mod earnings;
 mod file;
 mod schedule;
 

@@ -1227,23 +1227,28 @@ async fn stocks_watchlists_and_approvals_as_the_service_each_with_its_audit_row(
     let changed =
         stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, true, false)
             .await
-            .unwrap()
-            .expect("changed");
+            .unwrap();
+    let stocks::Changed::Done(changed) = changed else {
+        panic!("not changed: {changed:?}")
+    };
     assert_eq!((changed.can_monitor, changed.can_trade), (true, false));
     let same = stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, true, false)
         .await
         .unwrap();
-    assert_eq!(same.map(|x| x.can_trade), Some(false));
-    let off = stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, false, false)
-        .await
-        .unwrap()
-        .expect("changed");
+    assert!(matches!(same, stocks::Changed::Done(x) if !x.can_trade));
+    let stocks::Changed::Done(off) =
+        stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, false, false)
+            .await
+            .unwrap()
+    else {
+        panic!("not changed")
+    };
     assert_eq!((off.can_monitor, off.can_trade), (false, false));
     assert_eq!(
         stocks::set_permissions(&mut e, "trader", "PAPER", standing.entry_id, true, true)
             .await
             .unwrap(),
-        None
+        stocks::Changed::NoSuchEntry
     );
     let err = stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, false, true)
         .await
@@ -1269,7 +1274,7 @@ async fn stocks_watchlists_and_approvals_as_the_service_each_with_its_audit_row(
         stocks::set_permissions(&mut e, "trader", "VIRTUAL", standing.entry_id, true, true)
             .await
             .unwrap(),
-        None
+        stocks::Changed::NoSuchEntry
     );
     assert_eq!(
         count(&mut e, unchanged).await,
@@ -1751,5 +1756,571 @@ async fn market_data_bars_and_gaps_as_the_service() {
         .unwrap();
     assert_eq!(open_tx, 0);
     drop(e);
+    db.drop_db().await;
+}
+
+/// B52's tables as the service: the scanner's stocks, daily bars and suggestions, approving one for the day or as
+/// standing in one transaction with its audit row, rejecting one, the universe cap (UNI-5), expiry, the scanner's
+/// settings, earnings dates from the feed and by hand, and corporate actions by hand.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
+    use chrono::{Duration, NaiveDate};
+    use rust_decimal::Decimal;
+    use store::earnings::{self, Entered, FeedRow, NewAction, Recorded};
+    use store::scanner::{self, DailyRow, Decided, Found, NewSuggestion};
+    use store::stocks::{self, Approval, Approved};
+
+    let db = TestDb::create("scanner").await;
+    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+        .await
+        .unwrap();
+    db.admin()
+        .await
+        .simple_query(STOCK_FIXTURES)
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut e = db.engine_client().await;
+    let uuid = |kind: u32, n: u32| -> u128 {
+        format!("00000000-0000-0000-{kind:04}-{n:012}")
+            .parse::<tiberius::Uuid>()
+            .unwrap()
+            .as_u128()
+    };
+    let (aapl, shop_usd) = (uuid(1, 1), uuid(1, 3));
+    let (vbot, pbot) = (uuid(3, 1), uuid(3, 2));
+    let today = stocks::universe(&mut e, "VIRTUAL", None)
+        .await
+        .unwrap()
+        .today;
+    let audit = |action: &'static str| {
+        format!("SELECT COUNT(*) FROM ops.AuditLog WHERE Action = '{action}'")
+    };
+
+    // The stocks a scan found: AAPL is the one we have, and gets its contract id; NVDA is new.
+    let found = [
+        Found {
+            symbol: "AAPL",
+            primary_exchange: "NASDAQ",
+            con_id: Some(265598),
+        },
+        Found {
+            symbol: "NVDA",
+            primary_exchange: "",
+            con_id: Some(4815747),
+        },
+    ];
+    let got = scanner::ensure_instruments(&mut e, &found).await.unwrap();
+    assert_eq!(got[0].instrument_id, aapl);
+    assert_eq!(
+        (got[1].symbol.as_str(), got[1].exchange.as_str()),
+        ("NVDA", "SMART")
+    );
+    let nvda = got[1].instrument_id;
+    let again = scanner::ensure_instruments(&mut e, &found).await.unwrap();
+    assert_eq!(
+        (again[0].instrument_id, again[1].instrument_id),
+        (aapl, nvda),
+        "found again, not added twice"
+    );
+    assert_eq!(count(&mut e, &audit("INSTRUMENT_ADDED")).await, 1);
+    assert_eq!(
+        count(
+            &mut e,
+            "SELECT COUNT(*) FROM ref.Instrument WHERE IbkrConId = 265598"
+        )
+        .await,
+        1
+    );
+
+    // Daily bars, each session once.
+    let bar = |d: NaiveDate| DailyRow {
+        date: d,
+        open: Decimal::new(100, 0),
+        high: Decimal::new(105, 0),
+        low: Decimal::new(99, 0),
+        close: Decimal::new(104, 0),
+        volume: Decimal::new(2_000_000, 0),
+    };
+    let days = [today - Duration::days(3), today - Duration::days(2)];
+    let rows: Vec<_> = days.iter().map(|d| bar(*d)).collect();
+    assert_eq!(scanner::insert_daily(&mut e, nvda, &rows).await.unwrap(), 2);
+    assert_eq!(scanner::insert_daily(&mut e, nvda, &rows).await.unwrap(), 0);
+
+    // Today's suggestions for the Virtual bot, each stock once a day.
+    let sug = |inst: u128, rank: i32| NewSuggestion {
+        instrument_id: inst,
+        scan_code: "HOT_BY_VOLUME".into(),
+        rank,
+        metrics_json: r#"{"lastClose":"104"}"#.into(),
+        reason: "HOT_BY_VOLUME #1".into(),
+    };
+    let list = [sug(aapl, 1), sug(nvda, 2), sug(shop_usd, 3)];
+    assert_eq!(
+        scanner::write_suggestions(&mut e, "VIRTUAL", vbot, today, &list)
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        scanner::write_suggestions(&mut e, "VIRTUAL", vbot, today, &list)
+            .await
+            .unwrap(),
+        0
+    );
+    let (day, t, s) = scanner::suggestions(&mut e, "VIRTUAL", None).await.unwrap();
+    assert_eq!((day, t), (today, today));
+    let order: Vec<_> = s
+        .iter()
+        .map(|x| (x.instrument.symbol.as_str(), x.rank, x.status.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("AAPL", 1, "PENDING"),
+            ("NVDA", 2, "PENDING"),
+            ("SHOP", 3, "PENDING")
+        ]
+    );
+    assert!(
+        scanner::suggestions(&mut e, "PAPER", None)
+            .await
+            .unwrap()
+            .2
+            .is_empty()
+    );
+    let ctx = scanner::scan_context(&mut e, "VIRTUAL", today)
+        .await
+        .unwrap();
+    assert_eq!(ctx.bots, vec![(vbot, "Momentum".to_string())]);
+    assert_eq!(ctx.taken.len(), 3, "suggested today, so not again");
+    let (s_aapl, s_nvda, s_shop) = (s[0].suggestion_id, s[1].suggestion_id, s[2].suggestion_id);
+
+    // Approving AAPL for the day: the suggestion, its approval and the audit row together.
+    let before = count(&mut e, &audit("UNIVERSE_APPROVED")).await;
+    let Decided::Approved(entry) =
+        scanner::approve_suggestion(&mut e, "trader", "VIRTUAL", s_aapl, false, true, true)
+            .await
+            .unwrap()
+    else {
+        panic!("not approved")
+    };
+    assert_eq!(
+        (entry.scope.as_str(), entry.trading_date, entry.can_trade),
+        ("DAY", Some(today), true)
+    );
+    assert_eq!(count(&mut e, &audit("UNIVERSE_APPROVED")).await, before + 1);
+    let linked = format!(
+        "SELECT COUNT(*) FROM trd.UniverseEntry WHERE SuggestionId = '{}'",
+        tiberius::Uuid::from_u128(s_aapl)
+    );
+    assert_eq!(count(&mut e, &linked).await, 1);
+    assert_eq!(
+        scanner::approve_suggestion(&mut e, "trader", "VIRTUAL", s_aapl, true, true, true)
+            .await
+            .unwrap(),
+        Decided::NotPending("APPROVED_DAY".into())
+    );
+    assert_eq!(
+        scanner::approve_suggestion(&mut e, "trader", "PAPER", s_nvda, false, true, true)
+            .await
+            .unwrap(),
+        Decided::NoSuchSuggestion,
+        "another environment's suggestion"
+    );
+    let ctx = scanner::scan_context(&mut e, "VIRTUAL", today)
+        .await
+        .unwrap();
+    assert!(ctx.taken.contains(&(vbot, "AAPL".to_string())));
+
+    // Rejecting NVDA.
+    assert_eq!(
+        scanner::reject_suggestion(&mut e, "trader", "VIRTUAL", s_nvda)
+            .await
+            .unwrap(),
+        Decided::Rejected
+    );
+    assert_eq!(count(&mut e, &audit("SCANNER_REJECTED")).await, 1);
+    assert_eq!(
+        scanner::reject_suggestion(&mut e, "trader", "VIRTUAL", s_nvda)
+            .await
+            .unwrap(),
+        Decided::NotPending("REJECTED".into())
+    );
+    let unapproved = format!(
+        "SELECT COUNT(*) FROM trd.UniverseEntry WHERE InstrumentId = '{}'",
+        tiberius::Uuid::from_u128(nvda)
+    );
+    assert_eq!(
+        count(&mut e, &unapproved).await,
+        0,
+        "a rejected stock is never approved"
+    );
+
+    // The universe cap (UNI-5), counted across environments: with a cap of 1, AAPL fills the day.
+    assert_eq!(scanner::universe_cap(&mut e).await.unwrap(), 45);
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "GLOBAL",
+        "$.universe",
+        r#"{"cap":1}"#,
+        "UNIVERSE_CAP_CHANGED",
+    )
+    .await
+    .unwrap();
+    assert_eq!(scanner::universe_cap(&mut e).await.unwrap(), 1);
+    assert_eq!(
+        scanner::approve_suggestion(&mut e, "trader", "VIRTUAL", s_shop, false, true, true)
+            .await
+            .unwrap(),
+        Decided::Full(1)
+    );
+    let shop_paper = Approval {
+        username: "trader",
+        env: "PAPER",
+        bot_id: pbot,
+        instrument_id: shop_usd,
+        day: None,
+        can_monitor: true,
+        can_trade: false,
+    };
+    assert_eq!(
+        stocks::approve(&mut e, &shop_paper).await.unwrap(),
+        Approved::Full(1),
+        "Paper shares the lines"
+    );
+    let aapl_paper = Approval {
+        instrument_id: aapl,
+        ..shop_paper.clone()
+    };
+    assert!(
+        matches!(
+            stocks::approve(&mut e, &aapl_paper).await.unwrap(),
+            Approved::Done(_)
+        ),
+        "AAPL is already streamed, so it takes no line"
+    );
+    let not_monitored = Approval {
+        can_monitor: false,
+        ..shop_paper.clone()
+    };
+    assert!(
+        matches!(
+            stocks::approve(&mut e, &not_monitored).await.unwrap(),
+            Approved::Done(_)
+        ),
+        "an approval that doesn't monitor takes no line"
+    );
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "GLOBAL",
+        "$.universe",
+        r#"{"cap":45}"#,
+        "UNIVERSE_CAP_CHANGED",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        scanner::approve_suggestion(&mut e, "trader", "VIRTUAL", s_shop, true, true, false)
+            .await
+            .unwrap(),
+        Decided::Approved(x) if x.scope == "STANDING" && x.trading_date.is_none()
+    ));
+    assert_eq!(count(&mut e, &audit("UNIVERSE_CAP_CHANGED")).await, 2);
+    // The other settings stay when one part changes.
+    db.admin()
+        .await
+        .simple_query(
+            "INSERT ops.SettingsVersion (Scope, SettingsJson, EffectiveFromUtc, CreatedBy, Reason)
+             SELECT 'GLOBAL', JSON_MODIFY(SettingsJson, '$.telegram', JSON_QUERY('{\"chatId\":\"7\"}')),
+                 EffectiveFromUtc, 'test', 'test'
+             FROM ops.SettingsVersion WHERE Seq = (SELECT MAX(Seq) FROM ops.SettingsVersion);",
+        )
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "GLOBAL",
+        "$.universe",
+        r#"{"cap":40}"#,
+        "UNIVERSE_CAP_CHANGED",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scanner::settings_part(&mut e, "GLOBAL", "$.telegram")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(r#"{"chatId":"7"}"#)
+    );
+    assert_eq!(scanner::universe_cap(&mut e).await.unwrap(), 40);
+
+    // The scanner's own settings, per environment.
+    assert_eq!(
+        scanner::settings_part(&mut e, "VIRTUAL", "$.scanner")
+            .await
+            .unwrap(),
+        None
+    );
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "VIRTUAL",
+        "$.scanner",
+        r#"{"minPriceUsd":"7"}"#,
+        "SCANNER_SETTINGS_CHANGED",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scanner::settings_part(&mut e, "VIRTUAL", "$.scanner")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(r#"{"minPriceUsd":"7"}"#)
+    );
+    assert_eq!(
+        scanner::settings_part(&mut e, "PAPER", "$.scanner")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        scanner::settings_part(&mut e, "virtual", "$.scanner")
+            .await
+            .is_err()
+    );
+
+    // A suggestion from yesterday, never decided, expires, and can't be approved then.
+    let yesterday = today - Duration::days(1);
+    scanner::write_suggestions(&mut e, "VIRTUAL", vbot, yesterday, &[sug(nvda, 1)])
+        .await
+        .unwrap();
+    assert_eq!(scanner::expire_suggestions(&mut e).await.unwrap(), 1);
+    assert_eq!(scanner::expire_suggestions(&mut e).await.unwrap(), 0);
+    let old = scanner::suggestions(&mut e, "VIRTUAL", Some(yesterday))
+        .await
+        .unwrap()
+        .2;
+    assert_eq!(old[0].status, "EXPIRED");
+    assert!(old[0].decided_utc.is_some());
+    assert_eq!(
+        scanner::approve_suggestion(
+            &mut e,
+            "trader",
+            "VIRTUAL",
+            old[0].suggestion_id,
+            false,
+            true,
+            true
+        )
+        .await
+        .unwrap(),
+        Decided::NotPending("EXPIRED".into())
+    );
+    assert_eq!(
+        count(
+            &mut e,
+            "SELECT COUNT(*) FROM trd.ScannerSuggestion WHERE Status = 'PENDING'"
+        )
+        .await,
+        0
+    );
+
+    // Earnings from the feed: two dates, then a fetch that no longer has AAPL's.
+    let (d1, d2) = (today + Duration::days(10), today + Duration::days(20));
+    let feed = [
+        FeedRow {
+            instrument_id: aapl,
+            date: d1,
+        },
+        FeedRow {
+            instrument_id: nvda,
+            date: d2,
+        },
+        FeedRow {
+            instrument_id: nvda,
+            date: d2,
+        },
+    ];
+    let stored = earnings::store_feed(&mut e, &feed).await.unwrap();
+    assert_eq!((stored.seen, stored.new), (2, 2));
+    let up = earnings::upcoming(&mut e, today, None).await.unwrap();
+    let got: Vec<_> = up
+        .iter()
+        .map(|x| {
+            (
+                x.instrument.symbol.as_str(),
+                x.date,
+                x.timing.as_str(),
+                x.source.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("AAPL", d1, "UNKNOWN", "ALPHAVANTAGE"),
+            ("NVDA", d2, "UNKNOWN", "ALPHAVANTAGE")
+        ]
+    );
+    // Your date for AAPL, after the close, a day later than the feed's.
+    let Entered::Done(mine) =
+        earnings::enter(&mut e, "trader", aapl, d1 + Duration::days(1), "AMC")
+            .await
+            .unwrap()
+    else {
+        panic!("not entered")
+    };
+    assert_eq!(
+        (mine.source.as_str(), mine.timing.as_str()),
+        ("MANUAL", "AMC")
+    );
+    // NVDA's own feed date, corrected to before the open: it becomes yours.
+    earnings::enter(&mut e, "trader", nvda, d2, "BMO")
+        .await
+        .unwrap();
+    // The next fetch has only NVDA's date: AAPL's feed date is no longer in force, and yours are untouched.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let stored = earnings::store_feed(&mut e, &feed[1..2]).await.unwrap();
+    assert_eq!((stored.seen, stored.new), (1, 0));
+    let up = earnings::upcoming(&mut e, today, None).await.unwrap();
+    let got: Vec<_> = up
+        .iter()
+        .map(|x| {
+            (
+                x.instrument.symbol.as_str(),
+                x.date,
+                x.timing.as_str(),
+                x.source.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("AAPL", d1 + Duration::days(1), "AMC", "MANUAL"),
+            ("NVDA", d2, "BMO", "MANUAL")
+        ]
+    );
+    let only_nvda = earnings::upcoming(&mut e, today, Some(&[nvda]))
+        .await
+        .unwrap();
+    assert_eq!(only_nvda.len(), 1);
+    assert_eq!(count(&mut e, &audit("EARNINGS_ENTERED")).await, 2);
+    // Withdrawing yours.
+    assert!(matches!(
+        earnings::withdraw(&mut e, "trader", aapl, d1 + Duration::days(1)).await.unwrap(),
+        Entered::Done(x) if x.source == "WITHDRAWN"
+    ));
+    assert_eq!(
+        earnings::withdraw(&mut e, "trader", aapl, d1 + Duration::days(1))
+            .await
+            .unwrap(),
+        Entered::NoSuchDate
+    );
+    assert_eq!(
+        earnings::upcoming(&mut e, today, None).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        earnings::enter(&mut e, "trader", uuid(1, 999), d1, "AMC")
+            .await
+            .unwrap(),
+        Entered::NoSuchStock
+    );
+    let bad = earnings::enter(&mut e, "trader", aapl, d1, "LUNCH")
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), Some(547), "{bad}");
+    // A failed fetch is recorded, without the key.
+    earnings::fetch_failed(&mut e, "HTTP 503").await.unwrap();
+    let f = earnings::fetches(&mut e, 5).await.unwrap();
+    assert_eq!(
+        f.iter().map(|x| x.1).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    let symbols = earnings::known_symbols(&mut e).await.unwrap();
+    assert!(symbols.iter().any(|(s, i)| s == "NVDA" && *i == nvda));
+    assert!(!symbols.iter().any(|(s, _)| s == "OLD" || s == "USD.CAD"));
+
+    // Corporate actions by hand.
+    let split = NewAction {
+        username: "trader",
+        instrument_id: aapl,
+        kind: "SPLIT",
+        ex_date: today + Duration::days(5),
+        pay_date: None,
+        split_ratio: Some(Decimal::new(4, 0)),
+        cash_per_share: None,
+        currency: None,
+    };
+    let Recorded::Done(a) = earnings::record_action(&mut e, &split).await.unwrap() else {
+        panic!("not recorded")
+    };
+    assert_eq!(
+        (a.kind.as_str(), a.split_ratio, a.source.as_str()),
+        ("SPLIT", Some(Decimal::new(4, 0)), "MANUAL")
+    );
+    assert_eq!(
+        earnings::record_action(&mut e, &split).await.unwrap(),
+        Recorded::Already
+    );
+    let dividend = NewAction {
+        kind: "DIVIDEND",
+        ex_date: today + Duration::days(3),
+        pay_date: Some(today + Duration::days(9)),
+        split_ratio: None,
+        cash_per_share: Some(Decimal::new(26, 2)),
+        currency: Some("USD"),
+        ..split.clone()
+    };
+    assert!(matches!(
+        earnings::record_action(&mut e, &dividend).await.unwrap(),
+        Recorded::Done(_)
+    ));
+    let wrong = NewAction {
+        ex_date: today + Duration::days(6),
+        cash_per_share: Some(Decimal::ONE),
+        ..split.clone()
+    };
+    let err = earnings::record_action(&mut e, &wrong).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(547),
+        "a split with cash breaks the check: {err}"
+    );
+    let listed = earnings::actions(&mut e, Some(today)).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|a| a.kind.as_str()).collect::<Vec<_>>(),
+        ["DIVIDEND", "SPLIT"]
+    );
+    assert_eq!(count(&mut e, &audit("CORPORATE_ACTION_RECORDED")).await, 2);
+    assert_eq!(
+        earnings::record_action(
+            &mut e,
+            &NewAction {
+                instrument_id: uuid(1, 999),
+                ..split.clone()
+            }
+        )
+        .await
+        .unwrap(),
+        Recorded::NoSuchStock
+    );
+
+    // The audit chain still verifies after all of it.
+    let (bad_seq, _) = tables::verify_audit_chain(&mut e).await.unwrap();
+    assert_eq!(bad_seq, None);
     db.drop_db().await;
 }
