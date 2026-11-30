@@ -1192,7 +1192,9 @@ async fn live_comes_back_disarmed_after_every_restart() {
         w.api = Some(api_on(port, None));
         let seen = std::sync::Mutex::new(Vec::<(String, u16, Value)>::new());
         let (r, _) = run_until(w, logs.path(), || async {
-            if !db.has_beaten_after_start(1).await {
+            // This start's own events and a heartbeat after them: counting only the first start's would find the
+            // last start's heartbeat at once, before this start had written anything.
+            if !db.has_beaten_after_start(start + 1).await {
                 return false;
             }
             let Some(cookie) = sign_in(port, &login).await else {
