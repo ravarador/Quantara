@@ -244,6 +244,10 @@ async fn a_stale_feed_stops_entries_until_prices_bars_and_backfills_are_back() {
     drop(tx);
     let e = task.await.unwrap();
     assert!(e.entries_open());
+    // The hub's stale marks reached the engine through the loop: each stock waits for its two fresh bars.
+    for s in ["AAPL", "MSFT"] {
+        assert!(e.desk().blocks(&sym(s)).contains(&Block::Stale), "{s}");
+    }
 }
 
 #[tokio::test]

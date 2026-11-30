@@ -729,6 +729,33 @@ mod tests {
     }
 
     #[test]
+    fn after_an_outage_only_a_live_bar_counts_as_back() {
+        let mut h = hub(&["AAPL"]);
+        h.on_event(quote("AAPL", PriceLabel::Live), T0);
+        h.on_event(
+            MarketEvent::Stale {
+                symbol: sym("AAPL"),
+                since: t0(),
+            },
+            T0 + 1_000,
+        );
+        assert!(matches!(
+            health(&h.on_clock(T0 + 2_000, true)),
+            Status::Down(_)
+        ));
+        h.on_event(quote("AAPL", PriceLabel::Live), T0 + 3_000);
+        h.on_event(quote("AAPL", PriceLabel::Live), T0 + 119_000);
+        h.on_event(bar("AAPL", 1, 60, PriceLabel::Delayed), T0 + 120_000);
+        let s = health(&h.on_clock(T0 + 120_500, true));
+        assert!(
+            matches!(&s, Status::Down(m) if m.contains("waiting for 1 instruments' first bar")),
+            "a delayed bar isn't the feed back: {s:?}"
+        );
+        h.on_event(bar("AAPL", 2, 60, PriceLabel::Live), T0 + 180_000);
+        assert_eq!(health(&h.on_clock(T0 + 180_500, true)), Status::Healthy);
+    }
+
+    #[test]
     fn a_whole_feed_outage_is_down_until_prices_bars_and_backfills_are_all_back() {
         let mut h = hub(&["AAPL", "MSFT"]);
         for s in ["AAPL", "MSFT"] {

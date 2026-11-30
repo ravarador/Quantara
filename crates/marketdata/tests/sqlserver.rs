@@ -175,7 +175,14 @@ async fn the_hub_s_writes_reach_sql_server_once_each_as_the_service() {
     sink.write(&one).await.unwrap();
     // A retry of the same second changes nothing.
     sink.write(&one).await.unwrap();
-    assert_eq!(count(&mut admin, "SELECT COUNT(*) FROM md.Bar5s").await, 12);
+    assert_eq!(
+        count(
+            &mut admin,
+            "SELECT COUNT(*) FROM md.Bar5s WHERE PriceLabel = 'LIVE'"
+        )
+        .await,
+        12
+    );
     assert_eq!(
         count(
             &mut admin,
@@ -188,10 +195,11 @@ async fn the_hub_s_writes_reach_sql_server_once_each_as_the_service() {
         count(
             &mut admin,
             "SELECT COUNT(*) FROM md.Bar1m b JOIN ref.Instrument i ON i.InstrumentId = b.InstrumentId
-             WHERE i.Symbol = 'USD.CAD' AND b.PriceLabel = 'DELAYED'"
+             WHERE (i.Symbol = 'USD.CAD' AND b.PriceLabel = 'DELAYED') OR (i.Symbol = 'AAPL' AND b.PriceLabel = 'LIVE')"
         )
         .await,
-        1
+        2,
+        "each bar keeps its label"
     );
     assert_eq!(
         count(
