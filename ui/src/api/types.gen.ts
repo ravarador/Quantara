@@ -99,6 +99,23 @@ firstBadSeq: number | null, rowsChecked: number,
 lastHash: string | null, checkedUtc: string, };
 
 /**
+ * The backup copy's status file as tradingd last read it (Doc 11, 11.10).
+ */
+export type BackupCopyView = { 
+/**
+ * When the copy last finished, from the file; `None` while the file can't be read.
+ */
+finishedUtc: string | null, ok: boolean | null, copied: number | null, 
+/**
+ * What the copy said went wrong.
+ */
+errors: Array<string>, 
+/**
+ * Why the backup alert holds, in words; `None` while it doesn't.
+ */
+problem: string | null, checkedUtc: string | null, };
+
+/**
  * One stored bar, with the 20- and 50-bar simple moving averages of the close up to it (null until there are that
  * many bars) and its change from the bar before. A daily bar starts at midnight UTC of its New York trading date.
  */
@@ -275,6 +292,31 @@ saved: boolean, };
  * `GET /api/v1/health`: up or down only, for the watchdog, with no login and no details.
  */
 export type Health = { status: string, };
+
+/**
+ * The heartbeat as of its last ping (Doc 10, 10.9).
+ */
+export type HeartbeatView = { 
+/**
+ * Whether the ping URL is stored in Settings → Secrets. Without it there is no heartbeat.
+ */
+configured: boolean, lastPingUtc: string | null, 
+/**
+ * Whether the last ping went to `/fail`, because entries had been suspended for 5 minutes in market hours.
+ */
+failing: boolean, 
+/**
+ * Why, when it did: each environment suspended, for how long, and what suspends it.
+ */
+why: Array<string>, 
+/**
+ * Whether healthchecks.io took the last ping.
+ */
+answered: boolean, 
+/**
+ * What its last answer means, when it didn't.
+ */
+problem: string | null, };
 
 /**
  * A chart's bar size (Doc 4: `interval=5s`, `1m` or `1d`).
@@ -513,7 +555,15 @@ checks: Array<CheckRow>,
 /**
  * Each environment's gates, with every reason a gate is blocked.
  */
-environments: Array<EnvGates>, };
+environments: Array<EnvGates>, 
+/**
+ * The heartbeat to healthchecks.io, which emails you when the service goes quiet (NOT-2).
+ */
+heartbeat: HeartbeatView, 
+/**
+ * The copy of the backups off the PC, once tradingd.toml has a `[backup]` section (Doc 11, 11.10).
+ */
+backupCopy: BackupCopyView | null, };
 
 /**
  * A stock (`ref.Instrument`, UNI-1): one listing, on one exchange in one currency.

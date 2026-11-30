@@ -74,3 +74,109 @@ test('with the database away, the health page still shows, under the database me
   expect(screen.getByRole('alert').textContent).toMatch(/can't reach its database/)
   expect(screen.getByTestId('env-badge').dataset.env).toBe('paper')
 })
+
+/** The page with `change` made to the status the service sends. */
+async function healthWith(change: (s: typeof STATUS) => void, env: 'virtual' | 'live' = 'virtual') {
+  const s = structuredClone(STATUS)
+  change(s)
+  server.use(http.get(`${BASE}/api/v1/status`, () => HttpResponse.json(s)))
+  renderAt(`/${env}/health`)
+  await screen.findByRole('heading', { level: 1, name: `${env === 'live' ? 'Live' : 'Virtual'} health` })
+}
+
+const cells = (testId: string) => [...screen.getByTestId(testId).querySelectorAll('th, td')].map((c) => c.textContent)
+
+test('the heartbeat and the backup copy show how the service is watched from outside the PC', async () => {
+  signedIn(true)
+  renderAt('/virtual/health')
+  await screen.findByRole('heading', { level: 2, name: 'Watched from outside the PC' })
+  expect(cells('watch-heartbeat')).toEqual([
+    'Heartbeat',
+    'Pinging',
+    'Every minute, so a stopped service emails you. Last ping 2026-11-30 14:59:30.',
+  ])
+  expect(cells('watch-backup')).toEqual(['Backup copy', 'Working', 'Last copy 2026-11-30 14:55:00, 2 files copied.'])
+})
+
+test('without the ping URL the heartbeat says nothing emails you, and links to Settings', async () => {
+  signedIn(true)
+  await healthWith((s) => {
+    s.heartbeat = { configured: false, lastPingUtc: null, failing: false, why: [], answered: false, problem: null }
+  }, 'live')
+  expect(cells('watch-heartbeat').slice(0, 2)).toEqual(['Heartbeat', 'Not set up'])
+  const row = screen.getByTestId('watch-heartbeat')
+  expect(row.textContent).toContain('Nothing emails you if the service stops.')
+  // The same environment's Settings: the heartbeat is the service's, so any would do, but the page stays in Live.
+  expect(within(row).getByRole('link', { name: 'Settings' }).getAttribute('href')).toBe('/live/settings')
+})
+
+test('a heartbeat on /fail lists why, and one healthchecks.io refuses says what it answered', async () => {
+  signedIn(true)
+  await healthWith((s) => {
+    s.heartbeat = {
+      configured: true,
+      lastPingUtc: '2026-11-30T15:00:00Z',
+      failing: true,
+      why: ['Virtual: entries suspended for 6 min: Database is down: login failed'],
+      answered: true,
+      problem: null,
+    }
+  })
+  const row = screen.getByTestId('watch-heartbeat')
+  expect(within(row).getByText('Pinging /fail').className).toBe('state state-down')
+  expect(within(row).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+    'Virtual: entries suspended for 6 min: Database is down: login failed',
+  ])
+  expect(row.textContent).toContain('healthchecks.io emails you')
+})
+
+test('a ping healthchecks.io did not take shows its answer', async () => {
+  signedIn(true)
+  const problem = "healthchecks.io doesn't know this check (404): the check was deleted, or the URL was copied wrong"
+  await healthWith((s) => {
+    s.heartbeat = { configured: true, lastPingUtc: '2026-11-30T15:00:00Z', failing: false, why: [], answered: false, problem }
+  })
+  expect(cells('watch-heartbeat')).toEqual([
+    'Heartbeat',
+    'Not taken',
+    `healthchecks.io didn't take it: ${problem}. Last ping 2026-11-30 15:00:00.`,
+  ])
+})
+
+test('a copy that failed once says so, before any alert', async () => {
+  signedIn(true)
+  await healthWith((s) => {
+    s.backupCopy = {
+      finishedUtc: '2026-11-30T14:55:00Z',
+      ok: false,
+      copied: 0,
+      errors: ["E:\\TradingBackup isn't there"],
+      problem: null,
+      checkedUtc: '2026-11-30T14:59:00Z',
+    }
+  })
+  expect(cells('watch-backup')).toEqual([
+    'Backup copy',
+    'Failed last time',
+    "The copy at 2026-11-30 14:55:00 failed: E:\\TradingBackup isn't there. The alert comes if it keeps failing for 10 minutes.",
+  ])
+})
+
+test('a backup copy alert shows its words as needing you', async () => {
+  signedIn(true)
+  const problem = "The backup copy off the PC has failed for 12 min: E:\\TradingBackup isn't there"
+  await healthWith((s) => {
+    s.backupCopy = { ...s.backupCopy!, ok: false, problem }
+  })
+  expect(cells('watch-backup')).toEqual(['Backup copy', 'Needs you', `${problem} Last copy 2026-11-30 14:55:00.`])
+  expect(within(screen.getByTestId('watch-backup')).getByText('Needs you').className).toBe('state state-down')
+})
+
+test('before the backups are set up there is no backup row', async () => {
+  signedIn(true)
+  await healthWith((s) => {
+    s.backupCopy = null
+  })
+  expect(screen.getByTestId('watch-heartbeat')).toBeTruthy()
+  expect(screen.queryByTestId('watch-backup')).toBeNull()
+})

@@ -80,6 +80,28 @@ impl Monitor {
             started_utc: self.started_utc,
             checks,
             environments,
+            heartbeat: crate::types::HeartbeatView::default(),
+            backup_copy: None,
+        }
+    }
+
+    /// What suspends `env`'s entries now, in the health page's words, leaving out checks nothing reports yet: a part
+    /// that doesn't exist yet isn't a failure (Doc 10, 10.9). Empty when nothing does.
+    pub fn failing_for_entries(&self, env: ops::health::Env) -> Vec<String> {
+        let now = self.now_ms();
+        match self.board.lock().unwrap().entries(env, now) {
+            Gate::Open => Vec::new(),
+            Gate::Blocked(why) => {
+                let failing: Vec<_> = why
+                    .into_iter()
+                    .filter(|(_, w)| *w != Why::Missing)
+                    .collect();
+                if failing.is_empty() {
+                    Vec::new()
+                } else {
+                    gate_view(&Gate::Blocked(failing)).reasons
+                }
+            }
         }
     }
 }

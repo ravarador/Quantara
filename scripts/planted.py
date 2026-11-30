@@ -197,6 +197,18 @@ TG_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "telegram", "-
            "--test", "halt_in_virtual"]
 HALT_SQL_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "--", "--include-ignored",
                  "halts_and_the_telegram_chat"]
+# The heartbeat, the backup alert and low disk (B43 part 3): the API's loops against the fake healthchecks.io and a
+# status file, the ping client, the Disk check's measure, and its loop and the heartbeat's environments in tradingd.
+AHB = "crates/api/src/heartbeat.rs"
+ABK = "crates/api/src/backups.rs"
+AST = "crates/api/src/status.rs"
+AAL = "crates/api/src/alerts.rs"
+NHB = "crates/notify/src/heartbeat.rs"
+ODK = "crates/ops/src/disk.rs"
+# --no-fail-fast: the unit tests catch some of these too, and the integration tests named must still run.
+WATCH_TEST = ["cargo", "test", "-q", "--no-fail-fast", "-p", "api", "--lib", "--test", "heartbeat",
+              "--test", "heartbeat_logs", "--test", "backups", "--test", "alerts"]
+DISK_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--lib", "--test", "disk"]
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -692,6 +704,12 @@ CASES = {
         case("OH1 ALL doesn't halt an environment", [(OHS, '        [Scope::All, Scope::Env(env)]\n            .into_iter()', '        [Scope::Env(env)]\n            .into_iter()')], OPS_TEST),
         case("OH2 a second halt replaces the first's time", [(OHS, '                self.halts.entry(scope).or_insert(halt);', '                self.halts.insert(scope, halt);')], OPS_TEST),
         case('OH3 Telegram may resume', [(OHS, '        Actor::Telegram => action == Action::Halt,', '        Actor::Telegram => true,')], OPS_TEST),
+        # The Disk check's measure (B43 part 3; Doc 10, 10.5) and the [backup] section (Doc 11, 11.10).
+        case('DK1 exactly 15% free is degraded', [(ODK, '    } else if tenths < DEGRADED_BELOW_TENTHS {', '    } else if tenths <= DEGRADED_BELOW_TENTHS {')], OPS_TEST, expect='under_15_percent_is_degraded'),
+        case('DK2 down only under 4%', [(ODK, '    if tenths < DOWN_BELOW_TENTHS {', '    if tenths < DOWN_BELOW_TENTHS - 10 {')], OPS_TEST, expect='under_15_percent_is_degraded'),
+        case("DK3 the backup folder measured, which the service can't open", [(ODK, '    if out.as_os_str().is_empty() {', '    if true {')], OPS_TEST, expect='the_drive_root_is_measured'),
+        case('DK4 the share free worked out in 64 bits', [(ODK, '    let tenths = u64::try_from(u128::from(s.free) * 1000 / u128::from(s.total)).unwrap_or(1000);', '    let tenths = s.free * 1000 / s.total;')], OPS_TEST, expect='under_15_percent_is_degraded'),
+        case('BC1 a stale time out of range accepted', [(CFG, '            if !(10..=1440).contains(&b.copy_stale_minutes) {', '            if !(1..=100_000).contains(&b.copy_stale_minutes) {')], OPS_TEST, expect='the_backup_section_reads_as_doc_11_writes_it'),
     ],
     "store": [
         # The migration runner's file checks.
@@ -962,6 +980,29 @@ CASES = {
         case('SH2 disconnecting forgets every other setting', [(SHS, "JSON_MODIFY(ISNULL(@old, N'{}'), '$.telegram', NULL)", "N'{}'")], HALT_SQL_TEST, expect='halts_and_the_telegram_chat_on_real_rows'),
         case("SH3 a halt for ALL audited as Virtual's", [(SHS, "DECLARE @env VARCHAR(7) = CASE WHEN @P1 = 'ALL' THEN NULL ELSE @P1 END;", "DECLARE @env VARCHAR(7) = CASE WHEN @P1 = 'ALL' THEN 'VIRTUAL' ELSE @P1 END;")], HALT_SQL_TEST, expect='halts_and_the_telegram_chat_on_real_rows'),
         case("SH4 a sent alert's status not saved in ops.AlertLog", [(SHS, 'SET TelegramStatus = @P2 WHERE AlertId = @P1 AND TelegramStatus IS NULL;', 'SET TelegramStatus = @P2 WHERE AlertId = @P1 AND TelegramStatus IS NOT NULL;')], HALT_SQL_TEST, expect='halts_and_the_telegram_chat_on_real_rows'),
+        # The heartbeat (B43 part 3; NOT-2): at once, every interval, /fail only for real suspensions in market hours.
+        case('HB1 storing the URL waits for the next interval', [(AHB, '        self.wake.notify_one();\n', '')], WATCH_TEST, expect='storing_the_url_pings_at_once'),
+        case('HB2 /fail as soon as entries are suspended', [(AHB, '            .filter(|(_, (since, _))| now.duration_since(*since) >= after)', '            .filter(|_| true)')], WATCH_TEST, expect='entries_suspended_long_enough'),
+        case('HB3 /fail out of market hours', [(AHB, '                    let why: Vec<String> = if (hb.market_open)(utc) {', '                    let why: Vec<String> = if true {')], WATCH_TEST, expect='entries_suspended_long_enough'),
+        case('HB4 a check nobody reports counted as a suspension', [(AST, '                    .filter(|(_, w)| *w != Why::Missing)', '                    .filter(|_| true)')], WATCH_TEST, expect='a_halt_a_check_nobody_reports'),
+        case('HB5 every environment watched, in use or not', [(AHB, '        for env in &hb.envs {', '        for env in &[HealthEnv::Virtual, HealthEnv::Paper, HealthEnv::Live] {')], WATCH_TEST, expect='a_halt_a_check_nobody_reports'),
+        case('HB6 account codes in the /fail ping', [(AHB, '                            .map(|w| crate::telegram::mask_accounts(w))', '                            .map(String::clone)')], WATCH_TEST, expect='a_halt_a_check_nobody_reports'),
+        case("HB7 a check healthchecks.io doesn't know waits for 3 misses", [(AHB, '                    let warn = matches!(r, Err(PingError::UnknownCheck)) || misses >= MISSES;', '                    let warn = misses >= MISSES;')], WATCH_TEST, expect='a_check_healthchecks_io_doesnt_know'),
+        case('HB8 one miss warns', [(AHB, '                    let warn = matches!(r, Err(PingError::UnknownCheck)) || misses >= MISSES;', '                    let warn = matches!(r, Err(PingError::UnknownCheck)) || misses >= 1;')], WATCH_TEST, expect='a_check_healthchecks_io_doesnt_know'),
+        case('HB9 the ping URL logged with a miss', [(AHB, 'tracing::warn!(event = "HEARTBEAT_MISSED", detail = %e, misses,', 'tracing::warn!(event = "HEARTBEAT_MISSED", detail = %e, url = %url.expose(), misses,')], WATCH_TEST, expect='the ping URL was logged'),
+        case('HB10 a removed URL still shown as set up', [(AHB, '                    *hb.view.lock().unwrap() = HeartbeatView::default();\n', '')], WATCH_TEST, expect='removing the URL shows at once'),
+        case("HB11 the /fail ping doesn't say why", [(AHB, '                        why.join("\\n")', '                        String::from("failing")')], WATCH_TEST, expect='entries_suspended_long_enough'),
+        case('HB12 a failure pinged as a plain ping', [(AHB, 'let r = pinger.ping(&hb.route(url.expose(), failing), &body).await;', 'let r = pinger.ping(&hb.route(url.expose(), false), &body).await;')], WATCH_TEST, expect='entries_suspended_long_enough'),
+        # The backup alert (B43 part 3; Doc 11, 11.10 and its check 9).
+        case('BK1 one failed copy alerts at once', [(ABK, '                    Some(since) if now - since >= w.fail_after => {', '                    Some(since) => {')], WATCH_TEST, expect='check_9'),
+        case("BK2 a copy that stopped running isn't an alert", [(ABK, '                    _ if age > w.stale => Some(format!(', '                    _ if false => Some(format!(')], WATCH_TEST, expect='a_copy_that_stopped_running'),
+        case("BK3 a good copy doesn't end the run of failures", [(ABK, '                if s.ok {\n                    self.failing_since = None;\n                } else if', '                if s.ok {\n                } else if')], WATCH_TEST, expect='check_9'),
+        case('BK4 a missing file alerts as the service starts', [(ABK, '                let problem = (now - self.started > w.stale).then(|| {', '                let problem = true.then(|| {')], WATCH_TEST, expect='a_copy_that_stopped_running'),
+        case('BK5 a status file of another version read anyway', [(ABK, '    if s.version != 1 {', '    if s.version > 2 {')], WATCH_TEST, expect='a_copy_that_stopped_running'),
+        case("BK6 more of the copy's errors repeated", [(ABK, 'pub const MAX_ERRORS_SHOWN: usize = 3;', 'pub const MAX_ERRORS_SHOWN: usize = 5;')], WATCH_TEST, expect='check_9'),
+        case('BK7 the backup alert never raised', [(ABK, '            .condition(ALERT_KEY, None, holds, v.problem.as_deref().unwrap_or(""));', '            .condition(ALERT_KEY, None, false, v.problem.as_deref().unwrap_or(""));')], WATCH_TEST, expect='check_9'),
+        # Low disk (B43 part 3; Doc 10, 10.5 and 10.9): disk_low, on Telegram, not the dashboard-only warning.
+        case('DL1 low disk only a dashboard warning', [(AAL, '        CheckState::Degraded if row.key == "disk" => (', '        CheckState::Degraded if row.key == "nothing" => (')], WATCH_TEST, expect='a_disk_under_15_percent'),
     ],
     "notify": [
         # The alert center (B43; Doc 10, 10.9): what needs you, what reaches Telegram, and what the history keeps.
@@ -983,6 +1024,11 @@ CASES = {
         # The Bot API client (B43 part 2): the token never leaves in a message or a Debug.
         case('TN1 an error that keeps the URL with the token', [(NTG, '    let e = e.without_url();\n', '')], NOTIFY_TEST, expect='an_error_after_connecting_never_holds_the_token_either'),
         case("TN2 the bot's Debug shows the token", [(NTG, '        write!(f, "Bot {{ base: {:?}, token: *** }}", self.base)', '        write!(f, "Bot {{ base: {:?}, token: {} }}", self.base, self.token.expose())')], NOTIFY_TEST, expect='the_token_never_prints'),
+        # The healthchecks.io client (B43 part 3): its answers, and the URL never in an error.
+        case('NH1 a ping error that keeps the URL', [(NHB, '    let e = e.without_url();\n', '')], NOTIFY_TEST, expect='an_error_never_holds_the_url'),
+        case("NH2 a check healthchecks.io doesn't know read as a refusal", [(NHB, '            404 => Err(PingError::UnknownCheck),', '            404 => Err(PingError::Refused(404)),')], NOTIFY_TEST, expect='a_ping_posts_its_body'),
+        case('NH3 a long body sent whole', [(NHB, '        let body: String = body.chars().take(MAX_BODY).collect();', '        let body: String = body.to_string();')], NOTIFY_TEST, expect='a_long_body_is_cut'),
+        case('NH4 /fail not added', [(NHB, '        format!("{url}/fail")', '        url.to_string()')], NOTIFY_TEST, expect='a_failure_goes_to_the_same_url'),
     ],
     "tradingd": [
         case("S1 a DPAPI failure logged as info", [(TD, 'error!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")', 'info!(event, scope = w.scope.as_str(), detail = %detail, "DPAPI self-test failed")')], TRADINGD_TEST),
@@ -1008,6 +1054,11 @@ CASES = {
         case("S18 the API left running after a stop", [(TD, "    if let Some(server) = server {\n        server.stop().await;\n    }\n", "    std::mem::forget(server);\n")], TRADINGD_TEST),
         case("S19 the API without the Host allowlist", [(TD, "api::router(state.clone(), true)", "api::router(state.clone(), false)")], TRADINGD_TEST),
         case("S20 a good heartbeat reported as degraded", [(TD, "                _ => ops::health::Status::Healthy,\n", "                _ => ops::health::Status::Degraded(\"planted\".into()),\n")], TRADINGD_TEST),
+        # The Disk check in the service, and the heartbeat's environments (B43 part 3).
+        case('TDK1 an unreadable disk stops the check', [(TD, '            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {', '            Ok(Err(e)) if e.kind() != std::io::ErrorKind::Unsupported => {')], DISK_TEST, expect='the_disk_check_follows'),
+        case('TDK2 a disk nothing measures checked forever', [(TD, '"the Disk check isn\'t measured here");\n                return;\n', '"the Disk check isn\'t measured here");\n')], DISK_TEST, expect='where_nothing_measures'),
+        case('TDK3 an unreadable disk only degraded', [(TD, '                    ops::health::Status::Down(format!(\n                        "the free space on {}\'s disk', '                    ops::health::Status::Degraded(format!(\n                        "the free space on {}\'s disk')], DISK_TEST, expect='the_disk_check_follows'),
+        case("TDK4 Paper's Gateway setting read as Live's", [(TD, '    if config.ibkr.paper.enabled {', '    if config.ibkr.live.enabled {')], DISK_TEST, expect='the_heartbeat_watches_virtual'),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.

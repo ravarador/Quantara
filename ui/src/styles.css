@@ -251,7 +251,8 @@ select {
 .gate-blocked {
   border-left-color: var(--bad);
 }
-.gate ul {
+.gate ul,
+.watches ul {
   margin: 4px 0 0;
   padding-left: 18px;
 }

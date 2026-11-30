@@ -273,6 +273,50 @@ async fn a_health_check_that_is_down_or_quiet_raises_its_alert_and_a_missing_one
     );
 }
 
+#[tokio::test]
+async fn a_disk_under_15_percent_free_raises_disk_low_and_under_5_it_also_blocks_entries() {
+    let (st, _b) = setup();
+    let space = |free: u64| ops::disk::Space {
+        free: free * 1_000_000_000,
+        total: 500 * 1_000_000_000,
+    };
+    st.monitor.report(Check::Disk, ops::disk::status(space(60)));
+    alerts::check_health(&st);
+    let a = st.alerts.active();
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0].key, "disk_low", "not a dashboard-only warning");
+    assert_eq!(
+        a[0].message,
+        "Free space is low, under 15%: 12.0% free (60.0 GB of 500.0 GB)"
+    );
+    assert_eq!(a[0].severity, ops::alerts::Severity::Warning);
+    assert_eq!(ops::alerts::rule_for(&a[0].key).telegram_after_ms, Some(0));
+    assert!(
+        st.monitor
+            .failing_for_entries(ops::health::Env::Virtual)
+            .is_empty(),
+        "degraded doesn't block"
+    );
+
+    st.monitor.report(Check::Disk, ops::disk::status(space(20)));
+    alerts::check_health(&st);
+    let a = st.alerts.active();
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(
+        a[0].message,
+        "Disk is down: 4.0% free (20.0 GB of 500.0 GB)"
+    );
+    assert_eq!(
+        st.monitor.failing_for_entries(ops::health::Env::Virtual),
+        ["Disk is down: 4.0% free (20.0 GB of 500.0 GB)"]
+    );
+
+    st.monitor
+        .report(Check::Disk, ops::disk::status(space(100)));
+    alerts::check_health(&st);
+    assert!(st.alerts.active().is_empty());
+}
+
 #[test]
 fn each_check_has_the_alert_key_doc_10_names() {
     let row = |key: &str| api::types::CheckRow {

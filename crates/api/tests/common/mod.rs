@@ -2,6 +2,7 @@
 //! a command-line tool would send.
 #![allow(dead_code)]
 
+pub mod healthchecks;
 pub mod service;
 pub mod telegram;
 

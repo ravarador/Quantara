@@ -195,7 +195,7 @@ fn severity_words(s: Severity) -> (&'static str, &'static str) {
     }
 }
 
-fn env_words(e: Option<HealthEnv>) -> &'static str {
+pub fn env_words(e: Option<HealthEnv>) -> &'static str {
     match e {
         Some(HealthEnv::Virtual) => "Virtual",
         Some(HealthEnv::Paper) => "Paper",

@@ -284,6 +284,9 @@ pub async fn store_secret<B: Backend>(
     if name == crate::telegram::TOKEN {
         st.telegram.token_changed();
     }
+    if name == crate::heartbeat::URL {
+        st.heartbeat.url_changed();
+    }
     Ok(Json(secrets_view(&st).await?))
 }
 
@@ -314,6 +317,9 @@ pub async fn remove_secret<B: Backend>(
         .event("security.secret", None, &changed_message(name, false));
     if name == crate::telegram::TOKEN {
         st.telegram.token_changed();
+    }
+    if name == crate::heartbeat::URL {
+        st.heartbeat.url_changed();
     }
     Ok(Json(secrets_view(&st).await?))
 }
@@ -351,6 +357,12 @@ pub fn health_condition(row: &CheckRow) -> (String, bool, String) {
             true,
             with_detail(&format!("{} is down", row.name), &detail),
         ),
+        // Doc 10, 10.9: disk_low is free space under 15%, the Disk check's degraded state, on Telegram at once.
+        CheckState::Degraded if row.key == "disk" => (
+            key,
+            true,
+            with_detail("Free space is low, under 15%", &detail),
+        ),
         CheckState::Stale => (
             key,
             true,
@@ -369,10 +381,11 @@ pub fn health_condition(row: &CheckRow) -> (String, bool, String) {
     }
 }
 
-/// A degraded check: a warning on the dashboard only (Doc 10, 10.5).
+/// A degraded check: a warning on the dashboard only (Doc 10, 10.5). The Disk check is the exception: under 15% free
+/// is `disk_low`, which [`health_condition`] raises.
 pub fn degraded_condition(row: &CheckRow) -> (String, bool, String) {
     let key = format!("degraded.{}", row.key);
-    let holds = row.state == CheckState::Degraded;
+    let holds = row.state == CheckState::Degraded && row.key != "disk";
     let detail = row.detail.clone().unwrap_or_default();
     (
         key,

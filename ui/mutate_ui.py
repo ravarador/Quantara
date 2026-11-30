@@ -128,6 +128,15 @@ MUTANTS = [
     ("P110 the bot's link opened in the dashboard's tab", 'src/components/Telegram.tsx', 'target="_blank" rel="noopener noreferrer"', 'rel="noopener noreferrer"'),
     ('P111 the connection never announced', 'src/components/Telegram.tsx', '    if (lastChat.current === null && chatName !== null) {', '    if (lastChat.current === undefined && chatName !== null) {'),
     ('P112 the halt banner shown to nobody signed in', 'src/components/Shell.tsx', '      {user !== null && <HaltBanner env={env} />}', '      <HaltBanner env={env} />'),
+    # The watches from outside the PC on the health page (B43 part 3).
+    ('P113 a heartbeat without a URL shown as pinging', 'src/pages/Health.tsx', '  if (!h.configured) {', '  if (!h.configured && false) {'),
+    ('P114 the first reason for /fail left out', 'src/pages/Health.tsx', '            {h.why.map((w) => (', '            {h.why.slice(1).map((w) => ('),
+    ('P115 a /fail ping shown as healthy', 'src/pages/Health.tsx', "      state: 'down',\n      label: 'Pinging /fail',", "      state: 'healthy',\n      label: 'Pinging /fail',"),
+    ("P116 a refused ping shown as taken", 'src/pages/Health.tsx', "  if (!h.answered) return { state: 'degraded'", "  if (!h.answered && false) return { state: 'degraded'"),
+    ('P117 the Settings link to Virtual from every page', 'src/pages/Health.tsx', '<Link to={`/${env}/settings`}>Settings</Link>', '<Link to="/virtual/settings">Settings</Link>'),
+    ('P118 the backup alert hidden', 'src/pages/Health.tsx', '  if (b.problem !== null) {', "  if (b.problem === 'never') {"),
+    ('P119 a failed copy shown as working', 'src/pages/Health.tsx', '  if (b.ok === false) {', '  if (b.ok === null) {'),
+    ('P120 the backup row never shown', 'src/pages/Health.tsx', '{s.backupCopy !== null && <WatchLine', '{s.backupCopy !== null && !s.heartbeat.configured && <WatchLine'),
 ]
 def run():
     out = ""

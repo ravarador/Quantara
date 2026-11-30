@@ -19,14 +19,15 @@ toml = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }
 
 # Not `[lints] workspace = true`: Cargo refuses that next to a crate's own settings, and this crate needs `deny`
-# instead of `forbid`, so the DPAPI module alone can allow `unsafe` (Doc 14, 14.4).
+# instead of `forbid`, so the Windows calls alone (DPAPI's, and the free space in disk.rs) can allow `unsafe`
+# (Doc 14, 14.4).
 [lints.rust]
 unsafe_code = "deny"
 

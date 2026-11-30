@@ -65,6 +65,10 @@ pub struct Api<B> {
     pub halts: crate::halts::Halts,
     /// Telegram: the chat, a connection waiting for its code, and what to send (Doc 10, 10.9).
     pub telegram: crate::telegram::Telegram,
+    /// The heartbeat to healthchecks.io (NOT-2) and what it last did.
+    pub heartbeat: crate::heartbeat::Heartbeat,
+    /// The backup copy's status file, once tradingd.toml names it (Doc 11, 11.10).
+    pub backups: crate::backups::Backups,
     pub(crate) sign_ins: Arc<Mutex<SignInLimit>>,
     pub(crate) rate: Arc<RateLimit>,
 }
@@ -82,6 +86,8 @@ impl<B> Clone for Api<B> {
             vault: self.vault.clone(),
             halts: self.halts.clone(),
             telegram: self.telegram.clone(),
+            heartbeat: self.heartbeat.clone(),
+            backups: self.backups.clone(),
             sign_ins: self.sign_ins.clone(),
             rate: self.rate.clone(),
         }
@@ -102,6 +108,8 @@ impl<B: Backend> Api<B> {
             vault: None,
             halts: crate::halts::Halts::new(),
             telegram: crate::telegram::Telegram::new(),
+            heartbeat: crate::heartbeat::Heartbeat::default(),
+            backups: crate::backups::Backups::default(),
             sign_ins: Arc::new(Mutex::new(SignInLimit::default())),
             rate: Arc::new(RateLimit::default()),
         }
@@ -122,6 +130,18 @@ impl<B: Backend> Api<B> {
     /// Telegram at another address than the real Bot API: the tests' own server.
     pub fn with_telegram(mut self, telegram: crate::telegram::Telegram) -> Api<B> {
         self.telegram = telegram;
+        self
+    }
+
+    /// The heartbeat's settings: the environments in use, and in the tests their own server and times.
+    pub fn with_heartbeat(mut self, heartbeat: crate::heartbeat::Heartbeat) -> Api<B> {
+        self.heartbeat = heartbeat;
+        self
+    }
+
+    /// The backup copy's status file to watch (Doc 11, 11.10).
+    pub fn with_backups(mut self, backups: crate::backups::Backups) -> Api<B> {
+        self.backups = backups;
         self
     }
 
