@@ -842,6 +842,9 @@ button.link {
 .secret-purpose {
   margin: 4px 0 8px;
 }
+.secret-readable {
+  margin: 0 0 8px;
+}
 .secret form > label {
   display: grid;
   gap: 4px;
@@ -900,6 +903,44 @@ button.link {
 .halt-unsaved {
   color: var(--warn);
   font-weight: 600;
+}
+.arming {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  border-bottom: 2px solid var(--live);
+  color: var(--ink);
+}
+.arming p {
+  margin: 0;
+}
+.arming-off {
+  background: #f1f3f4;
+}
+.arming-on {
+  background: #fce8e6;
+}
+.arming-on strong {
+  color: var(--bad);
+}
+.arming-unknown {
+  background: #fef7e0;
+}
+.arming-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+}
+.arming-form label {
+  display: grid;
+  gap: 4px;
+}
+.arming-form .actions {
+  display: flex;
+  gap: 8px;
 }
 .halt-resume {
   display: flex;

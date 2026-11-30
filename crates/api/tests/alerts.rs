@@ -446,6 +446,7 @@ async fn a_secret_is_stored_with_the_pin_and_never_shown_again() {
         ]
     );
     assert!(list.json["secrets"][1]["setUtc"].is_null());
+    assert!(list.json["secrets"][1]["readable"].is_null());
     assert_eq!(list.json["secrets"][1]["label"], "Telegram bot token");
 
     let uri = "/api/v1/secrets/telegram_bot_token";
@@ -461,6 +462,7 @@ async fn a_secret_is_stored_with_the_pin_and_never_shown_again() {
     .await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.text);
     assert!(a.json["secrets"][1]["setUtc"].is_string());
+    assert_eq!(a.json["secrets"][1]["readable"], true);
     assert!(!a.text.contains(TOKEN));
     // Stored as typed, trimmed, and only scrambled in the file.
     let store = SecretStore::new(dir.path().join("secrets.dpapi"), Scramble);
@@ -516,6 +518,7 @@ async fn a_secret_is_stored_with_the_pin_and_never_shown_again() {
     .await;
     assert_eq!(gone.status, StatusCode::OK, "{}", gone.text);
     assert!(gone.json["secrets"][1]["setUtc"].is_null());
+    assert!(gone.json["secrets"][1]["readable"].is_null());
     assert!(Vault::get(&store, "telegram_bot_token").unwrap().is_none());
     assert_eq!(
         b.actions().last().map(String::as_str),
@@ -764,4 +767,78 @@ fn secret_values_never_print() {
     assert!(!shown.contains(TOKEN) && !shown.contains(PIN), "{shown}");
     let body: api::types::RemoveSecret = serde_json::from_str(r#"{"pin":"482913"}"#).unwrap();
     assert!(!format!("{body:?}").contains(PIN));
+}
+
+/// DPAPI under another account: what the service would see if the secrets file were encrypted for someone else.
+struct OtherAccount;
+
+impl ops::secrets::Protector for OtherAccount {
+    fn protect(&self, _plain: &[u8]) -> Result<Vec<u8>, ops::secrets::SecretError> {
+        Err(ops::secrets::SecretError::Protect(
+            "not this account".into(),
+        ))
+    }
+    fn unprotect(
+        &self,
+        _blob: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, ops::secrets::SecretError> {
+        Err(ops::secrets::SecretError::Protect(
+            "Key not valid for use in specified state.".into(),
+        ))
+    }
+}
+
+/// Doc 11, 11.12's check 1 through the Settings page: a stored secret shows as readable after a restart of the
+/// service that can still decrypt it, and as not readable (never its value) to one that can't.
+#[tokio::test]
+async fn settings_says_whether_the_service_can_still_read_each_secret_after_a_restart() {
+    let (st, _b, dir) = with_vault();
+    let first = app(&st);
+    let cookie = signed_in(&first).await;
+    let uri = "/api/v1/secrets/healthchecks_ping_url";
+    let a = send(
+        &first,
+        browser("PUT", uri, Some(&cookie), &put(URL, Some(PIN))),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let path = dir.path().join("secrets.dpapi");
+    let readable = |v: &Value| {
+        v["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["readable"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // The service again, with the same file: the same account reads it.
+    let (st2, _b2) = setup();
+    let st2 = st2.with_vault(std::sync::Arc::new(SecretStore::new(
+        path.clone(),
+        Scramble,
+    )));
+    let app2 = app(&st2);
+    let cookie2 = signed_in(&app2).await;
+    let r = send(&app2, browser("GET", "/api/v1/secrets", Some(&cookie2), "")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        readable(&r.json),
+        [Value::Null, Value::Null, Value::Bool(true)]
+    );
+    assert!(r.json["secrets"][2]["setUtc"].is_string());
+
+    // Under an account that can't decrypt it: stored, but not readable, and the page still answers.
+    let (st3, _b3) = setup();
+    let st3 = st3.with_vault(std::sync::Arc::new(SecretStore::new(path, OtherAccount)));
+    let app3 = app(&st3);
+    let cookie3 = signed_in(&app3).await;
+    let r = send(&app3, browser("GET", "/api/v1/secrets", Some(&cookie3), "")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(
+        readable(&r.json),
+        [Value::Null, Value::Null, Value::Bool(false)]
+    );
+    assert!(r.json["secrets"][2]["setUtc"].is_string());
+    assert!(!r.text.contains(URL));
 }

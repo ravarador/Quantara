@@ -6,7 +6,7 @@ import { http } from 'msw'
 import type { Env } from '../api/types.gen'
 import { renderAt } from '../test/render'
 import { server } from '../test/server'
-import { PIN, secretChanges, secretsAvailable, STORED_AT, storedSecret } from '../test/alerts'
+import { PIN, secretChanges, secretsAvailable, STORED_AT, storedSecret, unreadableSecret } from '../test/alerts'
 import { BASE, problem, signedIn } from '../test/fixtures'
 
 const TOKEN = '123456789:AAH-d1zZ9x_EXAMPLE-only-for-tests_00'
@@ -44,7 +44,24 @@ test('each secret says what it is for and whether it is stored, never its value'
   expect(tg.textContent).toContain('Alerts on your phone, and /status and /halt. Without it, alerts stay on the dashboard.')
   expect(within(tg).getByRole('button', { name: 'Store' })).toBeTruthy()
   expect(within(tg).queryByRole('button', { name: 'Remove' })).toBeNull()
+  expect(tg.textContent).not.toContain('The service can')
   expect(screen.getByText(/Shared by all three environments/)).toBeTruthy()
+})
+
+test('each stored secret says whether the service can still read it (Doc 11, check 1)', async () => {
+  storedSecret('anthropic_api_key', '2026-11-28T10:00:00.000Z')
+  storedSecret('healthchecks_ping_url', '2026-11-28T10:05:00.000Z')
+  unreadableSecret('healthchecks_ping_url')
+  await open()
+  expect(item('anthropic_api_key').textContent).toContain('The service can read it.')
+  expect(within(item('anthropic_api_key')).queryByRole('alert')).toBeNull()
+  const hc = item('healthchecks_ping_url')
+  expect(within(hc).getByRole('alert').textContent).toBe(
+    "The service can't read it: Windows won't decrypt it under the service's account. Replace it to store it again.",
+  )
+  expect(hc.textContent).toContain('Stored 2026-11-28 10:05:00')
+  expect(within(hc).getByRole('button', { name: 'Replace' })).toBeTruthy()
+  expect(item('telegram_bot_token').textContent).not.toContain('The service can')
 })
 
 test('storing the Telegram token takes the PIN, and the value leaves the page once it is sent', async () => {

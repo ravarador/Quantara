@@ -222,6 +222,14 @@ ODK = "crates/ops/src/disk.rs"
 WATCH_TEST = ["cargo", "test", "-q", "--no-fail-fast", "-p", "api", "--lib", "--test", "heartbeat",
               "--test", "heartbeat_logs", "--test", "backups", "--test", "alerts"]
 DISK_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--lib", "--test", "disk"]
+# Live arming (B44; ENV-5; criterion 9): ops' arming, the API's routes and 5:00 PM loop, the Live desk in front of the
+# stand-in broker, and Settings' readable secrets (Doc 11's check 1). The desk's tests are the API's, which may use
+# the engine.
+OAR = "crates/ops/src/arming.rs"
+AAR = "crates/api/src/arming.rs"
+ELV = "crates/engine/src/live.rs"
+ARM_TEST = ["cargo", "test", "-q", "--no-fail-fast", "-p", "api", "--test", "live_arming", "--test", "alerts",
+            "--test", "halts"]
 # The browser tests (B41): ui/e2e in Playwright, against crates/api/examples/e2e.rs. PLANTED_BROWSER picks the
 # project: chromium here, with PW_CHROMIUM_PATH; chrome or msedge on the PC.
 NPM = shutil.which("npm") or "npm"
@@ -723,6 +731,12 @@ CASES = {
         case("DK3 the backup folder measured, which the service can't open", [(ODK, '    if out.as_os_str().is_empty() {', '    if true {')], OPS_TEST, expect='the_drive_root_is_measured'),
         case('DK4 the share free worked out in 64 bits', [(ODK, '    let tenths = u64::try_from(u128::from(s.free) * 1000 / u128::from(s.total)).unwrap_or(1000);', '    let tenths = s.free * 1000 / s.total;')], OPS_TEST, expect='under_15_percent_is_degraded'),
         case('BC1 a stale time out of range accepted', [(CFG, '            if !(10..=1440).contains(&b.copy_stale_minutes) {', '            if !(1..=100_000).contains(&b.copy_stale_minutes) {')], OPS_TEST, expect='the_backup_section_reads_as_doc_11_writes_it'),
+        # Live arming (B44): ARM LIVE exactly, until the next 5:00 PM in New York.
+        case('OA1 the confirmation in any case', [(OAR, '    typed == CONFIRM\n', '    typed.eq_ignore_ascii_case(CONFIRM)\n')], OPS_TEST, expect='only_arm_live_exactly_confirms'),
+        case('OA2 arming at 5:00 PM ends at once', [(OAR, '            if at > now {', '            if at >= now {')], OPS_TEST, expect='arming_ends_at_the_next_five_pm'),
+        case('OA3 still armed at 5:00 PM', [(OAR, '        self.armed.as_ref().filter(|a| now < a.until_utc)', '        self.armed.as_ref().filter(|a| now <= a.until_utc)')], OPS_TEST, expect='every_start_is_disarmed'),
+        case('OA4 arming ends at 4:00 PM', [(OAR, 'NaiveTime::from_hms_opt(17, 0, 0)', 'NaiveTime::from_hms_opt(16, 0, 0)')], OPS_TEST, expect='arming_ends_at_the_next_five_pm'),
+        case("OA5 5:00 PM in UTC, not New York", [(OAR, '        if let Some(at) = New_York\n            .from_local_datetime(&date.and_time(DISARM_AT_NEW_YORK))\n            .single()', '        if let Some(at) = Utc\n            .from_local_datetime(&date.and_time(DISARM_AT_NEW_YORK))\n            .single()')], OPS_TEST, expect='arming_ends_at_the_next_five_pm'),
     ],
     "store": [
         # The migration runner's file checks.
@@ -1024,6 +1038,25 @@ CASES = {
         case('BM5 before the first log backup, an alert', [(ABK, '    match log.or(full) {', '    match log {')], WATCH_TEST, expect='before_the_first_log_backup'),
         case("BM6 a database that's down raises the backup alert too", [(ABK, '            Err(crate::backend::BackendError::Unavailable(_)) => {', '            Err(crate::backend::BackendError::Unavailable(_)) if false => {')], WATCH_TEST, expect='the_backup_monitor_raises_the_alert'),
         case('BM7 the monitor never raises the alert', [(ABK, '            MONITOR_ALERT_KEY,\n            None,\n            holds,', '            MONITOR_ALERT_KEY,\n            None,\n            false,')], WATCH_TEST, expect='the_backup_monitor_raises_the_alert'),
+        # Live arming (B44; criterion 9) and whether the service can read each secret (Doc 11's check 1).
+        case('AM1 ARM LIVE not checked', [(AAR, '    if !ops::arming::confirmed(&req.confirm) {', '    if false {')], ARM_TEST, expect='arming_takes_a_session_arm_live_typed_exactly_and_the_pin'),
+        case('AM2 the PIN checked before ARM LIVE', [(AAR, '    if !ops::arming::confirmed(&req.confirm) {\n        return Err(ApiError::fields(\n            format!("type {} exactly to arm Live", ops::arming::CONFIRM),\n            vec!["confirm".into()],\n        ));\n    }\n    let u = require_pin(&st, &a, req.pin).await?;', '    let u = require_pin(&st, &a, req.pin).await?;\n    if !ops::arming::confirmed(&req.confirm) {\n        return Err(ApiError::fields(\n            format!("type {} exactly to arm Live", ops::arming::CONFIRM),\n            vec!["confirm".into()],\n        ));\n    }')], ARM_TEST, expect='arming_takes_a_session_arm_live_typed_exactly_and_the_pin'),
+        case('AM3 an arming saved before the disarms waiting', [(AAR, '    flush(&st).await;\n    if !st.arming.saved() {\n        return Err(ApiError::DbUnavailable);\n    }\n', '')], ARM_TEST, expect='saved_before_the_next_arming'),
+        case('AM4 a disarm dropped while the database is away', [(AAR, '            Err(BackendError::Unavailable(_)) => return,', '            Err(BackendError::Unavailable(_)) => {}')], ARM_TEST, expect='disarming_applies_with_the_database_away'),
+        case("AM5 Live's entries gate open while disarmed", [(AAR, '            g.entries.open = false;\n            g.entries.reasons.push(NOT_ARMED.to_string());\n', '')], ARM_TEST, expect='the_live_entries_gate_is_closed_until_live_is_armed'),
+        case('AM6 5:00 PM never disarms', [(AAR, '        if expired {', '        if false {')], ARM_TEST, expect='after_five_pm'),
+        case("AM7 5:00 PM's disarm written as yours", [(AAR, '            disarm(&st, Actor::System, "", Disarm::FivePm).await;', '            disarm(&st, Actor::User, "", Disarm::FivePm).await;')], ARM_TEST, expect='after_five_pm'),
+        case('AM8 a start comes back armed', [(AAR, '        let (tx, _) = watch::channel(Arming::disarmed());', '        let (tx, _) = watch::channel({\n            let mut a = Arming::disarmed();\n            a.arm("restart", clock());\n            a\n        });')], ARM_TEST, expect='comes_back_disarmed'),
+        case("AM9 the view says armed after 5:00 PM", [(AAR, '    let armed = a.armed(now);', '    let armed = a.armed(now).or(a.expired(now));')], ARM_TEST, expect='after_five_pm'),
+        case('AM10 arming without its audit row', [(AAR, '    st.backend\n        .record_arming(&ArmingWrite {\n            armed: true,', '    let _ = st.backend;\n    let _ = (ArmingWrite {\n            armed: true,'), (AAR, '            reason: "",\n        })\n        .await?;', '            reason: "",\n        });')], ARM_TEST, expect='arming_takes_a_session_arm_live_typed_exactly_and_the_pin'),
+        case("AS1 a secret the service can't read shown as readable", [(ALR, '        readable: found.map(|(_, _, r)| *r),', '        readable: found.map(|_| true),')], ARM_TEST, expect='settings_says_whether_the_service_can_still_read_each_secret'),
+        case('AS2 readable said of a secret not stored', [(ALR, '        readable: found.map(|(_, _, r)| *r),', '        readable: Some(found.is_some_and(|(_, _, r)| *r)),')], ARM_TEST, expect='never_shown_again'),
+        case("AS3 a secret that can't be read breaks the page", [(ALR, '                            Err(e) => {\n                                tracing::error!(', '                            Err(e) if false => {\n                                tracing::error!('), (ALR, '                                false\n                            }\n                        };', '                                false\n                            }\n                            Err(e) => return Err(e),\n                        };')], ARM_TEST, expect='settings_says_whether_the_service_can_still_read_each_secret'),
+        # The Live desk (B44): every Live order between the risk check and the stand-in broker.
+        case("EL1 the caller's word that Live is armed", [(ELV, '        account.live_armed = self.armed(now);\n', '')], ARM_TEST, expect='criterion_9'),
+        case('EL2 exits refused while disarmed', [(ELV, '            return Err(Refused::Risk(rule));\n        }\n        self.actor.place(intent).await.map_err(Refused::Place)\n    }\n}', '            return Err(Refused::Risk(rule));\n        }\n        if !self.armed(Utc::now()) {\n            return Err(Refused::Risk(NOT_ARMED));\n        }\n        self.actor.place(intent).await.map_err(Refused::Place)\n    }\n}')], ARM_TEST, expect='criterion_9'),
+        case('EL3 an entry sent as an exit', [(ELV, '        if purpose == Purpose::Entry {\n            return Err(Refused::WrongPurpose(purpose));', '        if purpose == Purpose::Entry && false {\n            return Err(Refused::WrongPurpose(purpose));')], ARM_TEST, expect='criterion_9'),
+        case("EL4 an approval of fewer shares sent anyway", [(ELV, '            risk::Decision::Approve { qty, .. } if qty < intent.spec.qty() => {', '            risk::Decision::Approve { qty, .. } if qty < intent.spec.qty() && false => {')], ARM_TEST, same="risk::run approves the quantity it is given, and the desk gives it the intent's, so the branch can't be taken until a rule sizes down"),
     ],
     "notify": [
         # The alert center (B43; Doc 10, 10.9): what needs you, what reaches Telegram, and what the history keeps.

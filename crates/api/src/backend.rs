@@ -218,6 +218,8 @@ pub trait Backend: Send + Sync + 'static {
     fn halts(&self) -> impl Future<Output = Res<Vec<HaltRecord>>> + Send;
     /// A halt or a resume, with its audit row, in one transaction. Returns the row's time.
     fn record_halt(&self, w: &HaltWrite) -> impl Future<Output = Res<DateTime<Utc>>> + Send;
+    /// Live armed or disarmed: its audit row (ENV-5). Nothing reads these back: every start is disarmed.
+    fn record_arming(&self, w: &ArmingWrite) -> impl Future<Output = Res<()>> + Send;
     /// The Telegram chat you connected, if any.
     fn telegram_chat(&self) -> impl Future<Output = Res<Option<TelegramChat>>> + Send;
     /// Connects a chat, or forgets it with `None`, with its audit row.
@@ -279,6 +281,51 @@ impl HaltWrite {
             "username"
         };
         serde_json::json!({ who: self.by, "via": self.via, "scope": self.scope.db_name() })
+    }
+}
+
+/// Live armed or disarmed, for its audit row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmingWrite {
+    /// True for `LIVE_ARMED`, false for `LIVE_DISARMED`.
+    pub armed: bool,
+    /// `USER` from the dashboard, `SYSTEM` at 5:00 PM.
+    pub actor: ops::audit::Actor,
+    /// The dashboard's user; empty for the service.
+    pub by: String,
+    /// When an arming ends by itself.
+    pub until_utc: Option<DateTime<Utc>>,
+    /// Why a disarm happened, in words.
+    pub reason: &'static str,
+}
+
+impl ArmingWrite {
+    pub const fn action(&self) -> &'static str {
+        if self.armed {
+            "LIVE_ARMED"
+        } else {
+            "LIVE_DISARMED"
+        }
+    }
+
+    /// The audit row's details: who and from where, when an arming ends, or why it ended.
+    pub fn details(&self) -> serde_json::Value {
+        let mut d = serde_json::Map::new();
+        if self.actor == ops::audit::Actor::User {
+            d.insert("username".into(), self.by.clone().into());
+            d.insert("via".into(), "dashboard".into());
+        }
+        if let Some(u) = self.until_utc {
+            d.insert(
+                "untilUtc".into(),
+                u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    .into(),
+            );
+        }
+        if !self.armed {
+            d.insert("reason".into(), self.reason.into());
+        }
+        serde_json::Value::Object(d)
     }
 }
 
@@ -1569,6 +1616,27 @@ impl Backend for MemoryBackend {
             let who = (w.via == "dashboard").then_some(w.by.as_str());
             push_event(m, event, who);
             Ok(at)
+        })
+    }
+
+    async fn record_arming(&self, w: &ArmingWrite) -> Res<()> {
+        self.with(|m| {
+            if !matches!(w.actor, ops::audit::Actor::User | ops::audit::Actor::System)
+                || (w.armed && w.actor != ops::audit::Actor::User)
+            {
+                return Err(BackendError::Failed(format!(
+                    "{} may not {}",
+                    w.actor.db_name(),
+                    w.action()
+                )));
+            }
+            let mut event = ops::audit::Event::new(w.actor, w.action())
+                .env(ops::health::Env::Live)
+                .details(&w.details());
+            event.entity_type = Some("LiveArming".into());
+            let who = (w.actor == ops::audit::Actor::User).then_some(w.by.as_str());
+            push_event(m, event, who);
+            Ok(())
         })
     }
 

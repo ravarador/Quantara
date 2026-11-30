@@ -552,6 +552,7 @@ async fn main() {
     tokio::spawn(api::heartbeat::run(guarded.clone()));
     tokio::spawn(api::backups::run(guarded.clone()));
     tokio::spawn(api::backups::run_monitor(guarded.clone()));
+    tokio::spawn(api::arming::run(guarded.clone(), api::arming::LOOK_EVERY));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),

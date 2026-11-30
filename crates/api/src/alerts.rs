@@ -168,24 +168,43 @@ async fn in_vault<T: Send + 'static>(
 }
 
 async fn secrets_view<B: Backend>(st: &Api<B>) -> Result<SecretsView, ApiError> {
+    // Each stored value is decrypted here and dropped at once, so the page shows whether the service can still read
+    // it (DPAPI under the service's own account), never the value.
     let stored = match st.vault.clone() {
-        Some(v) => in_vault(v, |v| v.list()).await?,
+        Some(v) => {
+            in_vault(v, |v| {
+                Ok(v.list()?
+                    .into_iter()
+                    .map(|(name, at)| {
+                        let readable = match v.get(&name) {
+                            Ok(found) => found.is_some(),
+                            Err(e) => {
+                                tracing::error!(event = "SECRET_UNREADABLE", name = %name, detail = %e, "a stored secret can't be decrypted");
+                                false
+                            }
+                        };
+                        (name, at, readable)
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .await?
+        }
         None => Vec::new(),
     };
     let secrets = KNOWN
         .iter()
         .map(|&name| {
             let (label, purpose) = describe_secret(name);
-            let set_utc = stored
-                .iter()
-                .find(|(n, _)| n == name)
-                .and_then(|(_, at)| DateTime::parse_from_rfc3339(at).ok())
+            let found = stored.iter().find(|(n, _, _)| n == name);
+            let set_utc = found
+                .and_then(|(_, at, _)| DateTime::parse_from_rfc3339(at).ok())
                 .map(|t| t.with_timezone(&Utc));
             SecretView {
                 name: name.to_string(),
                 label: label.to_string(),
                 purpose: purpose.to_string(),
                 set_utc,
+                readable: found.map(|(_, _, r)| *r),
             }
         })
         .collect();

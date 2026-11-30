@@ -3,6 +3,7 @@
 //! the session and, where Doc 4, 4.3 asks, the PIN. Everything that isn't `/api` is the dashboard's files.
 
 use crate::alerts::{self, Vault};
+use crate::arming;
 use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
 use crate::halts;
@@ -63,6 +64,8 @@ pub struct Api<B> {
     pub vault: Option<Arc<dyn Vault>>,
     /// The halts in force (RISK-4), applied the moment they arrive.
     pub halts: crate::halts::Halts,
+    /// Live's arming (ENV-5): disarmed at every start, armed with the PIN and `ARM LIVE` until 5:00 PM.
+    pub arming: crate::arming::LiveArming,
     /// Telegram: the chat, a connection waiting for its code, and what to send (Doc 10, 10.9).
     pub telegram: crate::telegram::Telegram,
     /// The heartbeat to healthchecks.io (NOT-2) and what it last did.
@@ -85,6 +88,7 @@ impl<B> Clone for Api<B> {
             alert_changes: self.alert_changes.clone(),
             vault: self.vault.clone(),
             halts: self.halts.clone(),
+            arming: self.arming.clone(),
             telegram: self.telegram.clone(),
             heartbeat: self.heartbeat.clone(),
             backups: self.backups.clone(),
@@ -107,6 +111,7 @@ impl<B: Backend> Api<B> {
             alert_changes: Arc::new(Mutex::new(Some(changes))),
             vault: None,
             halts: crate::halts::Halts::new(),
+            arming: crate::arming::LiveArming::new(),
             telegram: crate::telegram::Telegram::new(),
             heartbeat: crate::heartbeat::Heartbeat::default(),
             backups: crate::backups::Backups::default(),
@@ -118,6 +123,12 @@ impl<B: Backend> Api<B> {
     /// The service's own health board, so what it reports shows on the health page.
     pub fn with_monitor(mut self, monitor: Monitor) -> Api<B> {
         self.monitor = monitor;
+        self
+    }
+
+    /// Live's arming on another clock: the tests' own, to reach 5:00 PM without waiting for it.
+    pub fn with_arming(mut self, arming: crate::arming::LiveArming) -> Api<B> {
+        self.arming = arming;
         self
     }
 
@@ -279,6 +290,9 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         )
         .route("/v1/halts", get(halts::list::<B>).post(halts::create::<B>))
         .route("/v1/halts/resume", post(halts::resume::<B>))
+        .route("/v1/env/live/arming", get(arming::get::<B>))
+        .route("/v1/env/live/arm", post(arming::arm::<B>))
+        .route("/v1/env/live/disarm", post(arming::disarm_route::<B>))
         .route(
             "/v1/telegram",
             get(telegram::get::<B>).delete(telegram::disconnect::<B>),
