@@ -211,6 +211,7 @@ test('at phone width neither stock page scrolls sideways or cuts off a control',
     )
     expect(cut, path).toEqual([])
   }
+  // The chart is drawn at 640 px until it has measured its box, so wait for the redraw at the phone's width.
   const tick = page.getByTestId('price-chart').locator('text.tick').first()
-  expect((await tick.boundingBox())!.height).toBeGreaterThan(9)
+  await expect.poll(async () => (await tick.boundingBox())?.height ?? 0).toBeGreaterThan(9)
 })

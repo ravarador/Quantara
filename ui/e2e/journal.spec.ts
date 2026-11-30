@@ -229,8 +229,8 @@ test('at phone width neither page scrolls sideways, and the chart text stays rea
     const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
     expect(sideways, path).toBe(0)
   }
-  // The chart is drawn at its own width, so its 11 px labels are 11 px on screen.
+  // The chart is drawn at its own width, so its 11 px labels are 11 px on screen. It is drawn at 640 px until it has
+  // measured its box, so wait for the redraw at the phone's width.
   const tick = page.getByTestId('daily-chart').locator('text.tick').first()
-  const height = (await tick.boundingBox())!.height
-  expect(height).toBeGreaterThan(9)
+  await expect.poll(async () => (await tick.boundingBox())?.height ?? 0).toBeGreaterThan(9)
 })
