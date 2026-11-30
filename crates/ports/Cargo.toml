@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The traits the adapters implement: ExecutionAdapter<E>, MarketDataFeed and AiProvider (Doc 14, 14.2)."
+description = "The traits the adapters implement: ExecutionAdapter<E>, MarketDataFeed, HistorySource, DailyHistory, ScannerSource and AiProvider (Doc 14, 14.2)."
 
 [dependencies]
 chrono = { workspace = true }
