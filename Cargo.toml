@@ -37,6 +37,8 @@ serde_json = "1.0.154"
 sha2 = "0.11.2"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+# ibapi's times, for the history requests of the market data feed (Doc 8, 8.4); the version ibapi 5.8.0 resolves to.
+time = "0.3.55"
 tiberius = { version = "=0.13.0", default-features = false, features = ["tds80", "native-tls", "rust_decimal", "chrono", "winauth"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["compat"] }
@@ -69,6 +71,7 @@ domain = { path = "crates/domain" }
 engine = { path = "crates/engine" }
 execution = { path = "crates/execution" }
 gates = { path = "crates/gates" }
+marketdata = { path = "crates/marketdata" }
 notify = { path = "crates/notify" }
 ops = { path = "crates/ops" }
 ports = { path = "crates/ports" }

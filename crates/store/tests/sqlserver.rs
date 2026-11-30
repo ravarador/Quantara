@@ -1507,3 +1507,249 @@ async fn alerts_and_the_secrets_audit_rows_as_the_service() {
     assert!(ops::audit::verify(&chain).is_whole());
     db.drop_db().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn market_data_bars_and_gaps_as_the_service() {
+    use chrono::{Duration, TimeZone, Utc};
+    use rust_decimal::Decimal;
+    use store::md::{self, BarRow, Source};
+
+    let db = TestDb::create("md").await;
+    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+        .await
+        .unwrap();
+    db.admin()
+        .await
+        .simple_query(STOCK_FIXTURES)
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut e = db.engine_client().await;
+    let uuid = |n: u32| -> u128 {
+        format!("00000000-0000-0000-0001-{n:012}")
+            .parse::<tiberius::Uuid>()
+            .unwrap()
+            .as_u128()
+    };
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+
+    // The feed's instruments: the USD listing of a stock, the currency pair, never a delisted stock.
+    let ids = md::instrument_ids(&mut e, &["AAPL", "SHOP", "USD.CAD", "OLD", "NONE"])
+        .await
+        .unwrap();
+    let mut got: Vec<_> = ids.iter().map(|(s, i)| (s.as_str(), *i)).collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [("AAPL", uuid(1)), ("SHOP", uuid(3)), ("USD.CAD", uuid(9))]
+    );
+
+    let t0 = Utc.with_ymd_and_hms(2026, 11, 30, 14, 31, 0).unwrap();
+    let bar = |start, close: &str, label| BarRow {
+        instrument_id: uuid(1),
+        start,
+        open: d("189.13"),
+        high: d("189.20"),
+        low: d("189.05"),
+        close: d(close),
+        volume: d("1200.5"),
+        label,
+    };
+
+    // 5-second bars: 300 of them, more than one statement holds; again, nothing new.
+    let fives: Vec<BarRow> = (0..300)
+        .map(|i| bar(t0 + Duration::seconds(5 * i), "189.15", "LIVE"))
+        .collect();
+    assert_eq!(md::insert_bars_5s(&mut e, &fives).await.unwrap(), 300);
+    let mut twice = fives[..3].to_vec();
+    twice.push(fives[0].clone());
+    assert_eq!(md::insert_bars_5s(&mut e, &twice).await.unwrap(), 0);
+    let count = |table: &'static str| {
+        format!(
+            "SELECT COUNT(*) FROM {table}
+             WHERE InstrumentId = '00000000-0000-0000-0001-000000000001' AND BarStartUtc >= '2026-11-30T14:31:00'"
+        )
+    };
+    let n: i32 = e
+        .query(count("md.Bar5s"), &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(n, 300);
+
+    // 1-minute bars built here; the bar already there keeps its prices.
+    let ones = vec![
+        bar(t0 + Duration::minutes(1), "189.15", "LIVE"),
+        bar(t0 + Duration::minutes(2), "189.16", "LIVE"),
+    ];
+    assert_eq!(
+        md::insert_bars_1m(&mut e, &ones, Source::Rt5sAgg)
+            .await
+            .unwrap(),
+        2
+    );
+
+    // A gap, recorded twice, then backfilled with IBKR's bars: the one already stored stays as it was.
+    let gap = 0x0197_a1b2_0000_7000_8000_0000_0000_00aa;
+    for _ in 0..2 {
+        md::open_gap(
+            &mut e,
+            gap,
+            Some(uuid(1)),
+            t0,
+            Some(t0 + Duration::minutes(3)),
+            "LINK_LOST",
+        )
+        .await
+        .unwrap();
+    }
+    let g = md::gaps(&mut e, t0, t0 + Duration::minutes(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        g,
+        [md::Gap {
+            gap_id: gap,
+            instrument_id: Some(uuid(1)),
+            from: t0,
+            to: Some(t0 + Duration::minutes(3)),
+            reason: "LINK_LOST".into(),
+            backfilled: false,
+        }]
+    );
+    let hist: Vec<BarRow> = (0..3)
+        .map(|i| bar(t0 + Duration::minutes(i), "189.19", "HISTORICAL"))
+        .collect();
+    assert_eq!(
+        md::backfilled(&mut e, gap, &hist).await.unwrap(),
+        1,
+        "only 9:31 was missing"
+    );
+    assert!(
+        md::gaps(&mut e, t0, t0 + Duration::minutes(10))
+            .await
+            .unwrap()[0]
+            .backfilled
+    );
+    let rows = e
+        .query(
+            "SELECT BarStartUtc, [Close], Source, PriceLabel FROM md.Bar1m
+             WHERE InstrumentId = '00000000-0000-0000-0001-000000000001' AND BarStartUtc >= @P1 ORDER BY BarStartUtc",
+            &[&t0.naive_utc()],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let seen: Vec<(String, Decimal, String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<chrono::NaiveDateTime, _>(0).unwrap().to_string(),
+                r.get::<Decimal, _>(1).unwrap(),
+                r.get::<&str, _>(2).unwrap().to_string(),
+                r.get::<&str, _>(3).unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                "2026-11-30 14:31:00".into(),
+                d("189.19"),
+                "IBKR_HIST".into(),
+                "HISTORICAL".into()
+            ),
+            (
+                "2026-11-30 14:32:00".into(),
+                d("189.15"),
+                "RT5S_AGG".into(),
+                "LIVE".into()
+            ),
+            (
+                "2026-11-30 14:33:00".into(),
+                d("189.16"),
+                "RT5S_AGG".into(),
+                "LIVE".into()
+            ),
+        ]
+    );
+    // Backfilling again changes nothing, and a gap outside the range isn't listed.
+    assert_eq!(md::backfilled(&mut e, gap, &hist).await.unwrap(), 0);
+    assert!(
+        md::gaps(
+            &mut e,
+            t0 + Duration::minutes(3),
+            t0 + Duration::minutes(10)
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // A bar the table refuses (high below low) fails the whole backfill, which leaves the gap open.
+    let gap2 = gap + 1;
+    md::open_gap(
+        &mut e,
+        gap2,
+        Some(uuid(1)),
+        t0 + Duration::hours(1),
+        None,
+        "STALE",
+    )
+    .await
+    .unwrap();
+    let mut bad = bar(t0 + Duration::hours(1), "189.15", "HISTORICAL");
+    bad.high = d("1");
+    let good = bar(
+        t0 + Duration::hours(1) + Duration::minutes(1),
+        "189.15",
+        "HISTORICAL",
+    );
+    assert!(md::backfilled(&mut e, gap2, &[good, bad]).await.is_err());
+    let open = md::gaps(&mut e, t0 + Duration::hours(1), t0 + Duration::hours(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        (open.len(), open[0].backfilled, open[0].to),
+        (1, false, None)
+    );
+    let n: i32 = e
+        .query(
+            "SELECT COUNT(*) FROM md.Bar1m WHERE BarStartUtc >= @P1",
+            &[&(t0 + Duration::hours(1)).naive_utc()],
+        )
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(n, 0, "rolled back");
+    // The connection is usable afterwards: no transaction left open.
+    let open_tx: i32 = e
+        .query("SELECT @@TRANCOUNT", &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(open_tx, 0);
+    drop(e);
+    db.drop_db().await;
+}

@@ -27,6 +27,8 @@ pub const TICK: Duration = Duration::from_secs(1);
 pub enum Input {
     Bar(domain::Bar),
     Quote(domain::Quote),
+    /// The market data hub found this stock stale or blocked: its entries stop until two fresh bars (Doc 5, 5.3).
+    Stale(domain::Symbol),
     Report(Check, Status),
     Disk(Decimal),
     Skew(u64),
@@ -136,6 +138,7 @@ pub async fn run<A: Advisor, C: Clock>(
                 match input {
                     Input::Bar(b) => engine.bar(&b, now, mono).await,
                     Input::Quote(q) => engine.quote(&q, now, mono).await,
+                    Input::Stale(s) => engine.stale(&s),
                     Input::Report(c, s) => engine.report(c, s, mono),
                     Input::Disk(free) => engine.report_disk(free, mono),
                     Input::Skew(ms) => engine.report_skew(ms, mono),

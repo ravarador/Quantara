@@ -206,6 +206,12 @@ SHS = "crates/store/src/halts.rs"
 NTG = "crates/notify/src/telegram.rs"
 OHS = "crates/ops/src/halts.rs"
 EDRV = "crates/engine/src/driver.rs"
+
+# The market data hub (B51): its decisions, its runner on scripted parts, and SQL Server through StoreSink.
+MD_TEST = ["cargo", "test", "-q", "-p", "marketdata", "--", "--include-ignored"]
+MD_HUB = "crates/marketdata/src/hub.rs"
+MD_RUN = "crates/marketdata/src/run.rs"
+MD_SINK = "crates/marketdata/src/sink.rs"
 TG_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "telegram", "--test", "telegram_logs", "--test", "halts",
            "--test", "halt_in_virtual"]
 HALT_SQL_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "--", "--include-ignored",
@@ -256,7 +262,12 @@ def dep(crate_toml, line):
 
 # broker-ibkr (B50): the spike's adapter, its scripted-Gateway tests and the stand-in Gateway on 127.0.0.1.
 BI_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "adapter", "--test", "wire_gateway",
-           "--test", "bars_props", "--test", "pacing_props", "--test", "ticks_props"]
+           "--test", "bars_props", "--test", "pacing_props", "--test", "ticks_props", "--test", "wire_feed",
+           "--test", "paper_connect"]
+# The market data feed and the Paper checks (B51).
+BI_STREAM = "crates/broker-ibkr/src/stream.rs"
+BI_FEED = "crates/broker-ibkr/src/feed.rs"
+BI_PAPER = "crates/broker-ibkr/src/paper.rs"
 BI_ADAPTER = "crates/broker-ibkr/src/adapter.rs"
 BI_BARS = "crates/broker-ibkr/src/bars.rs"
 BI_CASH = "crates/broker-ibkr/src/cash.rs"
@@ -1547,6 +1558,9 @@ CASES = {
         case('ED3 a halt from before the start waits', [(EDRV, '    follow(&mut engine, &first, &clock).await;\n', '    let _ = first;\n')], ENGINE_TEST, expect='a_halt_from_before_the_start_applies_first'),
         case("ED4 any environment's halt halts Virtual", [(EDRV, '    match set.why(HealthEnv::Virtual) {', '    match set.iter().next() {')], ENGINE_TEST, expect='another_environment_s_halt_leaves_virtual_trading'),
         case('ED5 the halts never followed after the start', [(EDRV, '                let set = halts.borrow_and_update().clone();\n                follow(&mut engine, &set, &clock).await;', '                let _ = halts.borrow_and_update().clone();')], ENGINE_TEST, expect='a_halt_closes_entries_at_once'),
+        # The market data hub's events in front of the engine (B51).
+        case("ED6 the hub's stale mark ignored", [(EDRV, '                    Input::Stale(s) => engine.stale(&s),', '                    Input::Stale(_) => {}')], ENGINE_TEST, expect='two_fresh_bars_after_its_backfill'),
+        case("ED7 a stale mark doesn't restart the count of fresh bars", [(EDESK, '            st.blocks.insert(Block::Stale);\n            st.fresh_bars = 0;', '            st.blocks.insert(Block::Stale);')], ENGINE_TEST, expect='two_fresh_bars_after_its_backfill'),
     ],
     "broker-ibkr": [
         # The Stage 4 review's planted bugs, as the spike ran them (reconciliation, stops, cash).
@@ -1670,6 +1684,24 @@ CASES = {
         case('LG2 positions without their end marker used', [(BI_LIVE_GATEWAY, '        if !matches!(items.last(), Some(PositionUpdate::PositionEnd)) {', '        if false {')], BI_TEST),
         case('LG3 open orders of this client only', [(BI_LIVE_GATEWAY, 'self.client.all_open_orders()', 'self.client.open_orders()')], BI_TEST),
         case('LG4 notices lose their codes', [(BI_LIVE_GATEWAY, '                let u = Update::Code {\n                    code: n.code,', '                let u = Update::Code {\n                    code: 0,')], BI_TEST),
+        # The market data feed and the Paper checks (B51).
+        case('F1 the trade volume tick not asked for', [(BI_FEED, '                    Kind::Stock => b.generic_ticks(&[RT_TRADE_VOLUME]),', '                    Kind::Stock => b,')], BI_TEST, expect='one_stream_per_instrument'),
+        case('F2 the pair asked for as a stock', [(BI_FEED, '        Kind::Fx => Contract::forex("USD", "CAD").build(),', '        Kind::Fx => Contract::stock("USD.CAD").build(),')], BI_TEST),
+        case('F3 1101 read as data kept', [(BI_FEED, '        Response::ResubscribeAll => Some(Link::Resubscribe),', '        Response::ResubscribeAll => None,')], BI_TEST, expect='after_1101_every_request_is_sent_again'),
+        case('F4 a lost link not seen', [(BI_FEED, '        Response::LinkDown => Some(Link::Lost(GapReason::LinkLost)),', '        Response::LinkDown => None,')], BI_TEST),
+        case('F5 history outside the range kept', [(BI_FEED, '            if start < from || start >= to {', '            if start < from {')], BI_TEST, expect='history_asks_for_1_minute_trades'),
+        case('F6 history requests not spaced', [(BI_FEED, '                    tokio::time::sleep(Duration::from_millis(ms)).await;', '                    let _ = ms;\n                    break;')], BI_TEST, expect='paces_itself'),
+        case('F7 a lost link keeps the old quote', [(BI_STREAM, '        self.bid = None;\n        self.ask = None;\n        vec![MarketEvent::Stale {', '        vec![MarketEvent::Stale {')], BI_TEST),
+        case('F8 a zero price taken as a price', [(BI_STREAM, '    decimal(x).filter(|d| *d > Decimal::ZERO)', '    decimal(x).filter(|d| *d >= Decimal::ZERO)')], BI_TEST),
+        case('F9 no live data not marked delayed', [(BI_STREAM, '        self.label = PriceLabel::Delayed;\n        self.on_lost(GapReason::NoLiveData, now_ms)', '        self.on_lost(GapReason::NoLiveData, now_ms)')], BI_TEST, expect='delayed_prices_and_a_lost_link'),
+        case('P1 the volume check at 10%', [(BI_PAPER, '                    (o.volume - t.volume).abs() <= t.volume * VOLUME_TOLERANCE', '                    (o.volume - t.volume).abs() <= t.volume * VOLUME_TOLERANCE * Decimal::TEN')], BI_TEST, expect='within_one_percent'),
+        case('P2 the price check at a dime', [(BI_PAPER, '            let near = |a: Decimal, b: Decimal| (a - b).abs() <= PRICE_TOLERANCE;', '            let near = |a: Decimal, b: Decimal| (a - b).abs() <= PRICE_TOLERANCE * Decimal::TEN;')], BI_TEST, expect='within_one_percent'),
+        case('P3 98% passes', [(BI_PAPER, 'pub const PASS_PERCENT: u64 = 99;', 'pub const PASS_PERCENT: u64 = 98;')], BI_TEST, expect='ninety_eight_do_not'),
+        case('P4 a repeated stock allowed', [(BI_PAPER, '        if out.contains(&sym) {', '        if out.contains(&sym) && false {')], BI_TEST, expect='45_stocks'),
+        case('P5 any number of stocks', [(BI_PAPER, '    if out.len() != STOCKS {', '    if out.len() > STOCKS + 100 {')], BI_TEST, expect='45_stocks'),
+        case('P6 history asked for the last minute only', [(BI_PAPER, '        let theirs = history.minute_bars(s, first.start, last.end()).await?;', '        let theirs = history.minute_bars(s, last.start, last.end()).await?;')], BI_TEST, expect='compares_our_minutes_with_ibkr_history'),
+        case("P7 IBKR's 5-second bars outside regular hours", [(BI_PAPER, '        .trading_hours(TradingHours::Regular)', '        .trading_hours(TradingHours::Extended)')], BI_TEST, expect='read_in_regular_hours'),
+        case('P8 the counts read after the lines are given back', [(BI_PAPER, '    rec.stats = stats().into_iter().collect();\n', ''), (BI_PAPER, '    for s in &rec.subscribed {\n        feed.unsubscribe(s).await;\n    }\n    rec', '    for s in &rec.subscribed {\n        feed.unsubscribe(s).await;\n    }\n    rec.stats = stats().into_iter().collect();\n    rec')], BI_TEST, expect='takes_48_lines'),
     ],
     "audit": [
         # What each row hashes (Doc 10, 10.4), against the unit tests and against SQL Server itself.
@@ -1689,10 +1721,29 @@ CASES = {
         case('AU14 an id used twice', [(AUD, '        if self.ids.contains(&id) {', '        if false {')], OPS_TEST),
         case('AU15 the details not JSON', [(AUD, '            && serde_json::from_str::<serde_json::Value>(j).is_err()', '            && j.is_empty()')], OPS_TEST),
     ],
+    "marketdata": [
+        case('H1 the line budget at 100', [(MD_HUB, 'pub const MAX_LINES: usize = 90;', 'pub const MAX_LINES: usize = 100;')], MD_TEST, expect='91st_instrument'),
+        case('H2 staleness out of regular hours', [(MD_HUB, '        if in_session {', '        if in_session || true {')], MD_TEST),
+        case('H3 a stock stale after 5 seconds', [(MD_HUB, 'pub const STALE_AFTER_MS: i64 = 10_000;', 'pub const STALE_AFTER_MS: i64 = 5_000;')], MD_TEST),
+        case('H4 delayed prices taken as live', [(MD_HUB, '        } else {\n            self.delayed = true;\n        }', '        } else {\n            self.delayed = false;\n        }')], MD_TEST, expect='delayed_prices_keep_a_stock_blocked'),
+        case('H5 an open gap does not block', [(MD_HUB, '        self.stale || self.delayed || !self.gaps.is_empty()', '        self.stale || self.delayed')], MD_TEST),
+        case('H6 the stale mark before the bar', [(MD_HUB, '                out.push(Out::Event(HubEvent::Bar(b)));\n                if let Some(s) = blocked {\n                    out.push(Out::Event(HubEvent::Stale(s)));\n                }', '                if let Some(s) = blocked {\n                    out.push(Out::Event(HubEvent::Stale(s)));\n                }\n                out.push(Out::Event(HubEvent::Bar(b)));')], MD_TEST, expect='stale_after_each_bar'),
+        case('H7 a failed backfill never retried', [(MD_HUB, '            g.retry_at = Some(now_ms + self.settings.backfill_retry_ms);', '            g.retry_at = None;')], MD_TEST),
+        case('H8 a backfill clears the gap without closing it', [(MD_HUB, '                st.gaps.remove(&key);', '                let _ = key;')], MD_TEST),
+        case("H9 the outage over before the outage's gaps are backfilled", [(MD_HUB, '        bars && self.gaps.range(o.first_gap..).next().is_none()', '        bars')], MD_TEST, expect='whole_feed_outage_is_down_until'),
+        case('H10 a stock still stale on its own holds the feed', [(MD_HUB, '            .filter(|st| !st.stale)\n            .all(|st| st.bar_since_outage);', '            .all(|st| st.bar_since_outage);')], MD_TEST, expect='does_not_hold_the_feed'),
+        case('H11 a delayed bar counts as back after an outage', [(MD_HUB, '                if b.label == PriceLabel::Live {\n                    st.bar_since_outage = true;\n                }', '                st.bar_since_outage = true;')], MD_TEST),
+        case('R1 the backfill before its gap row is stored', [(MD_RUN, '        if self.pending.gaps.is_empty() {', '        if true {')], MD_TEST, expect='waits_for_its_row'),
+        case('R2 a failed write dropped', [(MD_RUN, '                let mut excess = self.pending.len().saturating_sub(MAX_PENDING);', '                self.pending = Batch::default();\n                let mut excess = 0;')], MD_TEST, expect='loses_nothing'),
+        case('R3 the newest bars dropped first', [(MD_RUN, '                    bars.drain(..n);', '                    bars.truncate(bars.len() - n);')], MD_TEST, expect='drops_the_oldest'),
+        case('R4 lines kept after a smaller universe', [(MD_RUN, '            self.feed.unsubscribe(&s).await;\n            f.removed.push(s);', '            f.removed.push(s);')], MD_TEST, expect='prices_reach_the_engines'),
+        case('S1 a new gap id for each write', [(MD_SINK, '            .or_insert_with(|| uuid::Uuid::new_v4().as_u128())', '            .or_insert_with(|| uuid::Uuid::new_v4().as_u128());\n        uuid::Uuid::new_v4().as_u128()')], MD_TEST, expect='once_each_as_the_service'),
+        case('S2 live bars stored as delayed', [(MD_SINK, '            PriceLabel::Live => "LIVE",', '            PriceLabel::Live => "DELAYED",')], MD_TEST, expect='once_each_as_the_service'),
+    ],
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.

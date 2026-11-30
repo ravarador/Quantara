@@ -143,6 +143,42 @@ pub trait MarketDataFeed: Send + Sync + 'static {
     fn unsubscribe(&self, symbol: &Symbol) -> impl Future<Output = ()> + Send;
 }
 
+/// Where the backfill's history comes from (Doc 8, 8.4 and 8.5): IBKR's 1-minute TRADES bars in production, scripted
+/// bars in the tests. Bars come labelled [`domain::PriceLabel::Historical`], so they are never taken for live prices.
+pub trait HistorySource: Send + Sync + 'static {
+    /// The 1-minute bars, regular hours only, that start in `[from, to)`, oldest first.
+    fn minute_bars(
+        &self,
+        symbol: &Symbol,
+        from: chrono::DateTime<chrono::Utc>,
+        to: chrono::DateTime<chrono::Utc>,
+    ) -> impl Future<Output = Result<Vec<domain::Bar>, FeedError>> + Send;
+}
+
+impl<H: HistorySource> HistorySource for std::sync::Arc<H> {
+    fn minute_bars(
+        &self,
+        symbol: &Symbol,
+        from: chrono::DateTime<chrono::Utc>,
+        to: chrono::DateTime<chrono::Utc>,
+    ) -> impl Future<Output = Result<Vec<domain::Bar>, FeedError>> + Send {
+        (**self).minute_bars(symbol, from, to)
+    }
+}
+
+impl<F: MarketDataFeed> MarketDataFeed for std::sync::Arc<F> {
+    fn subscribe(
+        &self,
+        symbol: &Symbol,
+    ) -> impl Future<Output = Result<mpsc::Receiver<MarketEvent>, FeedError>> + Send {
+        (**self).subscribe(symbol)
+    }
+
+    fn unsubscribe(&self, symbol: &Symbol) -> impl Future<Output = ()> + Send {
+        (**self).unsubscribe(symbol)
+    }
+}
+
 /// One question to the AI (Doc 6).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AiRequest {

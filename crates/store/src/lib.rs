@@ -9,12 +9,13 @@ pub mod conn;
 pub mod halts;
 pub mod journal;
 pub mod limits;
+pub mod md;
 pub mod migrate;
 pub mod stocks;
 pub mod tables;
 pub mod views;
 
-pub use conn::{Client, GuardedManager, Login, Pool, Settings, connect, pool};
+pub use conn::{Client, GuardedManager, Login, Pool, Pooled, Settings, connect, pool};
 
 /// Every way a call into the database can fail. Messages never hold a password.
 #[derive(Debug, thiserror::Error)]
