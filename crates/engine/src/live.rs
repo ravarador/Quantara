@@ -39,6 +39,8 @@ pub enum Refused {
     Resized,
     /// [`LiveDesk::enter`] takes entries only, and [`LiveDesk::exit`] everything else.
     WrongPurpose(Purpose),
+    /// Live was disarmed while the risk check ran (from another thread): the risk check passed, the entry still stops.
+    DisarmedMeanwhile,
     /// The actor refused or the broker did.
     Place(PlaceError<Live>),
 }
@@ -48,6 +50,7 @@ impl std::fmt::Display for Refused {
         match self {
             Refused::Risk(rule) => write!(f, "the risk check refused it: {rule}"),
             Refused::Resized => write!(f, "the risk check approved fewer shares"),
+            Refused::DisarmedMeanwhile => write!(f, "Live was disarmed while the risk check ran"),
             Refused::WrongPurpose(p) => {
                 write!(f, "an order of purpose {} can't go this way", p.as_str())
             }
@@ -115,7 +118,7 @@ impl<A: ExecutionAdapter<Live>, O: Outbox<Live>> LiveDesk<A, O> {
         }
         // Fail closed: a disarm that landed while the check ran (another thread) stops the entry too.
         if !self.armed(now) {
-            return Err(Refused::Risk(NOT_ARMED));
+            return Err(Refused::DisarmedMeanwhile);
         }
         self.actor.place(intent).await.map_err(Refused::Place)
     }
