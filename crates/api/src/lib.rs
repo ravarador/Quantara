@@ -8,7 +8,9 @@
 pub mod alerts;
 pub mod auth;
 pub mod backend;
+pub mod backups;
 pub mod halts;
+pub mod heartbeat;
 pub mod limits;
 pub mod problem;
 pub mod review;

@@ -1,7 +1,10 @@
-// The health page (Doc 10, 10.5): this environment's two gates with every reason a gate is blocked, and each check
-// of the health board that this environment depends on.
+// The health page (Doc 10, 10.5): this environment's two gates with every reason a gate is blocked, each check of
+// the health board that this environment depends on, and the service's two watches from outside the PC: the
+// heartbeat to healthchecks.io (Doc 10, 10.9) and the backups' copy off the PC (Doc 11, 11.10).
+import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { CheckRow, CheckState, GateView, StatusReport } from '../api/types.gen'
+import { Link } from 'react-router'
+import type { BackupCopyView, CheckRow, CheckState, Env, GateView, HeartbeatView, StatusReport } from '../api/types.gen'
 import { useApi } from '../api/hooks'
 import { ProblemNote } from '../components/Problem'
 import { ENV_NAME } from '../env'
@@ -47,6 +50,88 @@ function CheckLine({ c }: { c: CheckRow }) {
       <td className="number">{c.ageMs === null ? '—' : `${duration(c.ageMs)} ago`}</td>
       <td className="number">{duration(c.ttlMs)}</td>
       <td>{c.detail ?? ''}</td>
+    </tr>
+  )
+}
+
+/** One watch's row: the state it shows in, in words, and what it means. */
+type Watch = { state: CheckState; label: string; detail: ReactNode }
+
+export function heartbeatWatch(h: HeartbeatView, env: Env): Watch {
+  if (!h.configured) {
+    return {
+      state: 'missing',
+      label: 'Not set up',
+      detail: (
+        <>
+          Nothing emails you if the service stops. Store the healthchecks.io ping URL in{' '}
+          <Link to={`/${env}/settings`}>Settings</Link> under Secrets.
+        </>
+      ),
+    }
+  }
+  const last = h.lastPingUtc === null ? '' : ` Last ping ${when(h.lastPingUtc)}.`
+  const refused = h.answered ? '' : ` healthchecks.io didn't take it: ${h.problem ?? 'no reason given'}.`
+  if (h.failing) {
+    return {
+      state: 'down',
+      label: 'Pinging /fail',
+      detail: (
+        <>
+          healthchecks.io emails you: entries have been suspended for 5 minutes in market hours.{last}
+          {refused}
+          <ul>
+            {h.why.map((w) => (
+              <li key={w}>{w}</li>
+            ))}
+          </ul>
+        </>
+      ),
+    }
+  }
+  if (!h.answered) return { state: 'degraded', label: 'Not taken', detail: `${refused.trim()}${last}` }
+  return { state: 'healthy', label: 'Pinging', detail: `Every minute, so a stopped service emails you.${last}` }
+}
+
+export function backupWatch(b: BackupCopyView): Watch {
+  if (b.problem !== null) {
+    return {
+      state: 'down',
+      label: 'Needs you',
+      detail: (
+        <>
+          {b.problem}
+          {b.finishedUtc !== null && <> Last copy {when(b.finishedUtc)}.</>}
+        </>
+      ),
+    }
+  }
+  if (b.checkedUtc === null) return { state: 'missing', label: 'Not read yet', detail: 'The status file is read every minute.' }
+  if (b.finishedUtc === null) {
+    return { state: 'missing', label: 'No status yet', detail: "The copy's status file can't be read yet." }
+  }
+  if (b.ok === false) {
+    return {
+      state: 'degraded',
+      label: 'Failed last time',
+      detail: `The copy at ${when(b.finishedUtc)} failed: ${b.errors.join('; ') || 'it gave no reason'}. The alert comes if it keeps failing for 10 minutes.`,
+    }
+  }
+  return {
+    state: 'healthy',
+    label: 'Working',
+    detail: `Last copy ${when(b.finishedUtc)}, ${b.copied ?? 0} ${b.copied === 1 ? 'file' : 'files'} copied.`,
+  }
+}
+
+function WatchLine({ name, w, testId }: { name: string; w: Watch; testId: string }) {
+  return (
+    <tr data-testid={testId} className={`check-${w.state}`}>
+      <th scope="row">{name}</th>
+      <td>
+        <span className={`state state-${w.state}`}>{w.label}</span>
+      </td>
+      <td>{w.detail}</td>
     </tr>
   )
 }
@@ -105,6 +190,20 @@ export function Health() {
           {checks.map((c) => (
             <CheckLine key={c.key} c={c} />
           ))}
+        </tbody>
+      </table>
+      <h2>Watched from outside the PC</h2>
+      <table className="grid watches">
+        <thead>
+          <tr>
+            <th scope="col">Watch</th>
+            <th scope="col">State</th>
+            <th scope="col">Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          <WatchLine name="Heartbeat" w={heartbeatWatch(s.heartbeat, env)} testId="watch-heartbeat" />
+          {s.backupCopy !== null && <WatchLine name="Backup copy" w={backupWatch(s.backupCopy)} testId="watch-backup" />}
         </tbody>
       </table>
     </section>

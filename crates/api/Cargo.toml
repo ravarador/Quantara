@@ -9,6 +9,7 @@ description = "The dashboard's API (Doc 4): sign-in, sessions, the PIN, the Host
 [dependencies]
 axum = { workspace = true }
 axum-extra = { workspace = true }
+calendar = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz = { workspace = true }
 domain = { workspace = true }
@@ -28,7 +29,6 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ai = { workspace = true }
-calendar = { workspace = true }
 engine = { workspace = true }
 futures-util = { workspace = true }
 gates = { workspace = true }

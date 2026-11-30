@@ -44,6 +44,8 @@ const UNAVAILABLE_LOG_EVERY: Duration = Duration::from_secs(60);
 const API_POOL_SIZE: u32 = 4;
 /// How long a stop waits for the API's open requests to finish before it closes them.
 const API_STOP_GRACE: Duration = Duration::from_secs(3);
+/// How often the Disk check measures the free space (Doc 10, 10.5).
+pub const DISK_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// What `--version` prints and the first log line says.
 pub fn version_line() -> String {
@@ -67,6 +69,9 @@ pub struct Wiring<P> {
     pub db_dir: PathBuf,
     /// The dashboard's API, from `[server]`; `None` runs the service without it.
     pub api: Option<ApiWiring>,
+    /// The folder whose disk the Disk check measures: the backups' folder, else `[paths] data`; `None` measures
+    /// nothing.
+    pub disk: Option<PathBuf>,
 }
 
 /// Where the API listens, the Host headers it accepts and where the dashboard's files are.
@@ -76,6 +81,10 @@ pub struct ApiWiring {
     pub config: api::Config,
     /// `[paths] secrets`, under DPAPI in production (Doc 10, 10.3); `None` stores nothing.
     pub vault: Option<std::sync::Arc<dyn api::alerts::Vault>>,
+    /// The heartbeat to healthchecks.io, with the environments in use (NOT-2).
+    pub heartbeat: api::heartbeat::Heartbeat,
+    /// The backup copy's status file, from `[backup]` (Doc 11, 11.10); the default watches none.
+    pub backups: api::backups::Backups,
 }
 
 /// Why the service refused to keep running. Each is a fault a person must fix; retrying can't.
@@ -163,6 +172,15 @@ pub async fn run<P: Protector>(
 
     // The health board: the heartbeats report the database into it, and the health page reads it (Doc 10, 10.5).
     let monitor = api::Monitor::new(&version);
+    let disk = w.disk.clone().map(|path| {
+        tokio::spawn(disk_loop(
+            path,
+            monitor.clone(),
+            stop.clone(),
+            ops::disk::space,
+            DISK_EVERY,
+        ))
+    });
     let server = match &w.api {
         Some(a) => Some(ApiServer::start(a, &w.database, monitor.clone()).await?),
         None => None,
@@ -181,7 +199,58 @@ pub async fn run<P: Protector>(
     if let Some(server) = server {
         server.stop().await;
     }
+    if let Some(d) = disk {
+        d.abort();
+    }
     result
+}
+
+/// What measures a disk: [`ops::disk::space`] in the service, a stand-in in the tests.
+pub type Measure = fn(&Path) -> std::io::Result<ops::disk::Space>;
+
+/// The Disk check: the free space on `path`'s disk every `every` (Doc 10, 10.5), until a stop. Where nothing can
+/// measure it (only Windows is measured) it reports nothing, so the check shows as missing rather than failing.
+pub async fn disk_loop(
+    path: PathBuf,
+    monitor: api::Monitor,
+    mut stop: watch::Receiver<bool>,
+    measure: Measure,
+    every: Duration,
+) {
+    let mut failed = false;
+    loop {
+        let p = path.clone();
+        match tokio::task::spawn_blocking(move || measure(&p)).await {
+            Ok(Ok(s)) => {
+                if failed {
+                    info!(event = "DISK_MEASURED", path = %path.display(), "the free space can be read again");
+                    failed = false;
+                }
+                monitor.report(ops::health::Check::Disk, ops::disk::status(s));
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                info!(event = "DISK_NOT_MEASURED", detail = %e, "the Disk check isn't measured here");
+                return;
+            }
+            Ok(Err(e)) => {
+                if !failed {
+                    warn!(event = "DISK_UNREADABLE", path = %path.display(), detail = %e, "the free space can't be read");
+                    failed = true;
+                }
+                monitor.report(
+                    ops::health::Check::Disk,
+                    ops::health::Status::Down(format!(
+                        "the free space on {}'s disk can't be read: {e}",
+                        path.display()
+                    )),
+                );
+            }
+            Err(_) => {}
+        }
+        if wait(&mut stop, every).await {
+            return;
+        }
+    }
 }
 
 /// The dashboard's API, running beside the heartbeats until the service stops.
@@ -192,6 +261,8 @@ struct ApiServer {
     resets: tokio::task::JoinHandle<()>,
     alerts: tokio::task::JoinHandle<()>,
     telegram: tokio::task::JoinHandle<()>,
+    heartbeat: tokio::task::JoinHandle<()>,
+    backups: tokio::task::JoinHandle<()>,
 }
 
 impl ApiServer {
@@ -214,6 +285,9 @@ impl ApiServer {
         if let Some(v) = &a.vault {
             state = state.with_vault(v.clone());
         }
+        state = state
+            .with_heartbeat(a.heartbeat.clone())
+            .with_backups(a.backups.clone());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let app = api::router(state.clone(), true);
         let serve = tokio::spawn(async move {
@@ -230,6 +304,10 @@ impl ApiServer {
         let alerts = tokio::spawn(api::alerts::run(state.clone()));
         // Telegram: your alerts, and /status and /halt from your chat, once the token is in Settings (NOT-1).
         let telegram = tokio::spawn(api::telegram::run(state.clone()));
+        // The heartbeat: healthchecks.io emails you when the service goes quiet, once its URL is in Settings (NOT-2).
+        let heartbeat = tokio::spawn(api::heartbeat::run(state.clone()));
+        // The backup alert, from the copy's status file, once tradingd.toml names it (Doc 11, 11.10).
+        let backups = tokio::spawn(api::backups::run(state.clone()));
         info!(
             event = "API_LISTENING",
             address = %a.listen,
@@ -243,6 +321,8 @@ impl ApiServer {
             resets,
             alerts,
             telegram,
+            heartbeat,
+            backups,
         })
     }
 
@@ -251,6 +331,8 @@ impl ApiServer {
         self.resets.abort();
         self.alerts.abort();
         self.telegram.abort();
+        self.heartbeat.abort();
+        self.backups.abort();
         let _ = self.stop.send(());
         self.state.sessions.end_all();
         let mut serve = self.serve;
@@ -505,6 +587,19 @@ pub fn file_logger(
     Ok((subscriber, guard))
 }
 
+/// The environments whose suspended entries make the heartbeat ping `/fail`: Virtual always, Paper and Live once
+/// their Gateway is enabled.
+pub fn environments_in_use(config: &ops::config::Config) -> Vec<ops::health::Env> {
+    let mut v = vec![ops::health::Env::Virtual];
+    if config.ibkr.paper.enabled {
+        v.push(ops::health::Env::Paper);
+    }
+    if config.ibkr.live.enabled {
+        v.push(ops::health::Env::Live);
+    }
+    v
+}
+
 /// Production wiring from tradingd.toml: DPAPI, the service's Windows login, and the `db` folder next to the program.
 #[cfg(windows)]
 pub fn production(
@@ -527,6 +622,7 @@ pub fn production(
             application_name: COMPONENT.into(),
         },
         db_dir,
+        disk: Some(config.disk_path().to_path_buf()),
         api: Some(ApiWiring {
             listen: config.server.listen,
             config: api::Config {
@@ -537,6 +633,13 @@ pub fn production(
                 config.paths.secrets.clone(),
                 ops::secrets::dpapi::Dpapi::new(config.secrets.dpapi_scope, ops::secrets::ENTROPY),
             ))),
+            heartbeat: api::heartbeat::Heartbeat::new(environments_in_use(config)),
+            backups: config
+                .backup
+                .as_ref()
+                .map_or_else(api::backups::Backups::default, |b| {
+                    api::backups::Backups::watching(b.copy_status.clone(), b.copy_stale_minutes)
+                }),
         }),
     })
 }
@@ -544,6 +647,18 @@ pub fn production(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_heartbeat_watches_virtual_and_each_gateway_that_is_enabled() {
+        use ops::health::Env::{Live, Paper, Virtual};
+        let example = include_str!("../../../config/tradingd.example.toml");
+        let mut c = ops::config::parse(example, Path::new("tradingd.toml")).unwrap();
+        assert_eq!(environments_in_use(&c), [Virtual, Paper]);
+        c.ibkr.paper.enabled = false;
+        assert_eq!(environments_in_use(&c), [Virtual]);
+        c.ibkr.live.enabled = true;
+        assert_eq!(environments_in_use(&c), [Virtual, Live]);
+    }
 
     #[test]
     fn a_heartbeat_over_one_second_makes_the_next_one_degraded() {

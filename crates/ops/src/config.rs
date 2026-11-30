@@ -26,6 +26,9 @@ pub struct Config {
     pub paths: Paths,
     #[serde(default)]
     pub secrets: Secrets,
+    /// Added with the backups (Stage 5's B46); without it the service watches no backup copy.
+    #[serde(default)]
+    pub backup: Option<Backup>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +110,25 @@ pub struct Secrets {
     /// `user` unless the DPAPI check fails under the service account; then `machine` (Doc 10, 10.3).
     #[serde(default)]
     pub dpapi_scope: DpapiScope,
+}
+
+/// How old the backup copy's status file may be before the backup alert, unless the file says otherwise.
+pub const COPY_STALE_MINUTES: u32 = 20;
+
+/// `[backup]` (Doc 11, 11.10).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    /// Written every 5 minutes by the copy task (Doc 11, 11.9), read by tradingd for the backup alert.
+    pub copy_status: PathBuf,
+    #[serde(default = "copy_stale_minutes")]
+    pub copy_stale_minutes: u32,
+    /// The backups on this PC, whose disk the Disk check measures (Doc 10, 10.5).
+    pub backup_dir: PathBuf,
+}
+
+fn copy_stale_minutes() -> u32 {
+    COPY_STALE_MINUTES
 }
 
 #[derive(Debug)]
@@ -316,7 +338,34 @@ impl Config {
                 ));
             }
         }
+        if let Some(b) = &self.backup {
+            for (key, p) in [
+                ("copy_status", &b.copy_status),
+                ("backup_dir", &b.backup_dir),
+            ] {
+                if !is_absolute(p) {
+                    out.push(format!(
+                        "[backup] {key} must be a full path such as C:\\TradingBackup, not {:?}",
+                        p.display().to_string()
+                    ));
+                }
+            }
+            // The copy runs every 5 minutes: less than two runs would alert on one slow copy.
+            if !(10..=1440).contains(&b.copy_stale_minutes) {
+                out.push(format!(
+                    "[backup] copy_stale_minutes must be 10 to 1440, not {}",
+                    b.copy_stale_minutes
+                ));
+            }
+        }
         out
+    }
+
+    /// The folder whose disk the Disk check measures: the backups' folder once there is one, else the service's own.
+    pub fn disk_path(&self) -> &Path {
+        self.backup
+            .as_ref()
+            .map_or(&self.paths.data, |b| &b.backup_dir)
     }
 }
 
@@ -359,6 +408,42 @@ mod tests {
             PathBuf::from(r"C:\ProgramData\Trading\secrets.dpapi")
         );
         assert_eq!(c.secrets.dpapi_scope, DpapiScope::User);
+        assert!(c.backup.is_none(), "added with the backups, in B46");
+        assert_eq!(c.disk_path(), Path::new(r"C:\ProgramData\Trading"));
+    }
+
+    /// Doc 11, 11.10's section, as the backups' setup adds it.
+    const BACKUP: &str = "[backup]\ncopy_status = 'C:\\ProgramData\\Trading\\status\\backup-copy.json'\ncopy_stale_minutes = 20\nbackup_dir = 'C:\\TradingBackup'\n";
+
+    #[test]
+    fn the_backup_section_reads_as_doc_11_writes_it_and_is_checked() {
+        let c = parse(&format!("{EXAMPLE}\n{BACKUP}"), Path::new("tradingd.toml")).unwrap();
+        let b = c.backup.as_ref().unwrap();
+        assert_eq!(
+            b.copy_status,
+            PathBuf::from(r"C:\ProgramData\Trading\status\backup-copy.json")
+        );
+        assert_eq!(b.copy_stale_minutes, 20);
+        assert_eq!(c.disk_path(), Path::new(r"C:\TradingBackup"));
+        let without = BACKUP.replace("copy_stale_minutes = 20\n", "");
+        let c = parse(&format!("{EXAMPLE}\n{without}"), Path::new("tradingd.toml")).unwrap();
+        assert_eq!(c.backup.unwrap().copy_stale_minutes, COPY_STALE_MINUTES);
+        let bad = BACKUP
+            .replace("= 20", "= 5")
+            .replace("'C:\\TradingBackup'", "'TradingBackup'");
+        let e = parse(&format!("{EXAMPLE}\n{bad}"), Path::new("tradingd.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("[backup] copy_stale_minutes must be 10 to 1440, not 5"),
+            "{e}"
+        );
+        assert!(e.contains("[backup] backup_dir must be a full path"), "{e}");
+        let typo = BACKUP.replace("backup_dir", "backups_dir");
+        let e = parse(&format!("{EXAMPLE}\n{typo}"), Path::new("tradingd.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unknown field `backups_dir`"), "{e}");
     }
 
     #[test]

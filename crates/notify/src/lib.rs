@@ -11,6 +11,7 @@
 //! most), and hands every change to one consumer, which saves it in `ops.AlertLog`, tells the open dashboards and,
 //! from part 2 of B43, sends the Telegram messages.
 
+pub mod heartbeat;
 pub mod telegram;
 
 use chrono::{DateTime, Utc};

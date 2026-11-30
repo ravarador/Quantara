@@ -100,6 +100,15 @@ export const STATUS: StatusReport = {
       sending: { open: false, reasons: ['Account (Live): nothing has reported it yet'] },
     },
   ],
+  heartbeat: { configured: true, lastPingUtc: '2026-11-30T14:59:30Z', failing: false, why: [], answered: true, problem: null },
+  backupCopy: {
+    finishedUtc: '2026-11-30T14:55:00Z',
+    ok: true,
+    copied: 2,
+    errors: [],
+    problem: null,
+    checkedUtc: '2026-11-30T14:59:00Z',
+  },
 }
 
 /** 120 audit rows, oldest first, as the service would number them. */

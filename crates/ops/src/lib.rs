@@ -11,13 +11,16 @@
 //! * [`selftest`]: the DPAPI self-test the service runs at every start (Stage 5, S5.6).
 //! * [`passwords`]: Argon2id hashes of your dashboard password and PIN, and the rules for them and the username.
 //! * [`config`]: reading and checking `tradingd.toml`.
+//! * [`disk`]: the Disk check's free space and its thresholds.
 //!
-//! `unsafe` is denied here, as everywhere, except in the DPAPI module, which allows it for its two Windows calls.
+//! `unsafe` is denied here, as everywhere, except for the Windows calls: DPAPI's two, and the free-space one in
+//! [`disk`].
 
 pub mod alerts;
 pub mod audit;
 pub mod backoff;
 pub mod config;
+pub mod disk;
 pub mod files;
 pub mod halts;
 pub mod health;

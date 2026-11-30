@@ -14,6 +14,12 @@
 //!   in a Telegram chat, and `GET /telegram/sent` what the bot sent (B43 part 2).
 //! - 127.0.0.1:18770: a stand-in for the Telegram Bot API, the one the API tests use, for the bot token the tests
 //!   store. The service's real Telegram loop talks to it.
+//! - 127.0.0.1:18780: a stand-in for healthchecks.io, the one the API tests use. The service's real heartbeat sends
+//!   every ping here, keeping the stored URL's path. On 18760, `GET /healthchecks/pings` lists the pings and
+//!   `POST /healthchecks/answer` sets what it answers (B43 part 3).
+//! - The backups' copy status file, in the same temporary folder as the secrets, as the scheduled copy writes it: it
+//!   says a copy finished a minute ago as the server starts, and `POST /backup/status` on 18760 writes another, which
+//!   the service reads every second here instead of every minute.
 //!
 //! The ports are tradingd's 8740 plus 10000, so the tests run beside an installed service. The password and PIN come
 //! from TRADING_E2E_PASSWORD and TRADING_E2E_PIN; TRADING_E2E_UI names another dashboard folder.
@@ -43,11 +49,49 @@ const UNGUARDED: u16 = 18741;
 const OTHER: u16 = 18750;
 const CONTROL: u16 = 18760;
 const TELEGRAM: u16 = 18770;
+const HEALTHCHECKS: u16 = 18780;
 /// The bot token `ui/e2e` stores, shaped like BotFather's.
 const TELEGRAM_TOKEN: &str = "123456789:AAH-d1zZ9x_EXAMPLE-only-for-e2e_000";
 
 #[path = "../tests/common/telegram.rs"]
 mod fake_telegram;
+
+#[path = "../tests/common/healthchecks.rs"]
+mod fake_healthchecks;
+
+/// What the stand-in for healthchecks.io received.
+#[derive(Serialize)]
+struct Pinged {
+    path: String,
+    body: String,
+}
+
+/// The answer healthchecks.io gives from now on.
+#[derive(serde::Deserialize)]
+struct Answer {
+    code: u16,
+}
+
+/// A status file as the scheduled copy writes it, finished `minutes_ago`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyRun {
+    minutes_ago: i64,
+    ok: bool,
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+fn write_copy_status(path: &std::path::Path, run: &CopyRun) {
+    let text = serde_json::json!({
+        "version": 1,
+        "finishedUtc": Utc::now() - chrono::Duration::minutes(run.minutes_ago),
+        "ok": run.ok,
+        "copied": if run.ok { 2 } else { 0 },
+        "errors": run.errors,
+    });
+    std::fs::write(path, text.to_string()).expect("the copy's status file");
+}
 
 /// A message typed in a chat with the bot.
 #[derive(serde::Deserialize)]
@@ -450,12 +494,36 @@ async fn main() {
     }
     let vault = SecretStore::new(file, Scramble);
     let telegram = fake_telegram::FakeTelegram::start_on(TELEGRAM_TOKEN, TELEGRAM).await;
+    let healthchecks = fake_healthchecks::FakeHealthchecks::start_on(HEALTHCHECKS).await;
+    let copy_status = secrets.join("backup-copy.json");
+    write_copy_status(
+        &copy_status,
+        &CopyRun {
+            minutes_ago: 1,
+            ok: true,
+            errors: Vec::new(),
+        },
+    );
     let guarded = Api::new(backend.clone(), config(GUARDED))
         .with_monitor(monitor.clone())
         .with_vault(Arc::new(vault))
-        .with_telegram(api::telegram::Telegram::at(&telegram.base));
+        .with_telegram(api::telegram::Telegram::at(&telegram.base))
+        .with_heartbeat(
+            api::heartbeat::Heartbeat::new(vec![ops::health::Env::Virtual])
+                .through(&healthchecks.base),
+        )
+        .with_backups(
+            api::backups::Backups::watching(copy_status.clone(), api::backups::STALE_MINUTES)
+                .timing(
+                    Duration::from_secs(1),
+                    chrono::Duration::minutes(i64::from(api::backups::STALE_MINUTES)),
+                    chrono::Duration::minutes(api::backups::FAIL_MINUTES),
+                ),
+        );
     tokio::spawn(api::alerts::run(guarded.clone()));
     tokio::spawn(api::telegram::run(guarded.clone()));
+    tokio::spawn(api::heartbeat::run(guarded.clone()));
+    tokio::spawn(api::backups::run(guarded.clone()));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),
@@ -467,7 +535,37 @@ async fn main() {
     ));
     let other = Router::new().fallback(|| async { Html(OTHER_PAGE) });
     let says = telegram.clone();
+    let pings = healthchecks.clone();
     let control = Router::new()
+        .route(
+            "/healthchecks/pings",
+            get(move || async move {
+                Json(
+                    pings
+                        .pings()
+                        .into_iter()
+                        .map(|p| Pinged {
+                            path: p.path,
+                            body: p.body,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        )
+        .route(
+            "/healthchecks/answer",
+            axum::routing::post(move |Json(a): Json<Answer>| async move {
+                healthchecks.answer(a.code);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/backup/status",
+            axum::routing::post(move |Json(run): Json<CopyRun>| async move {
+                write_copy_status(&copy_status, &run);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
         .route(
             "/log",
             get(move || async move { Json(log.lock().unwrap().clone()) }),
@@ -492,7 +590,7 @@ async fn main() {
             }),
         );
     println!(
-        "serving {} on 127.0.0.1:{GUARDED} (guarded), :{UNGUARDED} (no Host allowlist), :{OTHER} (another page), :{CONTROL} (log), :{TELEGRAM} (Telegram)",
+        "serving {} on 127.0.0.1:{GUARDED} (guarded), :{UNGUARDED} (no Host allowlist), :{OTHER} (another page), :{CONTROL} (log), :{TELEGRAM} (Telegram), :{HEALTHCHECKS} (healthchecks.io)",
         ui.display()
     );
     tokio::join!(

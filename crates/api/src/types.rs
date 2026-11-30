@@ -225,6 +225,44 @@ pub struct StatusReport {
     pub checks: Vec<CheckRow>,
     /// Each environment's gates, with every reason a gate is blocked.
     pub environments: Vec<EnvGates>,
+    /// The heartbeat to healthchecks.io, which emails you when the service goes quiet (NOT-2).
+    pub heartbeat: HeartbeatView,
+    /// The copy of the backups off the PC, once tradingd.toml has a `[backup]` section (Doc 11, 11.10).
+    pub backup_copy: Option<BackupCopyView>,
+}
+
+/// The heartbeat as of its last ping (Doc 10, 10.9).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct HeartbeatView {
+    /// Whether the ping URL is stored in Settings → Secrets. Without it there is no heartbeat.
+    pub configured: bool,
+    pub last_ping_utc: Option<DateTime<Utc>>,
+    /// Whether the last ping went to `/fail`, because entries had been suspended for 5 minutes in market hours.
+    pub failing: bool,
+    /// Why, when it did: each environment suspended, for how long, and what suspends it.
+    pub why: Vec<String>,
+    /// Whether healthchecks.io took the last ping.
+    pub answered: bool,
+    /// What its last answer means, when it didn't.
+    pub problem: Option<String>,
+}
+
+/// The backup copy's status file as tradingd last read it (Doc 11, 11.10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BackupCopyView {
+    /// When the copy last finished, from the file; `None` while the file can't be read.
+    pub finished_utc: Option<DateTime<Utc>>,
+    pub ok: Option<bool>,
+    pub copied: Option<u32>,
+    /// What the copy said went wrong.
+    pub errors: Vec<String>,
+    /// Why the backup alert holds, in words; `None` while it doesn't.
+    pub problem: Option<String>,
+    pub checked_utc: Option<DateTime<Utc>>,
 }
 
 /// How one check of the health board stands now (Doc 10, 10.5).

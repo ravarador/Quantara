@@ -320,6 +320,7 @@ fn wiring(
         database,
         db_dir: db_dir.to_path_buf(),
         api: None,
+        disk: None,
     }
 }
 
@@ -876,6 +877,8 @@ fn api_on(port: u16, ui: Option<&Path>) -> tradingd::ApiWiring {
             ui_dir: ui.map(Path::to_path_buf),
         },
         vault: None,
+        heartbeat: api::heartbeat::Heartbeat::default(),
+        backups: api::backups::Backups::default(),
     }
 }
 
