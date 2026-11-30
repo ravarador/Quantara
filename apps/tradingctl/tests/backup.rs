@@ -140,10 +140,16 @@ async fn empty_server_dir(dir: &str) {
     }
 }
 
+/// The server's own master key and backup certificate are made once, by whichever test gets there first. Each of
+/// them checks and then creates, so two tests at once on a server that has neither both try to make the master key,
+/// and the second fails with error 15578. The key test and the set-up below take this lock first.
+static SERVER_KEY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The backup procedures and certificate: installed here on a throw-away server, and otherwise only checked for, so
 /// the test passes and says it was skipped until Doc 11, 11.8 has run.
 async fn backups_ready(c: &mut store::Client) -> bool {
     if throwaway_server() {
+        let _key = SERVER_KEY.lock().await;
         let text = std::fs::read_to_string(common::repo_db().join("ops/backup_procs.sql")).unwrap();
         for b in store::migrate::split_batches(&text).unwrap() {
             sql(c, &b).await;
@@ -191,6 +197,7 @@ async fn init_key_writes_both_files_checks_them_and_never_overwrites_them() {
         );
         return;
     }
+    let _key = SERVER_KEY.lock().await;
     let mut c = master().await;
     let dir = server_dir(&mut c, "key").await;
     let (pw, other) = (random_password(), random_password());
