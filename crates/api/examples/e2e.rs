@@ -319,7 +319,9 @@ fn stocks() -> Vec<StoredStock> {
 /// The prices wander by a fixed rule, so every run draws the same chart.
 fn bars() -> Vec<StoredBar> {
     let apple = Uuid::from_u128(0x5001);
-    let today = api::review::session_date(Utc::now());
+    // The last session that has closed: a chart shows bars only up to now, so before 4 PM in New York today's
+    // minute bars would still be in the future.
+    let today = api::review::session_date(Utc::now() - chrono::Duration::hours(16));
     let mut days = Vec::new();
     let mut d = today;
     while days.len() < 320 {
@@ -504,6 +506,29 @@ async fn main() {
             errors: Vec::new(),
         },
     );
+    // msdb as it reads on a PC whose backup jobs run, for the backup monitor's row on the health page.
+    backend.0.lock().unwrap().backups = {
+        use store::backups::{BackupAge, CertificateState, Kind, Reading};
+        let age = |db: &str, kind, m| BackupAge {
+            database: db.into(),
+            kind,
+            age_minutes: Some(m),
+        };
+        Reading {
+            ages: vec![
+                age("Trading", Kind::Full, 300),
+                age("master", Kind::Full, 300),
+                age("msdb", Kind::Full, 300),
+                age("Trading", Kind::Log, 6),
+            ],
+            suspect_pages: 0,
+            certificate: Some(CertificateState {
+                expiry: "2036-12-31".into(),
+                days_left: 3_684,
+                exported: true,
+            }),
+        }
+    };
     let guarded = Api::new(backend.clone(), config(GUARDED))
         .with_monitor(monitor.clone())
         .with_vault(Arc::new(vault))
@@ -518,12 +543,15 @@ async fn main() {
                     Duration::from_secs(1),
                     chrono::Duration::minutes(i64::from(api::backups::STALE_MINUTES)),
                     chrono::Duration::minutes(api::backups::FAIL_MINUTES),
-                ),
+                )
+                .monitoring("Trading")
+                .monitor_every(Duration::from_secs(1)),
         );
     tokio::spawn(api::alerts::run(guarded.clone()));
     tokio::spawn(api::telegram::run(guarded.clone()));
     tokio::spawn(api::heartbeat::run(guarded.clone()));
     tokio::spawn(api::backups::run(guarded.clone()));
+    tokio::spawn(api::backups::run_monitor(guarded.clone()));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),

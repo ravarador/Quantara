@@ -109,6 +109,13 @@ export const STATUS: StatusReport = {
     problem: null,
     checkedUtc: '2026-11-30T14:59:00Z',
   },
+  backupMonitor: {
+    fullMinutesAgo: 420,
+    logMinutesAgo: 4,
+    certificateExpiry: '2036-12-31',
+    problems: [],
+    checkedUtc: '2026-11-30T14:50:00Z',
+  },
 }
 
 /** 120 audit rows, oldest first, as the service would number them. */

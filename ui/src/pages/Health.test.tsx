@@ -86,16 +86,21 @@ async function healthWith(change: (s: typeof STATUS) => void, env: 'virtual' | '
 
 const cells = (testId: string) => [...screen.getByTestId(testId).querySelectorAll('th, td')].map((c) => c.textContent)
 
-test('the heartbeat and the backup copy show how the service is watched from outside the PC', async () => {
+test('the heartbeat, the backups and their copy show how the service is watched', async () => {
   signedIn(true)
   renderAt('/virtual/health')
-  await screen.findByRole('heading', { level: 2, name: 'Watched from outside the PC' })
+  await screen.findByRole('heading', { level: 2, name: 'Watches' })
   expect(cells('watch-heartbeat')).toEqual([
     'Heartbeat',
     'Pinging',
     'Every minute, so a stopped service emails you. Last ping 2026-11-30 14:59:30.',
   ])
-  expect(cells('watch-backup')).toEqual(['Backup copy', 'Working', 'Last copy 2026-11-30 14:55:00, 2 files copied.'])
+  expect(cells('watch-backups')).toEqual([
+    'Backups on this PC',
+    'Running',
+    'Last full backup 7 h ago, last log backup 4 min ago. The backup key expires on 2036-12-31.',
+  ])
+  expect(cells('watch-backup')).toEqual(['Backup copy off the PC', 'Working', 'Last copy 2026-11-30 14:55:00, 2 files copied.'])
 })
 
 test('without the ping URL the heartbeat says nothing emails you, and links to Settings', async () => {
@@ -156,7 +161,7 @@ test('a copy that failed once says so, before any alert', async () => {
     }
   })
   expect(cells('watch-backup')).toEqual([
-    'Backup copy',
+    'Backup copy off the PC',
     'Failed last time',
     "The copy at 2026-11-30 14:55:00 failed: E:\\TradingBackup isn't there. The alert comes if it keeps failing for 10 minutes.",
   ])
@@ -168,15 +173,60 @@ test('a backup copy alert shows its words as needing you', async () => {
   await healthWith((s) => {
     s.backupCopy = { ...s.backupCopy!, ok: false, problem }
   })
-  expect(cells('watch-backup')).toEqual(['Backup copy', 'Needs you', `${problem} Last copy 2026-11-30 14:55:00.`])
+  expect(cells('watch-backup')).toEqual(['Backup copy off the PC', 'Needs you', `${problem} Last copy 2026-11-30 14:55:00.`])
   expect(within(screen.getByTestId('watch-backup')).getByText('Needs you').className).toBe('state state-down')
 })
 
-test('before the backups are set up there is no backup row', async () => {
+test('before the backups are set up both rows say so', async () => {
+  signedIn(true)
+  await healthWith((s) => {
+    s.backupCopy = null
+    s.backupMonitor = null
+  })
+  expect(cells('watch-backups')).toEqual([
+    'Backups on this PC',
+    'Not set up',
+    'Nothing watches the backups: tradingd.toml has no [backup] section (Doc 11, 11.8 and 11.10).',
+  ])
+  expect(cells('watch-backup')).toEqual([
+    'Backup copy off the PC',
+    'Not set up',
+    'Nothing copies the backups off this PC, so losing the PC loses them too. The copy goes to a USB drive or OneDrive (Doc 11, 11.9).',
+  ])
+  expect(within(screen.getByTestId('watch-backup')).getByText('Not set up').className).toBe('state state-missing')
+})
+
+test('with backups but no copy off the PC yet, the backups run and the copy says it is not set up', async () => {
   signedIn(true)
   await healthWith((s) => {
     s.backupCopy = null
   })
-  expect(screen.getByTestId('watch-heartbeat')).toBeTruthy()
-  expect(screen.queryByTestId('watch-backup')).toBeNull()
+  expect(cells('watch-backups').slice(0, 2)).toEqual(['Backups on this PC', 'Running'])
+  expect(cells('watch-backup').slice(0, 2)).toEqual(['Backup copy off the PC', 'Not set up'])
+})
+
+test('the backup monitor lists each thing that needs you, and says when it has not read yet', async () => {
+  signedIn(true)
+  const problems = [
+    'the newest log backup of Trading is 50 min old (over 35)',
+    "the backup certificate's private key was never exported: run tradingctl backup init-key",
+  ]
+  await healthWith((s) => {
+    s.backupMonitor = { ...s.backupMonitor!, problems }
+  })
+  const row = screen.getByTestId('watch-backups')
+  expect(within(row).getByText('Needs you').className).toBe('state state-down')
+  expect(within(row).getAllByRole('listitem').map((li) => li.textContent)).toEqual(problems)
+})
+
+test('a monitor that has not read yet says when it reads', async () => {
+  signedIn(true)
+  await healthWith((s) => {
+    s.backupMonitor = { fullMinutesAgo: null, logMinutesAgo: null, certificateExpiry: null, problems: [], checkedUtc: null }
+  })
+  expect(cells('watch-backups')).toEqual([
+    'Backups on this PC',
+    'Not read yet',
+    "msdb's backup history is read every 15 minutes.",
+  ])
 })

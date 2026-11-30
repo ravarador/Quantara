@@ -4,6 +4,7 @@
 //! Cargo.toml.
 
 pub mod alerts;
+pub mod backups;
 pub mod conn;
 pub mod halts;
 pub mod journal;
@@ -41,6 +42,14 @@ impl StoreError {
     pub fn code(&self) -> Option<u32> {
         match self {
             StoreError::Db(e) => e.code(),
+            _ => None,
+        }
+    }
+
+    /// SQL Server's own message, without "SQL Server:" in front, for an error the server raised.
+    pub fn server_message(&self) -> Option<&str> {
+        match self {
+            StoreError::Db(tiberius::error::Error::Server(t)) => Some(t.message()),
             _ => None,
         }
     }

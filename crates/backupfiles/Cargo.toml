@@ -4,8 +4,14 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+description = "Copies the SQL Server backup files off the PC and prunes old ones: tradingctl backup copy and prune, and tradingtask (Doc 10, 10.8; Doc 11, 11.9)."
 
 [dependencies]
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

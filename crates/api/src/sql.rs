@@ -261,6 +261,10 @@ impl Backend for SqlBackend {
         }))
     }
 
+    async fn backup_reading(&self, database: &str) -> Res<store::backups::Reading> {
+        with_conn!(self, c => store::backups::monitor(c, database))
+    }
+
     async fn audit_check(&self) -> Res<ChainCheck> {
         let (first_bad, rows_checked, last_hash) = with_conn!(self, c => tables::audit_check(c))?;
         Ok(ChainCheck {

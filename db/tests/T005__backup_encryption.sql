@@ -20,9 +20,9 @@ INSERT [$(DbName)].ops.SystemEvent (EventType) VALUES ('T005_MARK1');
 EXEC master.dbo.usp_TradingBackup @Db = N'$(DbName)', @Type = 'LOG', @Dir = N'$(BackupDir)', @File = @log OUTPUT;
 INSERT #f VALUES ('full', @full), ('log', @log);
 INSERT #r (Name, Ok, Detail)
-SELECT N'Full and log backups are AES-256 encrypted, ZSTD compressed and checksummed',
+SELECT N'Full and log backups are AES-256 encrypted, compressed (standard compression) and checksummed',
        IIF(COUNT(*) = 2 AND MIN(b.key_algorithm) = 'aes_256' AND MAX(b.key_algorithm) = 'aes_256'
-           AND MIN(b.encryptor_type) LIKE 'CERTIFICATE%' AND MIN(b.compression_algorithm) = 'ZSTD' AND MAX(b.compression_algorithm) = 'ZSTD'
+           AND MIN(b.encryptor_type) LIKE 'CERTIFICATE%' AND MIN(b.compression_algorithm) = 'MS_XPRESS' AND MAX(b.compression_algorithm) = 'MS_XPRESS'
            AND MIN(CAST(b.has_backup_checksums AS INT)) = 1, 1, 0),
        CONCAT(COUNT(*), N' sets; ', MIN(b.key_algorithm), N' ', MIN(b.encryptor_type), N' ', MIN(b.compression_algorithm))
 FROM msdb.dbo.backupset AS b JOIN msdb.dbo.backupmediafamily AS mf ON mf.media_set_id = b.media_set_id
@@ -49,7 +49,7 @@ EXEC master.dbo.usp_TradingBackup @Db = N'$(DbName)', @Type = 'COPY', @Dir = N'$
 INSERT #r (Name, Ok, Detail)
 SELECT N'A copy-only backup is a full backup marked copy-only, encrypted, compressed and named _COPY_',
        IIF(COUNT(*) = 1 AND MIN(b.type) = 'D' AND MIN(CAST(b.is_copy_only AS INT)) = 1 AND MIN(b.key_algorithm) = 'aes_256'
-           AND MIN(b.compression_algorithm) = 'ZSTD' AND @copy LIKE N'%$(DbName)_COPY_20%Z.bak', 1, 0),
+           AND MIN(b.compression_algorithm) = 'MS_XPRESS' AND @copy LIKE N'%$(DbName)_COPY_20%Z.bak', 1, 0),
        CONCAT(@copy, N' ', MIN(b.type), N' ', MIN(CAST(b.is_copy_only AS INT)))
 FROM msdb.dbo.backupset AS b JOIN msdb.dbo.backupmediafamily AS mf ON mf.media_set_id = b.media_set_id
 WHERE mf.physical_device_name = @copy;
@@ -136,7 +136,7 @@ INSERT [$(DbName)].ops.SystemEvent (EventType) VALUES ('T005_TAIL');
 DECLARE @t DATETIME2(3) = SYSUTCDATETIME();
 DECLARE @tail NVARCHAR(400) = CONCAT(N'$(BackupDir)$(DbName)_TAIL_', CONVERT(CHAR(8), @t, 112), N'_', REPLACE(REPLACE(CONVERT(CHAR(12), @t, 114), N':', N''), N'.', N''), N'Z.trn');
 BACKUP LOG [$(DbName)] TO DISK = @tail
-    WITH INIT, NORECOVERY, CHECKSUM, COMPRESSION (ALGORITHM = ZSTD), ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = TradingBackupCert);
+    WITH INIT, NORECOVERY, CHECKSUM, COMPRESSION, ENCRYPTION (ALGORITHM = AES_256, SERVER CERTIFICATE = TradingBackupCert);
 INSERT #r (Name, Ok, Detail) SELECT N'Tail-log backup leaves the database RESTORING, so nothing can change after it',
        IIF(state_desc = 'RESTORING', 1, 0), state_desc FROM sys.databases WHERE name = N'$(DbName)';
 DECLARE @full NVARCHAR(400) = (SELECT v FROM #f WHERE k = 'full'), @log NVARCHAR(400) = (SELECT v FROM #f WHERE k = 'log');

@@ -116,6 +116,28 @@ errors: Array<string>,
 problem: string | null, checkedUtc: string | null, };
 
 /**
+ * What the backup monitor read last (Doc 10, 10.8): every 15 minutes, the newest backups in msdb, the suspect
+ * pages and the backup certificate.
+ */
+export type BackupMonitorView = { 
+/**
+ * The newest full backup of the trading database, in minutes ago; `None` when there is none.
+ */
+fullMinutesAgo: number | null, 
+/**
+ * The newest log backup of the trading database, in minutes ago.
+ */
+logMinutesAgo: number | null, 
+/**
+ * When the backup certificate expires, `yyyy-mm-dd`.
+ */
+certificateExpiry: string | null, 
+/**
+ * Each reason the backup alert holds, in words; empty while it doesn't.
+ */
+problems: Array<string>, checkedUtc: string | null, };
+
+/**
  * One stored bar, with the 20- and 50-bar simple moving averages of the close up to it (null until there are that
  * many bars) and its change from the bar before. A daily bar starts at midnight UTC of its New York trading date.
  */
@@ -561,9 +583,14 @@ environments: Array<EnvGates>,
  */
 heartbeat: HeartbeatView, 
 /**
- * The copy of the backups off the PC, once tradingd.toml has a `[backup]` section (Doc 11, 11.10).
+ * The copy of the backups off the PC, once tradingd.toml's `[backup]` section names its status file (Doc 11,
+ * 11.10).
  */
-backupCopy: BackupCopyView | null, };
+backupCopy: BackupCopyView | null, 
+/**
+ * The backups on this PC, as msdb records them, once tradingd.toml has a `[backup]` section (Doc 10, 10.8).
+ */
+backupMonitor: BackupMonitorView | null, };
 
 /**
  * A stock (`ref.Instrument`, UNI-1): one listing, on one exchange in one currency.

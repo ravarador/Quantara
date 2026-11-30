@@ -126,7 +126,7 @@ pub fn ask_pin(
 
 /// Asks for a new value without showing it, checks it, and asks for it again, until both match. A refusal says
 /// which rule, never the value.
-fn ask_twice(
+pub(crate) fn ask_twice(
     t: &mut dyn Terminal,
     what: &str,
     rule: &str,

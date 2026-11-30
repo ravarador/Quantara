@@ -1,10 +1,11 @@
 // The health page (Doc 10, 10.5): this environment's two gates with every reason a gate is blocked, each check of
-// the health board that this environment depends on, and the service's two watches from outside the PC: the
-// heartbeat to healthchecks.io (Doc 10, 10.9) and the backups' copy off the PC (Doc 11, 11.10).
+// the health board that this environment depends on, and the service's three watches: the heartbeat to
+// healthchecks.io (Doc 10, 10.9), the backups on this PC as msdb records them (Doc 10, 10.8), and their copy off the
+// PC (Doc 11, 11.10).
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router'
-import type { BackupCopyView, CheckRow, CheckState, Env, GateView, HeartbeatView, StatusReport } from '../api/types.gen'
+import type { BackupCopyView, BackupMonitorView, CheckRow, CheckState, Env, GateView, HeartbeatView, StatusReport } from '../api/types.gen'
 import { useApi } from '../api/hooks'
 import { ProblemNote } from '../components/Problem'
 import { ENV_NAME } from '../env'
@@ -93,7 +94,50 @@ export function heartbeatWatch(h: HeartbeatView, env: Env): Watch {
   return { state: 'healthy', label: 'Pinging', detail: `Every minute, so a stopped service emails you.${last}` }
 }
 
-export function backupWatch(b: BackupCopyView): Watch {
+/** A number of minutes as the health board counts them: "4 min ago", "7 h ago". */
+function minutesAgo(m: number): string {
+  return `${duration(m * 60_000)} ago`
+}
+
+export function backupsWatch(m: BackupMonitorView | null): Watch {
+  if (m === null) {
+    return {
+      state: 'missing',
+      label: 'Not set up',
+      detail: 'Nothing watches the backups: tradingd.toml has no [backup] section (Doc 11, 11.8 and 11.10).',
+    }
+  }
+  if (m.checkedUtc === null) {
+    return { state: 'missing', label: 'Not read yet', detail: "msdb's backup history is read every 15 minutes." }
+  }
+  if (m.problems.length > 0) {
+    return {
+      state: 'down',
+      label: 'Needs you',
+      detail: (
+        <ul>
+          {m.problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      ),
+    }
+  }
+  const full = m.fullMinutesAgo === null ? '' : `Last full backup ${minutesAgo(m.fullMinutesAgo)}`
+  const log = m.logMinutesAgo === null ? '' : `, last log backup ${minutesAgo(m.logMinutesAgo)}`
+  const key = m.certificateExpiry === null ? '' : ` The backup key expires on ${m.certificateExpiry}.`
+  return { state: 'healthy', label: 'Running', detail: `${full}${log}.${key}` }
+}
+
+export function backupWatch(b: BackupCopyView | null): Watch {
+  if (b === null) {
+    return {
+      state: 'missing',
+      label: 'Not set up',
+      detail:
+        'Nothing copies the backups off this PC, so losing the PC loses them too. The copy goes to a USB drive or OneDrive (Doc 11, 11.9).',
+    }
+  }
   if (b.problem !== null) {
     return {
       state: 'down',
@@ -192,7 +236,7 @@ export function Health() {
           ))}
         </tbody>
       </table>
-      <h2>Watched from outside the PC</h2>
+      <h2>Watches</h2>
       <table className="grid watches">
         <thead>
           <tr>
@@ -203,7 +247,8 @@ export function Health() {
         </thead>
         <tbody>
           <WatchLine name="Heartbeat" w={heartbeatWatch(s.heartbeat, env)} testId="watch-heartbeat" />
-          {s.backupCopy !== null && <WatchLine name="Backup copy" w={backupWatch(s.backupCopy)} testId="watch-backup" />}
+          <WatchLine name="Backups on this PC" w={backupsWatch(s.backupMonitor)} testId="watch-backups" />
+          <WatchLine name="Backup copy off the PC" w={backupWatch(s.backupCopy)} testId="watch-backup" />
         </tbody>
       </table>
     </section>

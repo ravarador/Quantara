@@ -249,6 +249,11 @@ dependencies = [
 [[package]]
 name = "backupfiles"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "base64"
@@ -2894,6 +2899,7 @@ name = "tradingctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "backupfiles",
  "ops",
  "rpassword",
  "serde_json",
@@ -2923,6 +2929,10 @@ dependencies = [
 [[package]]
 name = "tradingtask"
 version = "0.1.0"
+dependencies = [
+ "backupfiles",
+ "tempfile",
+]
 
 [[package]]
 name = "try-lock"

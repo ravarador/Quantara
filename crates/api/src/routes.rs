@@ -394,6 +394,7 @@ pub async fn status<B: Backend>(State(st): State<Api<B>>, _a: Authed) -> Json<St
     crate::halts::close_gates(&mut r, &st.halts.current());
     r.heartbeat = st.heartbeat.view();
     r.backup_copy = st.backups.view();
+    r.backup_monitor = st.backups.monitor_view();
     Json(r)
 }
 

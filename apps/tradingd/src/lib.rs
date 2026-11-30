@@ -263,6 +263,7 @@ struct ApiServer {
     telegram: tokio::task::JoinHandle<()>,
     heartbeat: tokio::task::JoinHandle<()>,
     backups: tokio::task::JoinHandle<()>,
+    backup_monitor: tokio::task::JoinHandle<()>,
 }
 
 impl ApiServer {
@@ -306,8 +307,10 @@ impl ApiServer {
         let telegram = tokio::spawn(api::telegram::run(state.clone()));
         // The heartbeat: healthchecks.io emails you when the service goes quiet, once its URL is in Settings (NOT-2).
         let heartbeat = tokio::spawn(api::heartbeat::run(state.clone()));
-        // The backup alert, from the copy's status file, once tradingd.toml names it (Doc 11, 11.10).
+        // The backup alert, from the copy's status file, once tradingd.toml names it (Doc 11, 11.10), and from
+        // msdb's backup history every 15 minutes, once it has a [backup] section (Doc 10, 10.8).
         let backups = tokio::spawn(api::backups::run(state.clone()));
+        let backup_monitor = tokio::spawn(api::backups::run_monitor(state.clone()));
         info!(
             event = "API_LISTENING",
             address = %a.listen,
@@ -323,6 +326,7 @@ impl ApiServer {
             telegram,
             heartbeat,
             backups,
+            backup_monitor,
         })
     }
 
@@ -333,6 +337,7 @@ impl ApiServer {
         self.telegram.abort();
         self.heartbeat.abort();
         self.backups.abort();
+        self.backup_monitor.abort();
         let _ = self.stop.send(());
         self.state.sessions.end_all();
         let mut serve = self.serve;
@@ -600,6 +605,19 @@ pub fn environments_in_use(config: &ops::config::Config) -> Vec<ops::health::Env
     v
 }
 
+/// What the service watches of the backups (Doc 10, 10.8; Doc 11, 11.10): their copy off the PC once `[backup]`
+/// names its status file, and msdb's backup history once there is a `[backup]` section at all.
+pub fn backups_watched(config: &ops::config::Config) -> api::backups::Backups {
+    let Some(b) = &config.backup else {
+        return api::backups::Backups::default();
+    };
+    let watched = match &b.copy_status {
+        Some(status) => api::backups::Backups::watching(status.clone(), b.copy_stale_minutes),
+        None => api::backups::Backups::default(),
+    };
+    watched.monitoring(&config.database.database)
+}
+
 /// Production wiring from tradingd.toml: DPAPI, the service's Windows login, and the `db` folder next to the program.
 #[cfg(windows)]
 pub fn production(
@@ -634,12 +652,7 @@ pub fn production(
                 ops::secrets::dpapi::Dpapi::new(config.secrets.dpapi_scope, ops::secrets::ENTROPY),
             ))),
             heartbeat: api::heartbeat::Heartbeat::new(environments_in_use(config)),
-            backups: config
-                .backup
-                .as_ref()
-                .map_or_else(api::backups::Backups::default, |b| {
-                    api::backups::Backups::watching(b.copy_status.clone(), b.copy_stale_minutes)
-                }),
+            backups: backups_watched(config),
         }),
     })
 }
@@ -658,6 +671,30 @@ mod tests {
         assert_eq!(environments_in_use(&c), [Virtual]);
         c.ibkr.live.enabled = true;
         assert_eq!(environments_in_use(&c), [Virtual, Live]);
+    }
+
+    #[test]
+    fn the_backups_are_watched_as_far_as_the_backup_section_goes() {
+        let example = include_str!("../../../config/tradingd.example.toml");
+        let parse = |extra: &str| {
+            ops::config::parse(&format!("{example}\n{extra}"), Path::new("tradingd.toml")).unwrap()
+        };
+        let none = backups_watched(&parse(""));
+        assert_eq!(
+            (none.view(), none.monitor_view()),
+            (None, None),
+            "before the backups"
+        );
+        let pc = backups_watched(&parse("[backup]\nbackup_dir = 'C:\\TradingBackup'\n"));
+        assert!(
+            pc.monitor_view().is_some(),
+            "the backups on the PC are watched"
+        );
+        assert!(pc.view().is_none(), "and no copy off it yet");
+        let both = backups_watched(&parse(
+            "[backup]\nbackup_dir = 'C:\\TradingBackup'\ncopy_status = 'C:\\ProgramData\\Trading\\status\\backup-copy.json'\n",
+        ));
+        assert!(both.monitor_view().is_some() && both.view().is_some());
     }
 
     #[test]

@@ -60,6 +60,7 @@ zeroize = "1.9.2"
 
 # The workspace's own crates.
 ai = { path = "crates/ai" }
+backupfiles = { path = "crates/backupfiles" }
 api = { path = "crates/api" }
 calendar = { path = "crates/calendar" }
 domain = { path = "crates/domain" }

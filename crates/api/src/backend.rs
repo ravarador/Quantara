@@ -94,6 +94,11 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Res<Vec<AuditEntry>>> + Send;
     /// `ops.usp_VerifyAuditChain`.
     fn audit_check(&self) -> impl Future<Output = Res<ChainCheck>> + Send;
+    /// The backup monitor's three queries, for `database`'s backups (Doc 10, 10.8).
+    fn backup_reading(
+        &self,
+        database: &str,
+    ) -> impl Future<Output = Res<store::backups::Reading>> + Send;
     /// The environment's limit sets that matter now: each account's set in effect and the sets waiting after it.
     fn limits(&self, env: Env) -> impl Future<Output = Res<LimitsSnapshot>> + Send;
     /// Saves a limit change and its audit row together. `None`, with nothing saved, when the account's limits moved
@@ -562,6 +567,8 @@ pub struct Memory {
     pub telegram_chat: Option<TelegramChat>,
     /// `ops.AlertLog.TelegramStatus`, by alert.
     pub telegram_status: BTreeMap<Uuid, TelegramStatus>,
+    /// What the backup monitor's queries read: msdb's backups, the suspect pages and the certificate.
+    pub backups: store::backups::Reading,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
     /// When set, the trades, the days and the approvals come from every environment, as a query that lost its `Env =`
@@ -871,6 +878,10 @@ impl Backend for MemoryBackend {
                 .take(usize::try_from(limit).unwrap_or(0))
                 .collect())
         })
+    }
+
+    async fn backup_reading(&self, _database: &str) -> Res<store::backups::Reading> {
+        self.with(|m| Ok(m.backups.clone()))
     }
 
     async fn audit_check(&self) -> Res<ChainCheck> {
