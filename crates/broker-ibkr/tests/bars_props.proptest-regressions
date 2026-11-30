@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c890422eeb85e9320a6b67936ba67ac325f8152f6b89da2700507e0c13201e12 # shrinks to events = [Tick { step: Step { dt: 0, price: Some(1.00), added: Some(0) }, lateness: 0 }, Tick { step: Step { dt: 0, price: Some(1.00), added: Some(1) }, lateness: 1 }]
+cc 9ed70a002b79e7453b8c53f47992841750f336c62bf07a8b92770007a5f50ee1 # shrinks to offset = 0, steps = [Step { dt: 0, price: None, added: Some(0) }, Step { dt: 0, price: Some(1.00), added: Some(0) }]
+cc a82899879afc89406c764e40b49a35990b997cce08dcda717d085e99a3b38ef0 # shrinks to offset = 2689, steps = [Step { dt: 1340, price: Some(1.00), added: Some(0) }, Step { dt: 1990, price: Some(1.00), added: Some(0) }, Step { dt: 819, price: Some(1.00), added: Some(0) }, Step { dt: 1480, price: Some(1.00), added: Some(0) }, Step { dt: 45, price: Some(1.00), added: Some(0) }, Step { dt: 622, price: Some(1.00), added: Some(0) }, Step { dt: 1702, price: Some(1.00), added: Some(0) }, Step { dt: 961, price: Some(1.00), added: Some(0) }, Step { dt: 1641, price: Some(1.00), added: Some(0) }, Step { dt: 12263, price: Some(1.00), added: Some(0) }, Step { dt: 1624, price: Some(1.00), added: Some(0) }, Step { dt: 1014, price: Some(1.00), added: Some(0) }, Step { dt: 1000, price: Some(1.00), added: Some(0) }, Step { dt: 857, price: Some(1.00), added: Some(0) }, Step { dt: 3121, price: Some(1.00), added: Some(0) }, Step { dt: 832, price: Some(1.00), added: Some(0) }]
