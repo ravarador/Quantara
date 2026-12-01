@@ -18,7 +18,8 @@ pub trait IbkrEnv: BrokerEnv {
     /// paper Gateway only).
     const DATA_CLIENT_ID: Option<i32>;
 
-    /// Whether an IBKR account code belongs to this environment: `DU` and digits for a paper account, `U` and
+    /// Whether an IBKR account code belongs to this environment: `DU`, then at most one capital letter, then
+    /// digits for a paper account (`DU1234567`, or `DUR406999` as newer paper accounts are numbered); `U` and
     /// digits for a live one.
     fn account_matches(code: &str) -> bool;
 }
@@ -29,7 +30,12 @@ impl IbkrEnv for Paper {
     const DATA_CLIENT_ID: Option<i32> = Some(12);
 
     fn account_matches(code: &str) -> bool {
-        code.strip_prefix("DU").is_some_and(all_digits)
+        code.strip_prefix("DU").is_some_and(|rest| {
+            let digits = rest
+                .strip_prefix(|c: char| c.is_ascii_uppercase())
+                .unwrap_or(rest);
+            all_digits(digits)
+        })
     }
 }
 
@@ -74,19 +80,33 @@ mod tests {
     #[test]
     fn account_codes_tell_paper_from_live() {
         assert!(Paper::account_matches("DU1234567"));
+        // Newer paper accounts carry a letter after DU.
+        assert!(Paper::account_matches("DUR406999"));
         assert!(Live::account_matches("U1234567"));
         for not_paper in [
             "U1234567",
             "DU",
             "du1234567",
             "DU12a4",
+            "DUr406999",
+            "DURR406999",
+            "DUR",
+            "DUR40699X",
             "DF1234567",
             "",
             " DU1234567",
         ] {
             assert!(!Paper::account_matches(not_paper), "{not_paper:?}");
         }
-        for not_live in ["DU1234567", "U", "u1234567", "U12 34", "F1234567", ""] {
+        for not_live in [
+            "DU1234567",
+            "DUR406999",
+            "U",
+            "u1234567",
+            "U12 34",
+            "F1234567",
+            "",
+        ] {
             assert!(!Live::account_matches(not_live), "{not_live:?}");
         }
     }

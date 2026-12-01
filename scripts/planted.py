@@ -1684,7 +1684,9 @@ CASES = {
         case('S4 an unreported read-only setting passes', [(BI_SETTINGS, '                None => out.push(NotReported("read-only API")),', '                None => {}')], BI_TEST),
         case('S5 unreported precautions pass', [(BI_SETTINGS, '        _ => out.push(NotReported("bypass order precautions")),', '        _ => {}')], BI_TEST),
         # Environments and the connection check (8.1 to 8.3).
-        case('E1 a paper Gateway takes a live account', [(BI_ENV, 'code.strip_prefix("DU").is_some_and(all_digits)', 'code.strip_prefix("DU").or(code.strip_prefix(\'U\')).is_some_and(all_digits)')], BI_TEST),
+        case('E1 a paper Gateway takes a live account', [(BI_ENV, 'code.strip_prefix("DU").is_some_and(|rest| {', 'code.strip_prefix("DU").or(code.strip_prefix(\'U\')).is_some_and(|rest| {')], BI_TEST),
+        case('E1b a paper account with a letter after DU refused', [(BI_ENV, '.unwrap_or(rest);', '.map(|_| "x").unwrap_or(rest);')], BI_TEST),
+        case('E1c any letters after DU accepted', [(BI_ENV, '.strip_prefix(|c: char| c.is_ascii_uppercase())', '.strip_prefix(|c: char| c.is_ascii_alphabetic())')], BI_TEST),
         case("E2 paper on the live Gateway's port", [(BI_ENV, 'const PORT: u16 = 4002;', 'const PORT: u16 = 4001;')], BI_TEST),
         case("E3 live orders on paper's client id", [(BI_ENV, 'const ORDER_CLIENT_ID: i32 = 21;', 'const ORDER_CLIENT_ID: i32 = 11;')], BI_TEST),
         case('E4 an account code with no digits', [(BI_ENV, '!rest.is_empty() && rest', 'rest')], BI_TEST),
