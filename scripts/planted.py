@@ -163,6 +163,7 @@ EDESK = "crates/engine/src/desk.rs"
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
+EUNI = "crates/engine/src/universe.rs"
 
 
 # The audit chain in Rust (B29): its unit tests, and the SQL Server test that compares it with the database's.
@@ -212,6 +213,18 @@ MD_TEST = ["cargo", "test", "-q", "-p", "marketdata", "--", "--include-ignored"]
 MD_HUB = "crates/marketdata/src/hub.rs"
 MD_RUN = "crates/marketdata/src/run.rs"
 MD_SINK = "crates/marketdata/src/sink.rs"
+MD_SCAN = "crates/marketdata/src/scanner.rs"
+MD_EARN = "crates/marketdata/src/earnings.rs"
+BI_SCAN = "crates/broker-ibkr/src/scan.rs"
+CAL_EARN = "crates/calendar/src/earnings.rs"
+# The scanner list, earnings dates and corporate actions (B52): the API on memory and on SQL Server, and fx.
+ASC = "crates/api/src/scanner.rs"
+SCAN_SQL_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "--", "--include-ignored", "the_scanner_earnings"]
+STORE_SCAN_TEST = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "--", "--include-ignored", "the_scanner_earnings"]
+SSCAN = "crates/store/src/scanner.rs"
+SEARN = "crates/store/src/earnings.rs"
+FX_TEST = ["cargo", "test", "-q", "-p", "fx"]
+FXAV = "crates/fx/src/alphavantage.rs"
 TG_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "telegram", "--test", "telegram_logs", "--test", "halts",
            "--test", "halt_in_virtual"]
 HALT_SQL_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "--", "--include-ignored",
@@ -263,7 +276,7 @@ def dep(crate_toml, line):
 # broker-ibkr (B50): the spike's adapter, its scripted-Gateway tests and the stand-in Gateway on 127.0.0.1.
 BI_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "adapter", "--test", "wire_gateway",
            "--test", "bars_props", "--test", "pacing_props", "--test", "ticks_props", "--test", "wire_feed",
-           "--test", "paper_connect"]
+           "--test", "paper_connect", "--test", "wire_scanner"]
 # The market data feed and the Paper checks (B51).
 BI_STREAM = "crates/broker-ibkr/src/stream.rs"
 BI_FEED = "crates/broker-ibkr/src/feed.rs"
@@ -636,6 +649,10 @@ CASES = {
         case("C29 a date after the range accepted", [(CFILE, "if d < first || d > last {", "if d < first {")], CAL_TEST),
         case("C30 a holiday listed twice accepted", [(CFILE, "if holidays.insert(d, name).is_some() {", "if holidays.insert(d, name).is_some() && d.year() < 0 {")], CAL_TEST),
         case("C31 a holiday that is also an early close accepted", [(CFILE, "if holidays.contains_key(&d) {", "if holidays.contains_key(&d) && d < first {")], CAL_TEST),
+        # Earnings dates (B52; Doc 8, 8.11): a date you entered wins, and which releases come before the next open.
+        case("CE1 a fetched date near yours kept", [(CAL_EARN, "                    .any(|m| (r.date - *m).num_days().abs() <= MANUAL_COVERS_DAYS)", "                    .any(|m| r.date == *m)")], CAL_TEST),
+        case("CE2 a release after today's close not before the next open", [(CAL_EARN, "                matches!(r.timing, Timing::AfterClose | Timing::Unknown)", "                matches!(r.timing, Timing::Unknown)")], CAL_TEST),
+        case("CE3 unknown timing on the next session not before its open", [(CAL_EARN, "                matches!(r.timing, Timing::BeforeOpen | Timing::Unknown)", "                matches!(r.timing, Timing::BeforeOpen)")], CAL_TEST),
     ],
     "risk": [
         # Entry rules, each on the side of its boundary that should fail.
@@ -788,6 +805,9 @@ CASES = {
         case("U1 a second user allowed", [(TAB, "IF EXISTS (SELECT 1 FROM ops.AppUser)", "IF 1 = 0")], STORE_TEST),
         case("U2 reset leaves the PIN lockout", [(TAB, "FailedPinCount = 0,\n             PinLockedUntilUtc = NULL WHERE UserId = @id;", "FailedPinCount = 0\n             WHERE UserId = @id;")], STORE_TEST),
         case("U3 a PIN change not audited", [(TAB, "EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'", "IF 1 = 0 EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'PIN_SET'")], STORE_TEST),
+        # Earnings dates in ref.EarningsEvent (B52).
+        case("SE1 a fetch overwrites the date you entered", [(SEARN, "         WHERE NOT EXISTS (SELECT 1 FROM ref.EarningsEvent e WHERE e.InstrumentId = r.InstrumentId\n             AND e.EventDate = r.EventDate);", "         WHERE NOT EXISTS (SELECT 1 FROM ref.EarningsEvent e WHERE e.InstrumentId = r.InstrumentId\n             AND e.EventDate = r.EventDate AND e.Source = 'ALPHAVANTAGE');")], STORE_SCAN_TEST),
+        case("SE2 a fetched date can be withdrawn as yours", [(SEARN, "             WHERE e.InstrumentId = @P2 AND e.EventDate = @P3 AND e.Source = 'MANUAL');", "             WHERE e.InstrumentId = @P2 AND e.EventDate = @P3);")], STORE_SCAN_TEST),
     ],
     "api": [
         # The dashboard files: the spike's 4 (spikes/apicheck/mutate_ui_files.py), now in the API's own router.
@@ -1087,6 +1107,16 @@ CASES = {
         case('EL2 exits refused while disarmed', [(ELV, '            return Err(Refused::Risk(rule));\n        }\n        self.actor.place(intent).await.map_err(Refused::Place)\n    }\n}', '            return Err(Refused::Risk(rule));\n        }\n        if !self.armed(Utc::now()) {\n            return Err(Refused::Risk(NOT_ARMED));\n        }\n        self.actor.place(intent).await.map_err(Refused::Place)\n    }\n}')], ARM_TEST, expect='criterion_9'),
         case('EL3 an entry sent as an exit', [(ELV, '        if purpose == Purpose::Entry {\n            return Err(Refused::WrongPurpose(purpose));', '        if purpose == Purpose::Entry && false {\n            return Err(Refused::WrongPurpose(purpose));')], ARM_TEST, expect='criterion_9'),
         case("EL4 an approval of fewer shares sent anyway", [(ELV, '            risk::Decision::Approve { qty, .. } if qty < intent.spec.qty() => {', '            risk::Decision::Approve { qty, .. } if qty < intent.spec.qty() && false => {')], ARM_TEST, same="risk::run approves the quantity it is given, and the desk gives it the intent's, so the branch can't be taken until a rule sizes down"),
+        # The scanner list, earnings dates and corporate actions (B52).
+        case("SC1 an approval from the list past the universe cap", [(AB, "            if can_monitor\n                && let Some(cap) = universe_full(m, s.stock.instrument_id, s.trading_date)", "            if false\n                && let Some(cap) = universe_full(m, s.stock.instrument_id, s.trading_date)")], API_TEST),
+        case("SC2 a past day's suggestion approved", [(AB, "            if s.trading_date < crate::review::session_date(t) {\n                return Ok(Decided::PastDay);", "            if false {\n                return Ok(Decided::PastDay);")], API_TEST),
+        case("SC3 an earnings date entered for a past day", [(AB, "            if date < crate::review::session_date(t) {\n                return Ok(EarningsChange::PastDay);", "            if false {\n                return Ok(EarningsChange::PastDay);")], API_TEST),
+        case("SC4 a universe cap of 0 saved", [(ASC, "    if !(1..=MAX_CAP).contains(&req.universe_cap) {", "    if !(0..=MAX_CAP).contains(&req.universe_cap) {")], API_TEST),
+        case("SC5 the universe cap's change not audited", [(ASC, '                "UNIVERSE_CAP_CHANGED",\n', '                "SCANNER_SETTINGS_CHANGED",\n')], API_TEST),
+        case("SC6 a split ratio of 1 accepted", [(ASC, "                Some(r) if r <= Decimal::ZERO || r == Decimal::ONE => p.push((", "                Some(r) if r <= Decimal::ZERO => p.push((")], API_TEST),
+        case("SC7 a dividend in another currency accepted", [(ASC, '            if !matches!(currency.as_deref(), Some("USD" | "CAD")) {', '            if currency.is_none() {')], API_TEST),
+        case("SC8 the cap not checked on SQL Server's approvals from the list", [(SSCAN, "         DECLARE @capday DATE = @day;\n         {cap}\n", "         DECLARE @capday DATE = @day;\n")], SCAN_SQL_TEST),
+        case("SC9 a past day's suggestion approved on SQL Server", [(SSCAN, "         IF @day < {today} THROW {PAST_DAY}, 'That day has passed.', 1;\n         IF NOT EXISTS (SELECT 1 FROM trd.Bot WHERE BotId = @bot AND Env = @P2)", "         IF @day < DATEADD(DAY, -3650, {today}) THROW {PAST_DAY}, 'That day has passed.', 1;\n         IF NOT EXISTS (SELECT 1 FROM trd.Bot WHERE BotId = @bot AND Env = @P2)")], SCAN_SQL_TEST),
     ],
     "notify": [
         # The alert center (B43; Doc 10, 10.9): what needs you, what reaches Telegram, and what the history keeps.
@@ -1561,6 +1591,15 @@ CASES = {
         # The market data hub's events in front of the engine (B51).
         case("ED6 the hub's stale mark ignored", [(EDRV, '                    Input::Stale(s) => engine.stale(&s),', '                    Input::Stale(_) => {}')], ENGINE_TEST, expect='a_stale_feed_stops_entries'),
         case("ED7 a stale mark doesn't restart the count of fresh bars", [(EDESK, '            st.blocks.insert(Block::Stale);\n            st.fresh_bars = 0;', '            st.blocks.insert(Block::Stale);')], ENGINE_TEST, expect='two_fresh_bars_after_its_backfill'),
+        # What the engine may trade and the dates it trades around (B52).
+        case("UV1 a watched stock traded without Trade", [(EENG, "            universe: self.tradeable(),", "            universe: self.approved(),")], ENGINE_TEST, expect="a_stock_is_traded_only_on_an_approval_in_force_that_lets_it_trade"),
+        case("UV2 a day's approval in force every day", [(EUNI, "        self.day.is_none_or(|d| d == day)", "        self.day.is_none_or(|_| true)")], ENGINE_TEST),
+        case("UV3 a gap of exactly 30% taken as a split", [(EUNI, "    !recorded && gap_pct(last_close, open).is_some_and(|g| g > MISSED_SPLIT_GAP_PCT)", "    !recorded && gap_pct(last_close, open).is_some_and(|g| g >= MISSED_SPLIT_GAP_PCT)")], ENGINE_TEST),
+        case("UV4 another stock's split covers the gap", [(EUNI, "        .any(|a| &a.symbol == symbol && a.ex_date == day);", "        .any(|a| a.ex_date == day);")], ENGINE_TEST),
+        case("UV5 the earnings exit never asked", [(EENG, "                self.earnings_before_next_open(s),\n                h.horizon == Horizon::Intraday,", "                None,\n                h.horizon == Horizon::Intraday,")], ENGINE_TEST, expect="a_held_stock_reporting_before_the_next_open"),
+        case("UV6 a held stock kept over its split", [(EENG, "                    && Some(a.ex_date) == next_session", "                    && Some(a.ex_date) == next_session\n                    && false")], ENGINE_TEST, expect="dividends_are_credited"),
+        case("UV7 a dividend credited a day late", [(EENG, "            .filter(|(_, (pay, _))| *pay <= date)", "            .filter(|(_, (pay, _))| *pay < date)")], ENGINE_TEST, expect="dividends_are_credited"),
+        case("UV8 a missed split doesn't pause the stock", [(EENG, "        if looks_like_missed_split(&self.actions, s, day, last, bar.open)\n            && self.desk.block(s, crate::desk::Block::Gap)", "        if looks_like_missed_split(&self.actions, s, day, last, bar.open)\n            && !self.desk.traded_today(s)")], ENGINE_TEST, expect="dividends_are_credited"),
     ],
     "broker-ibkr": [
         # The Stage 4 review's planted bugs, as the spike ran them (reconciliation, stops, cash).
@@ -1702,6 +1741,9 @@ CASES = {
         case('P6 history asked for the last minute only', [(BI_PAPER, '        let theirs = history.minute_bars(s, first.start, last.end()).await?;', '        let theirs = history.minute_bars(s, last.start, last.end()).await?;')], BI_TEST, expect='compares_our_minutes_with_ibkr_history'),
         case("P7 IBKR's 5-second bars outside regular hours", [(BI_PAPER, '        .trading_hours(TradingHours::Regular)', '        .trading_hours(TradingHours::Extended)')], BI_TEST, expect='read_in_regular_hours'),
         case('P8 the counts read after the lines are given back', [(BI_PAPER, '    rec.stats = stats().into_iter().collect();\n', ''), (BI_PAPER, '    for s in &rec.subscribed {\n        feed.unsubscribe(s).await;\n    }\n    rec', '    for s in &rec.subscribed {\n        feed.unsubscribe(s).await;\n    }\n    rec.stats = stats().into_iter().collect();\n    rec')], BI_TEST, expect='takes_48_lines'),
+        # IBKR's scanner and daily bars (B52).
+        case("SN1 a scan row in another currency kept", [(BI_SCAN, '        if c.security_type != SecurityType::Stock || c.currency.to_string() != "USD" {', '        if c.security_type != SecurityType::Stock {')], BI_TEST),
+        case("SN2 today's unfinished bar kept", [(BI_SCAN, "        if date >= today {\n            continue;", "        if date > today {\n            continue;")], BI_TEST),
     ],
     "audit": [
         # What each row hashes (Doc 10, 10.4), against the unit tests and against SQL Server itself.
@@ -1721,6 +1763,14 @@ CASES = {
         case('AU14 an id used twice', [(AUD, '        if self.ids.contains(&id) {', '        if false {')], OPS_TEST),
         case('AU15 the details not JSON', [(AUD, '            && serde_json::from_str::<serde_json::Value>(j).is_err()', '            && j.is_empty()')], OPS_TEST),
     ],
+    "fx": [
+        # Alpha Vantage's earnings calendar (B52): the key never in an error, and a refusal is a failed fetch.
+        case("FX1 the key left in an answer's text", [(FXAV, '        text.replace(self.key.expose(), "***")', '        text.to_string()')], FX_TEST),
+        case("FX2 an HTTP error read as a calendar", [(FXAV, "        if !status.is_success() {", "        if false {")], FX_TEST),
+        case("FX3 a network error keeps the URL and its key", [(FXAV, "    let e = e.without_url();", "    let e = e;")], FX_TEST),
+        case("FX4 a blank key makes a client", [(FXAV, "        if key.expose().trim().is_empty() {", "        if key.expose().is_empty() {")], FX_TEST),
+        case("FX5 the key sent unencoded", [(FXAV, "            encode(self.key.expose())\n", "            self.key.expose()\n")], FX_TEST),
+    ],
     "marketdata": [
         case('H1 the line budget at 100', [(MD_HUB, 'pub const MAX_LINES: usize = 90;', 'pub const MAX_LINES: usize = 100;')], MD_TEST, expect='91st_instrument'),
         case('H2 staleness out of regular hours', [(MD_HUB, '        if in_session {', '        if in_session || true {')], MD_TEST),
@@ -1739,6 +1789,12 @@ CASES = {
         case('R4 lines kept after a smaller universe', [(MD_RUN, '            self.feed.unsubscribe(&s).await;\n            f.removed.push(s);', '            f.removed.push(s);')], MD_TEST, expect='prices_reach_the_engines'),
         case('S1 a new gap id for each write', [(MD_SINK, '            .or_insert_with(|| uuid::Uuid::new_v4().as_u128())', '            .or_insert_with(|| uuid::Uuid::new_v4().as_u128());\n        uuid::Uuid::new_v4().as_u128()')], MD_TEST, expect='once_each_as_the_service'),
         case('S2 live bars stored as delayed', [(MD_SINK, '            PriceLabel::Live => "LIVE",', '            PriceLabel::Live => "DELAYED",')], MD_TEST, expect='once_each_as_the_service'),
+        # The 8:30 scanner list and the earnings feed (B52).
+        case("SM1 a stock above the price cap kept", [(MD_SCAN, "    if m.last_close > s.max_price_usd {", "    if m.last_close > s.max_price_usd * Decimal::TEN {")], MD_TEST),
+        case("SM2 a stock reporting on the cut-off day kept", [(MD_SCAN, "        && d <= s.skip_earnings_within_days", "        && d < s.skip_earnings_within_days")], MD_TEST),
+        case("SM3 one bot's stocks suggested again to another", [(MD_SCAN, "        if taken.contains(c.symbol.as_str()) {\n            continue;", "        if taken.contains(c.symbol.as_str()) && false {\n            continue;")], MD_TEST),
+        case("SM4 more suggestions than the setting", [(MD_SCAN, "        .take(s.max_suggestions as usize)", "        .take(usize::MAX)")], MD_TEST),
+        case("SM5 the earnings alert after one failed day", [(MD_EARN, "    days.len() >= 2", "    !days.is_empty()")], MD_TEST),
     ],
 }
 
