@@ -10,11 +10,15 @@ description = "The admin commands: migrate, your dashboard user and PIN, the bac
 anyhow = { workspace = true }
 backupfiles = { workspace = true }
 ops = { workspace = true }
+risk = { workspace = true }
 rpassword = { workspace = true }
+rust_decimal = { workspace = true }
 store = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+risk = { workspace = true }
+rust_decimal = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 

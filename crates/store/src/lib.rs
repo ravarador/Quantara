@@ -3,6 +3,7 @@
 //! `tiberius-ng` 0.13.2, takes the same code with `use tiberius_ng as tiberius;` in the modules and one line in
 //! Cargo.toml.
 
+pub mod accounts;
 pub mod ai;
 pub mod alerts;
 pub mod backups;

@@ -55,6 +55,10 @@ TRADINGD_LIB = ["cargo", "test", "-q", "-p", "tradingd", "--lib"]
 
 
 TRADINGCTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--", "--include-ignored"]
+# tradingctl account add-virtual, and the store function behind it.
+ACCT_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--test", "account", "--", "--include-ignored"]
+CA = "apps/tradingctl/src/account.rs"
+SACC = "crates/store/src/accounts.rs"
 CU = "apps/tradingctl/src/user.rs"
 CT = "apps/tradingctl/src/terminal.rs"
 CL = "apps/tradingctl/src/lib.rs"
@@ -1243,6 +1247,13 @@ CASES = {
         case("TB7 the restore runs while tradingd uses the database", [(BPROCS, "    IF @users IS NOT NULL\n", "    IF @users IS NOT NULL AND 1 = 0\n")], BACKUP_SQL_TEST, env=THROWAWAY, expect="restore_to_latest_brings_back"),
         case("TB8 the tail-log backup not restored, losing the last row", [(BPROCS, "        SET @n += 1;\n", "")], BACKUP_SQL_TEST, env=THROWAWAY, expect="restore_to_latest_brings_back"),
         case("TB9 the tail named so the copy off the PC skips it", [(BPROCS, "SET @tail = CONCAT(@Dir, @Db, N'_LOG_',", "SET @tail = CONCAT(@Dir, @Db, N'_TAIL_',")], BACKUP_SQL_TEST, env=THROWAWAY, expect="restore_to_latest_brings_back"),
+        # tradingctl account add-virtual (before B54).
+        case("AA1 a second Virtual account allowed", [(SACC, "IF EXISTS (SELECT 1 FROM trd.Account WHERE Env = 'VIRTUAL')", "IF 1 = 0")], ACCT_TEST),
+        case("AA2 the Paper and Live limits for a Virtual account", [(CA, "risk::Limits::virtual_defaults(v.starting_cad)", "risk::Limits::broker_defaults(v.starting_cad)")], ACCT_TEST),
+        case("AA3 the audit row under another name", [(SACC, "@Action = 'ACCOUNT_CREATED'", "@Action = 'ACCOUNT_ADDED'")], ACCT_TEST),
+        case("AA4 a capital to the tenth of a cent", [(CA, "cad.scale() > 2", "cad.scale() > 3")], ACCT_TEST),
+        case("AA5 a capital with thousands commas refused", [(CA, ".replace(',', \"\")", ".replace(';', \"\")")], ACCT_TEST),
+        case("AA6 a capital of 0 accepted", [(CA, "if cad <= Decimal::ZERO ||", "if cad < Decimal::ZERO ||")], ACCT_TEST),
     ],
     "tradingtask": [
         # Phase 0's command line (B11): the version line the release script checks, and nothing else accepted.
