@@ -2127,3 +2127,283 @@ async fn halts_and_the_telegram_chat_on_real_rows_as_the_service() {
     drop(dir);
     db.drop_db().await;
 }
+
+const SCANNER_FIXTURES: &str = "
+DECLARE @today DATE = CAST(SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Eastern Standard Time' AS DATE);
+INSERT trd.ScannerSuggestion (SuggestionId, BotId, Env, TradingDate, InstrumentId, ScanCode, ScanRank, MetricsJson, Reason)
+VALUES
+ ('00000000-0000-0000-0005-000000000001', '00000000-0000-0000-0003-000000000001', 'VIRTUAL', @today,
+  '00000000-0000-0000-0001-000000000001', 'HOT_BY_VOLUME', 1, N'{\"atrPct\":\"2.1\",\"earnDays\":-1}', N'Hot by volume #1'),
+ ('00000000-0000-0000-0005-000000000002', '00000000-0000-0000-0003-000000000001', 'VIRTUAL', @today,
+  '00000000-0000-0000-0001-000000000004', 'TOP_PERC_GAIN', 2, NULL, N'Top % gain #4'),
+ ('00000000-0000-0000-0005-000000000003', '00000000-0000-0000-0003-000000000002', 'PAPER', @today,
+  '00000000-0000-0000-0001-000000000002', 'HOT_BY_VOLUME', 1, NULL, N'Hot by volume #2');";
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_scanner_earnings_and_corporate_action_routes_on_real_rows_as_the_service() {
+    let db = TestDb::create("scanner").await;
+    let mut admin = db.admin().await;
+    batch(&mut admin, FIXTURES).await;
+    batch(&mut admin, STOCK_FIXTURES).await;
+    batch(&mut admin, SCANNER_FIXTURES).await;
+    drop(admin);
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let pool = db.engine_pool().await;
+    let st = api::Api::new(SqlBackend::new(pool.clone()), config());
+    let c = signed_in(&api::router(st.clone(), true)).await;
+    let fresh = || {
+        let mut f = api::Api::new(SqlBackend::new(pool.clone()), config());
+        f.sessions = st.sessions.clone();
+        api::router(f, true)
+    };
+    let call = |method: &'static str, uri: String, body: String| {
+        let (app, c) = (fresh(), c.clone());
+        async move { send(&app, browser(method, &uri, Some(&c), &body)).await }
+    };
+    let s1 = "00000000-0000-0000-0005-000000000001";
+    let s2 = "00000000-0000-0000-0005-000000000002";
+    let s3 = "00000000-0000-0000-0005-000000000003";
+    let aapl = "00000000-0000-0000-0001-000000000001";
+    let shop = "00000000-0000-0000-0001-000000000002";
+
+    // The list, this environment's only.
+    let a = call(
+        "GET",
+        "/api/v1/env/virtual/scanner/suggestions".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let list = a.json["suggestions"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{}", a.text);
+    assert_eq!(
+        (
+            &list[0]["stock"]["symbol"],
+            &list[0]["metrics"]["atrPct"],
+            &list[1]["metrics"]
+        ),
+        (
+            &serde_json::json!("AAPL"),
+            &serde_json::json!("2.1"),
+            &serde_json::Value::Null
+        )
+    );
+    assert_eq!(
+        (&a.json["universeCount"], &a.json["universeCap"]),
+        (&serde_json::json!(0), &serde_json::json!(45))
+    );
+
+    // The cap through the settings: 1 stock.
+    let settings = call(
+        "GET",
+        "/api/v1/env/virtual/scanner/settings".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(settings.status, StatusCode::OK, "{}", settings.text);
+    let mut body = settings.json.clone();
+    body["universeCap"] = serde_json::json!(1);
+    body["minPriceUsd"] = serde_json::json!("7.5");
+    let a = call(
+        "PUT",
+        "/api/v1/env/virtual/scanner/settings".into(),
+        body.to_string(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(
+        (&a.json["universeCap"], &a.json["minPriceUsd"]),
+        (&serde_json::json!(1), &serde_json::json!("7.5"))
+    );
+    let paper = call(
+        "GET",
+        "/api/v1/env/paper/scanner/settings".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        (&paper.json["universeCap"], &paper.json["minPriceUsd"]),
+        (&serde_json::json!(1), &serde_json::json!("5"))
+    );
+
+    // Approve AAPL for the day; MSFT is then over the cap; Paper's suggestion is Paper's.
+    let approve = |s: &'static str, env: &'static str, scope: &'static str| {
+        call(
+            "POST",
+            format!("/api/v1/env/{env}/scanner/suggestions/{s}/approve"),
+            format!(r#"{{"scope":"{scope}","canMonitor":true,"canTrade":true}}"#),
+        )
+    };
+    let a = approve(s1, "virtual", "day").await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    assert_eq!(a.json["scope"], "day");
+    let a = approve(s1, "virtual", "standing").await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    assert!(a.text.contains("approved day"), "{}", a.text);
+    let a = approve(s2, "virtual", "standing").await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    assert_eq!(
+        a.json["fields"],
+        serde_json::json!(["canMonitor"]),
+        "{}",
+        a.text
+    );
+    let a = approve(s3, "virtual", "day").await;
+    assert!(a.is(StatusCode::CONFLICT, "ENV_MISMATCH"), "{}", a.text);
+    let a = call(
+        "POST",
+        format!("/api/v1/env/paper/scanner/suggestions/{s3}/reject"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    let a = call(
+        "GET",
+        "/api/v1/env/virtual/scanner/suggestions".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(
+        (
+            &a.json["suggestions"][0]["status"],
+            &a.json["universeCount"]
+        ),
+        (&serde_json::json!("APPROVED_DAY"), &serde_json::json!(1))
+    );
+    let a = call("GET", "/api/v1/env/virtual/universe".into(), String::new()).await;
+    assert_eq!(a.json["entries"].as_array().unwrap().len(), 1, "{}", a.text);
+
+    // Earnings: yours, then withdrawn.
+    let soon = (chrono::Utc::now()
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive()
+        + chrono::Duration::days(3))
+    .to_string();
+    let a = call(
+        "POST",
+        "/api/v1/earnings".into(),
+        format!(r#"{{"instrumentId":"{aapl}","date":"{soon}","timing":"AMC"}}"#),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(
+        (&a.json["source"], &a.json["timing"]),
+        (&serde_json::json!("MANUAL"), &serde_json::json!("AMC"))
+    );
+    let a = call(
+        "GET",
+        format!("/api/v1/earnings?instrumentId={aapl}"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.json["dates"].as_array().unwrap().len(), 1, "{}", a.text);
+    assert_eq!(a.json["lastFetchUtc"], serde_json::Value::Null);
+    let a = call(
+        "POST",
+        "/api/v1/earnings".into(),
+        r#"{"instrumentId":"00000000-0000-0000-0001-000000000099","date":"2099-01-01","timing":"BMO"}"#.into(),
+    )
+    .await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+    let a = call(
+        "DELETE",
+        format!("/api/v1/earnings/{aapl}/{soon}"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    let a = call("GET", "/api/v1/earnings".into(), String::new()).await;
+    assert_eq!(a.json["dates"], serde_json::json!([]), "{}", a.text);
+    let a = call(
+        "DELETE",
+        format!("/api/v1/earnings/{aapl}/{soon}"),
+        String::new(),
+    )
+    .await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+
+    // Corporate actions.
+    let a = call(
+        "POST",
+        "/api/v1/corporate-actions".into(),
+        format!(
+            r#"{{"instrumentId":"{shop}","kind":"SPLIT","exDate":"2027-01-11","splitRatio":"10"}}"#
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    assert_eq!(a.json["splitRatio"], "10");
+    let a = call(
+        "POST",
+        "/api/v1/corporate-actions".into(),
+        format!(
+            r#"{{"instrumentId":"{aapl}","kind":"DIVIDEND","exDate":"2027-02-08","payDate":"2027-02-12","cashPerShare":"0.27","currency":"USD"}}"#
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    assert_eq!(a.json["cashPerShare"], "0.27");
+    let a = call(
+        "POST",
+        "/api/v1/corporate-actions".into(),
+        format!(
+            r#"{{"instrumentId":"{shop}","kind":"SPLIT","exDate":"2027-01-11","splitRatio":"2"}}"#
+        ),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    let a = call(
+        "GET",
+        "/api/v1/corporate-actions?from=2027-02-01".into(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(a.json.as_array().unwrap().len(), 1, "{}", a.text);
+    assert_eq!(a.json[0]["kind"], "DIVIDEND");
+
+    // Each change, audited by the service in the same transaction, and the chain whole.
+    let actions: Vec<String> = db
+        .admin()
+        .await
+        .simple_query("SELECT Action FROM ops.AuditLog WHERE Action NOT IN ('SIGN_IN', 'USER_CREATED') ORDER BY Seq")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "SCANNER_SETTINGS_CHANGED",
+            "UNIVERSE_CAP_CHANGED",
+            "UNIVERSE_APPROVED",
+            "SCANNER_REJECTED",
+            "EARNINGS_ENTERED",
+            "EARNINGS_WITHDRAWN",
+            "CORPORATE_ACTION_RECORDED",
+            "CORPORATE_ACTION_RECORDED",
+        ]
+    );
+    let a = call("POST", "/api/v1/audit/verify".into(), String::new()).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["firstBadSeq"], serde_json::Value::Null, "{}", a.text);
+}

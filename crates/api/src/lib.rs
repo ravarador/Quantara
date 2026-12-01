@@ -16,6 +16,7 @@ pub mod limits;
 pub mod problem;
 pub mod review;
 pub mod routes;
+pub mod scanner;
 pub mod server;
 pub mod sql;
 pub mod status;

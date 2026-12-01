@@ -94,6 +94,30 @@ pub async fn universe_cap(c: &mut Client) -> Result<i32, StoreError> {
         .ok_or(StoreError::Shape("the universe cap"))
 }
 
+/// The day's universe (UNI-5): how many stocks are monitored on `day` (today in New York when `None`) across every
+/// environment, standing or for that day, and the cap.
+pub async fn universe_size(
+    c: &mut Client,
+    day: Option<NaiveDate>,
+) -> Result<(i32, i32), StoreError> {
+    let today = stocks::today();
+    let sql = format!(
+        "DECLARE @day DATE = ISNULL(@P1, {today});
+         SELECT (SELECT COUNT(DISTINCT InstrumentId) FROM trd.UniverseEntry
+                 WHERE RevokedUtc IS NULL AND CanMonitor = 1 AND (Scope = 'STANDING' OR TradingDate = @day)),
+                {cap};",
+        cap = stocks::cap_sql()
+    );
+    let r = one(c, &sql, &[&day])
+        .await?
+        .ok_or(StoreError::Shape("the universe's size"))?;
+    let n = |i: usize| {
+        r.get::<i32, _>(i)
+            .ok_or(StoreError::Shape("the universe's size"))
+    };
+    Ok((n(0)?, n(1)?))
+}
+
 /// A listing the scanner found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found<'a> {

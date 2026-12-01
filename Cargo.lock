@@ -78,6 +78,7 @@ dependencies = [
  "futures-util",
  "gates",
  "http-body-util",
+ "marketdata",
  "notify",
  "ops",
  "risk",

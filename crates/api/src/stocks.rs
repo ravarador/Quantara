@@ -6,7 +6,9 @@
 //! places, cancels or sells anything: taking a stock off a list or revoking it leaves its orders and positions as they
 //! are (UNI-2), and an open position is still managed to its exit (Doc 4, 4.4).
 
-use crate::backend::{ApprovalWrite, Approved, Backend, IdKind, ListChange, PriceBar, StockWrite};
+use crate::backend::{
+    ApprovalWrite, Approved, Backend, Changed, IdKind, ListChange, PriceBar, StockWrite,
+};
 use crate::problem::ApiError;
 use crate::review;
 use crate::routes::{Authed, Body, bad_query, code_of, date_of, env_of, given, id_of, missing};
@@ -29,7 +31,7 @@ pub const SEARCH_LIMIT: usize = 20;
 /// The longest search text.
 pub const MAX_QUERY: usize = 50;
 
-fn params(
+pub(crate) fn params(
     q: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Result<HashMap<String, String>, ApiError> {
     q.map(|Query(q)| q)
@@ -57,7 +59,7 @@ fn text_of(field: &str, what: &str, v: &str, max: usize) -> Result<String, (Stri
 }
 
 /// A refusal of some of a body's fields (422), each with what is wrong with it.
-fn refused(problems: Vec<(String, String)>) -> ApiError {
+pub(crate) fn refused(problems: Vec<(String, String)>) -> ApiError {
     let detail = problems
         .iter()
         .map(|(_, p)| capitalized(p))
@@ -288,7 +290,7 @@ pub async fn remove_from_watchlist<B: Backend>(
     )
 }
 
-fn entry_of(env: Env, e: UniverseEntry) -> Result<UniverseEntry, ApiError> {
+pub(crate) fn entry_of(env: Env, e: UniverseEntry) -> Result<UniverseEntry, ApiError> {
     if e.env == env {
         Ok(e)
     } else {
@@ -324,7 +326,18 @@ pub async fn universe<B: Backend>(
     }))
 }
 
-fn needs_monitor(can_monitor: bool, can_trade: bool) -> Result<(), ApiError> {
+/// The universe cap's refusal (UNI-5): monitoring one more stock that day would pass it.
+pub(crate) fn universe_full(cap: i32) -> ApiError {
+    refused(vec![(
+        "canMonitor".into(),
+        format!(
+            "the universe is full: {cap} stocks are monitored that day across the three environments. Revoke one, \
+             turn its monitoring off, or raise the cap in the scanner's settings"
+        ),
+    )])
+}
+
+pub(crate) fn needs_monitor(can_monitor: bool, can_trade: bool) -> Result<(), ApiError> {
     if can_trade && !can_monitor {
         return Err(refused(vec![(
             "canTrade".into(),
@@ -392,6 +405,7 @@ pub async fn approve<B: Backend>(
                 None => "this bot already has a standing approval for this stock".into(),
             },
         )])),
+        Approved::Full(cap) => Err(universe_full(cap)),
     }
 }
 
@@ -409,13 +423,16 @@ pub async fn set_permissions<B: Backend>(
         .set_permissions(&a.username, env, entry, req.can_monitor, req.can_trade)
         .await?
     {
-        Some(e) => {
-            let e = entry_of(env, e)?;
+        Changed::Done(e) => {
+            let e = entry_of(env, *e)?;
             tracing::info!(event = "UNIVERSE_CHANGED", env = env.as_path(), symbol = %e.stock.symbol,
                 can_monitor = e.can_monitor, can_trade = e.can_trade, "an approval's permissions were set");
             Ok(Json(e))
         }
-        None => Err(missing(&st, env, IdKind::UniverseEntry, entry, "approval").await),
+        Changed::NoSuchEntry => {
+            Err(missing(&st, env, IdKind::UniverseEntry, entry, "approval").await)
+        }
+        Changed::Full(cap) => Err(universe_full(cap)),
     }
 }
 
