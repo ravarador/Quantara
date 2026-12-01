@@ -772,6 +772,29 @@ async fn delayed_prices_and_a_lost_link_make_the_instruments_stale() {
 }
 
 #[tokio::test]
+async fn a_stock_without_a_live_data_subscription_is_stale() {
+    let s = stand_in().await;
+    let (_c, clock) = TestClock::starting(t0());
+    let feed = connect(&s, clock).await;
+    let mut aapl = feed.subscribe(&sym("AAPL")).await.unwrap();
+    until("the request", || {
+        s.book.lock().unwrap().market_data.len() == 1
+    })
+    .await;
+    // As the paper Gateway sent it before the account had market data subscriptions.
+    s.code(
+        s.req_id("AAPL"),
+        10089,
+        "Requested market data requires additional subscription for API. See link in 'Market Data Connections' dialog for more details.Delayed market data is available.AAPL NASDAQ.NMS/TOP/ALL",
+    );
+    next_where(&mut aapl, |e| {
+        matches!(e, MarketEvent::Stale { .. }).then_some(())
+    })
+    .await;
+    s.no_orders();
+}
+
+#[tokio::test]
 async fn after_1101_every_request_is_sent_again() {
     let s = stand_in().await;
     let (_c, clock) = TestClock::starting(t0());
