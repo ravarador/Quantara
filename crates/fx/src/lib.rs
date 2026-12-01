@@ -1,14 +1,5 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Outside data over HTTP that isn't the broker's (Doc 14, 14.3: only `ai`, `fx` and `notify` speak HTTP).
+//!
+//! * [`alphavantage`]: Alpha Vantage's EARNINGS_CALENDAR, once a trading day at 8:00 ET (Doc 8, 8.11).
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod alphavantage;

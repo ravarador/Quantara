@@ -26,6 +26,11 @@ pending: Array<LimitSet>,
 defaults: LimitValues | null, };
 
 /**
+ * A split or a dividend (Doc 9, 9.7), entered by hand.
+ */
+export type ActionKind = "SPLIT" | "DIVIDEND";
+
+/**
  * A condition holds for a while and clears by itself; an event happened once and shows until you acknowledge it.
  */
 export type AlertKind = "condition" | "event";
@@ -241,9 +246,41 @@ ageMs: number | null, ttlMs: number, };
 export type CheckState = "healthy" | "degraded" | "down" | "missing" | "stale" | "fromTheFuture";
 
 /**
+ * `trd.CorporateAction`.
+ */
+export type CorporateAction = { actionId: string, stock: Stock, kind: ActionKind, exDate: string, payDate: string | null, 
+/**
+ * New shares for each old one, for a split: 4 for a 4-for-1, 0.1 for a 1-for-10.
+ */
+splitRatio: string | null, cashPerShare: string | null, currency: string | null, source: string, recordedUtc: string, };
+
+/**
  * The trades that closed on one New York session date.
  */
 export type DayPnl = { date: string, trades: number, netCad: string, };
+
+/**
+ * One earnings date in force (Doc 8, 8.11): the feed's, or one you entered (`MANUAL`), which wins.
+ */
+export type EarningsDate = { stock: Stock, date: string, timing: EarningsTiming, 
+/**
+ * `ALPHAVANTAGE` or `MANUAL`.
+ */
+source: string, retrievedUtc: string, };
+
+/**
+ * `GET /api/v1/earnings?from=&instrumentId=`: the dates in force from `from` (today in New York) on.
+ */
+export type EarningsList = { from: string, dates: Array<EarningsDate>, 
+/**
+ * When the feed last answered, and whether its newest fetch failed.
+ */
+lastFetchUtc: string | null, lastFetchFailed: boolean, };
+
+/**
+ * When a release comes (`ref.EarningsEvent.Timing`): before the open, after the close, or not known.
+ */
+export type EarningsTiming = "BMO" | "AMC" | "UNKNOWN";
 
 /**
  * An environment, as the paths spell it (`/api/v1/env/{env}/...`).
@@ -482,6 +519,16 @@ export type Me = { username: string, pinLockedUntilUtc: string | null, };
 export type NewApproval = { botId: string, instrumentId: string, scope: Scope, date?: string, canMonitor: boolean, canTrade: boolean, };
 
 /**
+ * `POST /api/v1/corporate-actions`: a split needs its ratio, a dividend its cash per share, currency and pay date.
+ */
+export type NewCorporateAction = { instrumentId: string, kind: ActionKind, exDate: string, payDate?: string, splitRatio?: string, cashPerShare?: string, currency?: string, };
+
+/**
+ * `POST /api/v1/earnings`: a date you enter or correct, with its timing.
+ */
+export type NewEarnings = { instrumentId: string, date: string, timing: EarningsTiming, };
+
+/**
  * `POST /api/v1/instruments`: a stock entered by hand, until IBKR's contract search fills them in (Phase 3).
  */
 export type NewStock = { symbol: string, exchange: string, currency: string, name?: string, };
@@ -539,6 +586,12 @@ export type ResumeRequest = { scope: HaltScope, pin?: string, };
  * the result of each day. `total.totals` equals the journal's `totals` for the same filters (criterion 10).
  */
 export type Review = { env: Env, filters: TradeFilters, groupBy: GroupBy, total: Stats, groups: Array<Group>, daily: Array<DayPnl>, };
+
+/**
+ * The scanner's filters for one environment (`$.scanner` in its settings), and the universe cap that all three share
+ * (`$.universe.cap` in the GLOBAL settings, UNI-5).
+ */
+export type ScannerSettings = { scanCodes: Array<string>, location: string, minPriceUsd: string, maxPriceUsd: string, minAvgDollarVolumeUsd: string, minAtrPct: string, maxAtrPct: string, skipEarningsWithinDays: number, maxSuggestions: number, universeCap: number, };
 
 /**
  * How long an approval lasts: one New York trading day, or until you revoke it.
@@ -650,6 +703,46 @@ more: boolean, };
  * `PUT /api/v1/secrets/{name}`: the value, sent once and encrypted at once, with the PIN.
  */
 export type StoreSecret = { value: string, pin?: string, };
+
+/**
+ * One of the scanner's suggestions (UNI-4): a stock it found for one bot on one New York trading day, waiting for
+ * your approval. Nothing is monitored or traded until you approve it.
+ */
+export type Suggestion = { suggestionId: string, env: Env, botId: string, botName: string, tradingDate: string, stock: Stock, 
+/**
+ * The scan that ranked it best, such as `HOT_BY_VOLUME`.
+ */
+scanCode: string, 
+/**
+ * Its place in the bot's list, 1 first.
+ */
+rank: number, 
+/**
+ * What the scanner measured: price, 20-day averages, the 14-day ATR, trading days to earnings and the scans.
+ */
+metrics: Record<string, unknown> | null, 
+/**
+ * Why it was suggested, in words.
+ */
+reason: string, 
+/**
+ * `PENDING`, `APPROVED_DAY`, `APPROVED_STANDING`, `REJECTED` or `EXPIRED`.
+ */
+status: string, decidedUtc: string | null, createdUtc: string, };
+
+/**
+ * `POST /api/v1/env/{env}/scanner/suggestions/{id}/approve`: for its own day or standing, with both permissions.
+ */
+export type SuggestionApproval = { scope: Scope, canMonitor: boolean, canTrade: boolean, };
+
+/**
+ * `GET /api/v1/env/{env}/scanner/suggestions?date=`: the day's list, each bot's best first.
+ */
+export type SuggestionsView = { env: Env, date: string, today: string, suggestions: Array<Suggestion>, 
+/**
+ * The stocks monitored that day across every environment, and the cap (UNI-5).
+ */
+universeCount: number, universeCap: number, };
 
 /**
  * The chat alerts go to.

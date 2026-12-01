@@ -1332,3 +1332,227 @@ impl std::fmt::Debug for ArmRequest {
         write!(f, "ArmRequest {{ confirm: {:?}, pin: *** }}", self.confirm)
     }
 }
+
+/// One of the scanner's suggestions (UNI-4): a stock it found for one bot on one New York trading day, waiting for
+/// your approval. Nothing is monitored or traded until you approve it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct Suggestion {
+    pub suggestion_id: Uuid,
+    pub env: Env,
+    pub bot_id: Uuid,
+    pub bot_name: String,
+    #[ts(type = "string")]
+    pub trading_date: NaiveDate,
+    pub stock: Stock,
+    /// The scan that ranked it best, such as `HOT_BY_VOLUME`.
+    pub scan_code: String,
+    /// Its place in the bot's list, 1 first.
+    pub rank: i32,
+    /// What the scanner measured: price, 20-day averages, the 14-day ATR, trading days to earnings and the scans.
+    #[ts(type = "Record<string, unknown> | null")]
+    pub metrics: Option<serde_json::Value>,
+    /// Why it was suggested, in words.
+    pub reason: String,
+    /// `PENDING`, `APPROVED_DAY`, `APPROVED_STANDING`, `REJECTED` or `EXPIRED`.
+    pub status: String,
+    pub decided_utc: Option<DateTime<Utc>>,
+    pub created_utc: DateTime<Utc>,
+}
+
+/// `GET /api/v1/env/{env}/scanner/suggestions?date=`: the day's list, each bot's best first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct SuggestionsView {
+    pub env: Env,
+    #[ts(type = "string")]
+    pub date: NaiveDate,
+    #[ts(type = "string")]
+    pub today: NaiveDate,
+    pub suggestions: Vec<Suggestion>,
+    /// The stocks monitored that day across every environment, and the cap (UNI-5).
+    pub universe_count: i32,
+    pub universe_cap: i32,
+}
+
+/// `POST /api/v1/env/{env}/scanner/suggestions/{id}/approve`: for its own day or standing, with both permissions.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct SuggestionApproval {
+    pub scope: Scope,
+    pub can_monitor: bool,
+    pub can_trade: bool,
+}
+
+/// When a release comes (`ref.EarningsEvent.Timing`): before the open, after the close, or not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum EarningsTiming {
+    #[serde(rename = "BMO")]
+    BeforeOpen,
+    #[serde(rename = "AMC")]
+    AfterClose,
+    #[serde(rename = "UNKNOWN")]
+    Unknown,
+}
+
+impl EarningsTiming {
+    pub const fn db_name(self) -> &'static str {
+        match self {
+            EarningsTiming::BeforeOpen => "BMO",
+            EarningsTiming::AfterClose => "AMC",
+            EarningsTiming::Unknown => "UNKNOWN",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Option<EarningsTiming> {
+        match s {
+            "BMO" => Some(EarningsTiming::BeforeOpen),
+            "AMC" => Some(EarningsTiming::AfterClose),
+            "UNKNOWN" => Some(EarningsTiming::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// One earnings date in force (Doc 8, 8.11): the feed's, or one you entered (`MANUAL`), which wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct EarningsDate {
+    pub stock: Stock,
+    #[ts(type = "string")]
+    pub date: NaiveDate,
+    pub timing: EarningsTiming,
+    /// `ALPHAVANTAGE` or `MANUAL`.
+    pub source: String,
+    pub retrieved_utc: DateTime<Utc>,
+}
+
+/// `GET /api/v1/earnings?from=&instrumentId=`: the dates in force from `from` (today in New York) on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct EarningsList {
+    #[ts(type = "string")]
+    pub from: NaiveDate,
+    pub dates: Vec<EarningsDate>,
+    /// When the feed last answered, and whether its newest fetch failed.
+    pub last_fetch_utc: Option<DateTime<Utc>>,
+    pub last_fetch_failed: bool,
+}
+
+/// `POST /api/v1/earnings`: a date you enter or correct, with its timing.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct NewEarnings {
+    pub instrument_id: Uuid,
+    #[ts(type = "string")]
+    pub date: NaiveDate,
+    pub timing: EarningsTiming,
+}
+
+/// A split or a dividend (Doc 9, 9.7), entered by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "UPPERCASE")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum ActionKind {
+    Split,
+    Dividend,
+}
+
+impl ActionKind {
+    pub const fn db_name(self) -> &'static str {
+        match self {
+            ActionKind::Split => "SPLIT",
+            ActionKind::Dividend => "DIVIDEND",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Option<ActionKind> {
+        match s {
+            "SPLIT" => Some(ActionKind::Split),
+            "DIVIDEND" => Some(ActionKind::Dividend),
+            _ => None,
+        }
+    }
+}
+
+/// `trd.CorporateAction`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CorporateAction {
+    pub action_id: Uuid,
+    pub stock: Stock,
+    pub kind: ActionKind,
+    #[ts(type = "string")]
+    pub ex_date: NaiveDate,
+    #[ts(type = "string | null")]
+    pub pay_date: Option<NaiveDate>,
+    /// New shares for each old one, for a split: 4 for a 4-for-1, 0.1 for a 1-for-10.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub split_ratio: Option<Decimal>,
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub cash_per_share: Option<Decimal>,
+    pub currency: Option<String>,
+    pub source: String,
+    pub recorded_utc: DateTime<Utc>,
+}
+
+/// `POST /api/v1/corporate-actions`: a split needs its ratio, a dividend its cash per share, currency and pay date.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct NewCorporateAction {
+    pub instrument_id: Uuid,
+    pub kind: ActionKind,
+    #[ts(type = "string")]
+    pub ex_date: NaiveDate,
+    #[serde(default)]
+    #[ts(optional, type = "string")]
+    pub pay_date: Option<NaiveDate>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[ts(optional, type = "string")]
+    pub split_ratio: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[ts(optional, type = "string")]
+    pub cash_per_share: Option<Decimal>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub currency: Option<String>,
+}
+
+/// The scanner's filters for one environment (`$.scanner` in its settings), and the universe cap that all three share
+/// (`$.universe.cap` in the GLOBAL settings, UNI-5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ScannerSettings {
+    pub scan_codes: Vec<String>,
+    pub location: String,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min_price_usd: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_price_usd: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min_avg_dollar_volume_usd: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min_atr_pct: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_atr_pct: Decimal,
+    pub skip_earnings_within_days: u32,
+    pub max_suggestions: u32,
+    pub universe_cap: i32,
+}

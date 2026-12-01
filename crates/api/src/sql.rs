@@ -1,17 +1,20 @@
 //! The backend on the database, through the service's own login (`app_engine`).
 
 use crate::backend::{
-    ApprovalWrite, Approved, ArmingWrite, Backend, BackendError, ChainCheck, HaltRecord, HaltWrite,
-    IdKind, LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Res, StockWrite, StoredDay,
-    StoredSet, StoredTrade, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot, UserRecord,
-    WrittenSet,
+    ActionRecorded, ActionWrite, ApprovalWrite, Approved, ArmingWrite, Backend, BackendError,
+    ChainCheck, Changed, Decided, Decision, EarningsChange, EarningsSnapshot, HaltRecord,
+    HaltWrite, IdKind, LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Res, StockWrite,
+    StoredDay, StoredSet, StoredTrade, SuggestionSnapshot, TelegramChat, TelegramStatus,
+    TradeQuery, UniverseSnapshot, UserRecord, WrittenSet,
 };
 use crate::types::{
-    Account, AuditEntry, BotRef, Env, Interval, Order, Scope, Stock, UniverseEntry, WatchItem,
-    Watchlist,
+    Account, ActionKind, AuditEntry, BotRef, CorporateAction, EarningsDate, EarningsTiming, Env,
+    Interval, Order, Scope, Stock, Suggestion, UniverseEntry, WatchItem, Watchlist,
 };
 use chrono::{DateTime, NaiveDate, Utc};
-use store::{Pool, StoreError, alerts, halts, journal, limits, stocks, tables, views};
+use store::{
+    Pool, StoreError, alerts, earnings, halts, journal, limits, scanner, stocks, tables, views,
+};
 use uuid::Uuid;
 
 pub struct SqlBackend {
@@ -87,6 +90,73 @@ fn account_from(a: views::Account) -> Res<Account> {
         starting_capital: a.starting_capital,
         status: a.status,
         created_utc: a.created_utc,
+    })
+}
+
+fn suggestion_from(s: scanner::Suggestion) -> Res<Suggestion> {
+    let metrics = s
+        .metrics_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| BackendError::Failed(format!("a suggestion's MetricsJson: {e}")))?;
+    Ok(Suggestion {
+        suggestion_id: Uuid::from_u128(s.suggestion_id),
+        env: env_from_db(&s.env)?,
+        bot_id: Uuid::from_u128(s.bot_id),
+        bot_name: s.bot_name,
+        trading_date: s.trading_date,
+        stock: stock_from(s.instrument),
+        scan_code: s.scan_code,
+        rank: s.rank,
+        metrics,
+        reason: s.reason,
+        status: s.status,
+        decided_utc: s.decided_utc,
+        created_utc: s.created_utc,
+    })
+}
+
+fn earnings_from(e: earnings::Earnings) -> Res<EarningsDate> {
+    Ok(EarningsDate {
+        timing: EarningsTiming::from_db(&e.timing).ok_or_else(|| {
+            BackendError::Failed(format!(
+                "unknown earnings timing {:?} in the database",
+                e.timing
+            ))
+        })?,
+        stock: stock_from(e.instrument),
+        date: e.date,
+        source: e.source,
+        retrieved_utc: e.retrieved_utc,
+    })
+}
+
+fn entered_from(r: earnings::Entered) -> Res<EarningsChange> {
+    Ok(match r {
+        earnings::Entered::Done(e) => EarningsChange::Done(Box::new(earnings_from(*e)?)),
+        earnings::Entered::NoSuchStock => EarningsChange::NoSuchStock,
+        earnings::Entered::NoSuchDate => EarningsChange::NoSuchDate,
+    })
+}
+
+fn action_from(a: earnings::CorporateAction) -> Res<CorporateAction> {
+    Ok(CorporateAction {
+        action_id: Uuid::from_u128(a.action_id),
+        kind: ActionKind::from_db(&a.kind).ok_or_else(|| {
+            BackendError::Failed(format!(
+                "unknown corporate action {:?} in the database",
+                a.kind
+            ))
+        })?,
+        stock: stock_from(a.instrument),
+        ex_date: a.ex_date,
+        pay_date: a.pay_date,
+        split_ratio: a.split_ratio.map(|d| d.normalize()),
+        cash_per_share: a.cash_per_share.map(|d| d.normalize()),
+        currency: a.currency,
+        source: a.source,
+        recorded_utc: a.recorded_utc,
     })
 }
 
@@ -184,6 +254,7 @@ impl Backend for SqlBackend {
             IdKind::Intent => views::Kind::Intent,
             IdKind::Bot => views::Kind::Bot,
             IdKind::UniverseEntry => views::Kind::UniverseEntry,
+            IdKind::Suggestion => views::Kind::Suggestion,
         };
         let env = with_conn!(self, c => views::owner(c, k, id.as_u128()))?;
         env.as_deref().map(env_from_db).transpose()
@@ -446,6 +517,7 @@ impl Backend for SqlBackend {
             stocks::Approved::NoSuchBot => Approved::NoSuchBot,
             stocks::Approved::NoSuchStock => Approved::NoSuchStock,
             stocks::Approved::PastDay => Approved::PastDay,
+            stocks::Approved::Full(cap) => Approved::Full(cap),
         })
     }
 
@@ -456,10 +528,14 @@ impl Backend for SqlBackend {
         entry: Uuid,
         can_monitor: bool,
         can_trade: bool,
-    ) -> Res<Option<UniverseEntry>> {
+    ) -> Res<Changed> {
         let e = with_conn!(self, c => stocks::set_permissions(
             c, username, env.domain().as_str(), entry.as_u128(), can_monitor, can_trade))?;
-        e.map(entry_from).transpose()
+        Ok(match e {
+            stocks::Changed::Done(e) => Changed::Done(Box::new(entry_from(*e)?)),
+            stocks::Changed::NoSuchEntry => Changed::NoSuchEntry,
+            stocks::Changed::Full(cap) => Changed::Full(cap),
+        })
     }
 
     async fn revoke(&self, username: &str, env: Env, entry: Uuid) -> Res<bool> {
@@ -493,6 +569,127 @@ impl Backend for SqlBackend {
                 label: b.label,
             })
             .collect())
+    }
+
+    async fn suggestions(&self, env: Env, date: Option<NaiveDate>) -> Res<SuggestionSnapshot> {
+        let (day, today, list) =
+            with_conn!(self, c => scanner::suggestions(c, env.domain().as_str(), date))?;
+        let (count, cap) = with_conn!(self, c => scanner::universe_size(c, Some(day)))?;
+        Ok(SuggestionSnapshot {
+            date: day,
+            today,
+            suggestions: list
+                .into_iter()
+                .map(suggestion_from)
+                .collect::<Res<Vec<_>>>()?,
+            universe_count: count,
+            universe_cap: cap,
+        })
+    }
+
+    async fn decide(&self, d: &Decision) -> Res<Decided> {
+        let env = d.env.domain().as_str();
+        let id = d.suggestion_id.as_u128();
+        let r = match d.approve {
+            Some((standing, can_monitor, can_trade)) => {
+                with_conn!(self, c => scanner::approve_suggestion(
+                c, &d.username, env, id, standing, can_monitor, can_trade))?
+            }
+            None => with_conn!(self, c => scanner::reject_suggestion(c, &d.username, env, id))?,
+        };
+        Ok(match r {
+            scanner::Decided::Approved(e) => Decided::Approved(Box::new(entry_from(*e)?)),
+            scanner::Decided::Rejected => Decided::Rejected,
+            scanner::Decided::NoSuchSuggestion => Decided::NoSuchSuggestion,
+            scanner::Decided::NotPending(s) => Decided::NotPending(s),
+            scanner::Decided::PastDay => Decided::PastDay,
+            scanner::Decided::Already => Decided::Already,
+            scanner::Decided::Full(cap) => Decided::Full(cap),
+        })
+    }
+
+    async fn earnings(
+        &self,
+        from: Option<NaiveDate>,
+        instrument: Option<Uuid>,
+    ) -> Res<EarningsSnapshot> {
+        let from = from.unwrap_or_else(|| crate::review::session_date(Utc::now()));
+        let ids = instrument.map(|i| vec![i.as_u128()]);
+        let rows = with_conn!(self, c => earnings::upcoming(c, from, ids.as_deref()))?;
+        let fetches = with_conn!(self, c => earnings::fetches(c, 1))?;
+        Ok(EarningsSnapshot {
+            from,
+            dates: rows
+                .into_iter()
+                .map(earnings_from)
+                .collect::<Res<Vec<_>>>()?,
+            last_fetch: fetches.first().copied(),
+        })
+    }
+
+    async fn enter_earnings(
+        &self,
+        username: &str,
+        instrument: Uuid,
+        date: NaiveDate,
+        timing: EarningsTiming,
+    ) -> Res<EarningsChange> {
+        if date < crate::review::session_date(Utc::now()) {
+            return Ok(EarningsChange::PastDay);
+        }
+        let r = with_conn!(self, c => earnings::enter(
+            c, username, instrument.as_u128(), date, timing.db_name()))?;
+        entered_from(r)
+    }
+
+    async fn withdraw_earnings(
+        &self,
+        username: &str,
+        instrument: Uuid,
+        date: NaiveDate,
+    ) -> Res<EarningsChange> {
+        let r = with_conn!(self, c => earnings::withdraw(c, username, instrument.as_u128(), date))?;
+        entered_from(r)
+    }
+
+    async fn corporate_actions(&self, from: Option<NaiveDate>) -> Res<Vec<CorporateAction>> {
+        let rows = with_conn!(self, c => earnings::actions(c, from))?;
+        rows.into_iter().map(action_from).collect()
+    }
+
+    async fn record_action(&self, w: &ActionWrite) -> Res<ActionRecorded> {
+        let a = earnings::NewAction {
+            username: &w.username,
+            instrument_id: w.instrument_id.as_u128(),
+            kind: w.kind.db_name(),
+            ex_date: w.ex_date,
+            pay_date: w.pay_date,
+            split_ratio: w.split_ratio,
+            cash_per_share: w.cash_per_share,
+            currency: w.currency.as_deref(),
+        };
+        Ok(
+            match with_conn!(self, c => earnings::record_action(c, &a))? {
+                earnings::Recorded::Done(a) => ActionRecorded::Done(Box::new(action_from(*a)?)),
+                earnings::Recorded::Already => ActionRecorded::Already,
+                earnings::Recorded::NoSuchStock => ActionRecorded::NoSuchStock,
+            },
+        )
+    }
+
+    async fn settings_part(&self, scope: &str, path: &str) -> Res<Option<String>> {
+        with_conn!(self, c => scanner::settings_part(c, scope, path))
+    }
+
+    async fn save_settings_part(
+        &self,
+        username: &str,
+        scope: &str,
+        path: &str,
+        json: &str,
+        action: &str,
+    ) -> Res<()> {
+        with_conn!(self, c => scanner::save_settings_part(c, username, scope, path, json, action))
     }
 
     async fn latest_pin_set(&self) -> Res<Option<i64>> {

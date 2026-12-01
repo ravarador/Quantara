@@ -22,7 +22,8 @@
 //! - [`reconcile`] matches saved intents with what IBKR reports after a restart and while trading;
 //! - [`protect`] decides what happens when a stop isn't confirmed, and never lets two sells cover the same shares;
 //! - [`cash`] keeps Paper and Live entries inside the USD that both the ledger and IBKR report;
-//! - [`settings`] checks IB Gateway's own settings at connect.
+//! - [`settings`] checks IB Gateway's own settings at connect;
+//! - [`scan`] runs IBKR's market scanner and reads daily bars for the 8:30 scanner list (B52).
 
 pub mod adapter;
 pub mod bars;
@@ -39,6 +40,7 @@ pub mod pacing;
 pub mod paper;
 pub mod protect;
 pub mod reconcile;
+pub mod scan;
 pub mod settings;
 pub mod stream;
 pub mod ticks;

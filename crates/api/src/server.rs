@@ -9,6 +9,7 @@ use crate::backend::Backend;
 use crate::halts;
 use crate::problem::ApiError;
 use crate::routes;
+use crate::scanner;
 use crate::status::Monitor;
 use crate::stocks;
 use crate::telegram;
@@ -275,6 +276,34 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         .route(
             "/v1/env/{env}/universe/{entry_id}",
             put(stocks::set_permissions::<B>).delete(stocks::revoke::<B>),
+        )
+        .route(
+            "/v1/env/{env}/scanner/suggestions",
+            get(scanner::suggestions::<B>),
+        )
+        .route(
+            "/v1/env/{env}/scanner/suggestions/{id}/approve",
+            post(scanner::approve::<B>),
+        )
+        .route(
+            "/v1/env/{env}/scanner/suggestions/{id}/reject",
+            post(scanner::reject::<B>),
+        )
+        .route(
+            "/v1/env/{env}/scanner/settings",
+            get(scanner::settings::<B>).put(scanner::save_settings::<B>),
+        )
+        .route(
+            "/v1/earnings",
+            get(scanner::earnings::<B>).post(scanner::enter::<B>),
+        )
+        .route(
+            "/v1/earnings/{instrument_id}/{date}",
+            delete(scanner::withdraw::<B>),
+        )
+        .route(
+            "/v1/corporate-actions",
+            get(scanner::actions::<B>).post(scanner::record::<B>),
         )
         .route("/v1/market/{symbol}/bars", get(stocks::bars::<B>))
         .route("/v1/market/{symbol}/quote", get(stocks::quote::<B>))

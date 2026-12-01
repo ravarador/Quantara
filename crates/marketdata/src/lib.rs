@@ -5,14 +5,18 @@
 //! * [`run`] runs it on a [`ports::MarketDataFeed`] (IBKR's, on client id 12 of the paper Gateway, in production)
 //!   and a [`ports::HistorySource`] for the backfill, and sends the engines their quotes, 1-minute bars, stale marks
 //!   and the MarketData check;
-//! * [`sink`] keeps bars and gaps in SQL Server through `store`.
+//! * [`sink`] keeps bars and gaps in SQL Server through `store`;
+//! * [`scanner`] makes the 8:30 list of suggestions for your approval (UNI-4), and [`earnings`] fetches the earnings
+//!   calendar at 8:00 (Doc 8, 8.11), both B52.
 //!
 //! The hub never places an order: it depends on no adapter (Doc 14, 14.3).
 
+pub mod earnings;
 pub mod hub;
 pub mod run;
+pub mod scanner;
 pub mod sink;
 
 pub use hub::{Hub, HubEvent, Settings, TooManyLines};
 pub use run::{Batch, Clock, Command, Counts, Followed, GapRow, Handle, Sink, SinkError, start};
-pub use sink::StoreSink;
+pub use sink::{StoreScan, StoreSink};

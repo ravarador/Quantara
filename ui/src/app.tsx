@@ -7,6 +7,7 @@ import { Health } from './pages/Health'
 import { Journal } from './pages/Journal'
 import { Overview } from './pages/Overview'
 import { Review } from './pages/Review'
+import { Scanner } from './pages/Scanner'
 import { Settings } from './pages/Settings'
 import { StockPage } from './pages/Stock'
 import { Stocks } from './pages/Stocks'
@@ -22,6 +23,7 @@ export const routes: RouteObject[] = [
       { path: 'alerts', element: <Alerts /> },
       { path: 'stocks', element: <Stocks /> },
       { path: 'stocks/:symbol', element: <StockPage /> },
+      { path: 'scanner', element: <Scanner /> },
       { path: 'journal', element: <Journal /> },
       { path: 'review', element: <Review /> },
       { path: 'health', element: <Health /> },

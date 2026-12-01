@@ -14,6 +14,7 @@ pub enum Kind {
     Intent,
     Bot,
     UniverseEntry,
+    Suggestion,
 }
 
 /// `trd.Account`.
@@ -164,6 +165,7 @@ pub async fn owner(c: &mut Client, kind: Kind, id: u128) -> Result<Option<String
         Kind::Intent => "SELECT Env FROM trd.OrderIntent WHERE IntentId = @P1;",
         Kind::Bot => "SELECT Env FROM trd.Bot WHERE BotId = @P1;",
         Kind::UniverseEntry => "SELECT Env FROM trd.UniverseEntry WHERE UniverseEntryId = @P1;",
+        Kind::Suggestion => "SELECT Env FROM trd.ScannerSuggestion WHERE SuggestionId = @P1;",
     };
     let row = c
         .query(sql, &[&Uuid::from_u128(id)])

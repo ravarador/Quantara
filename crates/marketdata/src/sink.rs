@@ -151,3 +151,120 @@ impl Sink for StoreSink {
         Ok(())
     }
 }
+
+/// [`crate::scanner::ScanStore`] on SQL Server, through `store` as `app_engine`.
+pub struct StoreScan {
+    pool: store::Pool,
+}
+
+impl StoreScan {
+    pub fn new(pool: store::Pool) -> Self {
+        StoreScan { pool }
+    }
+
+    pub(crate) async fn pooled(&self) -> Result<store::Pooled<'_>, String> {
+        self.pool.get().await.map_err(|e| e.to_string())
+    }
+}
+
+fn text_err(e: store::StoreError) -> String {
+    e.to_string()
+}
+
+impl crate::scanner::ScanStore for StoreScan {
+    async fn expire(&self) -> Result<u64, String> {
+        let mut c = self.pooled().await?;
+        store::scanner::expire_suggestions(&mut c)
+            .await
+            .map_err(text_err)
+    }
+
+    async fn settings(&self, env: &'static str) -> Result<Option<String>, String> {
+        let mut c = self.pooled().await?;
+        store::scanner::settings_part(&mut c, env, "$.scanner")
+            .await
+            .map_err(text_err)
+    }
+
+    async fn context(
+        &self,
+        env: &'static str,
+        day: chrono::NaiveDate,
+    ) -> Result<(Vec<u128>, Vec<(u128, String)>), String> {
+        let mut c = self.pooled().await?;
+        let x = store::scanner::scan_context(&mut c, env, day)
+            .await
+            .map_err(text_err)?;
+        Ok((x.bots.into_iter().map(|(b, _)| b).collect(), x.taken))
+    }
+
+    async fn instruments(&self, hits: &[ports::ScanHit]) -> Result<Vec<u128>, String> {
+        let mut c = self.pooled().await?;
+        let found: Vec<store::scanner::Found<'_>> = hits
+            .iter()
+            .map(|h| store::scanner::Found {
+                symbol: h.symbol.as_str(),
+                primary_exchange: &h.primary_exchange,
+                con_id: h.con_id,
+            })
+            .collect();
+        let rows = store::scanner::ensure_instruments(&mut c, &found)
+            .await
+            .map_err(text_err)?;
+        Ok(rows.into_iter().map(|i| i.instrument_id).collect())
+    }
+
+    async fn keep_daily(&self, instrument: u128, bars: &[ports::DailyBar]) -> Result<(), String> {
+        let mut c = self.pooled().await?;
+        let rows: Vec<store::scanner::DailyRow> = bars
+            .iter()
+            .map(|b| store::scanner::DailyRow {
+                date: b.date,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: b.volume,
+            })
+            .collect();
+        store::scanner::insert_daily(&mut c, instrument, &rows)
+            .await
+            .map(|_| ())
+            .map_err(text_err)
+    }
+
+    async fn releases(
+        &self,
+        instruments: &[u128],
+        from: chrono::NaiveDate,
+    ) -> Result<HashMap<u128, Vec<calendar::earnings::Release>>, String> {
+        let mut c = self.pooled().await?;
+        let rows = store::earnings::upcoming(&mut c, from, Some(instruments))
+            .await
+            .map_err(text_err)?;
+        Ok(crate::earnings::releases_of(&rows))
+    }
+
+    async fn write(
+        &self,
+        env: &'static str,
+        bot: u128,
+        day: chrono::NaiveDate,
+        picks: &[crate::scanner::Pick],
+    ) -> Result<u64, String> {
+        let mut c = self.pooled().await?;
+        let rows: Vec<store::scanner::NewSuggestion> = picks
+            .iter()
+            .map(|p| store::scanner::NewSuggestion {
+                instrument_id: p.instrument_id,
+                scan_code: p.scan_code.clone(),
+                rank: p.rank,
+                metrics_json: p.metrics_json.clone(),
+                reason: p.reason.clone(),
+            })
+            .collect();
+        store::scanner::write_suggestions(&mut c, env, bot, day, &rows)
+            .await
+            .map_err(text_err)
+    }
+}

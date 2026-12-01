@@ -442,6 +442,9 @@ button.danger {
 }
 .scroll {
   overflow-x: auto;
+  /* A visually hidden header inside is placed against this box, so it never widens the page beyond the table's
+     own scroll. */
+  position: relative;
 }
 .journal tr.details td {
   background: var(--page-bg);

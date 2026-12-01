@@ -2,8 +2,8 @@
 //! database; the tests use [`MemoryBackend`], which keeps the same rules in memory.
 
 use crate::types::{
-    Account, AuditEntry, BotRef, Env, Interval, Order, Scope, Stock, UniverseEntry, WatchItem,
-    Watchlist,
+    Account, ActionKind, AuditEntry, BotRef, CorporateAction, EarningsDate, EarningsTiming, Env,
+    Interval, Order, Scope, Stock, Suggestion, UniverseEntry, WatchItem, Watchlist,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -56,6 +56,7 @@ pub enum IdKind {
     Intent,
     Bot,
     UniverseEntry,
+    Suggestion,
 }
 
 /// Each call is one short database step. Lookups that return a row take the route's environment and never return a
@@ -162,8 +163,7 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Res<UniverseSnapshot>> + Send;
     /// Writes an approval and its audit row.
     fn approve(&self, a: &ApprovalWrite) -> impl Future<Output = Res<Approved>> + Send;
-    /// Sets an approval's permissions, with an audit row when they change; `None` when the environment has no such
-    /// approval in force.
+    /// Sets an approval's permissions, with an audit row when they change.
     fn set_permissions(
         &self,
         username: &str,
@@ -171,7 +171,7 @@ pub trait Backend: Send + Sync + 'static {
         entry: Uuid,
         can_monitor: bool,
         can_trade: bool,
-    ) -> impl Future<Output = Res<Option<UniverseEntry>>> + Send;
+    ) -> impl Future<Output = Res<Changed>> + Send;
     /// Revokes an approval and writes its audit row; `false` when the environment has no such approval in force.
     /// Nothing else changes: an open position is still managed to its exit.
     fn revoke(
@@ -189,6 +189,59 @@ pub trait Backend: Send + Sync + 'static {
         to: DateTime<Utc>,
         limit: i64,
     ) -> impl Future<Output = Res<Vec<PriceBar>>> + Send;
+    /// The environment's scanner suggestions on `date` (today in New York when `None`), each bot's best first, with
+    /// the day's universe size and cap.
+    fn suggestions(
+        &self,
+        env: Env,
+        date: Option<NaiveDate>,
+    ) -> impl Future<Output = Res<SuggestionSnapshot>> + Send;
+    /// Approves (`approve` is `Some`) or rejects a pending suggestion, with its audit row.
+    fn decide(&self, d: &Decision) -> impl Future<Output = Res<Decided>> + Send;
+    /// Earnings dates in force from `from` (today in New York when `None`) on, for every stock or one, by date then
+    /// symbol; with the newest fetch.
+    fn earnings(
+        &self,
+        from: Option<NaiveDate>,
+        instrument: Option<Uuid>,
+    ) -> impl Future<Output = Res<EarningsSnapshot>> + Send;
+    /// Enters or corrects a date (source `MANUAL`), with its audit row; a date before today in New York is refused.
+    fn enter_earnings(
+        &self,
+        username: &str,
+        instrument: Uuid,
+        date: NaiveDate,
+        timing: EarningsTiming,
+    ) -> impl Future<Output = Res<EarningsChange>> + Send;
+    /// Withdraws one of your dates, with its audit row: the feed's dates apply again.
+    fn withdraw_earnings(
+        &self,
+        username: &str,
+        instrument: Uuid,
+        date: NaiveDate,
+    ) -> impl Future<Output = Res<EarningsChange>> + Send;
+    /// Corporate actions with an ex-date or pay date from `from` on, every one when `None`.
+    fn corporate_actions(
+        &self,
+        from: Option<NaiveDate>,
+    ) -> impl Future<Output = Res<Vec<CorporateAction>>> + Send;
+    /// Records a split or a dividend, with its audit row.
+    fn record_action(&self, w: &ActionWrite) -> impl Future<Output = Res<ActionRecorded>> + Send;
+    /// One part of a settings scope (`GLOBAL`, `VIRTUAL`, `PAPER` or `LIVE`), such as `$.scanner`, as JSON text.
+    fn settings_part(
+        &self,
+        scope: &str,
+        path: &str,
+    ) -> impl Future<Output = Res<Option<String>>> + Send;
+    /// Saves one part of a settings scope as a new version in force at once, with its audit row (`action`).
+    fn save_settings_part(
+        &self,
+        username: &str,
+        scope: &str,
+        path: &str,
+        json: &str,
+        action: &str,
+    ) -> impl Future<Output = Res<()>> + Send;
     /// The `Seq` of the newest `PIN_SET` audit row, which `tradingctl user set-pin` writes.
     fn latest_pin_set(&self) -> impl Future<Output = Res<Option<i64>>> + Send;
     /// A secret stored or removed from Settings: its audit row, with the name only (Doc 10, 10.3).
@@ -386,6 +439,110 @@ pub enum Approved {
     NoSuchStock,
     /// The day is before today in New York.
     PastDay,
+    /// The day's universe already has this many stocks (UNI-5).
+    Full(i32),
+}
+
+/// What [`Backend::set_permissions`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    Done(Box<UniverseEntry>),
+    /// No such approval in force in that environment.
+    NoSuchEntry,
+    /// Monitoring it again would take the day's universe past this many stocks (UNI-5).
+    Full(i32),
+}
+
+/// [`Backend::suggestions`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuggestionSnapshot {
+    pub date: NaiveDate,
+    pub today: NaiveDate,
+    pub suggestions: Vec<Suggestion>,
+    pub universe_count: i32,
+    pub universe_cap: i32,
+}
+
+/// A decision on a suggestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub username: String,
+    pub env: Env,
+    pub suggestion_id: Uuid,
+    /// `(standing, can_monitor, can_trade)` to approve; `None` to reject.
+    pub approve: Option<(bool, bool, bool)>,
+}
+
+/// What [`Backend::decide`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decided {
+    Approved(Box<UniverseEntry>),
+    Rejected,
+    NoSuchSuggestion,
+    /// Already decided, or expired: its status.
+    NotPending(String),
+    PastDay,
+    /// The bot already has the stock approved for that scope.
+    Already,
+    Full(i32),
+}
+
+/// [`Backend::earnings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarningsSnapshot {
+    pub from: NaiveDate,
+    pub dates: Vec<EarningsDate>,
+    /// The newest fetch: when, and whether it succeeded.
+    pub last_fetch: Option<(DateTime<Utc>, bool)>,
+}
+
+/// What entering or withdrawing a date did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EarningsChange {
+    Done(Box<EarningsDate>),
+    NoSuchStock,
+    /// No date of yours on that day to withdraw.
+    NoSuchDate,
+    /// The date is before today in New York.
+    PastDay,
+}
+
+/// A corporate action to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionWrite {
+    pub username: String,
+    pub instrument_id: Uuid,
+    pub kind: ActionKind,
+    pub ex_date: NaiveDate,
+    pub pay_date: Option<NaiveDate>,
+    pub split_ratio: Option<Decimal>,
+    pub cash_per_share: Option<Decimal>,
+    pub currency: Option<String>,
+}
+
+/// What [`Backend::record_action`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionRecorded {
+    Done(Box<CorporateAction>),
+    /// The same kind of action on the same ex-date is already there.
+    Already,
+    NoSuchStock,
+}
+
+/// `trd.ScannerSuggestion`, for the backend in memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSuggestion {
+    pub suggestion: Suggestion,
+}
+
+/// `ref.EarningsEvent`, for the backend in memory. `source` is `ALPHAVANTAGE`, `MANUAL` or `WITHDRAWN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEarnings {
+    pub instrument_id: Uuid,
+    pub date: NaiveDate,
+    pub timing: EarningsTiming,
+    pub source: String,
+    pub retrieved_utc: DateTime<Utc>,
 }
 
 /// One stored bar.
@@ -601,6 +758,18 @@ pub struct Memory {
     pub bots: Vec<StoredBot>,
     /// `trd.UniverseEntry`.
     pub universe: Vec<StoredEntry>,
+    /// `universe.cap` in the GLOBAL settings; 45 when `None`.
+    pub universe_cap: Option<i32>,
+    /// `trd.ScannerSuggestion`.
+    pub suggestions: Vec<StoredSuggestion>,
+    /// `ref.EarningsEvent`.
+    pub earnings: Vec<StoredEarnings>,
+    /// The earnings feed's fetches, oldest first: when, and whether each succeeded.
+    pub earnings_fetches: Vec<(DateTime<Utc>, bool)>,
+    /// `trd.CorporateAction`, in the order recorded.
+    pub corporate_actions: Vec<CorporateAction>,
+    /// Settings parts by scope and path, such as (`VIRTUAL`, `$.scanner`), as JSON text.
+    pub settings: BTreeMap<(String, String), String>,
     pub bars: Vec<StoredBar>,
     /// `ops.AlertLog`, in the order saved.
     pub alerts: Vec<notify::Alert>,
@@ -911,6 +1080,11 @@ impl Backend for MemoryBackend {
                 IdKind::UniverseEntry => {
                     m.universe.iter().find(|e| e.entry_id == id).map(|e| e.env)
                 }
+                IdKind::Suggestion => m
+                    .suggestions
+                    .iter()
+                    .find(|s| s.suggestion.suggestion_id == id)
+                    .map(|s| s.suggestion.env),
             })
         })
     }
@@ -1390,6 +1564,12 @@ impl Backend for MemoryBackend {
                     "547: CK_Universe_TradeNeedsMonitor".into(),
                 ));
             }
+            let cap_day = a.day.unwrap_or(crate::review::session_date(t));
+            if a.can_monitor
+                && let Some(cap) = universe_full(m, a.instrument_id, cap_day)
+            {
+                return Ok(Approved::Full(cap));
+            }
             let in_force = m.universe.iter().any(|e| {
                 e.bot_id == a.bot_id
                     && e.instrument_id == a.instrument_id
@@ -1437,14 +1617,14 @@ impl Backend for MemoryBackend {
         entry: Uuid,
         can_monitor: bool,
         can_trade: bool,
-    ) -> Res<Option<UniverseEntry>> {
+    ) -> Res<Changed> {
         self.with(|m| {
             let Some(i) = m
                 .universe
                 .iter()
                 .position(|e| e.entry_id == entry && e.env == env && e.revoked_utc.is_none())
             else {
-                return Ok(None);
+                return Ok(Changed::NoSuchEntry);
             };
             let was = m.universe[i].clone();
             if was.can_monitor != can_monitor || was.can_trade != can_trade {
@@ -1452,6 +1632,13 @@ impl Backend for MemoryBackend {
                     return Err(BackendError::Failed(
                         "547: CK_Universe_TradeNeedsMonitor".into(),
                     ));
+                }
+                let day = was.day.unwrap_or(crate::review::session_date(now(m)));
+                if can_monitor
+                    && !was.can_monitor
+                    && let Some(cap) = universe_full(m, was.instrument_id, day)
+                {
+                    return Ok(Changed::Full(cap));
                 }
                 m.universe[i].can_monitor = can_monitor;
                 m.universe[i].can_trade = can_trade;
@@ -1465,7 +1652,9 @@ impl Backend for MemoryBackend {
                 universe_event(m, "UNIVERSE_CHANGED", env, entry, &details, username);
             }
             let now_entry = m.universe[i].clone();
-            Ok(entry_view(m, &now_entry))
+            Ok(entry_view(m, &now_entry)
+                .map(|e| Changed::Done(Box::new(e)))
+                .unwrap_or(Changed::NoSuchEntry))
         })
     }
 
@@ -1512,6 +1701,376 @@ impl Backend for MemoryBackend {
             v.truncate(usize::try_from(limit).unwrap_or(0));
             v.reverse();
             Ok(v)
+        })
+    }
+
+    async fn suggestions(&self, env: Env, date: Option<NaiveDate>) -> Res<SuggestionSnapshot> {
+        self.with(|m| {
+            let today = crate::review::session_date(now(m));
+            let day = date.unwrap_or(today);
+            let mut list: Vec<Suggestion> = m
+                .suggestions
+                .iter()
+                .map(|s| s.suggestion.clone())
+                .filter(|s| (m.ignore_env || s.env == env) && s.trading_date == day)
+                .collect();
+            list.sort_by(|a, b| {
+                (&a.bot_name, a.bot_id, a.rank, &a.stock.symbol).cmp(&(
+                    &b.bot_name,
+                    b.bot_id,
+                    b.rank,
+                    &b.stock.symbol,
+                ))
+            });
+            Ok(SuggestionSnapshot {
+                date: day,
+                today,
+                suggestions: list,
+                universe_count: i32::try_from(monitored(m, day).len()).unwrap_or(i32::MAX),
+                universe_cap: cap_of(m),
+            })
+        })
+    }
+
+    async fn decide(&self, d: &Decision) -> Res<Decided> {
+        self.with(|m| {
+            let t = ops::audit::to_millis(now(m));
+            let Some(i) = m.suggestions.iter().position(|s| {
+                s.suggestion.suggestion_id == d.suggestion_id && s.suggestion.env == d.env
+            }) else {
+                return Ok(Decided::NoSuchSuggestion);
+            };
+            let s = m.suggestions[i].suggestion.clone();
+            if s.status != "PENDING" {
+                return Ok(Decided::NotPending(s.status));
+            }
+            let Some((standing, can_monitor, can_trade)) = d.approve else {
+                m.suggestions[i].suggestion.status = "REJECTED".into();
+                m.suggestions[i].suggestion.decided_utc = Some(t);
+                let details = serde_json::json!({
+                    "symbol": s.stock.symbol, "botId": s.bot_id, "tradingDate": s.trading_date,
+                    "username": d.username,
+                });
+                let event = ops::audit::Event::new(ops::audit::Actor::User, "SCANNER_REJECTED")
+                    .env(audit_env(d.env))
+                    .entity("ScannerSuggestion", s.suggestion_id.as_u128())
+                    .details(&details);
+                push_event(m, event, Some(&d.username));
+                return Ok(Decided::Rejected);
+            };
+            if s.trading_date < crate::review::session_date(t) {
+                return Ok(Decided::PastDay);
+            }
+            if !m
+                .bots
+                .iter()
+                .any(|b| b.bot_id == s.bot_id && b.env == d.env)
+            {
+                return Ok(Decided::NoSuchSuggestion);
+            }
+            if can_trade && !can_monitor {
+                return Err(BackendError::Failed(
+                    "547: CK_Universe_TradeNeedsMonitor".into(),
+                ));
+            }
+            if can_monitor
+                && let Some(cap) = universe_full(m, s.stock.instrument_id, s.trading_date)
+            {
+                return Ok(Decided::Full(cap));
+            }
+            let day = (!standing).then_some(s.trading_date);
+            let in_force = m.universe.iter().any(|e| {
+                e.bot_id == s.bot_id
+                    && e.instrument_id == s.stock.instrument_id
+                    && e.day == day
+                    && e.revoked_utc.is_none()
+            });
+            if in_force {
+                return Ok(Decided::Already);
+            }
+            let e = StoredEntry {
+                entry_id: Uuid::new_v4(),
+                bot_id: s.bot_id,
+                env: d.env,
+                instrument_id: s.stock.instrument_id,
+                day,
+                can_monitor,
+                can_trade,
+                approved_utc: t,
+                revoked_utc: None,
+            };
+            m.universe.push(e.clone());
+            m.suggestions[i].suggestion.status = if standing {
+                "APPROVED_STANDING".into()
+            } else {
+                "APPROVED_DAY".into()
+            };
+            m.suggestions[i].suggestion.decided_utc = Some(t);
+            let details = serde_json::json!({
+                "symbol": s.stock.symbol, "instrumentId": s.stock.instrument_id, "botId": s.bot_id,
+                "scope": if standing { "STANDING" } else { "DAY" }, "tradingDate": day,
+                "canMonitor": can_monitor, "canTrade": can_trade, "suggestionId": s.suggestion_id,
+                "username": d.username,
+            });
+            universe_event(
+                m,
+                "UNIVERSE_APPROVED",
+                d.env,
+                e.entry_id,
+                &details,
+                &d.username,
+            );
+            let view =
+                entry_view(m, &e).ok_or_else(|| BackendError::Failed("the new approval".into()))?;
+            Ok(Decided::Approved(Box::new(view)))
+        })
+    }
+
+    async fn earnings(
+        &self,
+        from: Option<NaiveDate>,
+        instrument: Option<Uuid>,
+    ) -> Res<EarningsSnapshot> {
+        self.with(|m| {
+            let from = from.unwrap_or(crate::review::session_date(now(m)));
+            let mut dates: Vec<(EarningsDate, std::cmp::Reverse<String>)> = m
+                .earnings
+                .iter()
+                .filter(|e| {
+                    e.date >= from
+                        && matches!(e.source.as_str(), "MANUAL" | "ALPHAVANTAGE")
+                        && instrument.is_none_or(|i| i == e.instrument_id)
+                })
+                .filter_map(|e| {
+                    earnings_view(m, e).map(|v| (v, std::cmp::Reverse(e.source.clone())))
+                })
+                .collect();
+            dates.sort_by(|a, b| {
+                (a.0.date, &a.0.stock.symbol, &a.1).cmp(&(b.0.date, &b.0.stock.symbol, &b.1))
+            });
+            Ok(EarningsSnapshot {
+                from,
+                dates: dates.into_iter().map(|(d, _)| d).collect(),
+                last_fetch: m.earnings_fetches.last().copied(),
+            })
+        })
+    }
+
+    async fn enter_earnings(
+        &self,
+        username: &str,
+        instrument: Uuid,
+        date: NaiveDate,
+        timing: EarningsTiming,
+    ) -> Res<EarningsChange> {
+        self.with(|m| {
+            let Some(symbol) = stock_of(m, instrument)
+                .filter(|s| s.sec_type == "STK" && s.active)
+                .map(|s| s.stock.symbol.clone())
+            else {
+                return Ok(EarningsChange::NoSuchStock);
+            };
+            let t = ops::audit::to_millis(now(m));
+            if date < crate::review::session_date(t) {
+                return Ok(EarningsChange::PastDay);
+            }
+            let was = m
+                .earnings
+                .iter()
+                .position(|e| e.instrument_id == instrument && e.date == date);
+            let (was_timing, was_source) = match was {
+                Some(i) => {
+                    let w = m.earnings[i].clone();
+                    m.earnings[i].timing = timing;
+                    m.earnings[i].source = "MANUAL".into();
+                    m.earnings[i].retrieved_utc = t;
+                    (Some(w.timing.db_name()), Some(w.source))
+                }
+                None => {
+                    m.earnings.push(StoredEarnings {
+                        instrument_id: instrument,
+                        date,
+                        timing,
+                        source: "MANUAL".into(),
+                        retrieved_utc: t,
+                    });
+                    (None, None)
+                }
+            };
+            let details = serde_json::json!({
+                "symbol": symbol, "date": date,
+                "timing": { "from": was_timing, "to": timing.db_name() },
+                "source": { "from": was_source }, "username": username,
+            });
+            let event = ops::audit::Event::new(ops::audit::Actor::User, "EARNINGS_ENTERED")
+                .entity("EarningsEvent", instrument.as_u128())
+                .details(&details);
+            push_event(m, event, Some(username));
+            let row = m
+                .earnings
+                .iter()
+                .find(|e| e.instrument_id == instrument && e.date == date)
+                .cloned()
+                .ok_or_else(|| BackendError::Failed("the entered date".into()))?;
+            earnings_view(m, &row)
+                .map(|v| EarningsChange::Done(Box::new(v)))
+                .ok_or_else(|| BackendError::Failed("the entered date".into()))
+        })
+    }
+
+    async fn withdraw_earnings(
+        &self,
+        username: &str,
+        instrument: Uuid,
+        date: NaiveDate,
+    ) -> Res<EarningsChange> {
+        self.with(|m| {
+            let t = ops::audit::to_millis(now(m));
+            let Some(i) = m.earnings.iter().position(|e| {
+                e.instrument_id == instrument && e.date == date && e.source == "MANUAL"
+            }) else {
+                return Ok(EarningsChange::NoSuchDate);
+            };
+            m.earnings[i].source = "WITHDRAWN".into();
+            m.earnings[i].retrieved_utc = t;
+            let row = m.earnings[i].clone();
+            let symbol = stock_of(m, instrument).map(|s| s.stock.symbol.clone());
+            let details =
+                serde_json::json!({ "symbol": symbol, "date": date, "username": username });
+            let event = ops::audit::Event::new(ops::audit::Actor::User, "EARNINGS_WITHDRAWN")
+                .entity("EarningsEvent", instrument.as_u128())
+                .details(&details);
+            push_event(m, event, Some(username));
+            earnings_view(m, &row)
+                .map(|v| EarningsChange::Done(Box::new(v)))
+                .ok_or_else(|| BackendError::Failed("the withdrawn date".into()))
+        })
+    }
+
+    async fn corporate_actions(&self, from: Option<NaiveDate>) -> Res<Vec<CorporateAction>> {
+        self.with(|m| {
+            let mut out: Vec<CorporateAction> = m
+                .corporate_actions
+                .iter()
+                .filter(|a| {
+                    from.is_none_or(|f| a.ex_date >= f || a.pay_date.is_some_and(|p| p >= f))
+                })
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| {
+                (a.ex_date, &a.stock.symbol, a.kind.db_name()).cmp(&(
+                    b.ex_date,
+                    &b.stock.symbol,
+                    b.kind.db_name(),
+                ))
+            });
+            Ok(out)
+        })
+    }
+
+    async fn record_action(&self, w: &ActionWrite) -> Res<ActionRecorded> {
+        self.with(|m| {
+            let Some(stock) = stock_of(m, w.instrument_id)
+                .filter(|s| s.sec_type == "STK")
+                .map(|s| s.stock.clone())
+            else {
+                return Ok(ActionRecorded::NoSuchStock);
+            };
+            // CK_CorporateAction_Shape.
+            let shape = match w.kind {
+                ActionKind::Split => w.split_ratio.is_some_and(|r| r > Decimal::ZERO)
+                    && w.cash_per_share.is_none(),
+                ActionKind::Dividend => w.cash_per_share.is_some_and(|c| c > Decimal::ZERO)
+                    && w.currency.is_some()
+                    && w.split_ratio.is_none(),
+            };
+            if !shape {
+                return Err(BackendError::Failed(
+                    "547: CK_CorporateAction_Shape".into(),
+                ));
+            }
+            if m.corporate_actions.iter().any(|a| {
+                a.stock.instrument_id == w.instrument_id && a.kind == w.kind && a.ex_date == w.ex_date
+            }) {
+                return Ok(ActionRecorded::Already);
+            }
+            let a = CorporateAction {
+                action_id: Uuid::new_v4(),
+                stock,
+                kind: w.kind,
+                ex_date: w.ex_date,
+                pay_date: w.pay_date,
+                split_ratio: w.split_ratio,
+                cash_per_share: w.cash_per_share,
+                currency: w.currency.clone(),
+                source: "MANUAL".into(),
+                recorded_utc: ops::audit::to_millis(now(m)),
+            };
+            m.corporate_actions.push(a.clone());
+            let details = serde_json::json!({
+                "symbol": a.stock.symbol, "kind": w.kind.db_name(), "exDate": w.ex_date, "payDate": w.pay_date,
+                "splitRatio": w.split_ratio.map(|d| d.to_string()),
+                "cashPerShare": w.cash_per_share.map(|d| d.to_string()),
+                "currency": w.currency, "username": w.username,
+            });
+            let event = ops::audit::Event::new(ops::audit::Actor::User, "CORPORATE_ACTION_RECORDED")
+                .entity("CorporateAction", a.action_id.as_u128())
+                .details(&details);
+            push_event(m, event, Some(&w.username));
+            Ok(ActionRecorded::Done(Box::new(a)))
+        })
+    }
+
+    async fn settings_part(&self, scope: &str, path: &str) -> Res<Option<String>> {
+        self.with(|m| {
+            if scope == "GLOBAL" && path == "$.universe" {
+                return Ok(m
+                    .universe_cap
+                    .map(|c| serde_json::json!({ "cap": c }).to_string()));
+            }
+            Ok(m.settings
+                .get(&(scope.to_string(), path.to_string()))
+                .cloned())
+        })
+    }
+
+    async fn save_settings_part(
+        &self,
+        username: &str,
+        scope: &str,
+        path: &str,
+        json: &str,
+        action: &str,
+    ) -> Res<()> {
+        self.with(|m| {
+            let env = match scope {
+                "GLOBAL" => None,
+                "VIRTUAL" => Some(Env::Virtual),
+                "PAPER" => Some(Env::Paper),
+                "LIVE" => Some(Env::Live),
+                other => return Err(BackendError::Failed(format!("no settings scope {other}"))),
+            };
+            let new: serde_json::Value = serde_json::from_str(json)
+                .map_err(|e| BackendError::Failed(format!("JSON_QUERY: {e}")))?;
+            let was = if scope == "GLOBAL" && path == "$.universe" {
+                let was = m.universe_cap;
+                m.universe_cap = new["cap"].as_i64().and_then(|c| i32::try_from(c).ok());
+                was.map(|c| serde_json::json!({ "cap": c }))
+            } else {
+                m.settings
+                    .insert((scope.to_string(), path.to_string()), json.to_string())
+                    .and_then(|w| serde_json::from_str(&w).ok())
+            };
+            let details =
+                serde_json::json!({ "path": path, "from": was, "to": new, "username": username });
+            let mut event =
+                ops::audit::Event::new(ops::audit::Actor::User, action).details(&details);
+            event.entity_type = Some("SettingsVersion".into());
+            if let Some(e) = env {
+                event = event.env(audit_env(e));
+            }
+            push_event(m, event, Some(username));
+            Ok(())
         })
     }
 
@@ -1690,6 +2249,37 @@ fn listings_of(m: &Memory, symbol: &str) -> Vec<Stock> {
 /// Watchlist names are unique ignoring case, as the database's collation compares them.
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
+}
+
+fn cap_of(m: &Memory) -> i32 {
+    m.universe_cap
+        .unwrap_or(store::stocks::DEFAULT_UNIVERSE_CAP)
+}
+
+/// The stocks monitored on `day` in any environment, standing or for the day (UNI-5).
+fn monitored(m: &Memory, day: NaiveDate) -> std::collections::BTreeSet<Uuid> {
+    m.universe
+        .iter()
+        .filter(|e| e.revoked_utc.is_none() && e.can_monitor && e.day.is_none_or(|d| d == day))
+        .map(|e| e.instrument_id)
+        .collect()
+}
+
+/// The cap, when monitoring `instrument` on `day` would take the universe past it. A stock already in it adds none.
+fn universe_full(m: &Memory, instrument: Uuid, day: NaiveDate) -> Option<i32> {
+    let on = monitored(m, day);
+    let cap = cap_of(m);
+    (!on.contains(&instrument) && on.len() >= usize::try_from(cap).unwrap_or(0)).then_some(cap)
+}
+
+fn earnings_view(m: &Memory, e: &StoredEarnings) -> Option<EarningsDate> {
+    Some(EarningsDate {
+        stock: stock_of(m, e.instrument_id)?.stock.clone(),
+        date: e.date,
+        timing: e.timing,
+        source: e.source.clone(),
+        retrieved_utc: e.retrieved_utc,
+    })
 }
 
 fn scope_text(s: Scope) -> &'static str {

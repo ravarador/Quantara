@@ -166,6 +166,106 @@ impl<H: HistorySource> HistorySource for std::sync::Arc<H> {
     }
 }
 
+/// One session's daily bar, as IBKR's history gives it: the scanner's ATR and average volume (Doc 8, 8.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyBar {
+    /// The exchange's trading date.
+    pub date: chrono::NaiveDate,
+    pub open: Decimal,
+    pub high: Decimal,
+    pub low: Decimal,
+    pub close: Decimal,
+    /// Shares.
+    pub volume: Decimal,
+}
+
+impl DailyBar {
+    /// Whether the prices fit together: a positive low, open and close between the low and the high, no negative
+    /// volume.
+    pub fn is_consistent(&self) -> bool {
+        self.low > Decimal::ZERO
+            && self.low <= self.open.min(self.close)
+            && self.high >= self.open.max(self.close)
+            && self.volume >= Decimal::ZERO
+    }
+}
+
+/// Daily bars before 9:00, for the scanner and the ATR (Doc 8, 8.5): IBKR's in production, scripted in the tests.
+pub trait DailyHistory: Send + Sync + 'static {
+    /// The last `sessions` complete daily TRADES bars, regular hours only, oldest first. Today's unfinished session
+    /// is never one of them.
+    fn daily_bars(
+        &self,
+        symbol: &Symbol,
+        sessions: u32,
+    ) -> impl Future<Output = Result<Vec<DailyBar>, FeedError>> + Send;
+}
+
+impl<H: DailyHistory> DailyHistory for std::sync::Arc<H> {
+    fn daily_bars(
+        &self,
+        symbol: &Symbol,
+        sessions: u32,
+    ) -> impl Future<Output = Result<Vec<DailyBar>, FeedError>> + Send {
+        (**self).daily_bars(symbol, sessions)
+    }
+}
+
+/// One market scan to run (Doc 2: the scanner runs IBKR's scanners before 9:00). US stocks only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanRequest {
+    /// IBKR's scan code, such as `HOT_BY_VOLUME` or `TOP_PERC_GAIN`.
+    pub scan_code: String,
+    /// IBKR's location code: `STK.US.MAJOR` is NYSE, Nasdaq and the other major US exchanges.
+    pub location: String,
+    /// At most this many rows; IBKR gives 50 at most.
+    pub rows: u32,
+    /// IBKR leaves out stocks priced below this, in USD.
+    pub above_price: Option<Decimal>,
+    /// And above this.
+    pub below_price: Option<Decimal>,
+    /// And those that traded fewer shares than this today.
+    pub above_volume: Option<u64>,
+}
+
+/// One row a scan gave back: where the stock ranked, and its listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanHit {
+    pub scan_code: String,
+    /// 0 is the top of the scan, as IBKR numbers it.
+    pub rank: u32,
+    pub symbol: Symbol,
+    /// NYSE, NASDAQ, ARCA and so on; empty when IBKR didn't say.
+    pub primary_exchange: String,
+    pub currency: String,
+    /// IBKR's contract id, when it gave one.
+    pub con_id: Option<i64>,
+}
+
+/// Where the market scans come from: IBKR's scanner in production, a scripted one in the tests.
+pub trait ScannerSource: Send + Sync + 'static {
+    /// Runs one scan once and gives back its rows, best first.
+    fn scan(
+        &self,
+        request: &ScanRequest,
+    ) -> impl Future<Output = Result<Vec<ScanHit>, FeedError>> + Send;
+}
+
+impl<S: ScannerSource> ScannerSource for std::sync::Arc<S> {
+    fn scan(
+        &self,
+        request: &ScanRequest,
+    ) -> impl Future<Output = Result<Vec<ScanHit>, FeedError>> + Send {
+        (**self).scan(request)
+    }
+}
+
+/// Where earnings dates come from (Doc 8, 8.11): Alpha Vantage's EARNINGS_CALENDAR in production, a stand-in in
+/// the tests. The answer is the calendar's CSV text as it came.
+pub trait EarningsSource: Send + Sync + 'static {
+    fn calendar(&self) -> impl Future<Output = Result<String, FeedError>> + Send;
+}
+
 impl<F: MarketDataFeed> MarketDataFeed for std::sync::Arc<F> {
     fn subscribe(
         &self,

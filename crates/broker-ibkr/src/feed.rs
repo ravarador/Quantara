@@ -376,6 +376,40 @@ impl Task {
     }
 }
 
+impl IbkrFeed {
+    /// One of the history requests that may be open at once (at most 10, 8.5).
+    pub(crate) async fn open_history(&self) -> Result<tokio::sync::SemaphorePermit<'_>, FeedError> {
+        self.history_open
+            .acquire()
+            .await
+            .map_err(|_| FeedError("the history requests were shut down".into()))
+    }
+
+    /// Waits until the login's budget lets `request` go, and counts it.
+    pub(crate) async fn wait_for_budget(&self, request: Request) {
+        loop {
+            let now = (self.clock)();
+            let wait = self.budget.lock().unwrap().try_send(now, request.clone());
+            match wait {
+                Ok(()) => return,
+                Err(w) => {
+                    let ms = u64::try_from(w.until_ms - now).unwrap_or(0).max(1);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn history_timeout(&self) -> Duration {
+        self.history_timeout
+    }
+
+    /// The feed's clock, in Unix milliseconds.
+    pub(crate) fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+}
+
 impl HistorySource for IbkrFeed {
     async fn minute_bars(
         &self,
@@ -386,11 +420,7 @@ impl HistorySource for IbkrFeed {
         if to <= from {
             return Ok(Vec::new());
         }
-        let _open = self
-            .history_open
-            .acquire()
-            .await
-            .map_err(|_| FeedError("the history requests were shut down".into()))?;
+        let _open = self.open_history().await?;
         // Spaced by the login's budget: requests for 1-minute bars go at least 500 ms apart (8.5).
         let request = Request {
             contract_id: 0,
@@ -399,17 +429,7 @@ impl HistorySource for IbkrFeed {
             params: format!("{symbol} {from} {to} 1 min RTH"),
             size: Size::Large,
         };
-        loop {
-            let now = (self.clock)();
-            let wait = self.budget.lock().unwrap().try_send(now, request.clone());
-            match wait {
-                Ok(()) => break,
-                Err(w) => {
-                    let ms = u64::try_from(w.until_ms - now).unwrap_or(0).max(1);
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                }
-            }
-        }
+        self.wait_for_budget(request).await;
         let contract = contract_for(symbol);
         let (start, end) = (odt(from)?, odt(to)?);
         let fetch = self

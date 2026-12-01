@@ -9,6 +9,7 @@ publish.workspace = true
 # The TWS API client (Doc 8, 8.1), pinned: an upgrade reruns the Paper test plan (8.14).
 ibapi = "=5.8.0"
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 domain = { workspace = true }
 futures-util = { workspace = true }
 ports = { workspace = true }

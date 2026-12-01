@@ -62,6 +62,9 @@ pub enum Block {
     Stale,
     /// Its strategy panicked; clears at the next session, or when you clear it.
     Fault,
+    /// It opened more than 30% from its last close with no corporate action recorded: it may be a split nobody
+    /// entered (Doc 9, 9.7). Clears only when you confirm.
+    Gap,
 }
 
 /// What the desk did, for the audit trail, the dashboard and the tests.
@@ -145,7 +148,10 @@ pub struct Context {
     pub halted: bool,
     pub bot_status: risk::BotStatus,
     pub health: risk::Health,
+    /// The stocks an approval in force lets the bot trade today.
     pub universe: BTreeSet<Symbol>,
+    /// Whether each stock reports before the next open (Doc 8, 8.11); a stock with no known date isn't here.
+    pub earnings_before_next_open: BTreeMap<Symbol, bool>,
     pub start_of_day_equity_cad: Decimal,
     pub day_trading_pnl_cad: Decimal,
     pub daily_loss_latched: bool,
@@ -435,6 +441,32 @@ impl Desk {
             st.ai_decision = ai_decision;
         }
         true
+    }
+
+    /// A dividend's cash, credited to the account in USD (Doc 9, 9.7).
+    pub fn record_dividend(
+        &mut self,
+        corporate_action: u128,
+        usd: Decimal,
+        at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.ledger
+            .record_dividend(corporate_action, domain::Currency::Usd, usd, at)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stops the stock's entries until the block is cleared. Returns whether it is new.
+    pub fn block(&mut self, s: &Symbol, b: Block) -> bool {
+        self.stocks
+            .entry(s.clone())
+            .or_insert_with(Stock::new)
+            .blocks
+            .insert(b)
+    }
+
+    /// Whether the stock has had a bar this session.
+    pub fn traded_today(&self, s: &Symbol) -> bool {
+        self.stocks.get(s).is_some_and(|st| !st.today.is_empty())
     }
 
     pub fn clear_block(&mut self, s: &Symbol, b: Block) -> bool {
@@ -805,7 +837,7 @@ impl Desk {
             has_position: self.ledger.position(s).is_some(),
             has_working_entry: st.entry.is_some(),
             entered_today: st.entered_today,
-            earnings_before_next_open: Some(false),
+            earnings_before_next_open: cx.earnings_before_next_open.get(s).copied(),
             median_1m_volume: self.median_volume(s),
             quote: Some(risk::Quote {
                 bid: q.bid,

@@ -54,6 +54,7 @@ function EnvShell({ env }: { env: Env }) {
               {needYou.length > 0 && <AlertCount count={needYou.length} severity={worst(needYou)} />}
             </NavLink>
             <NavLink to={`/${env}/stocks`}>Stocks</NavLink>
+            <NavLink to={`/${env}/scanner`}>Scanner</NavLink>
             <NavLink to={`/${env}/journal`}>Journal</NavLink>
             <NavLink to={`/${env}/review`}>Review</NavLink>
             <NavLink to={`/${env}/health`}>Health</NavLink>

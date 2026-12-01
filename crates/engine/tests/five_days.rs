@@ -996,3 +996,331 @@ async fn no_entries_on_thanksgiving_and_the_early_close_the_day_after() {
         }
     }
 }
+
+// ------------------------------------------------------------------ B52: the universe, earnings and corporate actions
+
+/// The sessions in `days` (counted from the first), each stock opening where it closed unless `before(e, day,
+/// dates)`, run at 7:00 ET each day, gives the day's opens. Earlier sessions only carry their closes on.
+async fn drive_days(
+    e: &mut Engine<Ai>,
+    days: std::ops::Range<usize>,
+    mut before: impl FnMut(&mut Engine<Ai>, usize, &[NaiveDate]) -> Option<[i64; 3]>,
+) -> Vec<NaiveDate> {
+    let dates = sessions();
+    let t0 = et(dates[0], 7, 0);
+    let mut opens = [14_940_i64, 39_840, 11_950];
+    for (day, date) in dates.iter().enumerate().take(days.end) {
+        let run = days.contains(&day);
+        if run {
+            let (mid, ask) = rate(day);
+            e.set_fx(mid, ask);
+            if let Some(o) = before(e, day, &dates) {
+                opens = o;
+            }
+        }
+        let spec = day_spec(*date, &opens, 7 + day as u64);
+        let built = spec.clone().build();
+        if run {
+            drive_day(e, t0, *date, spec, (8, 0), (17, 10)).await;
+        }
+        for (i, s) in SYMBOLS.iter().enumerate() {
+            let last = built
+                .bars()
+                .filter(|b| b.symbol.as_str() == *s)
+                .last()
+                .unwrap();
+            opens[i] = (last.close * Decimal::ONE_HUNDRED).try_into().unwrap();
+        }
+    }
+    dates
+}
+
+fn entered(e: &Engine<Ai>) -> Vec<(String, DateTime<Utc>)> {
+    e.journal()
+        .iter()
+        .filter_map(|n| match n {
+            Note::Entered { symbol, at, .. } => Some((symbol.as_str().to_string(), *at)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn universe_engine() -> Engine<Ai> {
+    let dates = sessions();
+    let t0 = et(dates[0], 7, 0);
+    let ai: Ai = Box::new(advisor(Arc::new(Mutex::new(Vec::new()))));
+    let mut e = Engine::new(
+        settings(Limits::virtual_defaults(Decimal::from(100_000))),
+        ai,
+        t0,
+        0,
+    )
+    .unwrap();
+    for s in SYMBOLS {
+        let (daily, volumes) = history(s, dates[0]);
+        e.seed_history(&sym(s), daily, volumes);
+    }
+    e
+}
+
+fn hold_or_exit_rows(e: &Engine<Ai>) -> Vec<Value> {
+    e.audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.action == "HOLD_OR_EXIT")
+        .map(|r| serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap())
+        .collect()
+}
+
+/// B52's done-when: the scanner's list waits for your approval, and an unapproved stock is never traded. AAPL is
+/// watched but not tradeable for two days and MSFT not approved at all, while the same prices traded AAPL on both
+/// days when it was approved; on the fourth day you approve AAPL for that day, and it trades.
+#[tokio::test]
+async fn a_stock_is_traded_only_on_an_approval_in_force_that_lets_it_trade() {
+    use engine::universe::Approval;
+    let mut e = universe_engine();
+    let dates = drive_days(&mut e, 0..4, |e, day, dates| {
+        let t = et(dates[day], 7, 0);
+        let mut all = vec![Approval::standing(sym("NVDA"))];
+        for d in &dates[..2] {
+            all.push(Approval {
+                symbol: sym("AAPL"),
+                day: Some(*d),
+                can_monitor: true,
+                can_trade: false,
+            });
+        }
+        if day == 3 {
+            all.push(Approval {
+                symbol: sym("AAPL"),
+                day: Some(dates[3]),
+                can_monitor: true,
+                can_trade: true,
+            });
+        }
+        e.set_universe(all, t);
+        None
+    })
+    .await;
+    let entries = entered(&e);
+    let on = |s: &str, d: NaiveDate| {
+        entries
+            .iter()
+            .any(|(x, at)| x == s && at.with_timezone(&New_York).date_naive() == d)
+    };
+    assert!(!entries.iter().any(|(s, _)| s == "MSFT"), "{entries:?}");
+    assert!(
+        !on("AAPL", dates[0]) && !on("AAPL", dates[1]),
+        "{entries:?}"
+    );
+    assert!(
+        on("NVDA", dates[1]),
+        "the tradeable stock still trades: {entries:?}"
+    );
+    assert!(
+        on("AAPL", dates[3]),
+        "approved for the day, it trades: {entries:?}"
+    );
+    // The strategy wanted AAPL on the first days; the risk check refused it as not approved for trading.
+    let refused = e
+        .journal()
+        .iter()
+        .filter(|n| {
+            matches!(n, Note::Rejected { symbol, rule, .. }
+                if symbol.as_str() == "AAPL" && *rule == "R08_STOCK_ALLOWED")
+        })
+        .count();
+    assert!(refused >= 2, "{refused}");
+    // The engine audits what changes for the day it is on; approvals for other days have their own rows where you
+    // make them (trd.UniverseEntry's).
+    let acts: Vec<String> = e
+        .audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.action.ends_with("_STOCK"))
+        .map(|r| {
+            let v: Value = serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap();
+            format!("{} {}", r.event.action, v["symbol"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(acts, ["APPROVE_STOCK AAPL", "APPROVE_STOCK NVDA"]);
+    assert!(e.audit().verify().is_whole());
+}
+
+/// Doc 8, 8.11 and Doc 7's hard exit: NVDA, bought on 2 December, reports before the 3 December open, so the 3:30
+/// call closes it instead of asking the AI; a date you enter elsewhere moves the rule. The AI is told the days.
+#[tokio::test]
+async fn a_held_stock_reporting_before_the_next_open_is_closed_at_the_hold_or_exit_call() {
+    use calendar::earnings::{Release, Source, Timing};
+    let mut e = universe_engine();
+    let symbols: Vec<Symbol> = SYMBOLS.iter().map(|s| sym(s)).collect();
+    e.approve(&symbols, et(sessions()[0], 7, 0));
+    let dates = sessions();
+    let release = |d: NaiveDate, timing: Timing, source: Source| Release {
+        date: d,
+        timing,
+        source,
+    };
+    e.set_earnings(
+        &sym("NVDA"),
+        vec![release(dates[2], Timing::Unknown, Source::AlphaVantage)],
+    );
+    assert_eq!(
+        e.earn_days(&sym("NVDA")),
+        2,
+        "two sessions away on 1 December"
+    );
+    assert_eq!(e.earn_days(&sym("AAPL")), -1, "no date known");
+    assert_eq!(e.earnings_before_next_open(&sym("AAPL")), None);
+    drive_days(&mut e, 0..2, |_, _, _| None).await;
+    let rows = hold_or_exit_rows(&e);
+    assert!(
+        rows.iter()
+            .any(|v| v["symbol"] == "NVDA" && v["action"] == "EXIT" && v["rule"] == "EARNINGS"),
+        "{rows:?}"
+    );
+    let closed = e.journal().iter().any(|n| {
+        matches!(n, Note::Closed { symbol, at, .. }
+            if symbol.as_str() == "NVDA" && at.with_timezone(&New_York).date_naive() == dates[1])
+    });
+    assert!(closed, "closed on 2 December");
+    assert!(e.desk().ledger().position(&sym("NVDA")).is_none());
+
+    // Your date says next week, after the close: the same prices hold NVDA overnight.
+    let mut e = universe_engine();
+    e.approve(&symbols, et(dates[0], 7, 0));
+    e.set_earnings(
+        &sym("NVDA"),
+        vec![
+            release(dates[2], Timing::Unknown, Source::AlphaVantage),
+            release(dates[4], Timing::AfterClose, Source::Manual),
+        ],
+    );
+    drive_days(&mut e, 0..2, |_, _, _| None).await;
+    assert!(e.desk().ledger().position(&sym("NVDA")).is_some(), "held");
+    assert!(
+        !hold_or_exit_rows(&e)
+            .iter()
+            .any(|v| v["rule"] == "EARNINGS")
+    );
+}
+
+/// Doc 9, 9.7: a dividend is credited on its pay date for the shares held at the close before its ex-date; a split
+/// on the next session closes the position at the 3:30 call; and a held stock that opens more than 30% away with
+/// nothing recorded alerts you and pauses its entries until you confirm, while its stop still works.
+#[tokio::test]
+async fn dividends_are_credited_splits_are_stepped_around_and_a_missed_split_pauses_the_stock() {
+    use engine::universe::{ActionKind, CorporateAction};
+    let symbols: Vec<Symbol> = SYMBOLS.iter().map(|s| sym(s)).collect();
+    let dates = sessions();
+
+    // NVDA, held from 2 December: 0.25 a share, ex 3 December, paid 4 December. AAPL's isn't held overnight.
+    let mut e = universe_engine();
+    e.approve(&symbols, et(dates[0], 7, 0));
+    e.set_corporate_actions(vec![
+        CorporateAction {
+            id: 0xD1,
+            symbol: sym("NVDA"),
+            ex_date: dates[2],
+            kind: ActionKind::Dividend {
+                cash_per_share: d("0.25"),
+                pay_date: dates[3],
+            },
+        },
+        CorporateAction {
+            id: 0xD2,
+            symbol: sym("AAPL"),
+            ex_date: dates[2],
+            kind: ActionKind::Dividend {
+                cash_per_share: d("0.26"),
+                pay_date: dates[2],
+            },
+        },
+    ]);
+    drive_days(&mut e, 0..3, |_, _, _| None).await;
+    let dividends = |e: &Engine<Ai>| -> Vec<Decimal> {
+        e.desk()
+            .ledger()
+            .entries()
+            .iter()
+            .filter(|x| x.kind == execution::ledger::EntryKind::Dividend)
+            .map(|x| x.amount)
+            .collect()
+    };
+    assert!(dividends(&e).is_empty(), "not before the pay date");
+    let qty = e.desk().ledger().position(&sym("NVDA")).unwrap().qty;
+    drive_days(&mut e, 3..4, |_, _, _| None).await;
+    assert_eq!(dividends(&e), [qty * d("0.25")], "{qty} shares");
+    assert!(e.desk().ledger().check().is_ok());
+    assert_eq!(
+        e.audit()
+            .rows()
+            .iter()
+            .filter(|r| r.event.action == "DIVIDEND_CREDITED")
+            .count(),
+        1
+    );
+
+    // A 4-for-1 split of NVDA on 3 December: closed at the 2 December call.
+    let mut e = universe_engine();
+    e.approve(&symbols, et(dates[0], 7, 0));
+    e.set_corporate_actions(vec![CorporateAction {
+        id: 0x51,
+        symbol: sym("NVDA"),
+        ex_date: dates[2],
+        kind: ActionKind::Split { ratio: d("4") },
+    }]);
+    drive_days(&mut e, 0..2, |_, _, _| None).await;
+    let rows = hold_or_exit_rows(&e);
+    assert!(
+        rows.iter().any(|v| v["symbol"] == "NVDA"
+            && v["action"] == "EXIT"
+            && v["rule"] == "SPLIT_BEFORE_NEXT_OPEN"),
+        "{rows:?}"
+    );
+    assert!(e.desk().ledger().position(&sym("NVDA")).is_none());
+
+    // The same split, not recorded: NVDA opens at a quarter of its close. An alert, and its entries pause.
+    let mut e = universe_engine();
+    e.approve(&symbols, et(dates[0], 7, 0));
+    let mut last_close = Decimal::ZERO;
+    drive_days(&mut e, 0..3, |e, day, _| {
+        if day == 2 {
+            last_close = e.desk().last_close(&sym("NVDA")).unwrap();
+            let quarter: i64 = (last_close * Decimal::ONE_HUNDRED / d("4"))
+                .round()
+                .try_into()
+                .unwrap();
+            Some([14_940, 39_840, quarter])
+        } else {
+            None
+        }
+    })
+    .await;
+    assert!(
+        e.alerts()
+            .iter()
+            .any(|a| a.starts_with("NVDA opened at") && a.contains("more than 30% away")),
+        "{:?}",
+        e.alerts()
+    );
+    assert!(
+        e.desk()
+            .blocks(&sym("NVDA"))
+            .contains(&engine::desk::Block::Gap)
+    );
+    // AAPL and MSFT opened where the test put them, within 30%: nothing for them.
+    assert!(e.desk().blocks(&sym("AAPL")).is_empty());
+    assert!(e.confirm_gap(&sym("NVDA"), et(dates[2], 16, 0)));
+    assert!(e.desk().blocks(&sym("NVDA")).is_empty());
+    assert!(!e.confirm_gap(&sym("NVDA"), et(dates[2], 16, 1)), "once");
+    let acts: Vec<&str> = e
+        .audit()
+        .rows()
+        .iter()
+        .map(|r| r.event.action.as_str())
+        .filter(|a| a.contains("GAP") || a.contains("SPLIT"))
+        .collect();
+    assert_eq!(acts, ["MISSED_SPLIT_SUSPECTED", "GAP_CONFIRMED"]);
+    assert!(e.audit().verify().is_whole());
+}

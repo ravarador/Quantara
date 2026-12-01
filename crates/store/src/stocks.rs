@@ -18,6 +18,8 @@ pub const NO_SUCH_STOCK: u32 = 51231;
 pub const NO_SUCH_BOT: u32 = 51232;
 pub const PAST_DAY: u32 = 51233;
 pub const NO_SUCH_ENTRY: u32 = 51234;
+/// The day's universe already has the configured number of stocks (UNI-5).
+pub const UNIVERSE_FULL: u32 = 51235;
 /// SQL Server's duplicate key in a unique constraint (2627) or a unique index (2601).
 const DUPLICATE: [u32; 2] = [2627, 2601];
 
@@ -31,9 +33,9 @@ pub struct Instrument {
     pub name: Option<String>,
 }
 
-const STOCK: &str = "i.InstrumentId, i.Symbol, i.PrimaryExchange, i.Currency, i.Name";
+pub(crate) const STOCK: &str = "i.InstrumentId, i.Symbol, i.PrimaryExchange, i.Currency, i.Name";
 
-fn stock(r: &Row, at: usize) -> Result<Instrument, StoreError> {
+pub(crate) fn stock(r: &Row, at: usize) -> Result<Instrument, StoreError> {
     Ok(Instrument {
         instrument_id: id(r, at, "InstrumentId")?,
         symbol: text(r, at + 1, "Symbol")?,
@@ -323,11 +325,12 @@ pub struct Entry {
     pub revoked_utc: Option<DateTime<Utc>>,
 }
 
-const ENTRY: &str =
+pub(crate) const ENTRY: &str =
     "u.UniverseEntryId, u.BotId, b.Name, u.Env, u.Scope, u.TradingDate, u.CanMonitor, u.CanTrade,
     u.ApprovedUtc, u.RevokedUtc, i.InstrumentId, i.Symbol, i.PrimaryExchange, i.Currency, i.Name";
 
-const ENTRY_FROM: &str = "trd.UniverseEntry u JOIN trd.Bot b ON b.BotId = u.BotId AND b.Env = u.Env
+pub(crate) const ENTRY_FROM: &str =
+    "trd.UniverseEntry u JOIN trd.Bot b ON b.BotId = u.BotId AND b.Env = u.Env
     JOIN ref.Instrument i ON i.InstrumentId = u.InstrumentId";
 
 /// The New York date of a UTC `DATETIME2` expression, as the database works it out ('Eastern Standard Time' is
@@ -337,11 +340,11 @@ pub fn ny_date(utc: &str) -> String {
 }
 
 /// The database's New York date today.
-fn today() -> String {
+pub(crate) fn today() -> String {
     ny_date("SYSUTCDATETIME()")
 }
 
-fn entry(r: &Row) -> Result<Entry, StoreError> {
+pub(crate) fn entry(r: &Row) -> Result<Entry, StoreError> {
     Ok(Entry {
         entry_id: id(r, 0, "UniverseEntryId")?,
         bot_id: id(r, 1, "BotId")?,
@@ -449,11 +452,14 @@ pub enum Approved {
     NoSuchStock,
     /// The day is before today in New York.
     PastDay,
+    /// The day's universe already has this many stocks (UNI-5).
+    Full(i32),
 }
 
 /// Writes an approval with its `UNIVERSE_APPROVED` audit row.
 pub async fn approve(c: &mut Client, a: &Approval<'_>) -> Result<Approved, StoreError> {
     let today = today();
+    let cap = cap_check("@P4", &format!("ISNULL(@P5, {today})"), "@P6");
     let sql = format!(
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
          IF NOT EXISTS (SELECT 1 FROM trd.Bot WHERE BotId = @P3 AND Env = @P2) THROW {NO_SUCH_BOT}, 'No such bot.', 1;
@@ -461,6 +467,7 @@ pub async fn approve(c: &mut Client, a: &Approval<'_>) -> Result<Approved, Store
              WHERE InstrumentId = @P4 AND SecType = 'STK' AND IsActive = 1);
          IF @symbol IS NULL THROW {NO_SUCH_STOCK}, 'No such stock.', 1;
          IF @P5 IS NOT NULL AND @P5 < {today} THROW {PAST_DAY}, 'That day has passed.', 1;
+         {cap}
          DECLARE @id UNIQUEIDENTIFIER = NEWID();
          INSERT trd.UniverseEntry (UniverseEntryId, BotId, Env, InstrumentId, Scope, TradingDate, CanMonitor, CanTrade)
          VALUES (@id, @P3, @P2, @P4, CASE WHEN @P5 IS NULL THEN 'STANDING' ELSE 'DAY' END, @P5, @P6, @P7);
@@ -490,12 +497,63 @@ pub async fn approve(c: &mut Client, a: &Approval<'_>) -> Result<Approved, Store
         Err(e) if code(&e) == Some(NO_SUCH_BOT) => Ok(Approved::NoSuchBot),
         Err(e) if code(&e) == Some(NO_SUCH_STOCK) => Ok(Approved::NoSuchStock),
         Err(e) if code(&e) == Some(PAST_DAY) => Ok(Approved::PastDay),
+        Err(e) if code(&e) == Some(UNIVERSE_FULL) => Ok(Approved::Full(full_cap(&e))),
         Err(e) => Err(e),
     }
 }
 
-/// Sets an approval's two permissions (UNI-3), with its `UNIVERSE_CHANGED` audit row when either changes. `None` when
-/// there is no such approval in force in `env`.
+/// The universe cap (UNI-5) when nothing in Settings sets it: 45 stocks, plus SPY, QQQ and USD.CAD, on 48 of the
+/// 100 market data lines (Doc 8, 8.4).
+pub const DEFAULT_UNIVERSE_CAP: i32 = 45;
+
+/// The cap in force: `universe.cap` in the newest GLOBAL settings, else [`DEFAULT_UNIVERSE_CAP`].
+pub(crate) fn cap_sql() -> String {
+    format!(
+        "ISNULL((SELECT TOP (1) TRY_CAST(JSON_VALUE(SettingsJson, '$.universe.cap') AS INT) FROM ops.SettingsVersion
+            WHERE Scope = 'GLOBAL' AND EffectiveFromUtc <= CAST(SYSUTCDATETIME() AS DATETIME2(3)) ORDER BY Seq DESC),
+            {DEFAULT_UNIVERSE_CAP})"
+    )
+}
+
+/// SQL that refuses, with [`UNIVERSE_FULL`], a monitored approval of `instrument` on `day` that would take the day's
+/// universe past the cap. The universe is every stock monitored that day in any environment, standing or for the
+/// day, because all three share one market data session (Doc 8, 8.4). A stock already in it adds no line.
+pub(crate) fn cap_check(instrument: &str, day: &str, can_monitor: &str) -> String {
+    let cap = cap_sql();
+    format!(
+        "DECLARE @cap INT = {cap};
+         IF {can_monitor} = 1 AND NOT EXISTS (SELECT 1 FROM trd.UniverseEntry WITH (UPDLOCK, HOLDLOCK)
+                WHERE InstrumentId = {instrument} AND RevokedUtc IS NULL AND CanMonitor = 1
+                  AND (Scope = 'STANDING' OR TradingDate = {day}))
+            AND (SELECT COUNT(DISTINCT InstrumentId) FROM trd.UniverseEntry WITH (UPDLOCK, HOLDLOCK)
+                 WHERE RevokedUtc IS NULL AND CanMonitor = 1 AND (Scope = 'STANDING' OR TradingDate = {day})) >= @cap
+         BEGIN
+             DECLARE @full NVARCHAR(200) = CONCAT('The universe is full: ', @cap, ' stocks.');
+             THROW {UNIVERSE_FULL}, @full, 1;
+         END;"
+    )
+}
+
+/// The cap a [`UNIVERSE_FULL`] refusal names.
+pub(crate) fn full_cap(e: &StoreError) -> i32 {
+    e.server_message()
+        .and_then(|m| m.split(": ").nth(1))
+        .and_then(|m| m.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(DEFAULT_UNIVERSE_CAP)
+}
+
+/// What [`set_permissions`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    Done(Box<Entry>),
+    /// No such approval in force in that environment.
+    NoSuchEntry,
+    /// Monitoring it again would take the day's universe past this many stocks (UNI-5).
+    Full(i32),
+}
+
+/// Sets an approval's two permissions (UNI-3), with its `UNIVERSE_CHANGED` audit row when either changes.
 pub async fn set_permissions(
     c: &mut Client,
     username: &str,
@@ -503,14 +561,19 @@ pub async fn set_permissions(
     entry_id: u128,
     can_monitor: bool,
     can_trade: bool,
-) -> Result<Option<Entry>, StoreError> {
+) -> Result<Changed, StoreError> {
+    let today = today();
+    let cap = cap_check("@inst", "@day", "@on");
     let sql = format!(
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
-         DECLARE @m BIT, @t BIT, @symbol VARCHAR(16);
-         SELECT @m = u.CanMonitor, @t = u.CanTrade, @symbol = i.Symbol
+         DECLARE @m BIT, @t BIT, @symbol VARCHAR(16), @inst UNIQUEIDENTIFIER, @day DATE;
+         SELECT @m = u.CanMonitor, @t = u.CanTrade, @symbol = i.Symbol, @inst = u.InstrumentId,
+             @day = ISNULL(u.TradingDate, {today})
          FROM trd.UniverseEntry u WITH (UPDLOCK) JOIN ref.Instrument i ON i.InstrumentId = u.InstrumentId
          WHERE u.UniverseEntryId = @P3 AND u.Env = @P2 AND u.RevokedUtc IS NULL;
          IF @symbol IS NULL THROW {NO_SUCH_ENTRY}, 'No such approval in force.', 1;
+         DECLARE @on BIT = CASE WHEN @m = 0 AND @P4 = 1 THEN 1 ELSE 0 END;
+         {cap}
          IF @m <> @P4 OR @t <> @P5
          BEGIN
              UPDATE trd.UniverseEntry SET CanMonitor = @P4, CanTrade = @P5 WHERE UniverseEntryId = @P3;
@@ -527,9 +590,10 @@ pub async fn set_permissions(
     let e = Uuid::from_u128(entry_id);
     let p: [&dyn ToSql; 5] = [&username, &env, &e, &can_monitor, &can_trade];
     match one(c, &sql, &p).await {
-        Ok(Some(r)) => Ok(Some(entry(&r)?)),
+        Ok(Some(r)) => Ok(Changed::Done(Box::new(entry(&r)?))),
         Ok(None) => Err(StoreError::Shape("the changed approval")),
-        Err(e) if code(&e) == Some(NO_SUCH_ENTRY) => Ok(None),
+        Err(e) if code(&e) == Some(NO_SUCH_ENTRY) => Ok(Changed::NoSuchEntry),
+        Err(e) if code(&e) == Some(UNIVERSE_FULL) => Ok(Changed::Full(full_cap(&e))),
         Err(e) => Err(e),
     }
 }
@@ -638,39 +702,43 @@ pub async fn bars(
 }
 
 /// Runs a batch and returns the first row of its last result, if any.
-async fn one(c: &mut Client, sql: &str, p: &[&dyn ToSql]) -> Result<Option<Row>, StoreError> {
+pub(crate) async fn one(
+    c: &mut Client,
+    sql: &str,
+    p: &[&dyn ToSql],
+) -> Result<Option<Row>, StoreError> {
     let mut sets = c.query(sql, p).await?.into_results().await?;
     Ok(sets.pop().and_then(|rows| rows.into_iter().next()))
 }
 
-fn code(e: &StoreError) -> Option<u32> {
+pub(crate) fn code(e: &StoreError) -> Option<u32> {
     match e {
         StoreError::Db(e) => e.code(),
         _ => None,
     }
 }
 
-fn is_duplicate(e: &StoreError) -> bool {
+pub(crate) fn is_duplicate(e: &StoreError) -> bool {
     code(e).is_some_and(|c| DUPLICATE.contains(&c))
 }
 
-fn text(r: &Row, i: usize, what: &'static str) -> Result<String, StoreError> {
+pub(crate) fn text(r: &Row, i: usize, what: &'static str) -> Result<String, StoreError> {
     r.get::<&str, _>(i)
         .map(str::to_string)
         .ok_or(StoreError::Shape(what))
 }
 
-fn dec(r: &Row, i: usize, what: &'static str) -> Result<Decimal, StoreError> {
+pub(crate) fn dec(r: &Row, i: usize, what: &'static str) -> Result<Decimal, StoreError> {
     r.get::<Decimal, _>(i).ok_or(StoreError::Shape(what))
 }
 
-fn id(r: &Row, i: usize, what: &'static str) -> Result<u128, StoreError> {
+pub(crate) fn id(r: &Row, i: usize, what: &'static str) -> Result<u128, StoreError> {
     r.get::<Uuid, _>(i)
         .map(|u| u.as_u128())
         .ok_or(StoreError::Shape(what))
 }
 
-fn time(r: &Row, i: usize, what: &'static str) -> Result<DateTime<Utc>, StoreError> {
+pub(crate) fn time(r: &Row, i: usize, what: &'static str) -> Result<DateTime<Utc>, StoreError> {
     r.get::<NaiveDateTime, _>(i)
         .map(|t| DateTime::from_naive_utc_and_offset(t, Utc))
         .ok_or(StoreError::Shape(what))
