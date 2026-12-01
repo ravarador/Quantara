@@ -16,12 +16,16 @@ use crate::monitor::{Monitor, check_name, why_text};
 use crate::runner;
 use crate::schedule::{DayEvent, DaySchedule, Due};
 use crate::snapshot::{self, Snapshot};
+use crate::universe::{
+    ActionKind, Approval, CorporateAction, looks_like_missed_split, watched_and_traded,
+};
 use ai::budget::{BudgetAlert, BudgetPolicy, CallRequest, Skip, SpendCounter};
 use ai::catalogue::Catalogue;
 use ai::cost::{Ttl, prices_for, unknown_model_prices, worst_case};
 use ai::request::{CallSettings, system_prompt};
 use ai::validate::{Decision, Rejection, Review, corrective_message, validate, validate_review};
 use ai::{Purpose as AiPurpose, schema};
+use calendar::earnings::Release;
 use calendar::{Calendar, Schedule as Times, Session};
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::{AccountId, BotId, Env, Horizon, Purpose, Symbol, Virtual};
@@ -133,8 +137,17 @@ pub struct Engine<A: Advisor> {
     spend: SpendCounter,
     catalogue: Catalogue,
     system: String,
-    approved: BTreeSet<Symbol>,
+    /// The approvals in force (`trd.UniverseEntry`), standing and for a day.
+    approvals: Vec<Approval>,
     approved_since_last_call: bool,
+    /// Each stock's earnings dates as `ref.EarningsEvent` keeps them (Doc 8, 8.11).
+    earnings: BTreeMap<Symbol, Vec<Release>>,
+    /// The corporate actions you entered (Doc 9, 9.7).
+    actions: Vec<CorporateAction>,
+    /// Dividends whose ex-date has passed with shares held: the pay date and the USD to credit then.
+    dividends_due: BTreeMap<u128, (NaiveDate, Decimal)>,
+    /// Corporate actions already handled, so a second open on the same day handles none twice.
+    actions_done: BTreeSet<u128>,
     today: Option<Today>,
     last_session: Option<NaiveDate>,
     snapshots: Vec<Snapshot>,
@@ -201,8 +214,12 @@ impl<A: Advisor> Engine<A> {
             spend,
             catalogue,
             system,
-            approved: BTreeSet::new(),
+            approvals: Vec::new(),
             approved_since_last_call: false,
+            earnings: BTreeMap::new(),
+            actions: Vec::new(),
+            dividends_due: BTreeMap::new(),
+            actions_done: BTreeSet::new(),
             today: None,
             last_session: None,
             snapshots: Vec::new(),
@@ -275,8 +292,38 @@ impl<A: Advisor> Engine<A> {
         &self.monitor
     }
 
-    pub fn approved(&self) -> &BTreeSet<Symbol> {
-        &self.approved
+    /// The stocks watched today: an approval in force monitors them.
+    pub fn approved(&self) -> BTreeSet<Symbol> {
+        watched_and_traded(&self.approvals, self.trading_day()).0
+    }
+
+    /// The stocks traded today: an approval in force lets the bot trade them. Every other stock is never entered.
+    pub fn tradeable(&self) -> BTreeSet<Symbol> {
+        watched_and_traded(&self.approvals, self.trading_day()).1
+    }
+
+    /// The session the engine works on, else New York's date now.
+    fn trading_day(&self) -> NaiveDate {
+        self.today
+            .as_ref()
+            .map(|t| t.session.date)
+            .unwrap_or_else(|| self.calendar.exchange_date(self.now))
+    }
+
+    /// Whether the stock reports before the next session's open; `None` when no date is known (Doc 5, 5.8).
+    pub fn earnings_before_next_open(&self, s: &Symbol) -> Option<bool> {
+        let r = self.earnings.get(s)?;
+        calendar::earnings::before_next_open(&self.calendar, self.trading_day(), r)
+    }
+
+    /// Trading days to the stock's next earnings, -1 when none is known (Doc 6's earn_days).
+    pub fn earn_days(&self, s: &Symbol) -> i64 {
+        self.earnings
+            .get(s)
+            .and_then(|r| {
+                calendar::earnings::trading_days_to(&self.calendar, self.trading_day(), r)
+            })
+            .map_or(-1, i64::from)
     }
 
     /// The times of the session the engine is working on, None on a day with no session.
@@ -329,18 +376,74 @@ impl<A: Advisor> Engine<A> {
         self.desk.set_fx(mid, ask);
     }
 
-    /// Your standing approval of stocks (Doc 5, 5.1). It carries over from day to day.
+    /// Your standing approval of stocks to watch and trade (Doc 5, 5.1). It carries over from day to day.
     pub fn approve(&mut self, symbols: &[Symbol], now: DateTime<Utc>) {
-        self.now = self.now.max(now);
+        let mut all = self.approvals.clone();
         for s in symbols {
-            if self.approved.insert(s.clone()) {
-                self.approved_since_last_call = true;
-                let e = Event::new(Actor::User, "APPROVE_STOCK")
-                    .env(HealthEnv::Virtual)
-                    .details(&json!({ "symbol": s.as_str() }));
-                self.record(e);
+            if !all
+                .iter()
+                .any(|a| &a.symbol == s && a.day.is_none() && a.can_trade)
+            {
+                all.push(Approval::standing(s.clone()));
             }
         }
+        self.set_universe(all, now);
+    }
+
+    /// Every approval in force, as `trd.UniverseEntry` holds them after you approve, change or revoke one (UNI-3,
+    /// UNI-4). A stock that is no longer traded gets no new entries; its open position is still managed to its exit.
+    pub fn set_universe(&mut self, approvals: Vec<Approval>, now: DateTime<Utc>) {
+        self.now = self.now.max(now);
+        let day = self.trading_day();
+        let (was_watched, was_traded) = watched_and_traded(&self.approvals, day);
+        let (watched, traded) = watched_and_traded(&approvals, day);
+        self.approvals = approvals;
+        for s in watched.union(&was_watched) {
+            let (before, after) = (
+                (was_watched.contains(s), was_traded.contains(s)),
+                (watched.contains(s), traded.contains(s)),
+            );
+            if before == after {
+                continue;
+            }
+            let action = match (before.0, after.0) {
+                (false, true) => "APPROVE_STOCK",
+                (true, false) => "REVOKE_STOCK",
+                _ => "CHANGE_STOCK",
+            };
+            if after.0 && !before.0 {
+                self.approved_since_last_call = true;
+            }
+            let e = Event::new(Actor::User, action)
+                .env(HealthEnv::Virtual)
+                .details(
+                    &json!({ "symbol": s.as_str(), "canMonitor": after.0, "canTrade": after.1 }),
+                );
+            self.record(e);
+        }
+    }
+
+    /// A stock's earnings dates, as `ref.EarningsEvent` keeps them: the feed's and yours (Doc 8, 8.11).
+    pub fn set_earnings(&mut self, s: &Symbol, releases: Vec<Release>) {
+        self.earnings.insert(s.clone(), releases);
+    }
+
+    /// The corporate actions you entered (Doc 9, 9.7).
+    pub fn set_corporate_actions(&mut self, actions: Vec<CorporateAction>) {
+        self.actions = actions;
+    }
+
+    /// You checked a held stock's gap at the open (Doc 9, 9.7): its entries start again.
+    pub fn confirm_gap(&mut self, s: &Symbol, now: DateTime<Utc>) -> bool {
+        self.now = self.now.max(now);
+        let cleared = self.desk.clear_block(s, crate::desk::Block::Gap);
+        if cleared {
+            let e = Event::new(Actor::User, "GAP_CONFIRMED")
+                .env(HealthEnv::Virtual)
+                .details(&json!({ "symbol": s.as_str() }));
+            self.record(e);
+        }
+        cleared
     }
 
     /// Reads the service's halts from now on: while one covers Virtual, no entry goes, from the moment it applies.
@@ -505,6 +608,7 @@ impl<A: Advisor> Engine<A> {
             return;
         }
         self.health().await;
+        self.missed_split(bar);
         let cx = self.context();
         self.desk.bar(bar, &cx).await;
         self.after_desk();
@@ -595,10 +699,89 @@ impl<A: Advisor> Engine<A> {
         }
     }
 
+    /// A held stock's first bar of the session (Doc 9, 9.7): more than 30% from its last close with no corporate
+    /// action recorded looks like a split nobody entered. Its stop still works; its entries wait for you.
+    fn missed_split(&mut self, bar: &domain::Bar) {
+        let s = &bar.symbol;
+        if self.desk.traded_today(s) || self.desk.ledger().position(s).is_none() {
+            return;
+        }
+        let Some(last) = self.desk.last_close(s) else {
+            return;
+        };
+        let day = self.trading_day();
+        if looks_like_missed_split(&self.actions, s, day, last, bar.open)
+            && self.desk.block(s, crate::desk::Block::Gap)
+        {
+            self.alerts.push(format!(
+                "{} opened at {} from a last close of {}, more than 30% away, and no split or dividend is recorded \
+                 for today. If it split, enter the split; its entries wait until you confirm.",
+                s.as_str(),
+                bar.open,
+                last
+            ));
+            let e = Event::new(Actor::System, "MISSED_SPLIT_SUSPECTED")
+                .env(HealthEnv::Virtual)
+                .details(&json!({ "symbol": s.as_str(), "open": bar.open.to_string(), "lastClose": last.to_string() }));
+            self.record(e);
+        }
+    }
+
+    /// Before the open (Doc 9, 9.7): a dividend's ex-date notes the shares held at the close before it, and its pay
+    /// date credits them.
+    fn dividends(&mut self, date: NaiveDate, at: DateTime<Utc>) {
+        let actions = self.actions.clone();
+        for a in &actions {
+            if let ActionKind::Dividend {
+                cash_per_share,
+                pay_date,
+            } = a.kind
+                && a.ex_date <= date
+                && !self.actions_done.contains(&a.id)
+            {
+                self.actions_done.insert(a.id);
+                // Only an ex-date seen at this open counts: an older one's shares are no longer known.
+                let qty = if a.ex_date == date {
+                    self.desk.ledger().position(&a.symbol).map(|p| p.qty)
+                } else {
+                    None
+                };
+                if let Some(q) = qty.filter(|q| *q > Decimal::ZERO) {
+                    let amount = (q * cash_per_share)
+                        .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero);
+                    self.dividends_due.insert(a.id, (pay_date, amount));
+                }
+            }
+        }
+        let due: Vec<(u128, Decimal)> = self
+            .dividends_due
+            .iter()
+            .filter(|(_, (pay, _))| *pay <= date)
+            .map(|(id, (_, amount))| (*id, *amount))
+            .collect();
+        for (id, amount) in due {
+            self.dividends_due.remove(&id);
+            match self.desk.record_dividend(id, amount, at) {
+                Ok(()) => {
+                    let symbol = actions
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(|a| a.symbol.as_str().to_string());
+                    let e = Event::new(Actor::System, "DIVIDEND_CREDITED")
+                        .env(HealthEnv::Virtual)
+                        .details(&json!({ "symbol": symbol, "usd": amount.to_string() }));
+                    self.record(e);
+                }
+                Err(e) => self.alerts.push(format!("a dividend wasn't credited: {e}")),
+            }
+        }
+    }
+
     async fn open(&mut self, at: DateTime<Utc>) {
         let Some(date) = self.today.as_ref().map(|t| t.session.date) else {
             return;
         };
+        self.dividends(date, at);
         self.desk.open(at, date).await;
         // The daily loss limit lifts on the next trading day, never the same day.
         if self.last_session.is_some_and(|d| d < date)
@@ -618,7 +801,7 @@ impl<A: Advisor> Engine<A> {
         // Every position must have a working stop (ORD-5).
         self.desk.check_stops().await;
         self.after_desk();
-        let universe = sym_strings(&self.approved);
+        let universe = sym_strings(&self.approved());
         let held: Vec<String> = self
             .desk
             .held()
@@ -654,7 +837,7 @@ impl<A: Advisor> Engine<A> {
         if !moved && !self.approved_since_last_call {
             return;
         }
-        let universe = sym_strings(&self.approved);
+        let universe = sym_strings(&self.approved());
         let held: Vec<String> = held.keys().map(|s| s.as_str().to_string()).collect();
         if let Some((d, id)) = self.consult(AiPurpose::Hourly, &universe, &held).await {
             self.apply_assignments(&d, id);
@@ -693,14 +876,35 @@ impl<A: Advisor> Engine<A> {
         }
         let break_after = self.today.as_ref().is_some_and(|t| t.break_after);
         let limits = self.settings.limits.clone();
+        let next_session = self
+            .calendar
+            .next_session(self.trading_day())
+            .ok()
+            .map(|n| n.date);
         let mut exits: Vec<(Symbol, ExitReason, String, Actor)> = Vec::new();
         let mut asked: Vec<(Symbol, Held)> = Vec::new();
         for (s, h) in &held {
+            // A split before the next open: the position is closed today, so its stop and size never cross it
+            // (the ledger doesn't adjust a position for a split yet).
+            let split_next = self.actions.iter().any(|a| {
+                &a.symbol == s
+                    && matches!(a.kind, ActionKind::Split { .. })
+                    && Some(a.ex_date) == next_session
+            });
+            if split_next {
+                exits.push((
+                    s.clone(),
+                    ExitReason::Risk,
+                    "SPLIT_BEFORE_NEXT_OPEN".to_string(),
+                    Actor::System,
+                ));
+                continue;
+            }
             let hard = risk::hard_exit_reasons(
                 h.sessions,
                 &limits,
                 break_after,
-                Some(false),
+                self.earnings_before_next_open(s),
                 h.horizon == Horizon::Intraday,
             );
             match hard.first() {
@@ -980,7 +1184,9 @@ impl<A: Advisor> Engine<A> {
                     .as_ref()
                     .and_then(|x| self.desk.assignment(x))
                     .map(|(c, _)| c);
-                json!({ "symbol": s, "last": last.map(|p| p.to_string()), "current": current })
+                let earn_days = sym.as_ref().map_or(-1, |x| self.earn_days(x));
+                json!({ "symbol": s, "last": last.map(|p| p.to_string()), "current": current,
+                    "earn_days": earn_days })
             })
             .collect();
         let positions: Vec<serde_json::Value> = held
@@ -1313,7 +1519,20 @@ impl<A: Advisor> Engine<A> {
                 _ => risk::BotStatus::Other,
             },
             health: self.risk_health(),
-            universe: self.approved.clone(),
+            universe: self.tradeable(),
+            earnings_before_next_open: {
+                let mut m = BTreeMap::new();
+                for s in self
+                    .approved()
+                    .into_iter()
+                    .chain(self.desk.held().into_keys())
+                {
+                    if let Some(b) = self.earnings_before_next_open(&s) {
+                        m.insert(s, b);
+                    }
+                }
+                m
+            },
             start_of_day_equity_cad: self.start_of_day_equity(),
             day_trading_pnl_cad: f.trading_pnl_cad,
             daily_loss_latched: self.bot.triggers().contains(&Trigger::DailyLoss),

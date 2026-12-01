@@ -145,6 +145,7 @@ impl World {
             bot_status: risk::BotStatus::Running,
             health,
             universe: self.universe.clone(),
+            earnings_before_next_open: BTreeMap::new(),
             start_of_day_equity_cad: Decimal::from(100_000),
             day_trading_pnl_cad: Decimal::ZERO,
             daily_loss_latched: false,
