@@ -24,7 +24,8 @@ pub enum Problem {
     ReadOnlyApi,
     /// "Allow connections from localhost only" is off.
     NotLocalhostOnly,
-    /// Other computers are trusted to connect.
+    /// Other computers are trusted to connect. This PC's own address (127.0.0.1, which Gateway lists by
+    /// default, ::1 or localhost) doesn't count: 8.3's rule is that nothing but this PC can connect.
     TrustedIps(Vec<String>),
     WrongPort {
         expected: i32,
@@ -40,6 +41,15 @@ pub enum Problem {
     PrecautionsNotBypassed,
     /// Orders sent while Gateway was cut off from IBKR would be dropped, not resubmitted.
     NoResubmitOnReconnect,
+}
+
+/// Whether a trusted address is this PC itself.
+fn is_this_pc(ip: &str) -> bool {
+    let ip = ip.trim();
+    ip.eq_ignore_ascii_case("localhost")
+        || ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|a| a.is_loopback())
 }
 
 /// Every problem with the reported settings; empty when all is as expected.
@@ -64,8 +74,14 @@ pub fn check(c: &Config, want: Expected) -> Vec<Problem> {
                 Some(false) => out.push(NotLocalhostOnly),
                 None => out.push(NotReported("localhost only")),
             }
-            if !s.trusted_ips.is_empty() {
-                out.push(TrustedIps(s.trusted_ips.clone()));
+            let others: Vec<String> = s
+                .trusted_ips
+                .iter()
+                .filter(|ip| !is_this_pc(ip))
+                .cloned()
+                .collect();
+            if !others.is_empty() {
+                out.push(TrustedIps(others));
             }
             match s.socket_port {
                 Some(p) if p == want.port => {}
@@ -170,6 +186,22 @@ mod tests {
     #[test]
     fn the_recommended_settings_pass() {
         assert_eq!(check(&good(), PAPER), vec![]);
+    }
+
+    #[test]
+    fn this_pc_s_own_address_in_trusted_ips_is_fine_and_any_other_is_not() {
+        let mut c = good();
+        settings(&mut c).trusted_ips = vec!["127.0.0.1".into(), "::1".into(), " localhost ".into()];
+        assert_eq!(check(&c, PAPER), vec![]);
+        settings(&mut c).trusted_ips = vec![
+            "127.0.0.1".into(),
+            "10.0.0.5".into(),
+            "127.0.0.1.evil".into(),
+        ];
+        assert_eq!(
+            check(&c, PAPER),
+            vec![TrustedIps(vec!["10.0.0.5".into(), "127.0.0.1.evil".into()])]
+        );
     }
 
     #[test]

@@ -1638,7 +1638,8 @@ CASES = {
         case('CD5 every 399 a rejection', [(BI_CODES, '        399 if is_warning_text(text) => Warning,\n', '')], BI_TEST),
         case('CD6 110 not an order bug', [(BI_CODES, '103 | 105 | 110 | 404 => OrderBug,', '103 | 105 | 404 => OrderBug,')], BI_TEST),
         # The Gateway settings check (8.3).
-        case('S1 trusted IPs allowed', [(BI_SETTINGS, '            if !s.trusted_ips.is_empty() {', '            if false {')], BI_TEST),
+        case('S1 trusted IPs allowed', [(BI_SETTINGS, '            if !others.is_empty() {', '            if false {')], BI_TEST),
+        case("S1b any address taken as this PC's", [(BI_SETTINGS, '            .is_ok_and(|a| a.is_loopback())', '            .is_ok_and(|a| !a.is_unspecified())')], BI_TEST, expect='own_address_in_trusted_ips'),
         case('S2 the port not checked', [(BI_SETTINGS, 'Some(p) if p == want.port => {}', 'Some(_) => {}\n                Some(p) if p == want.port => {}')], BI_TEST),
         case('S3 the master client id not checked', [(BI_SETTINGS, 'Some(id) if id == want.order_client_id => {}', 'Some(_) => {}\n                Some(id) if id == want.order_client_id => {}')], BI_TEST),
         case('S4 an unreported read-only setting passes', [(BI_SETTINGS, '                None => out.push(NotReported("read-only API")),', '                None => {}')], BI_TEST),
