@@ -324,10 +324,15 @@ async fn refusals_errors_and_timeouts_each_get_their_outcome_and_what_they_cost(
     run(&mut e, t0, t0, et(day1(), 9, 1)).await;
     let c = &e.calls()[0];
     assert_eq!(c.outcome, "TIMEOUT");
-    // The worst case: a token for every 3 characters of the body, and all 16,000 output tokens.
-    let chars = c.request_json.as_deref().unwrap().len() as u64;
+    // The worst case: a token for every byte of the body, the overhead allowance, and all 16,000 output tokens.
+    let bytes = c.request_json.as_deref().unwrap().len() as u64;
     let prices = ai::cost::prices_for("claude-opus-5-5").unwrap();
-    let worst = ai::cost::worst_case(&prices, chars / 3 + 1, 16_000, ai::cost::Ttl::OneHour);
+    let worst = ai::cost::worst_case(
+        &prices,
+        bytes + engine::engine::REQUEST_OVERHEAD_TOKENS,
+        16_000,
+        ai::cost::Ttl::OneHour,
+    );
     assert_eq!(c.cost_usd, worst, "the worst case");
     assert!(c.cost_usd > d("0.3"), "the worst case, {}", c.cost_usd);
     assert_eq!(seen.lock().unwrap().len(), 1, "sent once");

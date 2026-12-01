@@ -9,7 +9,8 @@
 //! ```
 //!
 //! * `count`: one `count_tokens` call on the morning request. Free. It also checks that the engine's worst-case
-//!   estimate (a token for every 3 characters) is above the count, so the spend counter errs high.
+//!   estimate (a token for every byte of the request, plus an allowance) is above the count, so the spend counter
+//!   errs high.
 //! * `send`: the same `count_tokens`, then the morning request once, at medium effort, with its output schema and
 //!   without streaming: Doc 6 estimates about USD 0.20. It passes when the answer passes the validator as it came
 //!   back, and the call record holds its tokens, cost and request id. It prints the time taken and an estimate of
@@ -263,7 +264,7 @@ async fn main() -> ExitCode {
     let day = session_day();
     let call = morning_call(day).await;
     let text = call.body.to_text();
-    let estimate = text.len() as u64 / 3 + 1;
+    let estimate = engine::engine::input_tokens_at_most(&call.body);
     println!(
         "Morning request for {day}: {} stocks, {} characters ({} in the user message), request hash {}",
         STOCKS.len(),

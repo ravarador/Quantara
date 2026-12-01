@@ -44,8 +44,16 @@ use std::future::Future;
 
 /// How often the engine reconciles the account during the day (Doc 10, 10.5: every 5 minutes and after events).
 pub const RECONCILE_EVERY_MS: Millis = 300_000;
-/// A rough count of characters a token, on the low side so the worst case is never under the real cost.
-const CHARS_PER_TOKEN: u64 = 3;
+/// Tokens the API adds to a request beyond its body's own, such as the instructions it builds from the output
+/// schema; an allowance, checked against `count_tokens` by the smoke test.
+pub const REQUEST_OVERHEAD_TOKENS: u64 = 1_000;
+
+/// The input tokens a request body can come to, at most: one for each byte of its text (a byte-level tokenizer
+/// never makes more), plus [`REQUEST_OVERHEAD_TOKENS`]. A third of a token a character was too few: the morning
+/// request's CSV of numbers came to a token for every 1.9 bytes on the PC (B53's smoke test).
+pub fn input_tokens_at_most(body: &Json) -> u64 {
+    body.to_text().len() as u64 + REQUEST_OVERHEAD_TOKENS
+}
 /// The least time between two event calls: an approval after the morning call asks the AI again at once, but no
 /// more often than this (Doc 5, 5.1: "a rate-limited re-evaluation"). Later approvals wait for the next one, or for
 /// the hourly check.
@@ -1227,13 +1235,11 @@ impl<A: Advisor> Engine<A> {
 
     // ------------------------------------------------------------------ the AI
 
-    /// The call's worst case, from the body's length: every character of it counted as a third of a token, which
-    /// is more than the model's tokenizer makes of it (the smoke test compares it with `count_tokens`).
+    /// The call's worst case: [`input_tokens_at_most`] in and every output token allowed out.
     fn worst_usd(&self, body: &Json) -> Decimal {
         let s = &self.settings.call;
         let prices = prices_for(&s.model).unwrap_or_else(unknown_model_prices);
-        let chars = body.to_text().len();
-        let tokens = chars as u64 / CHARS_PER_TOKEN + 1;
+        let tokens = input_tokens_at_most(body);
         worst_case(
             &prices,
             tokens,
