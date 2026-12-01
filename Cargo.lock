@@ -964,6 +964,7 @@ dependencies = [
 name = "fx"
 version = "0.1.0"
 dependencies = [
+ "marketdata",
  "ops",
  "ports",
  "reqwest",

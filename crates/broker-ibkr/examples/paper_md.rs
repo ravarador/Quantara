@@ -6,6 +6,7 @@
 //! cargo run --release -p broker-ibkr --example paper_md -- session 400 day1.csv [stocks.txt]
 //! cargo run --release -p broker-ibkr --example paper_md -- summary day1.csv day2.csv day3.csv day4.csv day5.csv
 //! cargo run --release -p broker-ibkr --example paper_md -- fives 10 AAPL MSFT NVDA AMZN META
+//! cargo run --release -p broker-ibkr --example paper_md -- scan
 //! ```
 //!
 //! * `check ACCOUNT`, test 1: connects the order client (11) and the market data client (12) and reports, for
@@ -16,6 +17,8 @@
 //!   complete 1-minute bar with IBKR's history and writes the minutes to FILE.
 //! * `summary FILE...`, test 3 over five sessions: sums the files.
 //! * `fives MINUTES SYMBOL...`, test 4 (optional): IBKR's own 5-second bars next to ours for a few stocks.
+//! * `scan` (B52): the 8:30 list's three default scans once each, then 20 sessions of daily bars for each scan's top
+//!   stock. Only scanner and history requests.
 //!
 //! Each command exits with 0 when its test passes and 1 when it doesn't.
 
@@ -24,6 +27,8 @@ use broker_ibkr::gateway::{Gateway, GatewayError};
 use broker_ibkr::live_gateway::{IbapiGateway, rate_limiter};
 use broker_ibkr::paper::{self, Summary};
 use domain::{Paper, Symbol};
+use ports::{DailyHistory, ScanRequest, ScannerSource};
+use rust_decimal::Decimal;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -38,7 +43,7 @@ const STOCKS: [&str; 45] = [
 /// How long Gateway may take to send its settings.
 const SETTINGS_WAIT: Duration = Duration::from_secs(10);
 
-const USAGE: &str = "usage: paper_md check ACCOUNT | session MINUTES FILE [STOCKS] | summary FILE... | fives MINUTES SYMBOL...";
+const USAGE: &str = "usage: paper_md check ACCOUNT | session MINUTES FILE [STOCKS] | summary FILE... | fives MINUTES SYMBOL... | scan";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -50,6 +55,7 @@ async fn main() -> ExitCode {
         ["session", minutes, file, stocks] => session(minutes, file, Some(stocks)).await,
         ["summary", files @ ..] if !files.is_empty() => summary(files),
         ["fives", minutes, symbols @ ..] if !symbols.is_empty() => fives(minutes, symbols).await,
+        ["scan"] => scan().await,
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -289,4 +295,70 @@ async fn fives(minutes_text: &str, symbols: &[&str]) -> Result<bool, String> {
     let sum = Summary::of(&checks);
     print_summary("test 4 (5-second bars, optional)", &sum);
     Ok(sum.passed())
+}
+
+/// The scans the 8:30 list runs with its default filters (marketdata's `scanner::Settings`).
+const SCAN_CODES: [&str; 3] = ["HOT_BY_VOLUME", "TOP_PERC_GAIN", "MOST_ACTIVE"];
+
+/// B52 on the paper Gateway: each default scan once, then 20 sessions of daily bars for the top stock of each.
+async fn scan() -> Result<bool, String> {
+    let feed = IbkrFeed::connect::<Paper>(rate_limiter())
+        .await
+        .map_err(|e| format!("client 12 did not connect: {e}"))?;
+    let today = broker_ibkr::scan::ny_today();
+    let mut ok = true;
+    let mut tops: Vec<Symbol> = Vec::new();
+    for code in SCAN_CODES {
+        let request = ScanRequest {
+            scan_code: code.to_string(),
+            location: "STK.US.MAJOR".to_string(),
+            rows: 50,
+            above_price: Some(Decimal::new(5, 0)),
+            below_price: Some(Decimal::new(500, 0)),
+            above_volume: None,
+        };
+        match feed.scan(&request).await {
+            Ok(hits) if hits.is_empty() => {
+                println!("{code}: no rows");
+                ok = false;
+            }
+            Ok(hits) => {
+                let first: Vec<&str> = hits.iter().take(10).map(|h| h.symbol.as_str()).collect();
+                println!("{code}: {} rows, first {}", hits.len(), first.join(" "));
+                if let Some(bad) = hits.iter().find(|h| h.currency != "USD") {
+                    println!("  {} is in {}, not USD", bad.symbol.as_str(), bad.currency);
+                    ok = false;
+                }
+                if !tops.contains(&hits[0].symbol) {
+                    tops.push(hits[0].symbol.clone());
+                }
+            }
+            Err(e) => {
+                println!("{code}: {e}");
+                ok = false;
+            }
+        }
+    }
+    for s in &tops {
+        match feed.daily_bars(s, 20).await {
+            Ok(bars) => {
+                let last = bars.last().map(|b| b.date);
+                println!(
+                    "{}: {} daily bars, last {}",
+                    s.as_str(),
+                    bars.len(),
+                    last.map_or("none".to_string(), |d| d.to_string())
+                );
+                if bars.len() < 15 || last.is_none_or(|d| d >= today) {
+                    println!("  want at least 15 complete sessions, none of them today ({today})");
+                    ok = false;
+                }
+            }
+            Err(e) => {
+                println!("{}: {e}", s.as_str());
+                ok = false;
+            }
+        }
+    }
+    Ok(ok)
 }

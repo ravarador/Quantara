@@ -2137,7 +2137,9 @@ VALUES
  ('00000000-0000-0000-0005-000000000002', '00000000-0000-0000-0003-000000000001', 'VIRTUAL', @today,
   '00000000-0000-0000-0001-000000000004', 'TOP_PERC_GAIN', 2, NULL, N'Top % gain #4'),
  ('00000000-0000-0000-0005-000000000003', '00000000-0000-0000-0003-000000000002', 'PAPER', @today,
-  '00000000-0000-0000-0001-000000000002', 'HOT_BY_VOLUME', 1, NULL, N'Hot by volume #2');";
+  '00000000-0000-0000-0001-000000000002', 'HOT_BY_VOLUME', 1, NULL, N'Hot by volume #2'),
+ ('00000000-0000-0000-0005-000000000004', '00000000-0000-0000-0003-000000000002', 'PAPER', DATEADD(DAY, -1, @today),
+  '00000000-0000-0000-0001-000000000004', 'TOP_PERC_GAIN', 1, NULL, N'Yesterday''s, never decided');";
 
 #[tokio::test]
 #[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
@@ -2167,6 +2169,7 @@ async fn the_scanner_earnings_and_corporate_action_routes_on_real_rows_as_the_se
     let s1 = "00000000-0000-0000-0005-000000000001";
     let s2 = "00000000-0000-0000-0005-000000000002";
     let s3 = "00000000-0000-0000-0005-000000000003";
+    let s4 = "00000000-0000-0000-0005-000000000004";
     let aapl = "00000000-0000-0000-0001-000000000001";
     let shop = "00000000-0000-0000-0001-000000000002";
 
@@ -2269,6 +2272,14 @@ async fn the_scanner_earnings_and_corporate_action_routes_on_real_rows_as_the_se
     )
     .await;
     assert_eq!(a.status, StatusCode::NO_CONTENT, "{}", a.text);
+    // Yesterday's suggestion, still pending, can't be approved now: its day has passed in New York.
+    let a = approve(s4, "paper", "day").await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    assert!(a.text.contains("day has passed"), "{}", a.text);
     let a = call(
         "GET",
         "/api/v1/env/virtual/scanner/suggestions".into(),

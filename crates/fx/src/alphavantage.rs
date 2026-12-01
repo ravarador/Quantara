@@ -176,6 +176,12 @@ mod tests {
         assert!(line.contains("function=EARNINGS_CALENDAR"), "{line}");
         assert!(line.contains("horizon=3month"), "{line}");
         assert!(line.contains(&format!("apikey={KEY}")), "{line}");
+        // A key with characters a query string gives a meaning to goes encoded, so it can't end the key early.
+        let (base, mut lines) = server(200, csv).await;
+        let av = AlphaVantage::at(&base, Secret::new("a b&c=d".into())).unwrap();
+        av.calendar().await.unwrap();
+        let line = lines.recv().await.unwrap();
+        assert!(line.contains("&apikey=a%20b%26c%3Dd "), "{line}");
     }
 
     #[tokio::test]

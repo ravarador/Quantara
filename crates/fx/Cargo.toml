@@ -12,6 +12,8 @@ ports = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+# For examples/earnings.rs, Doc 8's test 18 on your PC: marketdata reads the CSV as tradingd will.
+marketdata = { workspace = true }
 tokio = { workspace = true }
 
 [lints]
