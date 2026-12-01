@@ -498,6 +498,13 @@ mod tests {
         let daily = history();
         let t = |h: u32| Utc.with_ymd_and_hms(2026, 11, 20, h, 0, 0).unwrap();
         let closed = vec![
+            // Break-even: a trade, but not a win.
+            ClosedTrade {
+                strategy: "ORB_V1".into(),
+                closed_at: t(14),
+                net_usd: d("0"),
+                cost_usd: d("1000"),
+            },
             ClosedTrade {
                 strategy: "ORB_V1".into(),
                 closed_at: t(15),
@@ -551,7 +558,7 @@ AAPL,TREND_PULLBACK_V1,2,1.50,-6.41,,1.6
 </positions>
 <performance window=\"last 20 closed trades per strategy in this environment\">
 strategy,trades,win_pct,avg_return_pct
-ORB_V1,2,50,2.00
+ORB_V1,3,33,1.33
 TREND_PULLBACK_V1,1,100,1.50
 </performance>
 ";

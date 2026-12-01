@@ -324,6 +324,11 @@ async fn refusals_errors_and_timeouts_each_get_their_outcome_and_what_they_cost(
     run(&mut e, t0, t0, et(day1(), 9, 1)).await;
     let c = &e.calls()[0];
     assert_eq!(c.outcome, "TIMEOUT");
+    // The worst case: a token for every 3 characters of the body, and all 16,000 output tokens.
+    let chars = c.request_json.as_deref().unwrap().len() as u64;
+    let prices = ai::cost::prices_for("claude-opus-5-5").unwrap();
+    let worst = ai::cost::worst_case(&prices, chars / 3 + 1, 16_000, ai::cost::Ttl::OneHour);
+    assert_eq!(c.cost_usd, worst, "the worst case");
     assert!(c.cost_usd > d("0.3"), "the worst case, {}", c.cost_usd);
     assert_eq!(seen.lock().unwrap().len(), 1, "sent once");
 }
@@ -389,10 +394,13 @@ type Asked = Arc<Mutex<Vec<(String, DateTime<Utc>, Vec<String>)>>>;
 async fn a_late_approval_makes_an_event_call_at_most_once_in_15_minutes() {
     let asked: Asked = Arc::default();
     let log = asked.clone();
+    let users: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sent = users.clone();
     let clock: Arc<Mutex<DateTime<Utc>>> = Arc::new(Mutex::new(et(day1(), 8, 0)));
     let now = clock.clone();
     let ai: Ai = Box::new(move |c: &Call| {
         let stocks = engine::prompt::symbols_in(&c.user, "stocks");
+        sent.lock().unwrap().push(c.user.clone());
         log.lock().unwrap().push((
             c.purpose.db_name().to_string(),
             *now.lock().unwrap(),
@@ -452,6 +460,13 @@ async fn a_late_approval_makes_an_event_call_at_most_once_in_15_minutes() {
     assert_eq!(got[0].2, ["AAPL", "MSFT"]);
     assert_eq!(got[1].2, ["AAPL", "MSFT", "NVDA"]);
     assert_eq!(got[2].2, ["AAPL", "AMD", "MSFT", "NVDA"]);
+    // The morning assigned AAPL to NO_TRADE: the event call shows it as the model's own code, NO_TRADE.
+    let event = users.lock().unwrap()[1].clone();
+    let aapl = event
+        .lines()
+        .find(|l| l.starts_with("AAPL,"))
+        .expect("AAPL's row");
+    assert!(aapl.ends_with(",NO_TRADE"), "{aapl}");
     let triggers: Vec<&str> = e
         .calls()
         .iter()

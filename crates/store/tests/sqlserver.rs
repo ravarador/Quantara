@@ -2408,7 +2408,16 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
         finished_utc: Some(Utc.with_ymd_and_hms(2026, 12, 1, 3, 0, 20).unwrap()),
         ..ok.clone()
     };
-    for r in [&ok, &skipped, &november] {
+    // The next month's first moment, in New York, with a trigger note longer than its column.
+    let january = CallRow {
+        call_id: 5,
+        trigger_note: Some("x".repeat(300)),
+        cost_usd: "2".parse().unwrap(),
+        started_utc: Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 0).unwrap(),
+        finished_utc: Some(Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 30).unwrap()),
+        ..ok.clone()
+    };
+    for r in [&ok, &skipped, &november, &january] {
         ai::save_call(&mut e, r).await.unwrap();
     }
     // The same id again, after a lost answer, adds nothing.
@@ -2421,6 +2430,16 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
     assert_eq!(
         ai::spent_between(&mut e, from, to).await.unwrap(),
         "0.086123".parse::<Decimal>().unwrap()
+    );
+    assert_eq!(to, january.started_utc);
+    let next = ai::calls_between(&mut e, to, to + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        next[0].trigger_note.as_deref(),
+        Some("x".repeat(200).as_str()),
+        "cut to the column's 200 characters"
     );
     let (nf, nt) = ::ai::budget::month_bounds(november.started_utc);
     assert_eq!(nt, from);

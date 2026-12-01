@@ -267,6 +267,27 @@ async fn overloaded_and_rate_limited_answers_are_retried_and_the_answer_after_th
 }
 
 #[tokio::test]
+async fn a_retry_waits_as_long_as_retry_after_says() {
+    // The backoff alone would wait 10 ms; retry-after says 0.6 s.
+    let limited = Reply::Send(
+        429,
+        vec![("retry-after", "0.6".into())],
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}})
+            .to_string(),
+    );
+    let (base, seen) = stand_in(vec![limited, ok(message("end_turn"))]).await;
+    let s = settings(false);
+    let ex = client(&base).send(&s, &body(&s)).await;
+    assert_eq!((ex.ended.outcome(), ex.tries), ("OK", 2));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert!(
+        ex.elapsed >= Duration::from_millis(600),
+        "waited {:?}",
+        ex.elapsed
+    );
+}
+
+#[tokio::test]
 async fn retries_stop_after_three_attempts_and_nothing_is_billed() {
     let (base, seen) = stand_in(vec![status(
         500,

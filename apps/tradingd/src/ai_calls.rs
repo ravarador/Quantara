@@ -119,5 +119,10 @@ mod tests {
             s.trigger_note.as_deref(),
             Some("the morning evaluation: 45 approved, 0 held")
         );
+
+        // A call with no trigger note has none in its row, not an empty one.
+        let mut blank = record(None, "SKIPPED_BUDGET");
+        blank.trigger.clear();
+        assert_eq!(call_row(&blank, 9, 9, "VIRTUAL").trigger_note, None);
     }
 }
