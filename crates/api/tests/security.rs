@@ -390,7 +390,8 @@ async fn the_database_being_away_is_a_503_with_retry_after() {
         "{}",
         a.text
     );
-    assert!(!a.text.contains("547"), "the cause stays in the log");
+    // "error 547", not "547": the random request id in the answer can hold those three digits.
+    assert!(!a.text.contains("error 547"), "the cause stays in the log");
 }
 
 #[tokio::test]
