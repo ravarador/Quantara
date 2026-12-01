@@ -15,7 +15,7 @@
 //! Pure: the time is passed in.
 
 use crate::Purpose;
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use chrono_tz::America::New_York;
 use domain::Env;
 use rust_decimal::Decimal;
@@ -90,6 +90,21 @@ impl BudgetPolicy {
 pub fn budget_month(at: DateTime<Utc>) -> (i32, u32) {
     let et = at.with_timezone(&New_York);
     (et.year(), et.month())
+}
+
+/// The budget month `at` falls in, as the UTC times it starts and ends: from midnight on the 1st in New York to
+/// midnight on the next 1st, for summing `ai.[Call].CostUsd` by `StartedUtc`.
+pub fn month_bounds(at: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let (y, m) = budget_month(at);
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let midnight = |y: i32, m: u32| {
+        New_York
+            .with_ymd_and_hms(y, m, 1, 0, 0, 0)
+            .earliest()
+            .expect("midnight on the 1st exists in New York")
+            .with_timezone(&Utc)
+    };
+    (midnight(y, m), midnight(ny, nm))
 }
 
 /// Live has the most at stake, then Paper, then Virtual.

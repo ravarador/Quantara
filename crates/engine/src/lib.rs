@@ -2,11 +2,13 @@
 //! broker behind its arming ([`live`]).
 
 pub mod bot;
+pub mod claude;
 pub mod desk;
 pub mod driver;
 pub mod engine;
 pub mod live;
 pub mod monitor;
+pub mod prompt;
 pub mod runner;
 pub mod schedule;
 pub mod snapshot;

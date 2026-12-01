@@ -33,12 +33,15 @@ dependencies = [
  "chrono-tz",
  "domain",
  "jsonschema",
+ "ops",
  "proptest",
+ "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",
  "sha2",
  "strategy",
+ "tokio",
 ]
 
 [[package]]
@@ -726,6 +729,7 @@ dependencies = [
  "risk",
  "rust_decimal",
  "serde_json",
+ "sha2",
  "sim",
  "strategy",
  "testkit",
@@ -2574,6 +2578,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "store"
 version = "0.1.0"
 dependencies = [
+ "ai",
  "bb8",
  "chrono",
  "ops",
@@ -3163,9 +3168,16 @@ dependencies = [
 name = "tradingd"
 version = "0.1.0"
 dependencies = [
+ "ai",
  "api",
+ "calendar",
  "chrono",
+ "chrono-tz",
+ "domain",
+ "engine",
  "ops",
+ "risk",
+ "rust_decimal",
  "serde_json",
  "store",
  "tempfile",
@@ -3173,6 +3185,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "uuid",
  "windows-service",
  "zeroize",
 ]

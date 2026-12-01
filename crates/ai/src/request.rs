@@ -1,5 +1,5 @@
 //! The Messages API request the service sends, and how it reads the reply (Doc 6, 6.4 and 6.7). Rust has no
-//! official Anthropic SDK, so this is the plain HTTP body; the client that sends it comes in B53.
+//! official Anthropic SDK, so this is the plain HTTP body; [`crate::client`] sends it.
 
 use crate::catalogue::Catalogue;
 use crate::cost::Ttl;
@@ -21,6 +21,20 @@ pub struct CallSettings {
     pub fallback: bool,
 }
 
+impl CallSettings {
+    /// Doc 6's settings: Claude Opus 5.5 at medium effort, 16,000 `max_tokens`, server-side fallback on a refusal,
+    /// and no prompt caching until the calls are close enough together for a cache read to repay the write.
+    pub fn doc6() -> CallSettings {
+        CallSettings {
+            model: "claude-opus-5-5".into(),
+            effort: "medium".into(),
+            max_tokens: 16_000,
+            cache_ttl: None,
+            fallback: true,
+        }
+    }
+}
+
 const RULES: &str = "You choose trading strategies for one automated, long-only US stock bot. Code you cannot see sizes every order, checks every risk limit and places the orders. Your part: for each approved stock, pick the strategy from the catalogue that fits today's conditions, or NO_TRADE, and say whether open positions should be held or exited.
 
 Rules
@@ -35,14 +49,19 @@ Rules
 - HOLD_EXIT: list every open position once, the ones to keep first, most wanted first. Anything you hold must still fit the overnight exposure limit; the bot exits the lowest-ranked holds if it does not.
 
 Stock features (from closed bars; percentages are percent, not fractions)
-last: last price in USD. chg_pct: change from the previous close. gap_pct: today's open, or the pre-market price before the open, against the previous close. rvol: volume against the same minutes over the last 10 sessions. atr_pct: 14-day ATR as a percent of price. rsi2, rsi14: RSI over 2 and 14 days. vwap_dist_pct: distance from today's VWAP. ma20_dist_pct, ma50_dist_pct: distance from the 20- and 50-day averages. high20_dist_pct: distance from the 20-day high. earn_days: trading days to the next earnings date, -1 if unknown. spread_bps: bid-ask spread in basis points. current: the strategy assigned now.
+last: last price in USD. chg_pct: change from the previous close. gap_pct: today's open, or the pre-market price before the open, against the previous close. rvol: volume against the same minutes over the last 10 sessions. atr_pct: 14-day ATR as a percent of price. rsi2, rsi14: RSI over 2 and 14 days. vwap_dist_pct: distance from today's VWAP. ma20_dist_pct, ma50_dist_pct: distance from the 20- and 50-day averages. high20_dist_pct: distance from the 20-day high. earn_days: trading days to the next earnings date, -1 if unknown. spread_bps: bid-ask spread in basis points. current: the strategy assigned now. A blank field is not known yet: before the open there is no VWAP, relative volume or open, and a new stock may lack the history.
+
+Positions
+days_held: sessions held, the entry day as 1. unrealized_r: the gain from the average cost in units of the entry's initial risk. stop_dist_pct, target_dist_pct: the stop and the target from the last price. pct_of_equity: the position's value against the account's equity.
+
+Performance: each strategy's last closed trades in this environment. win_pct: the share that made money after costs. avg_return_pct: the average net result as a percent of the money put in.
 
 Market regimes (set by code from SPY, QQQ and the breadth of the approved stocks)
 TREND_UP, TREND_DOWN, RANGE, HIGH_VOL, RISK_OFF, UNKNOWN (data missing or stale: prefer NO_TRADE).
 ";
 
 /// Recorded at the top of every system prompt, so each stored request shows which prompt it used.
-pub const PROMPT_VERSION: &str = "prompt-v1";
+pub const PROMPT_VERSION: &str = "prompt-v2";
 
 /// The stable part of the prompt. It changes only with the catalogue or the prompt version, so it is where a
 /// cache breakpoint goes when caching is turned on.
@@ -57,6 +76,26 @@ pub fn system_prompt(cat: &Catalogue) -> String {
 /// on for this model) and no sampling parameters are sent, because API version 2026-10-21 rejects temperature,
 /// top_p and top_k.
 pub fn body(s: &CallSettings, system: &str, user: &str, schema: &Json) -> Json {
+    body_with(s, system, user, None, schema)
+}
+
+/// The request body, with the one corrective retry's message after the day's facts when there is one. Both go in
+/// the one user turn, as two text blocks: the rejected answer isn't sent back, so the history holds no assistant
+/// turn to replay (and no thinking blocks the API would have to check).
+pub fn body_with(
+    s: &CallSettings,
+    system: &str,
+    user: &str,
+    correction: Option<&str>,
+    schema: &Json,
+) -> Json {
+    let content = match correction {
+        None => Json::from(user),
+        Some(fix) => Json::Array(vec![
+            Json::object([("type", Json::from("text")), ("text", Json::from(user))]),
+            Json::object([("type", Json::from("text")), ("text", Json::from(fix))]),
+        ]),
+    };
     let mut system_block =
         Json::object([("type", Json::from("text")), ("text", Json::from(system))]);
     match s.cache_ttl {
@@ -78,7 +117,7 @@ pub fn body(s: &CallSettings, system: &str, user: &str, schema: &Json) -> Json {
             "messages",
             Json::Array(vec![Json::object([
                 ("role", Json::from("user")),
-                ("content", Json::from(user)),
+                ("content", content),
             ])]),
         ),
         (
@@ -98,6 +137,14 @@ pub fn body(s: &CallSettings, system: &str, user: &str, schema: &Json) -> Json {
     if s.fallback {
         b.set("fallbacks", Json::from("default"));
     }
+    b
+}
+
+/// The same request for `/v1/messages/count_tokens`, which takes neither `max_tokens` nor `fallbacks`.
+pub fn count_body(body: &Json) -> Json {
+    let mut b = body.clone();
+    b.remove("max_tokens");
+    b.remove("fallbacks");
     b
 }
 
@@ -274,7 +321,7 @@ mod tests {
             assert!(!p.contains(w), "{w}");
         }
         assert!(p.contains("orb_v1") && p.contains("breakeven_r: 0.5 to 2 in steps of 0.5 or 0"));
-        assert!(p.starts_with("prompt version: prompt-v1"));
+        assert!(p.starts_with("prompt version: prompt-v2"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use domain::{AccountId, Bar, BotId, GapReason, MarketEvent, PriceLabel, Quote, S
 use engine::bot::State;
 use engine::desk::Block;
 use engine::driver::{self, Clock, Input, Shown};
-use engine::engine::{Answer, Call, Engine, Settings};
+use engine::engine::{Answer, Call, Engine, Failure, Settings};
 use marketdata::hub::Out;
 use marketdata::{Hub, HubEvent};
 use ops::Millis;
@@ -19,7 +19,7 @@ use rust_decimal::Decimal;
 use std::str::FromStr;
 use tokio::sync::{mpsc, watch};
 
-type Ai = Box<dyn FnMut(&Call) -> Result<Answer, String> + Send>;
+type Ai = Box<dyn FnMut(&Call) -> Result<Answer, Failure> + Send>;
 
 fn d(x: &str) -> Decimal {
     Decimal::from_str(x).unwrap()

@@ -14,7 +14,7 @@ use common::*;
 use domain::{AccountId, BotId};
 use engine::bot::{State, Trigger};
 use engine::driver::{self, Clock, Input, Shown};
-use engine::engine::{Answer, Call, Engine, Settings};
+use engine::engine::{Answer, Call, Engine, Failure, Settings};
 use ops::Millis;
 use ops::audit::Actor;
 use ops::health::{Check, Status};
@@ -22,7 +22,7 @@ use rust_decimal::Decimal;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
-type Ai = Box<dyn FnMut(&Call) -> Result<Answer, String> + Send>;
+type Ai = Box<dyn FnMut(&Call) -> Result<Answer, Failure> + Send>;
 
 /// 8:00 ET on a session day.
 fn t0() -> DateTime<Utc> {

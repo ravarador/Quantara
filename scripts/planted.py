@@ -41,11 +41,17 @@ F = "crates/ops/src/files.rs"
 
 STORE_TEST = ["cargo", "test", "-q", "-p", "store", "--", "--include-ignored"]
 MIG = "crates/store/src/migrate.rs"
+# ai.[Call] rows, this month's spend and the cap (B53), on SQL Server.
+SAI = "crates/store/src/ai.rs"
+STORE_AI = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "--", "--include-ignored", "ai_calls"]
 TAB = "crates/store/src/tables.rs"
 
 
 TRADINGD_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--", "--include-ignored"]
 TD = "apps/tradingd/src/lib.rs"
+# The engine's call records as ai.[Call] rows (B53).
+TDAI = "apps/tradingd/src/ai_calls.rs"
+TRADINGD_LIB = ["cargo", "test", "-q", "-p", "tradingd", "--lib"]
 
 
 TRADINGCTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--", "--include-ignored"]
@@ -114,6 +120,9 @@ AJSON = "crates/ai/src/json.rs"
 AREQ = "crates/ai/src/request.rs"
 ACOST = "crates/ai/src/cost.rs"
 ABUD = "crates/ai/src/budget.rs"
+# The Messages API client (B53), against its stand-in server.
+ACL = "crates/ai/src/client.rs"
+AI_CLIENT = AI_TEST + ["--test", "client"]
 # trybuild's words when a program that must not compile does.
 COMPILED = "Expected test case to fail to compile, but it succeeded"
 
@@ -164,6 +173,9 @@ ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
 EUNI = "crates/engine/src/universe.rs"
+# The Claude advisor and the prompt's facts (B53).
+ECL = "crates/engine/src/claude.rs"
+EPR = "crates/engine/src/prompt.rs"
 
 
 # The audit chain in Rust (B29): its unit tests, and the SQL Server test that compares it with the database's.
@@ -613,6 +625,23 @@ CASES = {
         case('AI86 a raised cap leaves the alerts spent', [(ABUD, '        self.alerted = self.passed();', '')], AI_BUDGET),
         case('AI87 every skip alerts', [(ABUD, '            let first = !self.cap_alerted;', '            let first = true;')], AI_BUDGET),
         case('AI88 a negative worst case lowers the commitment', [(ABUD, '        let worst = call.worst_usd.max(Decimal::ZERO);', '        let worst = call.worst_usd;')], AI_BUDGET),
+        # The Messages API client (B53), against a stand-in server.
+        case('AC1 the key sent as a bearer token', [(ACL, '            .header("x-api-key", self.key.expose());', '            .header("authorization", self.key.expose());')], AI_CLIENT),
+        case('AC2 a 429 not retried', [(ACL, '                            None => matches!(status, 408 | 409 | 429) || status >= 500,\n                        } && !spend_limit;', '                            None => matches!(status, 408 | 409) || status >= 500,\n                        } && !spend_limit;')], AI_CLIENT),
+        case("AC3 x-should-retry: false ignored", [(ACL, '            Some("false") => Some(false),', '            Some("false") => None,')], AI_CLIENT),
+        case('AC4 the monthly spend limit retried', [(ACL, '                        } && !spend_limit;', '                        };')], AI_CLIENT),
+        case('AC5 a request lost after sending is sent again', [(ACL, '                    ex.ended = Ended::Timeout(m);\n                    None', '                    ex.ended = Ended::Timeout(m);\n                    Some(self.retry.backoff(tries))')], AI_CLIENT),
+        case('AC6 retry-after ignored', [(ACL, '                            (true, Some(after)) => Some(after),', '                            (true, Some(_)) => Some(self.retry.backoff(tries)),')], AI_CLIENT),
+        case('AC7 a retry-after over a minute followed', [(ACL, '                            (true, Some(after)) if after > self.retry.max_retry_after => None,', '                            (true, Some(after)) if false && after > self.retry.max_retry_after => None,')], AI_CLIENT),
+        case('AC8 a refusal or a cut-off answer billed nothing', [(ACL, '            (None, Ended::Http { .. }) => Billing::Nothing,', '            (None, _) => Billing::Nothing,')], AI_CLIENT),
+        case('AC9 the request id read from the wrong header', [(ACL, 'let request_id = header("request-id")', 'let request_id = header("x-request-id")')], AI_CLIENT),
+        case('AC10 an answer of any size kept', [(ACL, '                    if body.len() + chunk.len() > MAX_BYTES {', '                    if false && body.len() + chunk.len() > MAX_BYTES {')], AI_CLIENT),
+        case('AC11 the fallback beta sent without fallbacks', [(AREQ, '    if s.fallback {\n        h.push(("anthropic-beta", FALLBACK_BETA));', '    if true {\n        h.push(("anthropic-beta", FALLBACK_BETA));')], AI_CLIENT),
+        case('AC12 count_tokens sent max_tokens', [(AREQ, '    b.remove("max_tokens");\n', '')], AI_CLIENT),
+        case('AC13 the correction before the facts', [(AREQ, '            Json::object([("type", Json::from("text")), ("text", Json::from(user))]),\n            Json::object([("type", Json::from("text")), ("text", Json::from(fix))]),', '            Json::object([("type", Json::from("text")), ("text", Json::from(fix))]),\n            Json::object([("type", Json::from("text")), ("text", Json::from(user))]),')], AI_CLIENT),
+        case('AC14 a timeout recorded as an HTTP error', [(ACL, '            Ended::Timeout(_) => "TIMEOUT",', '            Ended::Timeout(_) => "HTTP_ERROR",')], AI_CLIENT),
+        case('AC15 a key with a space or newline accepted', [(ACL, '.any(|b| !(0x21..=0x7e).contains(&b))', '.any(|b| !(0x00..=0x7e).contains(&b))')], AI_CLIENT),
+        case("AC16 the budget month from midnight UTC", [(ABUD, '        New_York\n            .with_ymd_and_hms(y, m, 1, 0, 0, 0)', '        Utc\n            .with_ymd_and_hms(y, m, 1, 0, 0, 0)')], AI_BUDGET),
     ],
     "calendar": [
         # The file against NYSE's list.
@@ -808,6 +837,11 @@ CASES = {
         # Earnings dates in ref.EarningsEvent (B52).
         case("SE1 a fetch overwrites the date you entered", [(SEARN, "         WHERE NOT EXISTS (SELECT 1 FROM ref.EarningsEvent e WHERE e.InstrumentId = r.InstrumentId\n             AND e.EventDate = r.EventDate);", "         WHERE NOT EXISTS (SELECT 1 FROM ref.EarningsEvent e WHERE e.InstrumentId = r.InstrumentId\n             AND e.EventDate = r.EventDate AND e.Source = 'ALPHAVANTAGE');")], STORE_SCAN_TEST),
         case("SE2 a fetched date can be withdrawn as yours", [(SEARN, "             WHERE e.InstrumentId = @P2 AND e.EventDate = @P3 AND e.Source = 'MANUAL');", "             WHERE e.InstrumentId = @P2 AND e.EventDate = @P3);")], STORE_SCAN_TEST),
+        # ai.[Call] rows, this month's spend and the cap (B53).
+        case("SA1 a call saved twice", [(SAI, "IF NOT EXISTS (SELECT 1 FROM ai.[Call] WHERE AiCallId = @P1)", "IF 1 = 1")], STORE_AI),
+        case("SA2 the month's spend counts the next month's first call", [(SAI, "WHERE StartedUtc >= @P1 AND StartedUtc < @P2;", "WHERE StartedUtc >= @P1 AND StartedUtc <= @P2;")], STORE_AI),
+        case("SA3 the oldest cap in force", [(SAI, "ORDER BY EffectiveFromUtc DESC, Seq DESC;", "ORDER BY EffectiveFromUtc ASC, Seq DESC;")], STORE_AI),
+        case("SA4 the trigger note not cut to its column", [(SAI, "clip(&r.trigger_note, 200)", "clip(&r.trigger_note, 4000)")], STORE_AI),
     ],
     "api": [
         # The dashboard files: the spike's 4 (spikes/apicheck/mutate_ui_files.py), now in the API's own router.
@@ -1175,6 +1209,9 @@ CASES = {
         case("TDK4 Paper's Gateway setting read as Live's", [(TD, '    if config.ibkr.paper.enabled {', '    if config.ibkr.live.enabled {')], DISK_TEST, expect='the_heartbeat_watches_virtual'),
         # The backups the service watches (B46).
         case("TDB1 no backup monitor without a copy off the PC", [(TD, "        None => api::backups::Backups::default(),\n    };\n    watched.monitoring(&config.database.database)", "        None => return api::backups::Backups::default(),\n    };\n    watched.monitoring(&config.database.database)")], DISK_TEST, expect='the_backups_are_watched'),
+        # The engine's call records as ai.[Call] rows (B53).
+        case("TA1 the request id not saved", [(TDAI, "        provider_request_id: ex.and_then(|x| x.request_id.clone()),", "        provider_request_id: None,")], TRADINGD_LIB),
+        case("TA2 a blank trigger saved as an empty string", [(TDAI, "        trigger_note: (!rec.trigger.is_empty()).then(|| rec.trigger.clone()),", "        trigger_note: Some(rec.trigger.clone()),")], TRADINGD_LIB),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.
@@ -1553,8 +1590,8 @@ CASES = {
         case('E15 a trigger that clears by itself may be resolved', [(EENG, '        if t.clears_by_itself() {\n            return Err(format!("{} clears by itself", t.code()));', '        if false {\n            return Err(format!("{} clears by itself", t.code()));')], ENGINE_TEST),
         case("E16 a trigger that isn't raised may be resolved", [(EENG, '        if !self.bot.triggers().contains(&t) {\n            return Err(format!("{} is not raised", t.code()));', '        if false {\n            return Err(format!("{} is not raised", t.code()));')], ENGINE_TEST),
         case('E17 the spend cap alerts at every skip', [(EENG, '                    first: true,\n                    cap_usd,', '                    first: _,\n                    cap_usd,')], ENGINE_TEST),
-        case('E18 the hourly call every hour', [(EENG, '        if !moved && !self.approved_since_last_call {', '        if !moved && !self.approved_since_last_call && false {')], ENGINE_TEST),
-        case("E19 the retry doesn't say what was wrong", [(EENG, '                .ask_with(purpose, user.clone(), schema.clone(), fix.take(), attempt)', '                .ask_with(purpose, user.clone(), schema.clone(), None, attempt)')], ENGINE_TEST),
+        case('E18 the hourly call every hour', [(EENG, '        if moved.is_empty() && self.approved_since_last_call.is_empty() {', '        if moved.is_empty() && self.approved_since_last_call.is_empty() && false {')], ENGINE_TEST),
+        case("E19 the retry doesn't say what was wrong", [(EENG, '                    fix.take(),\n                    attempt,\n                    trigger.clone(),', '                    None,\n                    attempt,\n                    trigger.clone(),')], ENGINE_TEST),
         case('E20 no retry for a bad answer', [(EENG, '                Err(r) => {\n                    self.outcome(attempt, r.outcome());\n                    fix = Some(correction(&r));\n                }\n            }\n        }\n        None\n    }\n\n    fn apply_assignments', '                Err(r) => {\n                    self.outcome(attempt, r.outcome());\n                    fix = None;\n                    let _ = correction(&r);\n                }\n            }\n        }\n        None\n    }\n\n    fn apply_assignments')], ENGINE_TEST),
         case('E21 a failed hold-or-exit call exits everything', [(EENG, '                        ranks.insert(s.clone(), i as u32 + 1);', '                        let _ = i;\n                        exits.push((s.clone(), ExitReason::Risk, "NO_VALID_ANSWER".into(), Actor::System));')], ENGINE_TEST),
         case('E22 the morning exits go at the open, not after the first bar', [(EENG, '            if let Some(t) = self.today.as_mut() {\n                t.exits_after_first_bar = exits;\n            }', '            let cx = self.context();\n            for s in exits {\n                self.desk.start_exit(&s, ExitReason::AiExit, Purpose::Exit, &cx).await;\n            }\n            self.after_desk();')], ENGINE_TEST),
@@ -1600,6 +1637,20 @@ CASES = {
         case("UV6 a held stock kept over its split", [(EENG, "                    && Some(a.ex_date) == next_session", "                    && Some(a.ex_date) == next_session\n                    && false")], ENGINE_TEST, expect="dividends_are_credited"),
         case("UV7 a dividend credited a day late", [(EENG, "            .filter(|(_, (pay, _))| *pay <= date)", "            .filter(|(_, (pay, _))| *pay < date)")], ENGINE_TEST, expect="dividends_are_credited"),
         case("UV8 a missed split doesn't pause the stock", [(EENG, "        if looks_like_missed_split(&self.actions, s, day, last, bar.open)\n            && self.desk.block(s, crate::desk::Block::Gap)", "        if looks_like_missed_split(&self.actions, s, day, last, bar.open)\n            && !self.desk.traded_today(s)")], ENGINE_TEST, expect="dividends_are_credited"),
+        # The AI schedule and the Claude advisor (B53).
+        case('EA1 event calls 5 minutes apart', [(EENG, 'pub const EVENT_GAP_SECS: i64 = 15 * 60;', 'pub const EVENT_GAP_SECS: i64 = 5 * 60;')], ENGINE_TEST),
+        case('EA2 event calls after the hold-or-exit decision', [(EENG, '        if !t.morning_done || t.hold_exit_done {', '        if !t.morning_done {')], ENGINE_TEST),
+        case('EA3 an event call before the morning call', [(EENG, '        if !t.morning_done || t.hold_exit_done {', '        if t.hold_exit_done {')], ENGINE_TEST),
+        case('EA4 the approvals never cleared', [(EENG, '        if purpose != AiPurpose::HoldExit {\n            self.approved_since_last_call.clear();', '        if false {\n            self.approved_since_last_call.clear();')], ENGINE_TEST),
+        case('EA5 a failure of unknown cost booked at nothing', [(EENG, '                        record.cost_usd = permit.worst_usd();\n                        self.spend.book_worst(permit, self.now)', '                        record.cost_usd = Decimal::ZERO;\n                        self.spend.book(permit, Decimal::ZERO, self.now)')], ENGINE_TEST),
+        case('EA6 an unknown cost judged free', [(ECL, '        Billing::Unknown => None,', '        Billing::Unknown => Some(Decimal::ZERO),')], ENGINE_TEST),
+        case('EA7 the worst case from half the tokens', [(EENG, '        let tokens = chars as u64 / CHARS_PER_TOKEN + 1;', '        let tokens = chars as u64 / (CHARS_PER_TOKEN * 2) + 1;')], ENGINE_TEST),
+        case("EA8 the day's change without a live price", [(EPR, '        chg_pct: live.zip(prev_close)', '        chg_pct: last.zip(prev_close)')], ENGINE_TEST),
+        case('EA9 relative volume over 9 sessions', [(EPR, 'f.volumes[n - REL_VOLUME_SESSIONS..]', 'f.volumes[n - REL_VOLUME_SESSIONS + 1..]')], ENGINE_TEST),
+        case('EA10 a break-even trade counted as a win', [(EPR, '        let wins = trades.iter().filter(|t| t.net_usd > Decimal::ZERO).count();', '        let wins = trades.iter().filter(|t| t.net_usd >= Decimal::ZERO).count();')], ENGINE_TEST),
+        case('EA11 the performance window one trade longer', [(EPR, '        if v.len() < PERFORMANCE_WINDOW {', '        if v.len() <= PERFORMANCE_WINDOW {')], ENGINE_TEST),
+        case('EA12 NO_TRADE shown as NO_TRADE_V1', [(EENG, '            if code == ai::catalogue::NO_TRADE {\n                return code.to_string();', '            if false {\n                return code.to_string();')], ENGINE_TEST),
+        case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
     ],
     "broker-ibkr": [
         # The Stage 4 review's planted bugs, as the spike ran them (reconciliation, stops, cash).

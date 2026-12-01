@@ -215,6 +215,17 @@ pub struct Held {
     pub entry_reason: &'static str,
 }
 
+/// A stock's bars, all oldest first.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct History<'a> {
+    /// Earlier sessions' daily bars.
+    pub daily: &'a [Bar],
+    /// Today's closed 1-minute bars.
+    pub today: &'a [Bar],
+    /// Earlier sessions' 1-minute volumes.
+    pub volumes: &'a [Vec<Decimal>],
+}
+
 struct Stock {
     runner: Option<Box<dyn Step>>,
     ai_decision: Option<u128>,
@@ -381,6 +392,20 @@ impl Desk {
     pub fn last_close(&self, s: &Symbol) -> Option<Decimal> {
         let st = self.stocks.get(s)?;
         st.today.last().or(st.daily.last()).map(|b| b.close)
+    }
+
+    /// A stock's bars so far: what the AI's features are made from.
+    pub fn history(&self, s: &Symbol) -> Option<History<'_>> {
+        self.stocks.get(s).map(|st| History {
+            daily: &st.daily,
+            today: &st.today,
+            volumes: &st.volumes,
+        })
+    }
+
+    /// Entries made today, against the limit on trades a day.
+    pub fn entries_today(&self) -> u32 {
+        self.entries_today
     }
 
     pub fn assignment(&self, s: &Symbol) -> Option<(&'static str, u32)> {

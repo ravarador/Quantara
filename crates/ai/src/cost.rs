@@ -81,7 +81,7 @@ pub fn prices_for(model: &str) -> Option<Prices> {
         .map(|(_, p)| p)
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct CacheCreation {
     #[serde(default)]
     pub ephemeral_5m_input_tokens: u64,
@@ -89,7 +89,7 @@ pub struct CacheCreation {
     pub ephemeral_1h_input_tokens: u64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Iteration {
     #[serde(rename = "type")]
     pub kind: String,
@@ -107,7 +107,7 @@ pub struct Iteration {
     pub cache_creation: Option<CacheCreation>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Usage {
     #[serde(default)]
     pub input_tokens: u64,

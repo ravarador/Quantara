@@ -15,7 +15,7 @@ use chrono_tz::America::New_York;
 use domain::{AccountId, Bar, BotId, Clock, MarketEvent, PriceLabel, Symbol};
 use engine::bot::{State, Trigger};
 use engine::desk::Note;
-use engine::engine::{Answer, Call, Engine, Settings};
+use engine::engine::{Answer, Call, Engine, Failure, Settings};
 use engine::snapshot::fx_from_rates;
 use engine::supervisor::{Supervisor, WATCHDOG_LIMIT};
 use ops::Millis;
@@ -33,7 +33,7 @@ use testkit::{DaySpec, SymbolSpec, TestClock};
 const SYMBOLS: [&str; 3] = ["AAPL", "MSFT", "NVDA"];
 
 /// The scripted AI, boxed so a run can hold it.
-type Ai = Box<dyn FnMut(&Call) -> Result<Answer, String> + Send>;
+type Ai = Box<dyn FnMut(&Call) -> Result<Answer, Failure> + Send>;
 /// Each call the AI got: its purpose, and the correction on a retry.
 type CallLog = Arc<Mutex<Vec<(Purpose2, Option<String>)>>>;
 
@@ -76,19 +76,9 @@ fn rate(day: usize) -> (Decimal, Decimal) {
 /// The AI, scripted: real strategies with parameters loose enough to trade on synthetic prices. On the third day
 /// the first morning answer has a parameter off its step, so it gets the corrective retry; on the fourth day the
 /// hold-or-exit call fails, so the defaults apply; on the fifth morning it exits every position.
-fn advisor(log: CallLog) -> impl FnMut(&Call) -> Result<Answer, String> + Send {
+fn advisor(log: CallLog) -> impl FnMut(&Call) -> Result<Answer, Failure> + Send {
     move |call: &Call| {
-        let user: Value = serde_json::from_str(&call.user).unwrap();
-        let list = |key: &str| -> Vec<String> {
-            user[key]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|s| s["symbol"].as_str().unwrap().to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let list = |block: &str| engine::prompt::symbols_in(&call.user, block);
         let (stocks, held) = (list("stocks"), list("positions"));
         let day = call.session.format("%d").to_string();
         log.lock()
@@ -151,10 +141,7 @@ fn advisor(log: CallLog) -> impl FnMut(&Call) -> Result<Answer, String> + Send {
                 answer = json!({"summary": "A scripted review.", "strategy_notes": [], "suggestions": []});
             }
         }
-        Ok(Answer {
-            text: answer.to_string(),
-            cost_usd: d("0.02"),
-        })
+        Ok(Answer::new(answer.to_string(), d("0.02")))
     }
 }
 
@@ -592,7 +579,7 @@ async fn five_days_on_the_simulator() {
     assert!(
         e.calls()
             .iter()
-            .any(|c| c.outcome == "ERROR" && c.purpose == ai::Purpose::HoldExit)
+            .any(|c| c.outcome == "TIMEOUT" && c.purpose == ai::Purpose::HoldExit)
     );
     assert!(
         e.alerts()
