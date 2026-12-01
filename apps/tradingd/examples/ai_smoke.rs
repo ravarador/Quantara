@@ -17,7 +17,8 @@
 //!   the thinking tokens (the output tokens less the answer's own, counted with `count_tokens`).
 //! * `--show`: prints the request's user message, the part built from the account.
 //! * `--record`: also saves the call as an `ai.[Call]` row for the Virtual bot, through your Windows login and the
-//!   database in `C:\ProgramData\Trading\tradingd.toml`, and reads it back.
+//!   database in `C:\ProgramData\Trading\tradingd.toml`, and reads it back. `--db 127.0.0.1:1433/Trading` names
+//!   the database instead, for an account that can't read tradingd.toml.
 //!
 //! The key is read from ANTHROPIC_API_KEY and never printed. Exits with 0 when the test passes and 1 when it
 //! doesn't.
@@ -174,13 +175,47 @@ fn fail(m: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(1)
 }
 
-async fn record(rec: &engine::engine::CallRecord) -> Result<(), String> {
-    let config = ops::config::load(std::path::Path::new(ops::config::DEFAULT_PATH))
-        .map_err(|e| format!("tradingd.toml: {e}"))?;
+/// `--db HOST:PORT/DATABASE`, such as `127.0.0.1:1433/Trading`.
+fn parse_db(s: &str) -> Result<(String, u16, String), String> {
+    let bad =
+        || format!("--db takes HOST:PORT/DATABASE, such as 127.0.0.1:1433/Trading, not {s:?}");
+    let (server, database) = s.split_once('/').ok_or_else(bad)?;
+    let (host, port) = server.rsplit_once(':').ok_or_else(bad)?;
+    let port: u16 = port.parse().map_err(|_| bad())?;
+    if host.is_empty() || database.is_empty() || database.contains(['/', ';', ']', '[']) {
+        return Err(bad());
+    }
+    Ok((host.to_string(), port, database.to_string()))
+}
+
+/// The database to record in: `--db` when given, else the one in tradingd.toml.
+fn database(db: Option<&(String, u16, String)>) -> Result<(String, u16, String), String> {
+    if let Some(d) = db {
+        return Ok(d.clone());
+    }
+    let config =
+        ops::config::load(std::path::Path::new(ops::config::DEFAULT_PATH)).map_err(|e| {
+            format!(
+                "tradingd.toml: {e}; give the database with --db 127.0.0.1:1433/Trading instead"
+            )
+        })?;
+    Ok((
+        config.database.host.clone(),
+        config.database.port,
+        config.database.database.clone(),
+    ))
+}
+
+async fn record(
+    rec: &engine::engine::CallRecord,
+    db: Option<&(String, u16, String)>,
+) -> Result<(), String> {
+    let (host, port, database) = database(db)?;
+    println!("Recording in {host}:{port}/{database} with your Windows login.");
     let s = store::Settings {
-        host: config.database.host.clone(),
-        port: config.database.port,
-        database: config.database.database.clone(),
+        host,
+        port,
+        database,
         login: store::Login::Windows,
         application_name: "ai_smoke".into(),
     };
@@ -230,12 +265,21 @@ async fn main() -> ExitCode {
         Some("count") => false,
         Some("send") => true,
         _ => {
-            println!("usage: ai_smoke count [--show] | send [--record]");
+            println!("usage: ai_smoke count [--show] | send [--record [--db HOST:PORT/DATABASE]]");
             return ExitCode::from(2);
         }
     };
     let save = args.iter().any(|a| a == "--record");
     let show = args.iter().any(|a| a == "--show");
+    // Checked before the call, so a mistyped --db doesn't cost one.
+    let db = match args.iter().position(|a| a == "--db") {
+        None => None,
+        Some(i) => match args.get(i + 1).map(|v| parse_db(v)) {
+            Some(Ok(d)) => Some(d),
+            Some(Err(m)) => return fail(m),
+            None => return fail("--db needs HOST:PORT/DATABASE, such as 127.0.0.1:1433/Trading"),
+        },
+    };
     let key = match std::env::var("ANTHROPIC_API_KEY") {
         Ok(k) if !k.trim().is_empty() => Secret::new(k.trim().to_string()),
         _ => return fail("set ANTHROPIC_API_KEY to the smoke test's key first"),
@@ -382,7 +426,7 @@ async fn main() -> ExitCode {
         "The answer passed the validator: {applied} of {} stocks got a strategy, the rest NO_TRADE.",
         STOCKS.len()
     );
-    if save && let Err(m) = record(&rec).await {
+    if save && let Err(m) = record(&rec, db.as_ref()).await {
         return fail(m);
     }
     println!("PASS");
