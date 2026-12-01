@@ -443,6 +443,9 @@ pub fn requests(all: &[&Settings]) -> Vec<ScanRequest> {
     out
 }
 
+/// The (bot, symbol) pairs already approved or suggested on a day.
+pub type Taken = Vec<(u128, String)>;
+
 /// The scanner's side of the database, as `app_engine`: SQL Server through `store` in production
 /// ([`crate::sink::StoreScan`]), memory in the tests. Errors are text, for the report.
 pub trait ScanStore: Send + Sync {
@@ -458,7 +461,7 @@ pub trait ScanStore: Send + Sync {
         &self,
         env: &'static str,
         day: NaiveDate,
-    ) -> impl Future<Output = Result<(Vec<u128>, Vec<(u128, String)>), String>> + Send;
+    ) -> impl Future<Output = Result<(Vec<u128>, Taken), String>> + Send;
     /// The instrument id of each listing found, in order, adding the new ones.
     fn instruments(
         &self,
@@ -551,7 +554,7 @@ where
         Err(e) => report.errors.push(format!("expiring: {e}")),
     }
     // Each environment that has a bot, with its settings.
-    let mut envs: Vec<(&'static str, Settings, Vec<u128>, Vec<(u128, String)>)> = Vec::new();
+    let mut envs: Vec<(&'static str, Settings, Vec<u128>, Taken)> = Vec::new();
     for env in ENVS {
         let (bots, taken) = match store.context(env, day).await {
             Ok(x) => x,

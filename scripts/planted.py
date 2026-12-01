@@ -1742,7 +1742,7 @@ CASES = {
         case("P7 IBKR's 5-second bars outside regular hours", [(BI_PAPER, '        .trading_hours(TradingHours::Regular)', '        .trading_hours(TradingHours::Extended)')], BI_TEST, expect='read_in_regular_hours'),
         case('P8 the counts read after the lines are given back', [(BI_PAPER, '    rec.stats = stats().into_iter().collect();\n', ''), (BI_PAPER, '    for s in &rec.subscribed {\n        feed.unsubscribe(s).await;\n    }\n    rec', '    for s in &rec.subscribed {\n        feed.unsubscribe(s).await;\n    }\n    rec.stats = stats().into_iter().collect();\n    rec')], BI_TEST, expect='takes_48_lines'),
         # IBKR's scanner and daily bars (B52).
-        case("SN1 a scan row in another currency kept", [(BI_SCAN, '        if c.security_type != SecurityType::Stock || c.currency.to_string() != "USD" {', '        if c.security_type != SecurityType::Stock {')], BI_TEST),
+        case("SN1 a scan row in another currency kept", [(BI_SCAN, '        if c.security_type != SecurityType::Stock || c.currency != "USD" {', '        if c.security_type != SecurityType::Stock {')], BI_TEST),
         case("SN2 today's unfinished bar kept", [(BI_SCAN, "        if date >= today {\n            continue;", "        if date > today {\n            continue;")], BI_TEST),
     ],
     "audit": [

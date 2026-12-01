@@ -58,7 +58,7 @@ pub fn hits_of(scan_code: &str, rows: &[ScannerData]) -> Vec<ScanHit> {
         let Ok(rank) = u32::try_from(r.rank) else {
             continue;
         };
-        if c.security_type != SecurityType::Stock || c.currency.to_string() != "USD" {
+        if c.security_type != SecurityType::Stock || c.currency != "USD" {
             continue;
         }
         let Ok(symbol) = Symbol::new(&c.symbol.to_string()) else {

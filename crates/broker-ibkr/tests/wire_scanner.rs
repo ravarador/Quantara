@@ -453,15 +453,16 @@ async fn a_scan_asks_for_us_stocks_keeps_the_usd_rows_and_is_cancelled() {
             (3, "IBM", "NYSE", Some(8314)),
         ]
     );
-    let b = s.book.lock().unwrap();
-    let sub = b.scans[0].scanner_subscription.clone().unwrap();
+    let sub = s.book.lock().unwrap().scans[0]
+        .scanner_subscription
+        .clone()
+        .unwrap();
     assert_eq!(sub.scan_code.as_deref(), Some("HOT_BY_VOLUME"));
     assert_eq!(sub.instrument.as_deref(), Some("STK"));
     assert_eq!(sub.location_code.as_deref(), Some("STK.US.MAJOR"));
     assert_eq!(sub.number_of_rows, Some(50));
     assert_eq!(sub.above_price, Some(5.0));
     assert_eq!(sub.above_volume, Some(100_000));
-    drop(b);
     // The subscription is cancelled once its rows are in.
     until("the scan's cancel", || {
         !s.book.lock().unwrap().scan_cancels.is_empty()

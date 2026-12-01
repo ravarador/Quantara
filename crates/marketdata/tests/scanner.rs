@@ -358,7 +358,7 @@ impl ScanStore for Store {
         let m = self.0.lock().unwrap();
         let bots = m.bots.get(env).cloned().unwrap_or_default();
         let mut taken = m.approved.clone();
-        for ((e, bot, d, inst), _) in &m.suggestions {
+        for (e, bot, d, inst) in m.suggestions.keys() {
             if *e == env && *d == day {
                 let s = m
                     .instruments
@@ -521,46 +521,47 @@ async fn a_morning_writes_each_bot_its_list_and_approves_nothing() {
     assert_eq!(r.failed_scans[0].0, "MOST_ACTIVE");
     assert!(!r.no_list());
     // Bot 1 gets AAPL (two scans) and MID; bot 2 only MID; Live only AAPL (MID is under USD 50).
-    let m = store.0.lock().unwrap();
-    let list = |env: &str, bot: u128| -> Vec<(String, i32)> {
-        let mut v: Vec<_> = m
-            .suggestions
+    {
+        let m = store.0.lock().unwrap();
+        let list = |env: &str, bot: u128| -> Vec<(String, i32)> {
+            let mut v: Vec<_> = m
+                .suggestions
+                .iter()
+                .filter(|((e, b, d, _), _)| *e == env && *b == bot && *d == today)
+                .map(|(_, p)| (p.symbol.as_str().to_string(), p.rank))
+                .collect();
+            v.sort_by_key(|x| x.1);
+            v
+        };
+        assert_eq!(
+            list("VIRTUAL", 1),
+            [("AAPL".to_string(), 1), ("MID".to_string(), 2)]
+        );
+        assert_eq!(list("VIRTUAL", 2), [("MID".to_string(), 1)]);
+        assert_eq!(list("LIVE", 9), [("AAPL".to_string(), 1)]);
+        assert_eq!(r.written[&("VIRTUAL", 1)], 2);
+        assert_eq!(
+            r.written.get(&("PAPER", 0)),
+            None,
+            "no bot in Paper, no list"
+        );
+        let why: BTreeMap<String, String> = r.dropped["VIRTUAL"]
             .iter()
-            .filter(|((e, b, d, _), _)| *e == env && *b == bot && *d == today)
-            .map(|(_, p)| (p.symbol.as_str().to_string(), p.rank))
+            .map(|(s, w)| (s.as_str().to_string(), w.clone()))
             .collect();
-        v.sort_by_key(|x| x.1);
-        v
-    };
-    assert_eq!(
-        list("VIRTUAL", 1),
-        [("AAPL".to_string(), 1), ("MID".to_string(), 2)]
-    );
-    assert_eq!(list("VIRTUAL", 2), [("MID".to_string(), 1)]);
-    assert_eq!(list("LIVE", 9), [("AAPL".to_string(), 1)]);
-    assert_eq!(r.written[&("VIRTUAL", 1)], 2);
-    assert_eq!(
-        r.written.get(&("PAPER", 0)),
-        None,
-        "no bot in Paper, no list"
-    );
-    let why: BTreeMap<String, String> = r.dropped["VIRTUAL"]
-        .iter()
-        .map(|(s, w)| (s.as_str().to_string(), w.clone()))
-        .collect();
-    assert_eq!(why["PENNY"], "closed at USD 3, below USD 5");
-    assert_eq!(why["NODATA"], "no daily bars: no history for NODATA");
-    assert_eq!(why["SOON"], "reports earnings on the next trading day");
-    assert_eq!(
-        m.daily[&m.instruments["AAPL"]].len(),
-        21,
-        "the daily bars are kept for the chart"
-    );
-    // Each scan once, with the loosest price any environment uses.
-    let sent = source.1.lock().unwrap().clone();
-    assert_eq!(sent.len(), 3);
-    assert_eq!(sent[0].above_price, Some(d("5")));
-    drop(m);
+        assert_eq!(why["PENNY"], "closed at USD 3, below USD 5");
+        assert_eq!(why["NODATA"], "no daily bars: no history for NODATA");
+        assert_eq!(why["SOON"], "reports earnings on the next trading day");
+        assert_eq!(
+            m.daily[&m.instruments["AAPL"]].len(),
+            21,
+            "the daily bars are kept for the chart"
+        );
+        // Each scan once, with the loosest price any environment uses.
+        let sent = source.1.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].above_price, Some(d("5")));
+    }
 
     // Run again the same morning: nothing new, nothing twice.
     let again = scanner::run(&store, &source, &history, &cal, today).await;
