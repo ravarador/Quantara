@@ -1,6 +1,7 @@
 //! The AI contract (Doc 6): the catalogue the model chooses from, the JSON schemas sent as `output_config.format`,
 //! the validator every answer must pass before anything is applied (AI-3), the request body and how a reply is
-//! read, the cost of a call, and the monthly spend cap (AI-6). Pure functions: no network and no clock.
+//! read, the cost of a call, and the monthly spend cap (AI-6). Pure functions, no network and no clock, apart from
+//! [`client`]: plain HTTPS to the Messages API (B53).
 //!
 //! The AI proposes and code decides: nothing here places an order or changes an assignment. A validated
 //! [`validate::Decision`] holds only stocks from today's list and strategies and parameters inside the strategies'
@@ -8,6 +9,7 @@
 
 pub mod budget;
 pub mod catalogue;
+pub mod client;
 pub mod cost;
 pub mod json;
 pub mod request;

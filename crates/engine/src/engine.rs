@@ -13,6 +13,7 @@
 use crate::bot::{Bot, Command, State, Trigger};
 use crate::desk::{Context, Desk, Held, Note};
 use crate::monitor::{Monitor, check_name, why_text};
+use crate::prompt;
 use crate::runner;
 use crate::schedule::{DayEvent, DaySchedule, Due};
 use crate::snapshot::{self, Snapshot};
@@ -21,8 +22,10 @@ use crate::universe::{
 };
 use ai::budget::{BudgetAlert, BudgetPolicy, CallRequest, Skip, SpendCounter};
 use ai::catalogue::Catalogue;
+use ai::client::Exchange;
 use ai::cost::{Ttl, prices_for, unknown_model_prices, worst_case};
-use ai::request::{CallSettings, system_prompt};
+use ai::json::Json;
+use ai::request::{CallSettings, body_with, request_hash, system_prompt};
 use ai::validate::{Decision, Rejection, Review, corrective_message, validate, validate_review};
 use ai::{Purpose as AiPurpose, schema};
 use calendar::earnings::Release;
@@ -41,8 +44,20 @@ use std::future::Future;
 
 /// How often the engine reconciles the account during the day (Doc 10, 10.5: every 5 minutes and after events).
 pub const RECONCILE_EVERY_MS: Millis = 300_000;
-/// A rough count of characters a token, on the low side so the worst case is never under the real cost.
-const CHARS_PER_TOKEN: u64 = 3;
+/// Tokens the API adds to a request beyond its body's own, such as the instructions it builds from the output
+/// schema; an allowance, checked against `count_tokens` by the smoke test.
+pub const REQUEST_OVERHEAD_TOKENS: u64 = 1_000;
+
+/// The input tokens a request body can come to, at most: one for each byte of its text (a byte-level tokenizer
+/// never makes more), plus [`REQUEST_OVERHEAD_TOKENS`]. A third of a token a character was too few: the morning
+/// request's CSV of numbers came to a token for every 1.9 bytes on the PC (B53's smoke test).
+pub fn input_tokens_at_most(body: &Json) -> u64 {
+    body.to_text().len() as u64 + REQUEST_OVERHEAD_TOKENS
+}
+/// The least time between two event calls: an approval after the morning call asks the AI again at once, but no
+/// more often than this (Doc 5, 5.1: "a rate-limited re-evaluation"). Later approvals wait for the next one, or for
+/// the hourly check.
+pub const EVENT_GAP_SECS: i64 = 15 * 60;
 
 /// One call to the AI: what the request carries.
 #[derive(Debug, Clone)]
@@ -55,6 +70,10 @@ pub struct Call {
     pub schema: serde_json::Value,
     /// On the one corrective retry: what was wrong with the first answer.
     pub correction: Option<String>,
+    /// The Messages API body these make with the engine's [`CallSettings`], keys in order, as it is sent.
+    pub body: Json,
+    /// What the spend counter holds for this call until it is booked.
+    pub worst_usd: Decimal,
 }
 
 /// The model's answer text and what the call cost.
@@ -62,32 +81,97 @@ pub struct Call {
 pub struct Answer {
     pub text: String,
     pub cost_usd: Decimal,
+    /// The HTTP exchange, when the answer came from the API.
+    pub exchange: Option<Exchange>,
 }
 
-/// The AI, as the engine sees it. A closure is one, for tests and for replaying recorded answers.
+impl Answer {
+    pub fn new(text: impl Into<String>, cost_usd: Decimal) -> Answer {
+        Answer {
+            text: text.into(),
+            cost_usd,
+            exchange: None,
+        }
+    }
+}
+
+/// A call that gave no answer to check.
+#[derive(Debug, Clone)]
+pub struct Failure {
+    /// `ai.[Call].Outcome`: REFUSAL, INVALID_SCHEMA (cut off at max_tokens, or no usable text), TIMEOUT or
+    /// HTTP_ERROR.
+    pub outcome: &'static str,
+    /// What it cost; None when it may be billed and nobody knows how much, which books the worst case.
+    pub cost_usd: Option<Decimal>,
+    pub message: String,
+    pub exchange: Option<Box<Exchange>>,
+}
+
+impl Failure {
+    /// No answer in time: booked at the call's worst case.
+    pub fn timeout(message: impl Into<String>) -> Failure {
+        Failure {
+            outcome: "TIMEOUT",
+            cost_usd: None,
+            message: message.into(),
+            exchange: None,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    /// An error with nothing known about it: a timeout, booked at the worst case, so the counter errs high.
+    fn from(message: String) -> Failure {
+        Failure::timeout(message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Failure {
+        Failure::timeout(message)
+    }
+}
+
+/// The AI, as the engine sees it. A closure is one, for tests and for replaying recorded answers; [`crate::claude`]
+/// is the Messages API.
 pub trait Advisor: Send {
-    fn ask(&mut self, call: &Call) -> impl Future<Output = Result<Answer, String>> + Send;
+    fn ask(&mut self, call: &Call) -> impl Future<Output = Result<Answer, Failure>> + Send;
 }
 
 impl<F> Advisor for F
 where
-    F: FnMut(&Call) -> Result<Answer, String> + Send,
+    F: FnMut(&Call) -> Result<Answer, Failure> + Send,
 {
-    fn ask(&mut self, call: &Call) -> impl Future<Output = Result<Answer, String>> + Send {
+    fn ask(&mut self, call: &Call) -> impl Future<Output = Result<Answer, Failure>> + Send {
         std::future::ready(self(call))
     }
 }
 
-/// `ai.[Call]`, as far as the engine knows it.
+/// One `ai.[Call]` row, as the engine knows it. The service writes it (`store::ai`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallRecord {
     pub purpose: AiPurpose,
+    /// When the call started (`StartedUtc`).
     pub at: DateTime<Utc>,
+    /// When it ended (`FinishedUtc`); None for a call that was skipped.
+    pub finished: Option<DateTime<Utc>>,
     /// 1, or 2 for the corrective retry.
     pub attempt: u8,
-    /// OK, INVALID_SCHEMA, INVALID_ENVELOPE, ERROR or SKIPPED_BUDGET.
+    /// `ai.[Call].Outcome`: OK, INVALID_SCHEMA, INVALID_ENVELOPE, REFUSAL, TIMEOUT, HTTP_ERROR or SKIPPED_BUDGET.
     pub outcome: &'static str,
     pub cost_usd: Decimal,
+    /// Why the call was made (`TriggerNote`), such as "moved more than 1R: AAPL".
+    pub trigger: String,
+    pub model_requested: String,
+    pub effort: String,
+    /// SHA-256 of the body as sent, or as it would have been for a skipped call (`RequestHash`).
+    pub request_hash: [u8; 32],
+    /// The body as sent; None for a skipped call (`RequestJson`).
+    pub request_json: Option<String>,
+    /// The tokens, status, stop reason, model, request id and answer, when the API was reached.
+    pub exchange: Option<Exchange>,
+    /// What went wrong, for the log: the skip, the HTTP error or the timeout.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +207,9 @@ struct Today {
     exits_after_first_bar: Vec<Symbol>,
     /// Each held stock's price at the last AI call, for the hourly check's 1R test.
     marks: BTreeMap<Symbol, Decimal>,
+    /// The morning call has run, and the hold-or-exit decision hasn't: an approval now makes an event call.
+    morning_done: bool,
+    hold_exit_done: bool,
 }
 
 pub struct Engine<A: Advisor> {
@@ -139,7 +226,10 @@ pub struct Engine<A: Advisor> {
     system: String,
     /// The approvals in force (`trd.UniverseEntry`), standing and for a day.
     approvals: Vec<Approval>,
-    approved_since_last_call: bool,
+    /// Stocks approved since the last morning, hourly or event call.
+    approved_since_last_call: BTreeSet<Symbol>,
+    /// When the last event call started.
+    last_event_call: Option<DateTime<Utc>>,
     /// Each stock's earnings dates as `ref.EarningsEvent` keeps them (Doc 8, 8.11).
     earnings: BTreeMap<Symbol, Vec<Release>>,
     /// The corporate actions you entered (Doc 9, 9.7).
@@ -215,7 +305,8 @@ impl<A: Advisor> Engine<A> {
             catalogue,
             system,
             approvals: Vec::new(),
-            approved_since_last_call: false,
+            approved_since_last_call: BTreeSet::new(),
+            last_event_call: None,
             earnings: BTreeMap::new(),
             actions: Vec::new(),
             dividends_due: BTreeMap::new(),
@@ -412,7 +503,7 @@ impl<A: Advisor> Engine<A> {
                 _ => "CHANGE_STOCK",
             };
             if after.0 && !before.0 {
-                self.approved_since_last_call = true;
+                self.approved_since_last_call.insert(s.clone());
             }
             let e = Event::new(Actor::User, action)
                 .env(HealthEnv::Virtual)
@@ -597,6 +688,7 @@ impl<A: Advisor> Engine<A> {
             }
             self.health().await;
         }
+        self.event_call().await;
         self.limits_check();
         self.entries_audit();
     }
@@ -663,13 +755,20 @@ impl<A: Advisor> Engine<A> {
             break_after,
             exits_after_first_bar: Vec::new(),
             marks: BTreeMap::new(),
+            morning_done: false,
+            hold_exit_done: false,
         });
     }
 
     async fn run(&mut self, event: DayEvent, at: DateTime<Utc>) {
         match event {
             DayEvent::Scanner | DayEvent::Approvals => {}
-            DayEvent::Morning => self.morning().await,
+            DayEvent::Morning => {
+                self.morning().await;
+                if let Some(t) = self.today.as_mut() {
+                    t.morning_done = true;
+                }
+            }
             DayEvent::Open => self.open(at).await,
             DayEvent::FirstBarClose => {
                 let exits = self
@@ -686,7 +785,12 @@ impl<A: Advisor> Engine<A> {
                 self.after_desk();
             }
             DayEvent::Hourly(_) => self.hourly().await,
-            DayEvent::HoldOrExit => self.hold_or_exit().await,
+            DayEvent::HoldOrExit => {
+                if let Some(t) = self.today.as_mut() {
+                    t.hold_exit_done = true;
+                }
+                self.hold_or_exit().await;
+            }
             DayEvent::Cutoff => {
                 self.desk.cancel_entries().await;
                 self.after_desk();
@@ -808,7 +912,15 @@ impl<A: Advisor> Engine<A> {
             .keys()
             .map(|s| s.as_str().to_string())
             .collect();
-        if let Some((d, id)) = self.consult(AiPurpose::Morning, &universe, &held).await {
+        let trigger = format!(
+            "the morning evaluation: {} approved, {} held",
+            universe.len(),
+            held.len()
+        );
+        if let Some((d, id)) = self
+            .consult(AiPurpose::Morning, &universe, &held, trigger)
+            .await
+        {
             self.apply_assignments(&d, id);
             let exits: Vec<Symbol> = d
                 .positions
@@ -828,20 +940,71 @@ impl<A: Advisor> Engine<A> {
     /// call, or a stock was approved since then.
     async fn hourly(&mut self) {
         let held = self.desk.held();
-        let moved = held.iter().any(|(s, h)| {
-            let then = self.today.as_ref().and_then(|t| t.marks.get(s)).copied();
-            let now = self.desk.last_close(s);
-            let one_r = (h.one_r).abs();
-            matches!((then, now), (Some(a), Some(b)) if one_r > Decimal::ZERO && (b - a).abs() > one_r)
-        });
-        if !moved && !self.approved_since_last_call {
+        let moved: Vec<&str> = held
+            .iter()
+            .filter(|(s, h)| {
+                let then = self.today.as_ref().and_then(|t| t.marks.get(*s)).copied();
+                let now = self.desk.last_close(s);
+                let one_r = (h.one_r).abs();
+                matches!((then, now), (Some(a), Some(b)) if one_r > Decimal::ZERO && (b - a).abs() > one_r)
+            })
+            .map(|(s, _)| s.as_str())
+            .collect();
+        if moved.is_empty() && self.approved_since_last_call.is_empty() {
             return;
         }
+        let mut why = Vec::new();
+        if !moved.is_empty() {
+            why.push(format!("moved more than 1R: {}", moved.join(", ")));
+        }
+        if !self.approved_since_last_call.is_empty() {
+            why.push(format!(
+                "approved since the last call: {}",
+                sym_strings(&self.approved_since_last_call).join(", ")
+            ));
+        }
+        self.reevaluate(AiPurpose::Hourly, why.join("; ")).await;
+    }
+
+    /// An approval after the morning call asks the AI again at once (EVENT, Doc 5, 5.1), at most once in
+    /// [`EVENT_GAP_SECS`] and only until the hold-or-exit decision. An approval inside the gap waits for the next
+    /// event call or the hourly check, whichever comes first.
+    async fn event_call(&mut self) {
+        if self.approved_since_last_call.is_empty() {
+            return;
+        }
+        let Some(t) = self.today.as_ref() else {
+            return;
+        };
+        if !t.morning_done || t.hold_exit_done {
+            return;
+        }
+        if self
+            .last_event_call
+            .is_some_and(|at| (self.now - at).num_seconds() < EVENT_GAP_SECS)
+        {
+            return;
+        }
+        self.last_event_call = Some(self.now);
+        let trigger = format!(
+            "approved after the morning call: {}",
+            sym_strings(&self.approved_since_last_call).join(", ")
+        );
+        self.reevaluate(AiPurpose::Event, trigger).await;
+    }
+
+    /// The hourly and event calls: changes to the assignments, and exits, applied as they come.
+    async fn reevaluate(&mut self, purpose: AiPurpose, trigger: String) {
         let universe = sym_strings(&self.approved());
-        let held: Vec<String> = held.keys().map(|s| s.as_str().to_string()).collect();
-        if let Some((d, id)) = self.consult(AiPurpose::Hourly, &universe, &held).await {
+        let held: Vec<String> = self
+            .desk
+            .held()
+            .keys()
+            .map(|s| s.as_str().to_string())
+            .collect();
+        if let Some((d, id)) = self.consult(purpose, &universe, &held, trigger).await {
             self.apply_assignments(&d, id);
-            self.audit_positions(&d, id, "HOURLY");
+            self.audit_positions(&d, id, purpose.db_name());
             let cx = self.context();
             for p in d.positions.iter().filter(|p| p.exit) {
                 if let Ok(s) = Symbol::new(&p.symbol) {
@@ -920,7 +1083,11 @@ impl<A: Advisor> Engine<A> {
         let mut ranks: BTreeMap<Symbol, u32> = BTreeMap::new();
         if !asked.is_empty() {
             let names: Vec<String> = asked.iter().map(|(s, _)| s.as_str().to_string()).collect();
-            match self.consult(AiPurpose::HoldExit, &[], &names).await {
+            let trigger = format!("the hold-or-exit decision: {} to decide", names.len());
+            match self
+                .consult(AiPurpose::HoldExit, &[], &names, trigger)
+                .await
+            {
                 Some((d, id)) => {
                     self.audit_positions(&d, id, "HOLD_EXIT");
                     for p in &d.positions {
@@ -1039,7 +1206,7 @@ impl<A: Advisor> Engine<A> {
             "trades_closed": self.desk.ledger().trades().iter().filter(|t| t.closed.is_some()).count(),
         })
         .to_string();
-        let schema = schema::review_schema(&self.catalogue).to_value();
+        let schema = schema::review_schema(&self.catalogue);
         let mut fix = None;
         for attempt in 1..=2u8 {
             if attempt == 2 && fix.is_none() {
@@ -1049,9 +1216,10 @@ impl<A: Advisor> Engine<A> {
                 .ask_with(
                     AiPurpose::DailyReview,
                     user.clone(),
-                    schema.clone(),
+                    &schema,
                     fix.take(),
                     attempt,
+                    "the review of the day".to_string(),
                 )
                 .await?;
             match validate_review(&text, &self.catalogue) {
@@ -1067,14 +1235,11 @@ impl<A: Advisor> Engine<A> {
 
     // ------------------------------------------------------------------ the AI
 
-    fn worst_usd(&self, call: &Call) -> Decimal {
+    /// The call's worst case: [`input_tokens_at_most`] in and every output token allowed out.
+    fn worst_usd(&self, body: &Json) -> Decimal {
         let s = &self.settings.call;
         let prices = prices_for(&s.model).unwrap_or_else(unknown_model_prices);
-        let chars = call.system.len()
-            + call.user.len()
-            + call.schema.to_string().len()
-            + call.correction.as_ref().map_or(0, String::len);
-        let tokens = chars as u64 / CHARS_PER_TOKEN + 1;
+        let tokens = input_tokens_at_most(body);
         worst_case(
             &prices,
             tokens,
@@ -1089,26 +1254,53 @@ impl<A: Advisor> Engine<A> {
         &mut self,
         purpose: AiPurpose,
         user: String,
-        schema: serde_json::Value,
+        schema: &Json,
         correction: Option<String>,
         attempt: u8,
+        trigger: String,
     ) -> Option<String> {
         let session = self
             .today
             .as_ref()
             .map_or(self.now.date_naive(), |t| t.session.date);
+        let body = body_with(
+            &self.settings.call,
+            &self.system,
+            &user,
+            correction.as_deref(),
+            schema,
+        );
+        let worst_usd = self.worst_usd(&body);
         let call = Call {
             purpose,
             session,
             system: self.system.clone(),
             user,
-            schema,
+            schema: schema.to_value(),
             correction,
+            body,
+            worst_usd,
+        };
+        let started = self.now;
+        let mut record = CallRecord {
+            purpose,
+            at: started,
+            finished: None,
+            attempt,
+            outcome: "OK",
+            cost_usd: Decimal::ZERO,
+            trigger: trigger.chars().take(200).collect(),
+            model_requested: self.settings.call.model.clone(),
+            effort: self.settings.call.effort.clone(),
+            request_hash: request_hash(&call.body),
+            request_json: None,
+            exchange: None,
+            note: None,
         };
         let request = CallRequest {
             env: Env::Virtual,
             purpose,
-            worst_usd: self.worst_usd(&call),
+            worst_usd,
         };
         let permit = match self.spend.permit(request, &[Env::Virtual], self.now) {
             Ok(p) => p,
@@ -1123,28 +1315,56 @@ impl<A: Advisor> Engine<A> {
                         "ai_budget: the monthly cap of USD {cap_usd} is reached; AI calls stop"
                     ));
                 }
-                self.calls.push(CallRecord {
-                    purpose,
-                    at: self.now,
-                    attempt,
-                    outcome: skip.outcome(),
-                    cost_usd: Decimal::ZERO,
+                record.outcome = skip.outcome();
+                record.note = Some(match &skip {
+                    Skip::Cap {
+                        committed_usd,
+                        worst_usd,
+                        cap_usd,
+                        ..
+                    } => format!(
+                        "USD {committed_usd} spent or running this month, plus this call's worst case of USD {worst_usd}, would pass the cap of USD {cap_usd}"
+                    ),
+                    Skip::Priority { env, keeps } => format!(
+                        "past the second alert, {} keeps its hourly, event and review calls, not {}",
+                        keeps.as_str(),
+                        env.as_str()
+                    ),
                 });
+                self.calls.push(record);
                 return None;
             }
         };
+        record.request_json = Some(call.body.to_text());
         let answer = self.advisor.ask(&call).await;
-        let (text, cost, alerts) = match answer {
+        let (text, alerts) = match answer {
             Ok(a) => {
                 let alerts = self.spend.book(permit, a.cost_usd, self.now);
-                (Some(a.text), a.cost_usd, alerts)
+                record.cost_usd = a.cost_usd;
+                record.exchange = a.exchange;
+                (Some(a.text), alerts)
             }
-            Err(e) => {
-                let worst = permit.worst_usd();
-                let alerts = self.spend.book_worst(permit, self.now);
-                self.alerts
-                    .push(format!("ai: the {} call failed: {e}", purpose.db_name()));
-                (None, worst, alerts)
+            Err(f) => {
+                let alerts = match f.cost_usd {
+                    Some(c) => {
+                        record.cost_usd = c;
+                        self.spend.book(permit, c, self.now)
+                    }
+                    None => {
+                        record.cost_usd = permit.worst_usd();
+                        self.spend.book_worst(permit, self.now)
+                    }
+                };
+                self.alerts.push(format!(
+                    "ai: the {} call failed ({}): {}",
+                    purpose.db_name(),
+                    f.outcome,
+                    f.message
+                ));
+                record.outcome = f.outcome;
+                record.exchange = f.exchange.map(|x| *x);
+                record.note = Some(f.message);
+                (None, alerts)
             }
         };
         for BudgetAlert::Crossed {
@@ -1157,13 +1377,8 @@ impl<A: Advisor> Engine<A> {
                 "ai_budget: {pct}% of the cap, USD {spent_usd} of {cap_usd}"
             ));
         }
-        self.calls.push(CallRecord {
-            purpose,
-            at: self.now,
-            attempt,
-            outcome: if text.is_some() { "OK" } else { "ERROR" },
-            cost_usd: cost,
-        });
+        record.finished = Some(self.now);
+        self.calls.push(record);
         text
     }
 
@@ -1175,43 +1390,105 @@ impl<A: Advisor> Engine<A> {
 
     fn user_message(&self, purpose: AiPurpose, universe: &[String], held: &[String]) -> String {
         let held_map = self.desk.held();
-        let stocks: Vec<serde_json::Value> = universe
+        let model_code = |code: &str, version: u32| {
+            if code == ai::catalogue::NO_TRADE {
+                return code.to_string();
+            }
+            self.catalogue
+                .specs()
+                .iter()
+                .find(|s| s.code == code && s.version == version)
+                .map_or_else(|| format!("{code}_V{version}"), |s| s.model_code.clone())
+        };
+        let syms: Vec<(String, Option<Symbol>)> = universe
             .iter()
-            .map(|s| {
-                let sym = Symbol::new(s).ok();
-                let last = sym.as_ref().and_then(|x| self.desk.last_close(x));
-                let current = sym
+            .map(|s| (s.clone(), Symbol::new(s).ok()))
+            .collect();
+        let stocks: Vec<prompt::StockFacts> = syms
+            .iter()
+            .map(|(name, sym)| {
+                let h = sym
                     .as_ref()
-                    .and_then(|x| self.desk.assignment(x))
-                    .map(|(c, _)| c);
-                let earn_days = sym.as_ref().map_or(-1, |x| self.earn_days(x));
-                json!({ "symbol": s, "last": last.map(|p| p.to_string()), "current": current,
-                    "earn_days": earn_days })
+                    .and_then(|x| self.desk.history(x))
+                    .unwrap_or_default();
+                prompt::StockFacts {
+                    symbol: name,
+                    daily: h.daily,
+                    today: h.today,
+                    volumes: h.volumes,
+                    quote: sym.as_ref().and_then(|x| self.desk.last_quote(x)),
+                    earn_days: sym.as_ref().map_or(-1, |x| self.earn_days(x)),
+                    current: sym
+                        .as_ref()
+                        .and_then(|x| self.desk.assignment(x))
+                        .map_or_else(
+                            || ai::catalogue::NO_TRADE.to_string(),
+                            |(c, v)| model_code(c, v),
+                        ),
+                }
             })
             .collect();
-        let positions: Vec<serde_json::Value> = held
+        let r = self.usd_cad.0;
+        let equity = self.desk.ledger().equity_cad(r);
+        let positions: Vec<prompt::PositionFacts> = held
             .iter()
             .filter_map(|s| {
                 let sym = Symbol::new(s).ok()?;
                 let h = held_map.get(&sym)?;
                 let p = self.desk.ledger().position(&sym)?;
-                Some(json!({
-                    "symbol": s,
-                    "qty": p.qty.to_string(),
-                    "strategy": h.strategy,
-                    "days_held": h.sessions,
-                    "stop": h.stop.to_string(),
-                    "last": self.desk.last_close(&sym).map(|x| x.to_string()),
-                }))
+                let last = self.desk.last_close(&sym);
+                Some(prompt::PositionFacts {
+                    symbol: s,
+                    strategy: model_code(h.strategy, h.version),
+                    days_held: h.sessions,
+                    qty: p.qty,
+                    avg_cost: p.avg_cost,
+                    last,
+                    stop: h.stop,
+                    target: h.target,
+                    one_r: h.one_r,
+                    pct_of_equity: last
+                        .filter(|_| equity > Decimal::ZERO)
+                        .map(|l| p.qty * l * r / equity * Decimal::ONE_HUNDRED),
+                })
             })
             .collect();
-        json!({
-            "purpose": purpose.db_name(),
-            "session": self.today.as_ref().map(|t| t.session.date.to_string()),
-            "stocks": stocks,
-            "positions": positions,
+        let closed: Vec<prompt::ClosedTrade> = self
+            .desk
+            .ledger()
+            .trades()
+            .iter()
+            .filter_map(|t| {
+                let c = t.closed.as_ref()?;
+                let code = t.context.strategy.as_deref()?;
+                Some(prompt::ClosedTrade {
+                    // The ledger keeps the code; the catalogue has one version of each so far.
+                    strategy: self
+                        .catalogue
+                        .specs()
+                        .iter()
+                        .find(|s| s.code == code)
+                        .map_or_else(|| code.to_string(), |s| s.model_code.clone()),
+                    closed_at: c.at,
+                    net_usd: c.net_usd,
+                    cost_usd: t.bought_usd,
+                })
+            })
+            .collect();
+        let limits = &self.settings.limits;
+        prompt::user_message(&prompt::Facts {
+            purpose: purpose.db_name(),
+            now: self.now,
+            environment: "VIRTUAL",
+            max_positions: limits.max_open_positions,
+            entries_left_today: limits
+                .max_trades_per_day
+                .saturating_sub(self.desk.entries_today()),
+            max_overnight_exposure_pct: limits.max_overnight_exposure_pct,
+            stocks,
+            positions,
+            closed,
         })
-        .to_string()
     }
 
     /// Asks, checks the answer, and asks once more with what was wrong (Doc 6). None keeps everything as it is.
@@ -1220,9 +1497,10 @@ impl<A: Advisor> Engine<A> {
         purpose: AiPurpose,
         universe: &[String],
         held: &[String],
+        trigger: String,
     ) -> Option<(Decision, u128)> {
         if purpose != AiPurpose::HoldExit {
-            self.approved_since_last_call = false;
+            self.approved_since_last_call.clear();
         }
         let user = self.user_message(purpose, universe, held);
         let schema = schema::answer_schema(
@@ -1230,15 +1508,21 @@ impl<A: Advisor> Engine<A> {
             universe,
             held,
             purpose == AiPurpose::HoldExit,
-        )
-        .to_value();
+        );
         let mut fix = None;
         for attempt in 1..=2u8 {
             if attempt == 2 && fix.is_none() {
                 break;
             }
             let text = self
-                .ask_with(purpose, user.clone(), schema.clone(), fix.take(), attempt)
+                .ask_with(
+                    purpose,
+                    user.clone(),
+                    &schema,
+                    fix.take(),
+                    attempt,
+                    trigger.clone(),
+                )
                 .await?;
             let cx = ai::validate::Context {
                 purpose,

@@ -9,6 +9,8 @@ description = "The trading service: the DPAPI self-test, the database start-up c
 [dependencies]
 api = { workspace = true }
 chrono = { workspace = true }
+# The engine's AI call records, saved as ai.[Call] rows (B53); the whole Virtual day comes in B54.
+engine = { workspace = true }
 ops = { workspace = true }
 serde_json = { workspace = true }
 store = { workspace = true }
@@ -21,6 +23,14 @@ tracing-subscriber = { workspace = true }
 windows-service = { workspace = true }
 
 [dev-dependencies]
+# examples/ai_smoke.rs, the AI smoke test on your PC (Stage 5, B53).
+ai = { workspace = true }
+calendar = { workspace = true }
+chrono-tz = { workspace = true }
+domain = { workspace = true }
+risk = { workspace = true }
+rust_decimal = { workspace = true }
+uuid = { workspace = true }
 tempfile = { workspace = true }
 zeroize = { workspace = true }
 

@@ -4,6 +4,19 @@
 import { expect, test } from '@playwright/test'
 import { call, DASH, signIn, watchForErrors } from './helpers'
 
+// One server serves every browser in a run (check.ps1 runs Chrome, then Edge), so each test leaves the list as it
+// found it: both suggestions waiting, and nothing approved from them.
+const CONTROL = 'http://127.0.0.1:18760'
+
+async function resetScanner(): Promise<void> {
+  const r = await fetch(`${CONTROL}/scanner/reset`, { method: 'POST' })
+  expect(r.status).toBe(204)
+}
+
+test.afterEach(async () => {
+  await resetScanner()
+})
+
 test('the morning’s list waits for your approval, and only what you approve is watched', async ({ page }) => {
   await signIn(page)
   const errors = watchForErrors(page)

@@ -1,0 +1,278 @@
+//! `tradingctl account add-virtual`, run as the program itself. The first tests need no database: what is refused
+//! before one is reached. The tests marked `needs SQL Server` make their own database with V001 (common/mod.rs) and
+//! rely on the debug build's test login.
+
+mod common;
+
+use common::TestDb;
+use rust_decimal::Decimal;
+use std::process::{Command, Output};
+
+fn tradingctl(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tradingctl"))
+        .args(args)
+        .output()
+        .expect("run tradingctl")
+}
+
+fn out(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+/// The database's address for --db.
+fn db_arg(db: &TestDb) -> String {
+    let (host, port) = common::test_server();
+    format!("{host}:{port}/{}", db.name)
+}
+
+#[test]
+fn what_is_wrong_is_refused_before_any_database_is_reached() {
+    // Port 9 on this PC: nothing listens there, so a command that got as far as connecting would say so instead.
+    let db = "127.0.0.1:9/Trading";
+    for (args, says) in [
+        (
+            vec!["account", "add-virtual", "--db", db],
+            "needs --capital",
+        ),
+        (
+            vec!["account", "add-virtual", "--capital", "abc", "--db", db],
+            "must be an amount in CAD",
+        ),
+        (
+            vec!["account", "add-virtual", "--capital", "0", "--db", db],
+            "must be more than 0",
+        ),
+        (
+            vec!["account", "add-virtual", "--capital", "-5", "--db", db],
+            "must be more than 0",
+        ),
+        (
+            vec![
+                "account",
+                "add-virtual",
+                "--capital",
+                "25000.001",
+                "--db",
+                db,
+            ],
+            "to the cent",
+        ),
+        (
+            vec![
+                "account",
+                "add-virtual",
+                "--capital",
+                "20000000",
+                "--db",
+                db,
+            ],
+            "at most 10000000",
+        ),
+        (
+            vec![
+                "account",
+                "add-virtual",
+                "--capital",
+                "25000",
+                "--name",
+                " ",
+                "--db",
+                db,
+            ],
+            "account name must be",
+        ),
+        (
+            vec![
+                "account",
+                "add-virtual",
+                "--capital",
+                "25000",
+                "--db",
+                "localhost/Trading",
+            ],
+            "--db takes HOST:PORT/DATABASE",
+        ),
+        (
+            vec![
+                "account",
+                "add-virtual",
+                "--capital",
+                "25000",
+                "--db",
+                "127.0.0.1:1433/x;y",
+            ],
+            "--db takes HOST:PORT/DATABASE",
+        ),
+        (
+            vec!["account", "add-virtual", "--capital"],
+            "--capital needs a value",
+        ),
+        (
+            vec![
+                "account",
+                "add-virtual",
+                "--capital",
+                "25000",
+                "--colour",
+                "red",
+            ],
+            "unknown option",
+        ),
+        (vec!["account", "add-paper"], "unknown account command"),
+    ] {
+        let o = tradingctl(&args);
+        let text = out(&o);
+        assert!(!o.status.success(), "{args:?} succeeded: {text}");
+        assert!(
+            text.contains(says),
+            "{args:?}: expected {says:?} in:\n{text}"
+        );
+        assert!(
+            !text.contains("Database "),
+            "{args:?} reached for a database:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn without_db_an_unreadable_config_says_to_use_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such.toml");
+    let o = tradingctl(&[
+        "account",
+        "add-virtual",
+        "--capital",
+        "25000",
+        "--config",
+        missing.to_str().unwrap(),
+    ]);
+    let text = out(&o);
+    assert!(!o.status.success());
+    assert!(
+        text.contains("give the database with --db 127.0.0.1:1433/Trading instead"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn add_virtual_makes_the_account_its_bot_its_limits_and_an_audit_row_once() {
+    let db = TestDb::create("account").await;
+    let target = db_arg(&db);
+    let o = tradingctl(&[
+        "account",
+        "add-virtual",
+        "--capital",
+        "25,000",
+        "--bot",
+        "Momentum",
+        "--db",
+        &target,
+    ]);
+    let text = out(&o);
+    assert!(o.status.success(), "{text}");
+    assert!(
+        text.contains("Made the Virtual account \"Virtual\" with CAD 25000 of starting capital, its bot \"Momentum\""),
+        "{text}"
+    );
+
+    let mut c = db.admin().await;
+    let accounts = store::views::accounts(&mut c, "VIRTUAL").await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    let a = &accounts[0];
+    assert_eq!(
+        (a.name.as_str(), a.base_currency.as_str(), a.status.as_str()),
+        ("Virtual", "CAD", "ACTIVE")
+    );
+    assert_eq!(a.starting_capital, Some(Decimal::from(25_000)));
+    assert_eq!(a.broker_account_code, None);
+    assert!(
+        text.contains(&format!("Account {}", uuid_text(a.account_id))),
+        "{text}"
+    );
+
+    // The bot, as the smoke test and the scanner find it.
+    let u = store::stocks::universe(&mut c, "VIRTUAL", None)
+        .await
+        .unwrap();
+    assert_eq!(u.bots.len(), 1);
+    assert_eq!(
+        (u.bots[0].name.as_str(), u.bots[0].status.as_str()),
+        ("Momentum", "CREATED")
+    );
+
+    // Doc 7, 7.2's Virtual defaults, in effect now.
+    let snap = store::limits::snapshot(&mut c, "VIRTUAL").await.unwrap();
+    assert_eq!(snap.sets.len(), 1);
+    let set = &snap.sets[0];
+    assert_eq!(set.account_id, a.account_id);
+    assert_eq!(
+        set.limits,
+        risk::Limits::virtual_defaults(Decimal::from(25_000))
+    );
+    assert!(set.effective_from_utc <= snap.db_now);
+
+    // The audit row, and the chain still whole.
+    assert!(
+        store::tables::latest_audit_seq(&mut c, "ACCOUNT_CREATED")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (first_bad, rows) = store::tables::verify_audit_chain(&mut c).await.unwrap();
+    assert_eq!(first_bad, None);
+    assert!(rows >= 1);
+
+    // A second time is refused, and writes nothing.
+    let again = tradingctl(&[
+        "account",
+        "add-virtual",
+        "--capital",
+        "50000",
+        "--db",
+        &target,
+    ]);
+    let text = out(&again);
+    assert!(!again.status.success(), "{text}");
+    assert!(text.contains("a Virtual account exists already"), "{text}");
+    assert_eq!(
+        store::views::accounts(&mut c, "VIRTUAL")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store::limits::snapshot(&mut c, "VIRTUAL")
+            .await
+            .unwrap()
+            .sets
+            .len(),
+        1
+    );
+    assert_eq!(
+        store::stocks::universe(&mut c, "VIRTUAL", None)
+            .await
+            .unwrap()
+            .bots
+            .len(),
+        1
+    );
+}
+
+/// As SQL Server writes a UNIQUEIDENTIFIER.
+fn uuid_text(id: u128) -> String {
+    let h = format!("{id:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}

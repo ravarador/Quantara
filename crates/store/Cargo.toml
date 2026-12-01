@@ -19,6 +19,8 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
+# The budget month's bounds for the ai.[Call] test; a test-only edge, so store still never reaches ai.
+ai = { workspace = true }
 # The audit chain kept in Rust, checked byte for byte against the one SQL Server keeps.
 ops = { workspace = true }
 tempfile = { workspace = true }

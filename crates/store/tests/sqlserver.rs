@@ -2324,3 +2324,176 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
     assert_eq!(bad_seq, None);
     db.drop_db().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
+    use chrono::{TimeZone, Utc};
+    use rust_decimal::Decimal;
+    use store::ai::{self, CallRow};
+
+    let db = TestDb::create("aicall").await;
+    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+        .await
+        .unwrap();
+    db.admin()
+        .await
+        .simple_query(
+            "INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode, StartingCapital) VALUES
+              ('00000000-0000-0000-0002-000000000001', 'VIRTUAL', N'Virtual', NULL, 25000);
+             INSERT trd.Bot (BotId, AccountId, Env, Name, Status) VALUES
+              ('00000000-0000-0000-0003-000000000001', '00000000-0000-0000-0002-000000000001', 'VIRTUAL', N'Momentum', 'RUNNING');",
+        )
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut e = db.engine_client().await;
+    let bot = 0x0000_0000_0000_0000_0003_0000_0000_0001u128;
+    let at = |d: u32, h: u32, ms: i64| {
+        Utc.with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap() + chrono::Duration::milliseconds(ms)
+    };
+    let ok = CallRow {
+        call_id: 1,
+        bot_id: bot,
+        env: "VIRTUAL".into(),
+        purpose: "MORNING".into(),
+        trigger_note: Some("the morning evaluation: 12 approved, 1 held — “quoted”".into()),
+        model_requested: "claude-opus-5-5".into(),
+        model_returned: Some("claude-opus-5-5".into()),
+        effort: "medium".into(),
+        request_hash: [7u8; 32],
+        input_tokens: Some(2000),
+        output_tokens: Some(1500),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(6000),
+        cost_usd: "0.086123".parse().unwrap(),
+        http_status: Some(200),
+        stop_reason: Some("end_turn".into()),
+        provider_request_id: Some("req_011CTestRequestId0001".into()),
+        outcome: "OK".into(),
+        request_json: Some("{\"model\":\"claude-opus-5-5\"}".into()),
+        response_json: Some("{\"id\":\"msg_01\"}".into()),
+        started_utc: at(1, 14, 5),
+        finished_utc: Some(at(1, 14, 41_250)),
+    };
+    // A skipped call: no tokens, no status, no JSON, nothing spent.
+    let skipped = CallRow {
+        call_id: 2,
+        purpose: "HOURLY".into(),
+        trigger_note: None,
+        model_returned: None,
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        cost_usd: Decimal::ZERO,
+        http_status: None,
+        stop_reason: None,
+        provider_request_id: None,
+        outcome: "SKIPPED_BUDGET".into(),
+        request_json: None,
+        response_json: None,
+        started_utc: at(1, 15, 0),
+        finished_utc: None,
+        ..ok.clone()
+    };
+    // Last month, in New York: 1 December 03:00 UTC is still 30 November there.
+    let november = CallRow {
+        call_id: 3,
+        purpose: "DAILY_REVIEW".into(),
+        cost_usd: "1.5".parse().unwrap(),
+        started_utc: Utc.with_ymd_and_hms(2026, 12, 1, 3, 0, 0).unwrap(),
+        finished_utc: Some(Utc.with_ymd_and_hms(2026, 12, 1, 3, 0, 20).unwrap()),
+        ..ok.clone()
+    };
+    // The next month's first moment, in New York, with a trigger note longer than its column.
+    let january = CallRow {
+        call_id: 5,
+        trigger_note: Some("x".repeat(300)),
+        cost_usd: "2".parse().unwrap(),
+        started_utc: Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 0).unwrap(),
+        finished_utc: Some(Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 30).unwrap()),
+        ..ok.clone()
+    };
+    for r in [&ok, &skipped, &november, &january] {
+        ai::save_call(&mut e, r).await.unwrap();
+    }
+    // The same id again, after a lost answer, adds nothing.
+    ai::save_call(&mut e, &ok).await.unwrap();
+
+    let (from, to) = ::ai::budget::month_bounds(at(15, 12, 0));
+    assert_eq!(from, Utc.with_ymd_and_hms(2026, 12, 1, 5, 0, 0).unwrap());
+    let back = ai::calls_between(&mut e, from, to).await.unwrap();
+    assert_eq!(back, vec![ok.clone(), skipped.clone()]);
+    assert_eq!(
+        ai::spent_between(&mut e, from, to).await.unwrap(),
+        "0.086123".parse::<Decimal>().unwrap()
+    );
+    assert_eq!(to, january.started_utc);
+    let next = ai::calls_between(&mut e, to, to + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        next[0].trigger_note.as_deref(),
+        Some("x".repeat(200).as_str()),
+        "cut to the column's 200 characters"
+    );
+    let (nf, nt) = ::ai::budget::month_bounds(november.started_utc);
+    assert_eq!(nt, from);
+    assert_eq!(
+        ai::spent_between(&mut e, nf, nt).await.unwrap(),
+        "1.5".parse::<Decimal>().unwrap()
+    );
+    assert_eq!(
+        ai::calls_between(&mut e, nf, nt).await.unwrap(),
+        vec![november.clone()]
+    );
+
+    // The service may not change or delete a call (append-only).
+    for sql in [
+        "UPDATE ai.[Call] SET CostUsd = 0;",
+        "DELETE FROM ai.[Call];",
+    ] {
+        let err = e.simple_query(sql).await.err();
+        let err = match err {
+            Some(err) => err,
+            None => panic!("{sql} went through"),
+        };
+        assert!(err.code().is_some(), "{sql}: {err}");
+    }
+
+    // A row the table refuses: an outcome it doesn't know.
+    let mut bad = ok.clone();
+    bad.call_id = 4;
+    bad.outcome = "ERROR".into();
+    assert!(ai::save_call(&mut e, &bad).await.is_err());
+
+    // No policy yet: the default applies. Then the newest policy in force.
+    assert_eq!(ai::budget_policy(&mut e, at(1, 14, 0)).await.unwrap(), None);
+    db.admin()
+        .await
+        .simple_query(
+            "INSERT ai.BudgetPolicy (MonthlyCapUsd, AlertPct1, AlertPct2, EffectiveFromUtc, CreatedBy) VALUES
+              (30, 50, 80, '2026-11-01T00:00:00', N'seed'),
+              (45.50, 60, 90, '2026-12-01T12:00:00', N'ravni'),
+              (100, 50, 80, '2027-01-01T00:00:00', N'later');",
+        )
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    assert_eq!(
+        ai::budget_policy(&mut e, at(1, 11, 0)).await.unwrap(),
+        Some((Decimal::from(30), 50, 80))
+    );
+    assert_eq!(
+        ai::budget_policy(&mut e, at(2, 0, 0)).await.unwrap(),
+        Some(("45.50".parse().unwrap(), 60, 90))
+    );
+    drop(e);
+    db.drop_db().await;
+}

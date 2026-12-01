@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use tiberius::{Row, ToSql, Uuid};
 
 /// The 17 limit columns, in the order [`values`] and [`limits_from`] use.
-const COLUMNS: [&str; 17] = [
+pub(crate) const COLUMNS: [&str; 17] = [
     "RiskPerTradePct",
     "MaxPositionPct",
     "MaxStrategySharePct",
@@ -113,7 +113,7 @@ fn limits_from(r: &Row, at: usize) -> Result<risk::Limits, StoreError> {
 }
 
 /// The limits as the INSERT's parameters, in [`COLUMNS`] order.
-struct Values {
+pub(crate) struct Values {
     decimals: [Decimal; 9],
     counts: [i32; 5],
     cutoff: i32,
@@ -125,7 +125,7 @@ fn to_int(n: u32) -> Result<i32, StoreError> {
 }
 
 impl Values {
-    fn of(l: &risk::Limits) -> Result<Values, StoreError> {
+    pub(crate) fn of(l: &risk::Limits) -> Result<Values, StoreError> {
         Ok(Values {
             decimals: [
                 l.risk_per_trade_pct,
@@ -151,7 +151,7 @@ impl Values {
     }
 
     /// Pushes the 17 values in [`COLUMNS`] order.
-    fn push<'a>(&'a self, p: &mut Vec<&'a dyn ToSql>) {
+    pub(crate) fn push<'a>(&'a self, p: &mut Vec<&'a dyn ToSql>) {
         let [
             risk,
             pos,
@@ -188,7 +188,7 @@ impl Values {
 }
 
 /// `@P{first}, ..., @P{first + 16}`.
-fn placeholders(first: usize) -> String {
+pub(crate) fn placeholders(first: usize) -> String {
     (first..first + COLUMNS.len())
         .map(|i| format!("@P{i}"))
         .collect::<Vec<_>>()

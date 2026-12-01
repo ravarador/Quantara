@@ -507,6 +507,16 @@ async fn main() {
             })
             .collect();
     }
+    // What the scanner test changes, as seeded, so 18760 can put it back between browsers (check.ps1 runs Chrome,
+    // then Edge, against this one server).
+    let (seeded_suggestions, seeded_entries): (Vec<StoredSuggestion>, Vec<Uuid>) = {
+        let m = backend.0.lock().unwrap();
+        (
+            m.suggestions.clone(),
+            m.universe.iter().map(|e| e.entry_id).collect(),
+        )
+    };
+    let scanner = backend.clone();
     let config = |port: u16| Config {
         allowed_hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")],
         ui_dir: Some(ui.clone()),
@@ -621,6 +631,23 @@ async fn main() {
             "/backup/status",
             axum::routing::post(move |Json(run): Json<CopyRun>| async move {
                 write_copy_status(&copy_status, &run);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            // The scanner's list waiting for you again, and the approvals made from it gone.
+            "/scanner/reset",
+            axum::routing::post(move || async move {
+                let mut m = scanner.0.lock().unwrap();
+                let from_list = |e: &api::backend::StoredEntry| {
+                    seeded_suggestions.iter().any(|s| {
+                        s.suggestion.bot_id == e.bot_id
+                            && s.suggestion.stock.instrument_id == e.instrument_id
+                    })
+                };
+                m.universe
+                    .retain(|e| seeded_entries.contains(&e.entry_id) || !from_list(e));
+                m.suggestions = seeded_suggestions.clone();
                 axum::http::StatusCode::NO_CONTENT
             }),
         )

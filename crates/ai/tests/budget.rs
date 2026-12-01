@@ -462,3 +462,37 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_budget_month_runs_from_midnight_on_the_1st_in_new_york() {
+    use ai::budget::month_bounds;
+    let utc = |y, m, d, h, mi| Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap();
+    // Winter: New York is 5 hours behind. 1 December 04:59 UTC is still 30 November there.
+    assert_eq!(
+        month_bounds(utc(2026, 12, 1, 4, 59)),
+        (utc(2026, 11, 1, 4, 0), utc(2026, 12, 1, 5, 0)),
+        "November began in summer time and ends in winter time"
+    );
+    assert_eq!(
+        month_bounds(utc(2026, 12, 1, 5, 0)),
+        (utc(2026, 12, 1, 5, 0), utc(2027, 1, 1, 5, 0))
+    );
+    // Summer: 4 hours behind; and December rolls into next January.
+    assert_eq!(
+        month_bounds(utc(2026, 7, 15, 12, 0)),
+        (utc(2026, 7, 1, 4, 0), utc(2026, 8, 1, 4, 0))
+    );
+    assert_eq!(
+        month_bounds(utc(2026, 3, 20, 12, 0)),
+        (utc(2026, 3, 1, 5, 0), utc(2026, 4, 1, 4, 0)),
+        "March begins in winter time and ends in summer time"
+    );
+    for at in [
+        utc(2026, 1, 1, 0, 0),
+        utc(2026, 6, 30, 23, 59),
+        utc(2026, 12, 31, 12, 0),
+    ] {
+        let (from, to) = month_bounds(at);
+        assert!(from <= at && at < to, "{at}");
+    }
+}

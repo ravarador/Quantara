@@ -5,9 +5,11 @@
 //!
 //! * [`migrate`](run): `tradingctl migrate` (Doc 3, 3.14), with a copy-only backup first (Doc 10, 10.8).
 //! * [`user`]: your dashboard user, password and PIN (Doc 10, 10.2), asked for through a [`terminal::Terminal`].
+//! * [`account`]: `tradingctl account add-virtual`, the Virtual account, its bot and its first limits.
 //! * [`backup`]: the backup key and the restore to the latest moment (Doc 10, 10.7 and 10.8). `backup copy` and
 //!   `backup prune` are backupfiles' commands, run by [`files_command`] before anything else.
 
+pub mod account;
 pub mod backup;
 pub mod terminal;
 pub mod user;
@@ -27,6 +29,10 @@ Usage:
       Set a new password and PIN, for when you've forgotten one. Clears the failed sign-ins and the PIN lockout.
   tradingctl user set-pin [--config FILE]
       Set a new PIN only, and clear the PIN lockout.
+  tradingctl account add-virtual --capital CAD [--name NAME] [--bot NAME] [--config FILE | --db HOST:PORT/DATABASE]
+      Make the Virtual account with CAD of starting capital, its bot and Doc 7's Virtual limits, with an audit row.
+      NAME defaults to Virtual and the bot to Momentum. Refuses if a Virtual account exists already. --db names the
+      database instead of reading it from FILE, such as --db 127.0.0.1:1433/Trading.
   tradingctl backup init-key KEYFOLDER [--config FILE]
       Export the backup certificate and its private key to KEYFOLDER as TradingBackupCert.cer and .pvk, under a
       password you choose, asked for twice. Makes the certificate first if SQL Server has none. Refuses if either
@@ -202,6 +208,91 @@ async fn user_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `--db HOST:PORT/DATABASE`, such as `127.0.0.1:1433/Trading`.
+fn parse_db(s: &str) -> Result<(String, u16, String)> {
+    let bad = || {
+        anyhow::anyhow!("--db takes HOST:PORT/DATABASE, such as 127.0.0.1:1433/Trading, not {s:?}")
+    };
+    let (server, database) = s.split_once('/').ok_or_else(bad)?;
+    let (host, port) = server.rsplit_once(':').ok_or_else(bad)?;
+    let port: u16 = port.parse().map_err(|_| bad())?;
+    if host.is_empty() || database.is_empty() || database.contains(['/', ';', '[', ']']) {
+        return Err(bad());
+    }
+    Ok((host.to_string(), port, database.to_string()))
+}
+
+/// `tradingctl account add-virtual`. Everything is checked before the database is reached.
+async fn account_command(args: &[String]) -> Result<()> {
+    let Some((which, rest)) = args.split_first() else {
+        bail!("account needs add-virtual\n\n{USAGE}");
+    };
+    if which != "add-virtual" {
+        bail!("unknown account command {which:?}\n\n{USAGE}");
+    }
+    let (mut name, mut bot, mut capital) = ("Virtual".to_string(), "Momentum".to_string(), None);
+    let (mut config, mut db) = (PathBuf::from(ops::config::DEFAULT_PATH), None);
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let mut value = |n: &str| {
+            it.next()
+                .cloned()
+                .with_context(|| format!("{n} needs a value"))
+        };
+        match a.as_str() {
+            "--name" => name = value("--name")?,
+            "--bot" => bot = value("--bot")?,
+            "--capital" => capital = Some(value("--capital")?),
+            "--config" => config = PathBuf::from(value("--config")?),
+            "--db" => db = Some(parse_db(&value("--db")?)?),
+            other => bail!("unknown option {other:?}\n\n{USAGE}"),
+        }
+    }
+    let Some(capital) = capital else {
+        bail!(
+            "account add-virtual needs --capital, the starting capital in CAD, such as --capital 25000"
+        );
+    };
+    let v = account::check(&name, &capital, &bot)?;
+    let s = match db {
+        Some((host, port, database)) => store::Settings {
+            host,
+            port,
+            database,
+            login: login(),
+            application_name: "tradingctl".into(),
+        },
+        None => settings(&config)
+            .context("give the database with --db 127.0.0.1:1433/Trading instead")?,
+    };
+    println!("Database {}", s.describe());
+    let mut c = connect(&s).await?;
+    let made = account::add_virtual(&mut c, &v, &account::who()).await?;
+    println!(
+        "Made the Virtual account {:?} with CAD {} of starting capital, its bot {:?} (status CREATED), and Doc 7's \
+         Virtual limits, in effect now. Account {}, bot {}.",
+        v.name,
+        v.starting_cad,
+        v.bot_name,
+        uuid_text(made.account_id),
+        uuid_text(made.bot_id)
+    );
+    Ok(())
+}
+
+/// A u128 id as SQL Server writes a UNIQUEIDENTIFIER.
+fn uuid_text(id: u128) -> String {
+    let h = format!("{id:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
 /// `tradingctl backup init-key | check-key KEYFOLDER`, on a connection to master. The console comes first.
 async fn key_command(args: &[String]) -> Result<()> {
     let Some((which, rest)) = args.split_first() else {
@@ -265,6 +356,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("migrate") => migrate(&args[1..]).await,
         Some("user") => user_command(&args[1..]).await,
+        Some("account") => account_command(&args[1..]).await,
         Some("backup") => key_command(&args[1..]).await,
         Some("restore") => restore_command(&args[1..]).await,
         Some("--version") if args.len() == 1 => {

@@ -1,0 +1,89 @@
+//! Accounts and their bots, made by `tradingctl account add-virtual` (Stage 5, before B54). Nothing else writes
+//! `trd.Account` or `trd.Bot` yet: the dashboard and the API only read them.
+//!
+//! The Virtual account, its one bot, its first limits (Doc 7, 7.2's Virtual defaults) and an `ACCOUNT_CREATED` audit
+//! row go in one transaction, so a failure leaves none of them. There is one Virtual account: a second is refused.
+
+use crate::limits::{COLUMNS, Values, placeholders};
+use crate::{Client, StoreError};
+use rust_decimal::Decimal;
+use tiberius::{ToSql, Uuid};
+
+/// The database's refusals, as error numbers.
+pub const VIRTUAL_EXISTS: u32 = 51230;
+pub const ANOTHER_ACCOUNT_CHANGE: u32 = 51231;
+
+/// What [`create_virtual`] makes.
+#[derive(Debug, Clone)]
+pub struct NewVirtual<'a> {
+    pub name: &'a str,
+    /// In CAD, the account's base currency.
+    pub starting_cad: Decimal,
+    pub bot_name: &'a str,
+    pub limits: &'a risk::Limits,
+    /// Who made it, for `trd.RiskLimitSet.CreatedBy` and the audit row.
+    pub created_by: &'a str,
+}
+
+/// The ids [`create_virtual`] gave them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Created {
+    pub account_id: u128,
+    pub bot_id: u128,
+}
+
+/// Makes the Virtual account, its bot (status `CREATED`, as the engine's first start expects), its limits in effect
+/// at once and the audit row. Refused, writing nothing, when a Virtual account exists already.
+pub async fn create_virtual(c: &mut Client, n: &NewVirtual<'_>) -> Result<Created, StoreError> {
+    let limits = Values::of(n.limits)?;
+    let mut p: Vec<&dyn ToSql> = vec![&n.name, &n.starting_cad, &n.bot_name, &n.created_by];
+    let values = placeholders(p.len() + 1);
+    limits.push(&mut p);
+    let cols = COLUMNS.join(", ");
+    let sql = format!(
+        "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
+         DECLARE @rc INT; EXEC @rc = sp_getapplock @Resource = N'trd.Account', @LockMode = 'Exclusive',
+             @LockOwner = 'Transaction', @LockTimeout = 10000;
+         IF @rc < 0 THROW {ANOTHER_ACCOUNT_CHANGE}, 'Another change to the accounts is running.', 1;
+         IF EXISTS (SELECT 1 FROM trd.Account WHERE Env = 'VIRTUAL')
+             THROW {VIRTUAL_EXISTS}, 'A Virtual account exists already.', 1;
+         DECLARE @a UNIQUEIDENTIFIER = NEWID(), @b UNIQUEIDENTIFIER = NEWID();
+         INSERT trd.Account (AccountId, Env, Name, StartingCapital) VALUES (@a, 'VIRTUAL', @P1, @P2);
+         INSERT trd.Bot (BotId, AccountId, Env, Name) VALUES (@b, @a, 'VIRTUAL', @P3);
+         INSERT trd.RiskLimitSet (AccountId, Env, {cols}, EffectiveFromUtc, CreatedBy, Reason)
+             VALUES (@a, 'VIRTUAL', {values}, CAST(SYSUTCDATETIME() AS DATETIME2(3)), @P4,
+                     N'The Virtual defaults, Doc 7, 7.2');
+         DECLARE @d NVARCHAR(MAX) = (SELECT @P1 AS name, @P2 AS startingCapitalCad, @P3 AS bot, @b AS botId,
+             @P4 AS username, 'tradingctl' AS via FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'ACCOUNT_CREATED', @Env = 'VIRTUAL',
+             @EntityType = 'Account', @EntityId = @a, @DetailsJson = @d;
+         COMMIT TRANSACTION;
+         SELECT @a, @b;"
+    );
+    let row = c
+        .query(sql, &p)
+        .await
+        .map_err(|e| refusal(StoreError::from(e)))?
+        .into_row()
+        .await
+        .map_err(|e| refusal(StoreError::from(e)))?
+        .ok_or(StoreError::Shape("the new account's ids"))?;
+    let id = |i: usize| {
+        row.get::<Uuid, _>(i)
+            .map(|u| u.as_u128())
+            .ok_or(StoreError::Shape("a new id"))
+    };
+    Ok(Created {
+        account_id: id(0)?,
+        bot_id: id(1)?,
+    })
+}
+
+fn refusal(e: StoreError) -> StoreError {
+    match e.code() {
+        Some(VIRTUAL_EXISTS) => StoreError::Refused(
+            "a Virtual account exists already; there is one, and it keeps its trades".into(),
+        ),
+        _ => e,
+    }
+}

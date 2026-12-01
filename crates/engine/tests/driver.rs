@@ -7,7 +7,7 @@ use chrono_tz::America::New_York;
 use domain::{AccountId, BotId};
 use engine::bot::{State, Trigger};
 use engine::driver::{self, Clock, Input, Shown};
-use engine::engine::{Answer, Call, Engine, Settings};
+use engine::engine::{Answer, Call, Engine, Failure, Settings};
 use ops::Millis;
 use ops::audit::Actor;
 use ops::halts::{Action, Halt, HaltSet, Scope};
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, watch};
 
-type Ai = Box<dyn FnMut(&Call) -> Result<Answer, String> + Send>;
+type Ai = Box<dyn FnMut(&Call) -> Result<Answer, Failure> + Send>;
 
 fn d(x: &str) -> Decimal {
     Decimal::from_str(x).unwrap()

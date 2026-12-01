@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::America::New_York;
 use domain::{AccountId, BotId, Symbol};
 use engine::bot::{State, Trigger};
-use engine::engine::{Answer, Call, Engine, Settings};
+use engine::engine::{Answer, Call, Engine, Failure, Settings};
 use ops::Millis;
 use ops::audit::Actor;
 use ops::health::{Check, Status};
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-type Ai = Box<dyn FnMut(&Call) -> Result<Answer, String> + Send>;
+type Ai = Box<dyn FnMut(&Call) -> Result<Answer, Failure> + Send>;
 
 fn d(x: &str) -> Decimal {
     Decimal::from_str(x).unwrap()
@@ -230,10 +230,7 @@ async fn the_spend_cap_skips_later_calls_and_keeps_the_assignments() {
                 {"name": "deadline_minute", "value": 270}, {"name": "max_stop_pct", "value": 3.0}],
                 "confidence": 0.7, "explanation": "opening range"}],
         });
-        Ok(Answer {
-            text: answer.to_string(),
-            cost_usd: d("49.99"),
-        })
+        Ok(Answer::new(answer.to_string(), d("49.99")))
     });
     let t0 = et(day1(), 8, 0);
     let mut e = Engine::new(settings("0"), ai, t0, 0).unwrap();
