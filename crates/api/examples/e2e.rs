@@ -24,9 +24,10 @@
 //! The ports are tradingd's 8740 plus 10000, so the tests run beside an installed service. The password and PIN come
 //! from TRADING_E2E_PASSWORD and TRADING_E2E_PIN; TRADING_E2E_UI names another dashboard folder.
 use api::backend::{
-    MemoryBackend, PriceBar, StoredBar, StoredBot, StoredDay, StoredSet, StoredStock, StoredTrade,
+    MemoryBackend, PriceBar, StoredBar, StoredBot, StoredDay, StoredSet, StoredStock,
+    StoredSuggestion, StoredTrade,
 };
-use api::types::{Account, Env, Interval, Stock};
+use api::types::{Account, Env, Interval, Stock, Suggestion};
 use api::{Api, Config, Monitor};
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
@@ -475,6 +476,34 @@ async fn main() {
                 env,
                 name: format!("{} momentum", env.as_path()),
                 status: "RUNNING".into(),
+            })
+            .collect();
+        // The scanner's list for today in New York (B52): two suggestions for Virtual's bot, waiting for you.
+        let today = api::review::session_date(chrono::Utc::now());
+        let virtual_bot = Uuid::from_u128(0x6001);
+        m.suggestions = [(1, 3, "NVDA"), (2, 4, "SHOP")]
+            .into_iter()
+            .map(|(n, stock_n, symbol)| StoredSuggestion {
+                suggestion: Suggestion {
+                    suggestion_id: Uuid::from_u128(0x7000 + n),
+                    env: Env::Virtual,
+                    bot_id: virtual_bot,
+                    bot_name: "virtual momentum".into(),
+                    trading_date: today,
+                    stock: m
+                        .stocks
+                        .iter()
+                        .find(|s| s.stock.instrument_id == Uuid::from_u128(0x5000 + stock_n))
+                        .map(|s| s.stock.clone())
+                        .expect("a seeded stock"),
+                    scan_code: "HOT_BY_VOLUME".into(),
+                    rank: i32::try_from(n).unwrap(),
+                    metrics: Some(serde_json::json!({ "atrPct": "2.1", "earnDays": -1 })),
+                    reason: format!("Hot by volume #{n}; {symbol}"),
+                    status: "PENDING".into(),
+                    decided_utc: None,
+                    created_utc: chrono::Utc::now(),
+                },
             })
             .collect();
     }
