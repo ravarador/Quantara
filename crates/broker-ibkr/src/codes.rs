@@ -3,7 +3,10 @@
 //! Meanings are from IBKR's TWS API message-code table (read 26 Nov 2026), except 10147 and
 //! 10167, which that table does not list (10167 is described in ibapi 5.8.0's source as
 //! "Requested market data is not subscribed. Displaying delayed market data."; 10147 is an
-//! assumption). The negative codes are ones ibapi 5.8.0 adds itself. The 2100-2199 band is
+//! assumption). 10089 ("Requested market data requires additional subscription for API ...
+//! Delayed market data is available.") and 10197 ("No market data during competing live
+//! session") are as the paper Gateway sent them on 1 Dec 2026; 10090 and 10091 are the same
+//! missing subscription for part of a request, as ibapi 5.8.0 lists them. The negative codes are ones ibapi 5.8.0 adds itself. The 2100-2199 band is
 //! treated as warnings, as ibapi does, because IBKR keeps adding codes there.
 
 /// The adapter's response. Every response is also logged with the code and IBKR's text.
@@ -87,7 +90,7 @@ pub fn classify(code: i32, text: &str) -> Response {
         162 | 366 => HistoryError,
         // Market data.
         101 => LineBudgetExceeded,
-        354 | 10167 | 10197 => DataUnavailable,
+        354 | 10089 | 10090 | 10091 | 10167 | 10197 => DataUnavailable,
         200 => UnknownContract,
         // Orders.
         201 => OrderRejected,
@@ -139,6 +142,9 @@ mod tests {
             (366, HistoryError),
             (101, LineBudgetExceeded),
             (354, DataUnavailable),
+            (10089, DataUnavailable),
+            (10090, DataUnavailable),
+            (10091, DataUnavailable),
             (10167, DataUnavailable),
             (10197, DataUnavailable),
             (200, UnknownContract),
@@ -209,7 +215,9 @@ mod tests {
         assert_eq!(ibapi::TRANSPORT_RECONNECT_CODE, IBAPI_TRANSPORT_RECONNECT);
         assert_eq!(ibapi::ORDER_CANCELLED_CODE, 202);
         assert_eq!(ibapi::SYSTEM_MESSAGE_CODES, [1100, 1101, 1102, 1300]);
-        assert!(ibapi::DATA_ADVISORY_CODES.contains(&10167));
+        for code in [10089, 10090, 10091, 10167] {
+            assert!(ibapi::DATA_ADVISORY_CODES.contains(&code), "{code}");
+        }
         assert_eq!(ibapi::WARNING_CODE_RANGE, 2100..=2199);
     }
 }

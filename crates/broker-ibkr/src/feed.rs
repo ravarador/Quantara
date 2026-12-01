@@ -8,7 +8,7 @@
 //!   instrument stale at once and leave its bars incomplete; 1101 (restored, data lost) also resubmits every request,
 //!   because Gateway dropped them (8.4). A request whose connection was lost is opened again once ibapi has
 //!   reconnected.
-//! * **Per instrument**, 10167, 354 and 10197 mean no live prices for it: it is labelled delayed and stale.
+//! * **Per instrument**, 10167, 10089 to 10091, 354 and 10197 mean no live prices for it: it is labelled delayed and stale.
 //! * **History** for the backfill: 1-minute TRADES bars, regular hours, through one [`HistoryBudget`] for the login
 //!   (500 ms apart, at most 10 open, 8.5).
 //!

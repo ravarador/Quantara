@@ -1684,6 +1684,7 @@ CASES = {
         case('S4 an unreported read-only setting passes', [(BI_SETTINGS, '                None => out.push(NotReported("read-only API")),', '                None => {}')], BI_TEST),
         case('S5 unreported precautions pass', [(BI_SETTINGS, '        _ => out.push(NotReported("bypass order precautions")),', '        _ => {}')], BI_TEST),
         # Environments and the connection check (8.1 to 8.3).
+        case('C10089 a missing data subscription not stale', [(BI_CODES, '354 | 10089 | 10090 | 10091 | 10167', '354 | 10090 | 10091 | 10167')], BI_TEST),
         case('E1 a paper Gateway takes a live account', [(BI_ENV, 'code.strip_prefix("DU").is_some_and(|rest| {', 'code.strip_prefix("DU").or(code.strip_prefix(\'U\')).is_some_and(|rest| {')], BI_TEST),
         case('E1b a paper account with a letter after DU refused', [(BI_ENV, '.unwrap_or(rest);', '.map(|_| "x").unwrap_or(rest);')], BI_TEST),
         case('E1c any letters after DU accepted', [(BI_ENV, '.strip_prefix(|c: char| c.is_ascii_uppercase())', '.strip_prefix(|c: char| c.is_ascii_alphabetic())')], BI_TEST),
