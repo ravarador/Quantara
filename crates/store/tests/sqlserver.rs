@@ -2025,13 +2025,34 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
     )
     .await
     .unwrap();
+    let shop_standing =
+        match scanner::approve_suggestion(&mut e, "trader", "VIRTUAL", s_shop, true, true, false)
+            .await
+            .unwrap()
+        {
+            Decided::Approved(x) if x.scope == "STANDING" && x.trading_date.is_none() => x,
+            other => panic!("{other:?}"),
+        };
+    assert_eq!(count(&mut e, &audit("UNIVERSE_CAP_CHANGED")).await, 2);
+    // Revoked, its suggestion can be approved again: back to PENDING, undecided.
+    assert!(
+        stocks::revoke(&mut e, "trader", "VIRTUAL", shop_standing.entry_id)
+            .await
+            .unwrap()
+    );
+    let pending = format!(
+        "SELECT COUNT(*) FROM trd.ScannerSuggestion WHERE SuggestionId = '{}' AND Status = 'PENDING' \
+         AND DecidedUtc IS NULL",
+        tiberius::Uuid::from_u128(s_shop)
+    );
+    assert_eq!(count(&mut e, &pending).await, 1);
     assert!(matches!(
         scanner::approve_suggestion(&mut e, "trader", "VIRTUAL", s_shop, true, true, false)
             .await
             .unwrap(),
-        Decided::Approved(x) if x.scope == "STANDING" && x.trading_date.is_none()
+        Decided::Approved(x) if x.scope == "STANDING"
     ));
-    assert_eq!(count(&mut e, &audit("UNIVERSE_CAP_CHANGED")).await, 2);
+    assert_eq!(count(&mut e, &pending).await, 0, "approved again");
     // The other settings stay when one part changes.
     db.admin()
         .await

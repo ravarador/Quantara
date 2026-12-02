@@ -596,6 +596,8 @@ pub struct StoredEntry {
     pub can_trade: bool,
     pub approved_utc: DateTime<Utc>,
     pub revoked_utc: Option<DateTime<Utc>>,
+    /// The scanner's suggestion it was approved from, if any.
+    pub suggestion_id: Option<Uuid>,
 }
 
 /// One stored bar of one stock, for the backend in memory.
@@ -1589,6 +1591,7 @@ impl Backend for MemoryBackend {
                 can_trade: a.can_trade,
                 approved_utc: t,
                 revoked_utc: None,
+                suggestion_id: None,
             };
             m.universe.push(e.clone());
             let details = serde_json::json!({
@@ -1670,6 +1673,18 @@ impl Backend for MemoryBackend {
             };
             e.revoked_utc = Some(t);
             let instrument = e.instrument_id;
+            // The scanner's suggestion it came from, if that day hasn't passed, can be approved again.
+            if let Some(id) = e.suggestion_id {
+                let today = crate::review::session_date(t);
+                if let Some(s) = m.suggestions.iter_mut().find(|s| {
+                    s.suggestion.suggestion_id == id
+                        && s.suggestion.trading_date >= today
+                        && s.suggestion.status.starts_with("APPROVED")
+                }) {
+                    s.suggestion.status = "PENDING".into();
+                    s.suggestion.decided_utc = None;
+                }
+            }
             let symbol = stock_of(m, instrument).map(|s| s.stock.symbol.clone());
             let details = serde_json::json!({ "symbol": symbol, "username": username });
             universe_event(m, "UNIVERSE_REVOKED", env, entry, &details, username);
@@ -1798,6 +1813,7 @@ impl Backend for MemoryBackend {
                 can_trade,
                 approved_utc: t,
                 revoked_utc: None,
+                suggestion_id: Some(s.suggestion_id),
             };
             m.universe.push(e.clone());
             m.suggestions[i].suggestion.status = if standing {

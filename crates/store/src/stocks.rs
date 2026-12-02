@@ -599,13 +599,15 @@ pub async fn set_permissions(
 }
 
 /// Revokes an approval, with its `UNIVERSE_REVOKED` audit row; `false` when there is no such approval in force in
-/// `env`. An open position in the stock is still managed to its exit: nothing here sells it.
+/// `env`. An open position in the stock is still managed to its exit: nothing here sells it. The scanner's
+/// suggestion it came from goes back to PENDING while its day lasts, so it can be approved again.
 pub async fn revoke(
     c: &mut Client,
     username: &str,
     env: &str,
     entry_id: u128,
 ) -> Result<bool, StoreError> {
+    let today = today();
     let sql = format!(
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
          DECLARE @symbol VARCHAR(16) = (SELECT i.Symbol FROM trd.UniverseEntry u WITH (UPDLOCK)
@@ -613,6 +615,10 @@ pub async fn revoke(
              WHERE u.UniverseEntryId = @P3 AND u.Env = @P2 AND u.RevokedUtc IS NULL);
          IF @symbol IS NULL THROW {NO_SUCH_ENTRY}, 'No such approval in force.', 1;
          UPDATE trd.UniverseEntry SET RevokedUtc = SYSUTCDATETIME() WHERE UniverseEntryId = @P3;
+         -- The scanner's suggestion it came from, if that day hasn't passed, can be approved again.
+         UPDATE s SET Status = 'PENDING', DecidedUtc = NULL
+         FROM trd.ScannerSuggestion s JOIN trd.UniverseEntry u ON u.SuggestionId = s.SuggestionId
+         WHERE u.UniverseEntryId = @P3 AND s.Status IN ('APPROVED_DAY', 'APPROVED_STANDING') AND s.TradingDate >= {today};
          DECLARE @d NVARCHAR(MAX) = (SELECT @symbol AS symbol, @P1 AS username FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
          EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'UNIVERSE_REVOKED', @Env = @P2,
              @EntityType = 'UniverseEntry', @EntityId = @P3, @DetailsJson = @d;

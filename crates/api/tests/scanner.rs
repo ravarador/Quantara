@@ -361,6 +361,20 @@ async fn a_suggestion_is_approved_once_for_its_day_or_standing_or_rejected() {
     assert_eq!(w.status_of(S_MSFT), "APPROVED_STANDING");
     let tomorrow = w.ok("/api/v1/env/virtual/universe?date=2026-12-01").await;
     assert_eq!(tomorrow.json["entries"].as_array().unwrap().len(), 1);
+    // Revoked, its suggestion can be approved again.
+    let entry = a.json["entryId"].as_str().unwrap().to_string();
+    let r = w
+        .call(
+            "DELETE",
+            &format!("/api/v1/env/virtual/universe/{entry}"),
+            "",
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+    assert_eq!(w.status_of(S_MSFT), "PENDING");
+    let a = w.approve("virtual", S_MSFT, "standing", true, false).await;
+    assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);
+    assert_eq!(w.status_of(S_MSFT), "APPROVED_STANDING");
 
     // Once only.
     let again = w.approve("virtual", S_AAPL, "standing", true, true).await;
@@ -468,7 +482,13 @@ async fn a_suggestion_is_approved_once_for_its_day_or_standing_or_rejected() {
 
     assert_eq!(
         w.actions(),
-        ["UNIVERSE_APPROVED", "UNIVERSE_APPROVED", "SCANNER_REJECTED"]
+        [
+            "UNIVERSE_APPROVED",
+            "UNIVERSE_APPROVED",
+            "UNIVERSE_REVOKED",
+            "UNIVERSE_APPROVED",
+            "SCANNER_REJECTED"
+        ]
     );
     let details =
         w.b.0
@@ -506,6 +526,7 @@ async fn the_universe_cap_counts_every_way_of_monitoring_a_stock_across_environm
         can_trade: false,
         approved_utc: clock(),
         revoked_utc: None,
+        suggestion_id: None,
     });
     let a = w.approve("virtual", S_AAPL, "day", true, true).await;
     assert_eq!(a.status, StatusCode::CREATED, "{}", a.text);

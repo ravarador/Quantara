@@ -383,6 +383,7 @@ async fn watchlists_take_stocks_on_and_off_and_never_touch_an_order_a_position_o
         can_trade: true,
         approved_utc: clock(),
         revoked_utc: None,
+        suggestion_id: None,
     });
     let before = w.trading_state();
     let approved = w.ok("/api/v1/env/paper/universe").await.json;
