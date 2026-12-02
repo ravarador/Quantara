@@ -101,6 +101,11 @@ impl Monitor {
         self.last.insert(check, (status, at));
     }
 
+    /// What `check` last reported, and when.
+    pub fn last(&self, check: Check) -> Option<(Status, Millis)> {
+        self.last.get(&check).cloned()
+    }
+
     /// The free-space check, from the free share of the disk in percent.
     pub fn report_disk(&mut self, free_pct: Decimal, at: Millis) {
         self.disk_free = Some(free_pct);

@@ -68,6 +68,43 @@ pub async fn record_event(
     Ok(())
 }
 
+/// One row of the engine's audit chain, appended to `ops.AuditLog` by `ops.usp_AppendAudit`, which gives it its
+/// place in the database's chain and its time. `details_json` carries the engine's own mark for the row, so a row
+/// saved already, by a try whose answer was lost, is not appended again: false then.
+pub async fn append_engine_audit(
+    c: &mut Client,
+    actor: &str,
+    action: &str,
+    env: Option<&str>,
+    entity: Option<(&str, u128)>,
+    details_json: &str,
+) -> Result<bool, StoreError> {
+    let (kind, id) = match entity {
+        Some((k, id)) => (Some(k), Some(tiberius::Uuid::from_u128(id))),
+        None => (None, None),
+    };
+    let n = c
+        .query(
+            "IF EXISTS (SELECT 1 FROM ops.AuditLog
+                        WHERE Seq > ISNULL((SELECT MAX(Seq) FROM ops.AuditLog), 0) - 500
+                          AND Action = @P2 AND DetailsJson = @P6)
+                 SELECT 0;
+             ELSE
+             BEGIN
+                 EXEC ops.usp_AppendAudit @Actor = @P1, @Action = @P2, @Env = @P3, @EntityType = @P4,
+                      @EntityId = @P5, @DetailsJson = @P6;
+                 SELECT 1;
+             END;",
+            &[&actor, &action, &env, &kind, &id, &details_json],
+        )
+        .await?
+        .into_row()
+        .await?
+        .and_then(|r| r.get::<i32, _>(0))
+        .ok_or(StoreError::Shape("the audit row's answer"))?;
+    Ok(n == 1)
+}
+
 /// Builds `{"name":"value",...}` in SQL Server, so values are escaped by the server's own JSON writer.
 const DETAILS: &str =
     "(SELECT @P1 AS username, 'tradingctl' AS via FOR JSON PATH, WITHOUT_ARRAY_WRAPPER)";

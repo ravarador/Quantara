@@ -416,6 +416,7 @@ struct Rows {
     statuses: Vec<(DateTime<Utc>, String)>,
     books_begun: usize,
     book: Vec<store::book::Step>,
+    audit: Vec<day::AuditRow>,
     suggestions: Vec<(u128, NaiveDate, Pick)>,
     earnings: Vec<(u128, NaiveDate)>,
     batches: usize,
@@ -648,6 +649,14 @@ impl DayStore for Memory {
             .map_err(day::BookError::Away)?
             .book
             .push(step.clone());
+        Ok(())
+    }
+
+    async fn save_audit(&self, row: &day::AuditRow) -> Result<(), day::BookError> {
+        self.up("audit")
+            .map_err(day::BookError::Away)?
+            .audit
+            .push(row.clone());
         Ok(())
     }
 
@@ -1016,6 +1025,39 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         connects[0].0 < et(7, 51),
         "it tried from the start: {connects:?}"
     );
+    // The health page's Account and Reconciliation rows for Virtual (Doc 10, 10.5): the account's check comes
+    // well inside its 5 seconds all day, AI calls included, and each reconciliation is reported, well inside its
+    // 11 minutes while the market is open, the after-close one too.
+    let virt = ops::health::Env::Virtual;
+    let account: Vec<&(DateTime<Utc>, Check, Status)> = health
+        .iter()
+        .filter(|(_, c, _)| *c == Check::Account(virt))
+        .collect();
+    assert!(account.len() > 10_000 && account.iter().all(|(_, _, s)| *s == Status::Healthy));
+    let widest = account.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap();
+    assert!(widest <= Span::seconds(3), "{widest}");
+    let reconciled: Vec<&(DateTime<Utc>, Check, Status)> = health
+        .iter()
+        .filter(|(_, c, _)| *c == Check::Reconciled(virt))
+        .collect();
+    assert!(reconciled.iter().all(|(_, _, s)| *s == Status::Healthy));
+    let in_session: Vec<DateTime<Utc>> = reconciled
+        .iter()
+        .map(|r| r.0)
+        .filter(|t| *t >= et(9, 30) && *t <= et(16, 0))
+        .collect();
+    assert!(
+        in_session.len() >= 70,
+        "{} reconciliations",
+        in_session.len()
+    );
+    assert!(
+        in_session
+            .windows(2)
+            .all(|w| w[1] - w[0] <= Span::minutes(6))
+    );
+    assert!(reconciled.iter().any(|r| r.0 > et(16, 0)));
+
     // MarketData down on the health page while the session was lost, healthy again once prices came back.
     let md = |from, to| -> Vec<Status> {
         health
@@ -1153,6 +1195,48 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
             .iter()
             .any(|(a, j)| *a == "ENTRIES_SUSPENDED" && j.contains("Database")),
         "the engine stopped entries while the database was down"
+    );
+
+    // Every row of the engine's chain reached the store, in order and once, each with the engine's own time and
+    // mark, although the database refused writes for six minutes.
+    // Your own approvals are not among them: the page where you approve writes those.
+    let own: Vec<&ops::audit::Row> = engine
+        .audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.actor != ops::audit::Actor::User)
+        .collect();
+    assert_eq!(
+        rows.audit
+            .iter()
+            .map(|r| r.action.as_str())
+            .collect::<Vec<_>>(),
+        own.iter()
+            .map(|r| r.event.action.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(own.len() >= 15 && own.len() < audit.len());
+    for (saved, row) in rows.audit.iter().zip(own) {
+        let d: serde_json::Value = serde_json::from_str(&saved.details_json).unwrap();
+        assert_eq!(
+            d["engine"]["at"],
+            row.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        );
+        assert!(
+            d["engine"]["row"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("-{}", row.seq))
+        );
+        assert_eq!(
+            (saved.actor, saved.env.is_some()),
+            (row.event.actor.db_name(), row.event.env.is_some())
+        );
+    }
+    assert!(
+        rows.audit
+            .iter()
+            .any(|r| r.action == "RECONCILED" && r.details_json.contains("\"differences\":[]"))
     );
 
     // 6. Trading happened, and nothing was sold that wasn't bought.

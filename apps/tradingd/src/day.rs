@@ -45,7 +45,7 @@ use marketdata::scanner::ScanStore;
 use marketdata::{HubEvent, Sink};
 use ops::Millis;
 use ops::halts::HaltSet;
-use ops::health::{Check, Status};
+use ops::health::{Check, Env as HealthEnv, Status};
 use ports::{DailyBar, DailyHistory, EarningsSource, HistorySource, MarketDataFeed, ScannerSource};
 use risk::Limits;
 use rust_decimal::Decimal;
@@ -204,6 +204,8 @@ pub trait DayStore: Send + Sync + 'static {
         bot: u128,
         step: &store::book::Step,
     ) -> impl Future<Output = Result<(), BookError>> + Send;
+    /// One row of the engine's audit chain for `ops.AuditLog`. Saving the same row again changes nothing.
+    fn save_audit(&self, row: &AuditRow) -> impl Future<Output = Result<(), BookError>> + Send;
     /// The bot's state, as the dashboard shows it (`trd.Bot.Status`).
     fn bot_status(
         &self,
@@ -391,6 +393,54 @@ impl<A> Beating<A> {
     }
 }
 
+/// One row of the engine's audit chain on its way to `ops.AuditLog`. The database gives the row its own place in
+/// its chain and its own time, so the details carry the engine's: `engine.at`, and `engine.row`, which names the
+/// run and the row and keeps a second try from appending it twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRow {
+    pub actor: &'static str,
+    pub action: String,
+    pub env: Option<&'static str>,
+    pub entity: Option<(String, u128)>,
+    pub details_json: String,
+}
+
+/// What the engine and the AI did. What you did, such as approving a stock, is in `ops.AuditLog` already, written
+/// where you did it; the engine's chain notes it again each time it reads it, and that copy isn't saved.
+fn engines_own(r: &ops::audit::Row) -> bool {
+    matches!(
+        r.event.actor,
+        ops::audit::Actor::System | ops::audit::Actor::Ai
+    )
+}
+
+fn audit_row(r: &ops::audit::Row, started: DateTime<Utc>) -> AuditRow {
+    let mark = json!({
+        "at": r.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "row": format!("{:x}-{}", started.timestamp_millis(), r.seq),
+    });
+    let parsed = r
+        .event
+        .details_json
+        .as_deref()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok());
+    let details = match parsed {
+        Some(serde_json::Value::Object(mut o)) => {
+            o.insert("engine".into(), mark);
+            serde_json::Value::Object(o)
+        }
+        Some(other) => json!({ "details": other, "engine": mark }),
+        None => json!({ "engine": mark }),
+    };
+    AuditRow {
+        actor: r.event.actor.db_name(),
+        action: r.event.action.clone(),
+        env: r.event.env.map(|e| e.db_name()),
+        entity: r.event.entity_type.clone().zip(r.event.entity_id),
+        details_json: details.to_string(),
+    }
+}
+
 /// What a step added, for the writer.
 #[derive(Debug, Clone)]
 enum Output {
@@ -399,6 +449,7 @@ enum Output {
     Report(DayReport),
     /// The bot's state, and what holds its entries when something does.
     Status(State, Vec<String>),
+    Audit(Box<AuditRow>),
     /// What a step added to the account's books.
     Book(Box<store::book::Step>),
 }
@@ -536,12 +587,22 @@ where
                 },
             )
         })));
-    let beat: Option<Arc<dyn Fn() + Send + Sync>> = deps.settings.watchdog.then(|| {
+    // The account's actor is the engine itself, so its check on the health page (Doc 10, 10.5) is the engine's
+    // loop going round: what it last found, for as long as it keeps saying so.
+    let (account_tx, account_rx) = watch::channel::<Option<(Status, Instant)>>(None);
+    let beat: Option<Arc<dyn Fn() + Send + Sync>> = Some({
         let s = supervisor.clone();
+        let account = account_tx.clone();
         let f: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Some(s) = s.lock().unwrap().as_ref() {
                 s.beat(mono());
             }
+            // Still alive while an AI call is out: what the actor last found stands.
+            account.send_modify(|a| {
+                if let Some((_, at)) = a {
+                    *at = Instant::now();
+                }
+            });
         });
         f
     });
@@ -659,9 +720,29 @@ where
         let mut state = None;
         let beat = beat.clone();
         let mut books = books.take().expect("made with the engine");
+        let notify = deps.notify.clone();
+        let mut reconciled_at = None;
+        let mut audited = 0usize;
         move |e: &Engine<Beating<A>>| {
+            for r in e.audit().rows()[audited..]
+                .iter()
+                .filter(|r| engines_own(r))
+            {
+                let _ = out.send(Output::Audit(Box::new(audit_row(r, started))));
+            }
+            audited = e.audit().len();
             if let Some(b) = &beat {
                 b();
+            }
+            if let Some((status, _)) = e.health_of(Check::Account(HealthEnv::Virtual)) {
+                let _ = account_tx.send(Some((status, Instant::now())));
+            }
+            // Each reconciliation once, when it is made: between two of them the page's own time to live counts.
+            if let Some((status, at)) = e.health_of(Check::Reconciled(HealthEnv::Virtual))
+                && reconciled_at != Some(at)
+            {
+                reconciled_at = Some(at);
+                notify.health(Check::Reconciled(HealthEnv::Virtual), status);
             }
             for c in &e.calls()[calls..] {
                 let _ = out.send(Output::Call(c.clone()));
@@ -719,6 +800,11 @@ where
         out_rx,
     ));
     let entries = tokio::spawn(watch_entries(shown_rx));
+    let account = tokio::spawn(account_health(
+        deps.notify.clone(),
+        account_rx,
+        stop.clone(),
+    ));
     let market = tokio::spawn(market_data(
         deps.gateway.clone(),
         deps.store.clone(),
@@ -772,13 +858,23 @@ where
             return None;
         }
     };
+    // The observer saw every step; the stop itself comes after its last look.
+    let audited = engine.audit().len();
     engine.shutdown(now());
     entries.abort();
+    account.abort();
     if tokio::time::timeout(STOP_GRACE, writer).await.is_err() {
         warn!(
             event = "VIRTUAL_DAY_UNSAVED",
             "some of the day's rows weren't saved before the stop"
         );
+    }
+    for r in engine.audit().rows()[audited..]
+        .iter()
+        .filter(|r| engines_own(r))
+    {
+        let row = audit_row(r, started);
+        let _ = tokio::time::timeout(STOP_GRACE, deps.store.save_audit(&row)).await;
     }
     let _ = tokio::time::timeout(
         STOP_GRACE,
@@ -865,6 +961,30 @@ async fn wait_for_setup<S: DayStore>(
         }
         if pause(stop, backoff).await {
             return None;
+        }
+    }
+}
+
+/// How long the engine's loop may say nothing before the account's check stops being reported.
+const ACCOUNT_QUIET: Duration = Duration::from_secs(10);
+
+/// Reports the Virtual account's check to the health page every 2 seconds, as the engine's loop last found it. A
+/// loop that has said nothing for 10 seconds is not vouched for: the reports stop and the page shows the check as
+/// stale.
+async fn account_health<N: Notifier>(
+    notify: Arc<N>,
+    account: watch::Receiver<Option<(Status, Instant)>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        let last = account.borrow().clone();
+        if let Some((status, at)) = last
+            && at.elapsed() <= ACCOUNT_QUIET
+        {
+            notify.health(Check::Account(HealthEnv::Virtual), status);
+        }
+        if pause(&mut stop, Duration::from_secs(2)).await {
+            return;
         }
     }
 }
@@ -986,7 +1106,7 @@ fn tell<N: Notifier>(notify: &N, o: &Output) {
                 "the Virtual bot's state"
             );
         }
-        Output::Book(_) => {}
+        Output::Book(_) | Output::Audit(_) => {}
         Output::Call(c) => {
             info!(
                 event = "AI_CALL",
@@ -1029,6 +1149,19 @@ async fn flush<S: Store, N: Notifier>(
             }
             Output::Status(s, _) => store.bot_status(bot_id, s.db_name()).await,
             Output::Alert(_) => Ok(()),
+            Output::Audit(row) => match store.save_audit(row).await {
+                Ok(()) => Ok(()),
+                Err(BookError::Away(e)) => Err(e),
+                Err(BookError::Refused(e)) => {
+                    error!(
+                        event = "AUDIT_REFUSED",
+                        action = %row.action,
+                        detail = %e,
+                        "the database refused a row of the engine's audit chain; it is not saved"
+                    );
+                    Ok(())
+                }
+            },
             Output::Book(step) => {
                 let begun = match ids.book_begun {
                     true => Ok(()),

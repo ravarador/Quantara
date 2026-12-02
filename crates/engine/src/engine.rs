@@ -518,6 +518,12 @@ impl<A: Advisor> Engine<A> {
         &self.bot
     }
 
+    /// What one of the engine's own checks last found, and when on the monotonic clock: the account's actor
+    /// (Doc 10, 10.5) and the reconciliation, for the health page.
+    pub fn health_of(&self, check: Check) -> Option<(Status, Millis)> {
+        self.monitor.last(check)
+    }
+
     /// Why the bot takes no entries, for the log: each trigger it holds, with the failing checks where a check
     /// raised it. Empty while none is held.
     pub fn held_by(&self) -> Vec<String> {
