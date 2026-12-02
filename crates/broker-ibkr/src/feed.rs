@@ -230,6 +230,7 @@ impl MarketDataFeed for IbkrFeed {
             links: self.links.subscribe(),
             clock: self.clock.clone(),
             stats: self.stats.clone(),
+            refused: None,
         };
         // A second subscription replaces the first, whose task stops and cancels its request.
         let old = self
@@ -260,6 +261,8 @@ struct Task {
     links: broadcast::Receiver<Link>,
     clock: Clock,
     stats: Arc<Mutex<HashMap<Symbol, StreamStats>>>,
+    /// The last refusal of live prices logged, so a repeat isn't.
+    refused: Option<i32>,
 }
 
 /// Why one subscription's reading stopped.
@@ -343,6 +346,15 @@ impl Task {
                     Some(Ok(SubscriptionItem::Data(t))) => (self.stream.on_tick(&t, self.now()), None),
                     Some(Ok(SubscriptionItem::Notice(n))) => match codes::classify(n.code, &n.message) {
                         Response::DataUnavailable | Response::UnknownContract => {
+                            if first_refusal(&mut self.refused, n.code) {
+                                tracing::warn!(
+                                    event = "IBKR_NO_LIVE_DATA",
+                                    symbol = %self.stream.symbol(),
+                                    code = n.code,
+                                    detail = %n.message,
+                                    "IB Gateway refused this stock's live prices"
+                                );
+                            }
                             (self.stream.on_no_live_data(self.now()), None)
                         }
                         // ibapi's in-band notice after its own reconnect.
@@ -497,6 +509,14 @@ impl HistorySource for IbkrFeed {
     }
 }
 
+/// Whether a refusal of live prices with `code` is new for this stream: each code is logged once in a row, so a
+/// stock refused every time it is opened again doesn't fill the log.
+pub fn first_refusal(last: &mut Option<i32>, code: i32) -> bool {
+    let new = *last != Some(code);
+    *last = Some(code);
+    new
+}
+
 /// The skew between this PC's clock and IBKR's, from one request sent at `sent` and answered at `received` (both
 /// this PC's Unix milliseconds) with IBKR's time `server`. IBKR read its clock somewhere in between, so the skew is
 /// how far IBKR's time falls outside the request: a slow answer never looks like skew.
@@ -560,6 +580,15 @@ mod tests {
         for code in [1102, 2104, 2105, 2106, 2158, 2119, 399, 201] {
             assert_eq!(link_for(code, ""), None, "{code}");
         }
+    }
+
+    #[test]
+    fn a_refusal_of_live_prices_is_logged_once_per_code_in_a_row() {
+        let mut last = None;
+        assert!(first_refusal(&mut last, 10089));
+        assert!(!first_refusal(&mut last, 10089), "again: not logged");
+        assert!(first_refusal(&mut last, 10197), "another reason");
+        assert!(first_refusal(&mut last, 10089), "back to the first");
     }
 
     #[test]
