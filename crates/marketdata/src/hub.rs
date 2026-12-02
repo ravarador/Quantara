@@ -121,6 +121,10 @@ pub struct Plan {
     pub remove: Vec<Symbol>,
 }
 
+/// The one currency pair the plan uses (Doc 8, 8.10). IB Gateway sends it quotes only, never bars, so after an
+/// outage it is back on its first live quote; waiting for its bar would hold the feed Down for good.
+const QUOTES_ONLY: &str = "USD.CAD";
+
 #[derive(Debug, Clone)]
 struct Instrument {
     /// When it was subscribed, which counts as its last update until one comes.
@@ -131,11 +135,14 @@ struct Instrument {
     gaps: BTreeSet<GapKey>,
     /// A live 1-minute bar came since the last whole-feed outage ended.
     bar_since_outage: bool,
+    /// A currency pair: quotes only, never a bar, so a live quote is its sign of being back.
+    quotes_only: bool,
 }
 
 impl Instrument {
-    fn new(now_ms: i64) -> Self {
+    fn new(symbol: &Symbol, now_ms: i64) -> Self {
         Instrument {
+            quotes_only: symbol.as_str() == QUOTES_ONLY,
             since_ms: now_ms,
             fresh_ms: None,
             stale: false,
@@ -234,7 +241,7 @@ impl Hub {
             });
         }
         self.instruments
-            .insert(symbol.clone(), Instrument::new(now_ms));
+            .insert(symbol.clone(), Instrument::new(symbol, now_ms));
         Ok(true)
     }
 
@@ -273,6 +280,9 @@ impl Hub {
         match ev {
             MarketEvent::Quote(q) => {
                 st.update(q.label, now_ms);
+                if st.quotes_only && q.label == PriceLabel::Live {
+                    st.bar_since_outage = true;
+                }
                 out.push(Out::Event(HubEvent::Quote(q)));
             }
             MarketEvent::Bar(b) if b.seconds == 60 => {
@@ -726,6 +736,47 @@ mod tests {
         // History never goes to md.Bar5s.
         let out = h.on_event(bar("AAPL", 0, 5, PriceLabel::Historical), T0 + 2);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn after_an_outage_the_currency_pair_is_back_on_a_live_quote() {
+        // What Ravni's PC saw: only USD.CAD subscribed, a quiet 10 s made it stale, and the feed stayed Down
+        // "waiting for 1 instruments' first bar", which a pair never sends.
+        let mut h = hub(&["USD.CAD"]);
+        h.on_event(quote("USD.CAD", PriceLabel::Live), T0);
+        assert_eq!(health(&h.on_clock(T0 + 1_000, true)), Status::Healthy);
+        assert!(matches!(
+            health(&h.on_clock(T0 + 20_000, true)),
+            Status::Down(m) if m.contains("every instrument is stale")
+        ));
+        // A delayed quote isn't back.
+        h.on_event(quote("USD.CAD", PriceLabel::Delayed), T0 + 21_000);
+        assert!(matches!(
+            health(&h.on_clock(T0 + 21_500, true)),
+            Status::Down(_)
+        ));
+        h.on_event(quote("USD.CAD", PriceLabel::Live), T0 + 22_000);
+        assert_eq!(health(&h.on_clock(T0 + 22_500, true)), Status::Healthy);
+        // With stocks too, the pair doesn't hold them up, and they still wait for their bar.
+        let mut h = hub(&["AAPL", "USD.CAD"]);
+        for s in ["AAPL", "USD.CAD"] {
+            h.on_event(quote(s, PriceLabel::Live), T0);
+        }
+        assert!(matches!(
+            health(&h.on_clock(T0 + 20_000, true)),
+            Status::Down(_)
+        ));
+        for s in ["AAPL", "USD.CAD"] {
+            h.on_event(quote(s, PriceLabel::Live), T0 + 21_000);
+        }
+        let s = health(&h.on_clock(T0 + 21_500, true));
+        assert!(
+            matches!(&s, Status::Down(m) if m.contains("waiting for 1 instruments' first bar")),
+            "{s:?}"
+        );
+        h.on_event(quote("USD.CAD", PriceLabel::Live), T0 + 120_000);
+        h.on_event(bar("AAPL", 1, 60, PriceLabel::Live), T0 + 120_000);
+        assert_eq!(health(&h.on_clock(T0 + 120_500, true)), Status::Healthy);
     }
 
     #[test]
