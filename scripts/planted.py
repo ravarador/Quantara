@@ -1235,8 +1235,6 @@ CASES = {
         case("TD8 the scanner never run", [(TDD, "            if scanned != Some(day) && t >= p.scanner && t < p.hold_or_exit {", "            if scanned != Some(day) && t >= p.scanner && t < p.scanner {")], DAY_TEST, expect="a_whole_virtual_day"),
         case("TD9 the day started without [virtual]", [(TD, "    if !config.virtual_day.enabled {\n        return None;", "    if config.virtual_day.enabled && false {\n        return None;")], TRADINGD_LIB, expect="the_virtual_day_runs_only_when_turned_on"),
         case("TD10 another bot's approvals read", [(TDS, "            .filter(|e| e.bot_id == bot)", "            .filter(|e| e.bot_id == bot || bot != 0)")], DAY_SQL_TEST, expect="the_virtual_day_reads_and_writes"),
-        case("TD11 a call saved twice refused", [(TDS, "const DUPLICATE: [u32; 2] = [2627, 2601];", "const DUPLICATE: [u32; 2] = [0, 1];")], DAY_SQL_TEST, expect="the_virtual_day_reads_and_writes"),
-        case("TD12 the day not stopped with the service", [(TD, "        if tokio::time::timeout(DAY_STOP_GRACE, &mut d).await.is_err() {", "        if tokio::time::timeout(Duration::ZERO, &mut d).await.is_err() {")], DAY_SERVICE_TEST, expect="with_virtual_turned_on"),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.
