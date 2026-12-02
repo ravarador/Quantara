@@ -338,6 +338,24 @@ impl DayStore for SqlDayStore {
             })
     }
 
+    async fn save_audit(&self, row: &crate::day::AuditRow) -> Result<(), BookError> {
+        let mut c = self.conn().await.map_err(BookError::Away)?;
+        store::tables::append_engine_audit(
+            &mut c,
+            row.actor,
+            &row.action,
+            row.env,
+            row.entity.as_ref().map(|(k, id)| (k.as_str(), *id)),
+            &row.details_json,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| match e.code() {
+            Some(1205 | 1222) | None => BookError::Away(text(e)),
+            Some(_) => BookError::Refused(text(e)),
+        })
+    }
+
     async fn bot_status(&self, bot: u128, status: &str) -> Result<(), String> {
         let mut c = self.conn().await?;
         store::accounts::set_bot_status(&mut c, bot, status)

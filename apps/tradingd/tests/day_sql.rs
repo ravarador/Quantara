@@ -948,6 +948,62 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         ["13"]
     );
 
+    // The engine's audit rows: appended to the database's own chain, once each however often they are sent, and
+    // the chain still verifies.
+    let before: i64 = text(
+        &mut admin,
+        "SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM ops.AuditLog",
+    )
+    .await[0]
+        .parse()
+        .unwrap();
+    let row = |action: &str, n: u32| day::AuditRow {
+        actor: "SYSTEM",
+        action: action.into(),
+        env: Some("VIRTUAL"),
+        entity: None,
+        details_json: format!(
+            r#"{{"trigger":"DAILY_LOSS","engine":{{"at":"2026-12-01T15:21:02.000Z","row":"19a-{n}"}}}}"#
+        ),
+    };
+    for r in [
+        row("TRIGGER_RAISED", 1),
+        row("TRIGGER_RAISED", 1),
+        row("TRIGGER_CLEARED", 2),
+        row("TRIGGER_RAISED", 3),
+    ] {
+        s.save_audit(&r).await.unwrap();
+    }
+    assert_eq!(
+        text(
+            &mut admin,
+            &format!(
+                "SELECT CONCAT(Actor, ' ', Action, ' ', Env, ' ', JSON_VALUE(DetailsJson, '$.engine.row'))
+                 FROM ops.AuditLog ORDER BY Seq OFFSET {before} ROWS"
+            )
+        )
+        .await,
+        [
+            "SYSTEM TRIGGER_RAISED VIRTUAL 19a-1",
+            "SYSTEM TRIGGER_CLEARED VIRTUAL 19a-2",
+            "SYSTEM TRIGGER_RAISED VIRTUAL 19a-3"
+        ]
+    );
+    {
+        let mut c = store::connect(&settings(&name, admin_login()))
+            .await
+            .unwrap();
+        let (first_bad, checked) = store::tables::verify_audit_chain(&mut c).await.unwrap();
+        assert_eq!((first_bad, checked), (None, before + 3));
+    }
+    // A row the table refuses is told apart from an outage, so the writer can drop it and go on.
+    let mut bad = row("TRIGGER_RAISED", 4);
+    bad.details_json = "not json".into();
+    assert!(matches!(
+        s.save_audit(&bad).await,
+        Err(day::BookError::Refused(_))
+    ));
+
     drop(s);
     drop(admin);
     batch(
