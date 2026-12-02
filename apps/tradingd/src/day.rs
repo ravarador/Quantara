@@ -421,6 +421,28 @@ impl Quiet {
     }
 }
 
+/// A log line for a failure that goes on: at once when its reason is new, else at most every [`LOG_AGAIN`].
+#[derive(Default)]
+struct Reasons {
+    quiet: Quiet,
+    last: Option<String>,
+}
+
+impl Reasons {
+    fn due(&mut self, why: &str) -> bool {
+        if self.last.as_deref() != Some(why) {
+            self.last = Some(why.to_string());
+            self.quiet.reset();
+        }
+        self.quiet.due()
+    }
+
+    fn reset(&mut self) {
+        self.quiet.reset();
+        self.last = None;
+    }
+}
+
 /// Runs the Virtual day until `stop`, and gives the engine back at the end, or `None` if it never started.
 pub async fn run<S, G, E, N, A>(
     deps: Deps<S, G, E, N>,
@@ -982,7 +1004,7 @@ async fn market_data<G: Gateway, S: Store, N: Notifier>(
     let cal = Calendar::nyse();
     let mut bridge = Bridge { fx_seen: false };
     let mut backoff = Duration::from_secs(1);
-    let mut refused = Quiet::default();
+    let mut refused = Reasons::default();
     // Reports the Gateway away: down for the engine; for the health page, down in the watched hours and a warning
     // outside them.
     let away = |why: &str| {
@@ -1012,7 +1034,7 @@ async fn market_data<G: Gateway, S: Store, N: Notifier>(
         let feed = match connected {
             Ok(f) => f,
             Err(e) => {
-                if refused.due() {
+                if refused.due(&e) {
                     warn!(event = "GATEWAY_UNAVAILABLE", detail = %e, "can't open the market data session; trying again");
                 }
                 let _ = inputs.send(away(&e)).await;
@@ -1493,6 +1515,22 @@ mod tests {
             .with_ymd_and_hms(y, m, d, h, min, 0)
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_failure_is_logged_at_once_when_its_reason_changes_and_else_every_ten_minutes()
+     {
+        let mut r = Reasons::default();
+        assert!(r.due("connection refused"));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(!r.due("connection refused"));
+        // The Gateway came up but turned the connection away for another reason: said at once.
+        assert!(r.due("refused: logged in to DU999"));
+        assert!(!r.due("refused: logged in to DU999"));
+        tokio::time::advance(LOG_AGAIN).await;
+        assert!(r.due("refused: logged in to DU999"));
+        r.reset();
+        assert!(r.due("refused: logged in to DU999"));
     }
 
     #[test]
