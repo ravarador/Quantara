@@ -284,6 +284,8 @@ pub struct Desk {
     orders: HashMap<IntentId, Order>,
     segments: HashMap<IntentId, Segment>,
     next_id: u128,
+    /// The time of the last market input the simulator took.
+    fed_ms: Ms,
     epoch: DateTime<Utc>,
     now: DateTime<Utc>,
     session: NaiveDate,
@@ -322,6 +324,7 @@ impl Desk {
             orders: HashMap::new(),
             segments: HashMap::new(),
             next_id: 0,
+            fed_ms: Ms::MIN,
             epoch,
             now: epoch,
             session: epoch.date_naive(),
@@ -440,6 +443,15 @@ impl Desk {
         (at - self.epoch).num_milliseconds()
     }
 
+    /// The simulator's time for a market input dated `at`. The simulator takes its inputs in time order, and the
+    /// feed's don't come that way: a 1-minute bar is published about a second after it ends, behind quotes from
+    /// that second, and two stocks' quotes can cross. An input dated before the last one is fed at the last one's
+    /// time, so it is a late print and not a fault.
+    fn feed_ms(&mut self, at: DateTime<Utc>) -> Ms {
+        self.fed_ms = self.fed_ms.max(self.ms(at));
+        self.fed_ms
+    }
+
     fn id(&mut self) -> u128 {
         self.next_id += 1;
         self.next_id
@@ -525,7 +537,7 @@ impl Desk {
             }
         }
         if let Some(first) = self.stocks.keys().next().cloned() {
-            let t = self.ms(at);
+            let t = self.feed_ms(at);
             self.market(&first, Input::Open { t }).await;
         }
     }
@@ -534,7 +546,7 @@ impl Desk {
     pub async fn close(&mut self, at: DateTime<Utc>) {
         self.now = at;
         if let Some(first) = self.stocks.keys().next().cloned() {
-            let t = self.ms(at);
+            let t = self.feed_ms(at);
             self.market(&first, Input::Close { t }).await;
         }
         for st in self.stocks.values_mut() {
@@ -581,7 +593,7 @@ impl Desk {
                 st.blocks.remove(&Block::Stale);
             }
         }
-        let t = self.ms(bar.end());
+        let t = self.feed_ms(bar.end());
         self.market(
             &s,
             Input::Trade {
@@ -1497,7 +1509,7 @@ impl Desk {
             .entry(s.clone())
             .or_insert_with(Stock::new)
             .quote = Some(q.clone());
-        let t = self.ms(q.at);
+        let t = self.feed_ms(q.at);
         self.market(
             &s,
             Input::Quote {
