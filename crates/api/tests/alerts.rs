@@ -442,7 +442,8 @@ async fn a_secret_is_stored_with_the_pin_and_never_shown_again() {
         [
             "anthropic_api_key",
             "telegram_bot_token",
-            "healthchecks_ping_url"
+            "healthchecks_ping_url",
+            "alphavantage_api_key"
         ]
     );
     assert!(list.json["secrets"][1]["setUtc"].is_null());
@@ -578,6 +579,16 @@ async fn a_secret_without_the_right_pin_or_that_isnt_one_is_refused_and_nothing_
             "anthropic_api_key",
             "not-a-key-at-all",
             "They start with sk-ant-",
+        ),
+        (
+            "alphavantage_api_key",
+            "ABC-DEF-GHI-123",
+            "That isn't an Alpha Vantage key",
+        ),
+        (
+            "alphavantage_api_key",
+            "ABC12",
+            "That isn't an Alpha Vantage key",
         ),
     ] {
         let a = send(
@@ -824,7 +835,7 @@ async fn settings_says_whether_the_service_can_still_read_each_secret_after_a_re
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(
         readable(&r.json),
-        [Value::Null, Value::Null, Value::Bool(true)]
+        [Value::Null, Value::Null, Value::Bool(true), Value::Null]
     );
     assert!(r.json["secrets"][2]["setUtc"].is_string());
 
@@ -837,8 +848,18 @@ async fn settings_says_whether_the_service_can_still_read_each_secret_after_a_re
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(
         readable(&r.json),
-        [Value::Null, Value::Null, Value::Bool(false)]
+        [Value::Null, Value::Null, Value::Bool(false), Value::Null]
     );
     assert!(r.json["secrets"][2]["setUtc"].is_string());
     assert!(!r.text.contains(URL));
+}
+
+#[test]
+fn an_alpha_vantage_key_is_letters_and_digits() {
+    assert_eq!(
+        api::alerts::check_secret("alphavantage_api_key", "DEMO1234ABCD5678"),
+        Ok(())
+    );
+    assert!(api::alerts::check_secret("alphavantage_api_key", "demo").is_err());
+    assert!(api::alerts::check_secret("alphavantage_api_key", "DEMO_1234_ABCD").is_err());
 }

@@ -190,6 +190,12 @@ struct PNextValidId {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct PCurrentTimeInMillis {
+    #[prost(int64, optional, tag = "1")]
+    current_time_in_millis: Option<i64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 struct PManagedAccounts {
     #[prost(string, optional, tag = "1")]
     accounts_list: Option<String>,
@@ -218,6 +224,8 @@ const IN_HISTORICAL_DATA: i32 = 17;
 const IN_TICK_STRING: i32 = 46;
 const IN_HISTORICAL_DATA_END: i32 = 108;
 const IN_REAL_TIME_BARS: i32 = 50;
+const IN_CURRENT_TIME_IN_MILLIS: i32 = 109;
+const OUT_REQ_CURRENT_TIME_IN_MILLIS: i32 = 105;
 const OUT_REQ_MKT_DATA: i32 = 1;
 const OUT_CANCEL_MKT_DATA: i32 = 2;
 const OUT_REQ_HISTORICAL_DATA: i32 = 20;
@@ -258,6 +266,8 @@ struct Book {
     history_bars: Vec<PHistoricalDataBar>,
     realtime: Vec<PRealTimeBarsRequest>,
     realtime_cancels: Vec<i32>,
+    /// What the stand-in's clock says, in Unix milliseconds, when asked for its time.
+    server_ms: i64,
 }
 
 struct StandIn {
@@ -464,6 +474,12 @@ async fn serve(
                     b.realtime_cancels
                         .push(PReqId::decode(payload).unwrap().req_id.unwrap());
                 }
+                OUT_REQ_CURRENT_TIME_IN_MILLIS => send(frame(
+                    IN_CURRENT_TIME_IN_MILLIS,
+                    &PCurrentTimeInMillis {
+                        current_time_in_millis: Some(b.server_ms),
+                    },
+                )),
                 OUT_REQ_HISTORICAL_DATA => {
                     let r = PHistoricalDataRequest::decode(payload).unwrap();
                     let req_id = r.req_id;
@@ -630,6 +646,30 @@ async fn it_connects_as_client_12_and_asks_for_one_stream_per_instrument() {
 }
 
 #[tokio::test]
+async fn the_clock_skew_is_ibkr_s_time_against_ours() {
+    let s = stand_in().await;
+    let (_c, clock) = TestClock::starting(t0());
+    let feed = connect(&s, clock).await;
+    // IBKR's clock 2.5 s ahead of ours.
+    s.book.lock().unwrap().server_ms = ms(t0()) + 2_500;
+    let skew = feed.clock_skew_ms().await.unwrap();
+    assert!((2_000..=2_500).contains(&skew), "{skew}");
+    // Level with ours, give or take the time the test has taken.
+    s.book.lock().unwrap().server_ms = ms(t0());
+    let skew = feed.clock_skew_ms().await.unwrap();
+    assert!(skew <= 500, "{skew}");
+    assert!(feed.is_connected());
+    assert!(
+        s.book
+            .lock()
+            .unwrap()
+            .requests
+            .contains(&OUT_REQ_CURRENT_TIME_IN_MILLIS)
+    );
+    s.no_orders();
+}
+
+#[tokio::test]
 async fn quotes_and_trades_become_our_quotes_bars_and_the_first_gap() {
     let s = stand_in().await;
     // The PC's clock starts 10 seconds before the first trade, so nothing is published early.
@@ -724,6 +764,105 @@ async fn quotes_and_trades_become_our_quotes_bars_and_the_first_gap() {
             .is_some_and(|st| st.trade_ticks == 150 && st.bad_trade_ticks == 0)
     })
     .await;
+    s.no_orders();
+}
+
+/// IBKR's "use this kind of market data" request (reqMarketDataType).
+const OUT_REQ_MARKET_DATA_TYPE: i32 = 59;
+const DELAYED_BID: i32 = 66;
+const DELAYED_ASK: i32 = 67;
+const DELAYED_LAST: i32 = 68;
+const DELAYED_VOLUME: i32 = 74;
+
+#[tokio::test]
+async fn with_delayed_prices_on_the_feed_asks_for_them_and_builds_labelled_bars() {
+    let s = stand_in().await;
+    let (clock_ctl, clock) = TestClock::starting(t0());
+    let feed = connect(&s, clock).await.with_delayed_prices(true);
+    let mut rx = feed.subscribe(&sym("AAPL")).await.unwrap();
+    until("the request", || {
+        s.book.lock().unwrap().market_data.len() == 1
+    })
+    .await;
+    {
+        let b = s.book.lock().unwrap();
+        let (kind, data) = (
+            b.requests
+                .iter()
+                .position(|r| *r == OUT_REQ_MARKET_DATA_TYPE),
+            b.requests.iter().position(|r| *r == OUT_REQ_MKT_DATA),
+        );
+        assert!(
+            matches!((kind, data), (Some(k), Some(d)) if k < d),
+            "delayed data is asked for before the prices: {:?}",
+            b.requests
+        );
+        assert_eq!(
+            b.market_data[0].generic_tick_list.as_deref().unwrap_or(""),
+            "",
+            "no RT Trade Volume: delayed data has none"
+        );
+    }
+
+    // IBKR says it is sending delayed prices, and does: quotes labelled delayed, and the stock is never stale.
+    let req = s.req_id("AAPL");
+    s.code(
+        req,
+        10167,
+        "Requested market data is not subscribed. Displaying delayed market data.",
+    );
+    s.price(req, DELAYED_BID, 10.0);
+    s.price(req, DELAYED_ASK, 10.02);
+    let mut seen = Vec::new();
+    let label = next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        match e {
+            MarketEvent::Quote(q) => Some(q.label),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(label, PriceLabel::Delayed);
+
+    // The day's volume and a last price, then a later 5 seconds with 300 more shares at two prices.
+    s.size(req, DELAYED_VOLUME, "50000");
+    s.price(req, DELAYED_LAST, 10.01);
+    s.price(req, DELAYED_BID, 10.01);
+    next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        matches!(e, MarketEvent::Quote(q) if q.bid == d("10.01")).then_some(())
+    })
+    .await;
+    clock_ctl.jump(Span::seconds(60));
+    s.size(req, DELAYED_VOLUME, "50100");
+    s.price(req, DELAYED_LAST, 10.03);
+    s.size(req, DELAYED_VOLUME, "50300");
+    s.price(req, DELAYED_LAST, 10.02);
+    s.price(req, DELAYED_BID, 10.0);
+    next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        matches!(e, MarketEvent::Quote(q) if q.bid == d("10")).then_some(())
+    })
+    .await;
+    clock_ctl.jump(Span::seconds(10));
+    let bar = next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        match e {
+            MarketEvent::Bar(b) if b.seconds == 5 && b.volume == d("300") => Some(b.clone()),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(bar.label, PriceLabel::Delayed);
+    // It opens where the last one closed, since the volume tick that starts it carries no price.
+    assert_eq!(
+        (bar.open, bar.low, bar.high, bar.close),
+        (d("10.01"), d("10.01"), d("10.03"), d("10.02"))
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(e, MarketEvent::Stale { .. })),
+        "delayed prices were asked for, so they make nothing stale: {seen:?}"
+    );
     s.no_orders();
 }
 

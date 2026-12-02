@@ -8,13 +8,20 @@
 //! * **A resume is yours.** When the halt that covered Virtual is lifted (from the dashboard, with the PIN), the loop
 //!   resolves the engine's halt and resumes it, so entries open again once every check allows them.
 //! * **What it shows.** After every step the loop publishes [`Shown`]: whether entries are open, and the bot's state.
+//!   An observer ([`run_observed`]) also sees the whole engine after every step, so the service can save what the
+//!   step added (the AI's calls, once their answers are checked) and pass its alerts on.
+//! * **What the service tells it.** Besides prices and health, the loop takes what the database says: the approvals,
+//!   earnings dates, corporate actions, history, the day's USD.CAD and the limits, each applied between steps.
 
 use crate::bot::{State, Trigger};
 use crate::engine::{Advisor, Engine};
+use crate::universe::{Approval, CorporateAction};
+use calendar::earnings::Release;
 use chrono::{DateTime, Utc};
 use ops::Millis;
 use ops::halts::HaltSet;
 use ops::health::{Check, Env as HealthEnv, Status};
+use risk::Limits;
 use rust_decimal::Decimal;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -32,6 +39,25 @@ pub enum Input {
     Report(Check, Status),
     Disk(Decimal),
     Skew(u64),
+    /// Every approval in force, as `trd.UniverseEntry` holds them now (UNI-3, UNI-4).
+    Universe(Vec<Approval>),
+    /// One stock's earnings dates in force (Doc 8, 8.11).
+    Earnings(domain::Symbol, Vec<Release>),
+    /// The corporate actions you entered (Doc 9, 9.7).
+    Actions(Vec<CorporateAction>),
+    /// A stock's earlier sessions: daily bars, oldest first, and each session's 1-minute volumes.
+    History {
+        symbol: domain::Symbol,
+        daily: Vec<domain::Bar>,
+        volumes: Vec<Vec<Decimal>>,
+    },
+    /// Today's USD.CAD: the mid, and the ask a conversion pays.
+    Fx {
+        mid: Decimal,
+        ask: Decimal,
+    },
+    /// The limits in effect now (Doc 7, 7.7).
+    Limits(Limits),
 }
 
 /// The time, as the engine takes it: the wall clock and a monotonic one.
@@ -106,17 +132,30 @@ async fn follow<A: Advisor, C: Clock>(e: &mut Engine<A>, set: &HaltSet, clock: &
 /// Runs `engine` until `inputs` closes, and gives it back. `halts` is the service's halts; `out` hears what the
 /// engine shows after every step.
 pub async fn run<A: Advisor, C: Clock>(
+    engine: Engine<A>,
+    halts: watch::Receiver<HaltSet>,
+    inputs: mpsc::Receiver<Input>,
+    clock: C,
+    out: watch::Sender<Shown>,
+) -> Engine<A> {
+    run_observed(engine, halts, inputs, clock, out, |_: &Engine<A>| {}).await
+}
+
+/// [`run`], with `observe` called after every step with the engine as the step left it.
+pub async fn run_observed<A: Advisor, C: Clock, O: FnMut(&Engine<A>) + Send>(
     mut engine: Engine<A>,
     mut halts: watch::Receiver<HaltSet>,
     mut inputs: mpsc::Receiver<Input>,
     clock: C,
     out: watch::Sender<Shown>,
+    mut observe: O,
 ) -> Engine<A> {
     engine.follow_halts(halts.clone());
     // A halt from before the start (the database's rows) applies before anything else.
     let first = halts.borrow_and_update().clone();
     follow(&mut engine, &first, &clock).await;
     out.send_replace(shown(&engine));
+    observe(&engine);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut halts_open = true;
@@ -142,6 +181,14 @@ pub async fn run<A: Advisor, C: Clock>(
                     Input::Report(c, s) => engine.report(c, s, mono),
                     Input::Disk(free) => engine.report_disk(free, mono),
                     Input::Skew(ms) => engine.report_skew(ms, mono),
+                    Input::Universe(a) => engine.set_universe(a, now),
+                    Input::Earnings(s, r) => engine.set_earnings(&s, r),
+                    Input::Actions(a) => engine.set_corporate_actions(a),
+                    Input::History { symbol, daily, volumes } => {
+                        engine.seed_history(&symbol, daily, volumes)
+                    }
+                    Input::Fx { mid, ask } => engine.set_fx(mid, ask),
+                    Input::Limits(l) => engine.set_limits(l, now),
                 }
             }
             _ = tick.tick() => engine.tick(clock.now(), clock.mono()).await,
@@ -152,6 +199,7 @@ pub async fn run<A: Advisor, C: Clock>(
             *s = now;
             changed
         });
+        observe(&engine);
     }
     engine
 }

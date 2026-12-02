@@ -29,7 +29,14 @@ pub fn call_row(rec: &CallRecord, call_id: u128, bot_id: u128, env: &str) -> Cal
         request_json: rec.request_json.clone(),
         response_json: ex.and_then(|x| x.response_json.clone()),
         started_utc: rec.at,
-        finished_utc: rec.finished,
+        // The engine's clock stands still during its step, so a call that took 30 seconds would end when it began:
+        // it ended no earlier than its start plus the time its exchange took.
+        finished_utc: rec.finished.map(|f| {
+            let took = ex
+                .and_then(|x| chrono::Duration::from_std(x.elapsed).ok())
+                .unwrap_or_default();
+            f.max(rec.at + took)
+        }),
     }
 }
 
@@ -82,7 +89,7 @@ mod tests {
             tries: 1,
             elapsed: std::time::Duration::from_secs(40),
         };
-        let r = call_row(&record(Some(ex), "OK"), 7, 9, "VIRTUAL");
+        let r = call_row(&record(Some(ex.clone()), "OK"), 7, 9, "VIRTUAL");
         assert_eq!((r.call_id, r.bot_id, r.env.as_str()), (7, 9, "VIRTUAL"));
         assert_eq!((r.purpose.as_str(), r.outcome.as_str()), ("MORNING", "OK"));
         assert_eq!(
@@ -101,7 +108,17 @@ mod tests {
         assert_eq!(r.response_json.as_deref(), Some("{\"id\":\"msg\"}"));
         assert_eq!(r.request_json.as_deref(), Some("{}"));
         assert_eq!(r.request_hash, [3; 32]);
-        assert!(r.finished_utc.is_some());
+        assert_eq!(
+            r.finished_utc,
+            Some(Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 40).unwrap())
+        );
+        // Ended at its start by the engine's clock: its exchange's 40 seconds still show.
+        let mut still = record(Some(ex), "OK");
+        still.finished = Some(still.at);
+        assert_eq!(
+            call_row(&still, 7, 9, "VIRTUAL").finished_utc,
+            Some(still.at + chrono::Duration::seconds(40))
+        );
 
         let s = call_row(&record(None, "SKIPPED_BUDGET"), 8, 9, "VIRTUAL");
         assert_eq!(s.outcome, "SKIPPED_BUDGET");

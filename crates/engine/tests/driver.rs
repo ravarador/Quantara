@@ -230,3 +230,105 @@ async fn another_environment_s_halt_leaves_virtual_trading() {
     let e = d.task.await.unwrap();
     assert!(!actions(&e).iter().any(|(a, _)| a == "HALT"));
 }
+
+/// What the service tells the engine from the database (Stage 5, B54): the approvals, the limits, a stock's history
+/// and earnings dates, the corporate actions and today's USD.CAD, each applied between steps, and an observer that
+/// sees the engine after every step.
+#[tokio::test]
+async fn the_database_s_inputs_reach_the_engine_and_the_observer_sees_every_step() {
+    use engine::universe::{ActionKind, Approval, CorporateAction};
+    let mut e = Engine::new(settings(), silent(), t0(), 0).unwrap();
+    e.report(Check::Database, Status::Healthy, 0);
+    e.tick(t0(), 0).await;
+    let (_halts, line) = watch::channel(HaltSet::new());
+    let (inputs, rx) = mpsc::channel(16);
+    let (out, _shown) = watch::channel(Shown {
+        entries_open: false,
+        halted: false,
+        state: State::Created,
+    });
+    let seen = Arc::new(AtomicU64::new(0));
+    let s2 = seen.clone();
+    let task = tokio::spawn(driver::run_observed(
+        e,
+        line,
+        rx,
+        TestClock::default(),
+        out,
+        move |_: &Engine<Ai>| {
+            s2.fetch_add(1, Ordering::SeqCst);
+        },
+    ));
+    let aapl = domain::Symbol::new("AAPL").unwrap();
+    let msft = domain::Symbol::new("MSFT").unwrap();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
+    limits.max_open_positions = 3;
+    let day = |s: &str, close: &str| domain::Bar {
+        symbol: domain::Symbol::new(s).unwrap(),
+        start: t0() - Duration::days(1),
+        seconds: 23_400,
+        open: d(close),
+        high: d(close),
+        low: d(close),
+        close: d(close),
+        volume: d("1000000"),
+        label: domain::PriceLabel::Historical,
+    };
+    let release = calendar::earnings::Release {
+        date: NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+        timing: calendar::earnings::Timing::Unknown,
+        source: calendar::earnings::Source::AlphaVantage,
+    };
+    for i in [
+        Input::Universe(vec![
+            Approval::standing(aapl.clone()),
+            Approval {
+                symbol: msft.clone(),
+                day: Some(today),
+                can_monitor: true,
+                can_trade: false,
+            },
+        ]),
+        Input::Limits(limits.clone()),
+        Input::History {
+            symbol: aapl.clone(),
+            daily: vec![day("AAPL", "190.00")],
+            volumes: vec![vec![d("1000"); 390]],
+        },
+        Input::Earnings(aapl.clone(), vec![release]),
+        Input::Actions(vec![CorporateAction {
+            id: 7,
+            symbol: msft.clone(),
+            ex_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+            kind: ActionKind::Split { ratio: d("2") },
+        }]),
+        Input::Fx {
+            mid: d("1.4000"),
+            ask: d("1.4005"),
+        },
+    ] {
+        inputs.send(i).await.unwrap();
+    }
+    drop(inputs);
+    let e = task.await.unwrap();
+    assert_eq!(
+        e.approved(),
+        [aapl.clone(), msft.clone()].into_iter().collect()
+    );
+    assert_eq!(e.tradeable(), [aapl.clone()].into_iter().collect());
+    assert_eq!(e.desk().limits(), &limits);
+    assert_eq!(e.desk().last_close(&aapl), Some(d("190.00")));
+    assert_eq!(e.earn_days(&aapl), 2, "1 Dec to 3 Dec is two trading days");
+    assert_eq!(e.desk().usd_cad(), d("1.4000"));
+    let actions: Vec<&str> = e
+        .audit()
+        .rows()
+        .iter()
+        .map(|r| r.event.action.as_str())
+        .collect();
+    assert!(actions.contains(&"LIMITS_IN_EFFECT"), "{actions:?}");
+    assert!(actions.contains(&"APPROVE_STOCK"), "{actions:?}");
+    // Once at the start and once after each of the six inputs (the clock may add more).
+    assert!(seen.load(Ordering::SeqCst) >= 7);
+}

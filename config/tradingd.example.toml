@@ -45,3 +45,14 @@ dpapi_scope = "user"       # "machine" only if the DPAPI check fails under the s
 # backup_dir = 'C:\TradingBackup'                                    # the backups; the Disk check measures its disk
 # copy_status = 'C:\ProgramData\Trading\status\backup-copy.json'   # written every 5 minutes by the copy task
 # copy_stale_minutes = 20                                            # older than this raises the backup alert
+
+# Added with the Virtual day (Stage 5's B54). With enabled = true the service runs the Virtual account's whole
+# trading day: the 8:00 earnings fetch, the 8:30 scanner, prices from the market data session's Gateway, and the
+# AI's calls, which cost money under the monthly cap. Run tradingctl account add-virtual first.
+# [virtual]
+# enabled = true
+# delayed_prices = true lets Virtual, and only Virtual, trade on IBKR's free delayed prices (about 15 minutes old)
+# when the IBKR account has no live US stock data for the API. The Health page then shows Market data as Degraded,
+# "on DELAYED prices", and Virtual's results aren't the real market's. Leave it out once you have live data. The
+# service refuses to start with it while [ibkr.live] is enabled.
+# delayed_prices = true

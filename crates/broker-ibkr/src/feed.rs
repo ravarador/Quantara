@@ -24,9 +24,9 @@ use chrono::{DateTime, Utc};
 use domain::{Bar, GapReason, MarketEvent, PriceLabel, Symbol};
 use futures_util::StreamExt;
 use ibapi::contracts::Contract;
-use ibapi::market_data::TradingHours;
 use ibapi::market_data::historical::{BarSize, BarTimestamp, WhatToShow};
 use ibapi::market_data::realtime::TickTypes;
+use ibapi::market_data::{MarketDataType, TradingHours};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::{Client, RateLimiter};
 use ports::{FeedError, HistorySource, MarketDataFeed};
@@ -40,6 +40,9 @@ pub const EVENT_QUEUE: usize = 4096;
 
 /// How long a refused request waits before it is sent again.
 pub const RETRY: Duration = Duration::from_secs(5);
+
+/// IBKR's notice that it is sending delayed prices because the account has no live ones for this instrument.
+pub const DELAYED_INSTEAD: i32 = 10167;
 
 /// How long a history request may take.
 pub const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -94,6 +97,8 @@ pub struct IbkrFeed {
     budget: Arc<Mutex<HistoryBudget>>,
     history_open: Arc<Semaphore>,
     history_timeout: Duration,
+    /// Ask IBKR for delayed prices where it has no live ones, and take them as prices, labelled delayed.
+    delayed: bool,
 }
 
 impl IbkrFeed {
@@ -139,6 +144,7 @@ impl IbkrFeed {
             budget: Arc::new(Mutex::new(HistoryBudget::new())),
             history_open: Arc::new(Semaphore::new(pacing::MAX_OPEN_LARGE)),
             history_timeout: HISTORY_TIMEOUT,
+            delayed: false,
         })
     }
 
@@ -178,6 +184,47 @@ impl IbkrFeed {
         &self.client
     }
 
+    /// Whether the connection is still usable: false once ibapi gave up reconnecting, or was shut down.
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
+
+    /// Resolves once ibapi has given up reconnecting this connection, or it was shut down: from then on every request
+    /// fails, so the service opens a new one (Doc 8, 8.9). A drop that ibapi repairs on its own never resolves it.
+    pub async fn ended(&self) -> String {
+        loop {
+            match self.client.wait_connected().await {
+                Err(e) => return e.to_string(),
+                Ok(()) => {
+                    // Connected: look again in a second, as ibapi has no signal for a connection that drops.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    /// How far this PC's clock is from IBKR's server time, in milliseconds (RISK-3's Clock check, Doc 10, 10.5).
+    pub async fn clock_skew_ms(&self) -> Result<u64, GatewayError> {
+        let sent = (self.clock)();
+        let server =
+            tokio::time::timeout(Duration::from_secs(10), self.client.server_time_millis())
+                .await
+                .map_err(|_| GatewayError("IBKR's time: no answer in 10 s".into()))?
+                .map_err(|e| GatewayError(format!("IBKR's time: {e}")))?;
+        let received = (self.clock)();
+        let server_ms = i64::try_from(server.unix_timestamp_nanos() / 1_000_000)
+            .map_err(|_| GatewayError("IBKR's time is out of range".into()))?;
+        Ok(skew_ms(sent, server_ms, received))
+    }
+
+    /// The same feed asking IBKR for delayed prices where the account has no live ones, and taking them as prices,
+    /// labelled delayed (`[virtual] delayed_prices`): for the Virtual account alone. A stock's bars then come from
+    /// its last-price and day-volume ticks.
+    pub fn with_delayed_prices(mut self, on: bool) -> Self {
+        self.delayed = on;
+        self
+    }
+
     /// The same feed with another limit on history requests; the tests shorten it.
     pub fn with_history_timeout(mut self, t: Duration) -> Self {
         self.history_timeout = t;
@@ -192,11 +239,17 @@ impl MarketDataFeed for IbkrFeed {
         let task = Task {
             client: self.client.clone(),
             contract: contract_for(symbol),
-            stream: SymbolStream::new(symbol.clone()),
+            stream: if self.delayed {
+                SymbolStream::new(symbol.clone()).accepting_delayed()
+            } else {
+                SymbolStream::new(symbol.clone())
+            },
+            delayed: self.delayed,
             tx,
             links: self.links.subscribe(),
             clock: self.clock.clone(),
             stats: self.stats.clone(),
+            refused: None,
         };
         // A second subscription replaces the first, whose task stops and cancels its request.
         let old = self
@@ -227,6 +280,10 @@ struct Task {
     links: broadcast::Receiver<Link>,
     clock: Clock,
     stats: Arc<Mutex<HashMap<Symbol, StreamStats>>>,
+    /// The last refusal of live prices logged, so a repeat isn't.
+    refused: Option<String>,
+    /// Delayed prices are asked for and taken.
+    delayed: bool,
 }
 
 /// Why one subscription's reading stopped.
@@ -243,10 +300,19 @@ impl Task {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let opened = {
+                if self.delayed {
+                    // Type 3: live prices where the account has them, delayed ones where it doesn't. Sent before
+                    // every request, so it holds after a reconnect too; a failure shows in the request itself.
+                    let _ = self
+                        .client
+                        .switch_market_data_type(MarketDataType::Delayed)
+                        .await;
+                }
                 let b = self.client.market_data(&self.contract);
                 let b = match self.stream.kind() {
-                    Kind::Stock => b.generic_ticks(&[RT_TRADE_VOLUME]),
-                    Kind::Fx => b,
+                    // Delayed data has no RT Trade Volume: the bars come from the last-price and volume ticks.
+                    Kind::Stock if !self.delayed => b.generic_ticks(&[RT_TRADE_VOLUME]),
+                    Kind::Stock | Kind::Fx => b,
                 };
                 tokio::select! {
                     biased;
@@ -309,7 +375,13 @@ impl Task {
                 item = sub.next() => match item {
                     Some(Ok(SubscriptionItem::Data(t))) => (self.stream.on_tick(&t, self.now()), None),
                     Some(Ok(SubscriptionItem::Notice(n))) => match codes::classify(n.code, &n.message) {
+                        // 10167, "displaying delayed market data", is what was asked for: the ticks that follow
+                        // carry the delayed label themselves.
+                        Response::DataUnavailable if self.delayed && n.code == DELAYED_INSTEAD => {
+                            (Vec::new(), None)
+                        }
                         Response::DataUnavailable | Response::UnknownContract => {
+                            self.log_refusal(format!("{}: {}", n.code, n.message));
                             (self.stream.on_no_live_data(self.now()), None)
                         }
                         // ibapi's in-band notice after its own reconnect.
@@ -323,8 +395,21 @@ impl Task {
                         }
                         return Next::Reopen;
                     }
-                    // Another error ends this request; it is sent again after a pause.
-                    Some(Err(_)) | None => {
+                    // Another error ends this request (10197 while a live session elsewhere holds the data, say);
+                    // it is sent again after a pause, so the prices come back by themselves once it ends.
+                    Some(Err(e)) => {
+                        self.log_refusal(e.to_string());
+                        let ev = self.stream.on_lost(GapReason::Incomplete, self.now());
+                        if !self.send(ev).await {
+                            return Next::Stop;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut *stopped => return Next::Stop,
+                            _ = tokio::time::sleep(RETRY) => return Next::Reopen,
+                        }
+                    }
+                    None => {
                         let ev = self.stream.on_lost(GapReason::Incomplete, self.now());
                         if !self.send(ev).await {
                             return Next::Stop;
@@ -343,6 +428,18 @@ impl Task {
             if let Some(n) = next {
                 return n;
             }
+        }
+    }
+
+    /// Logs why IB Gateway refused or ended this stock's prices, once in a row for the same reason.
+    fn log_refusal(&mut self, why: String) {
+        if first_refusal(&mut self.refused, &why) {
+            tracing::warn!(
+                event = "IBKR_NO_LIVE_DATA",
+                symbol = %self.stream.symbol(),
+                detail = %why,
+                "IB Gateway refused this stock's live prices"
+            );
         }
     }
 
@@ -464,6 +561,36 @@ impl HistorySource for IbkrFeed {
     }
 }
 
+/// Whether a refusal of live prices for reason `why` is new for this stream: each reason is logged once in a row,
+/// so a stock refused every time it is opened again doesn't fill the log.
+pub fn first_refusal(last: &mut Option<String>, why: &str) -> bool {
+    let new = last.as_deref() != Some(why);
+    *last = Some(why.to_string());
+    new
+}
+
+/// The skew between this PC's clock and IBKR's, from one request sent at `sent` and answered at `received` (both
+/// this PC's Unix milliseconds) with IBKR's time `server`. IBKR read its clock somewhere in between, so the skew is
+/// how far IBKR's time falls outside the request: a slow answer never looks like skew.
+///
+/// IB Gateway may answer with a time cut to the whole second, so a time with no milliseconds stands for anywhere in
+/// that second: a PC that is right would otherwise look up to a second behind.
+pub fn skew_ms(sent: i64, server: i64, received: i64) -> u64 {
+    let (sent, received) = (sent.min(received), sent.max(received));
+    let (low, high) = if server.rem_euclid(1_000) == 0 {
+        (server, server + 999)
+    } else {
+        (server, server)
+    };
+    if high < sent {
+        (sent - high).unsigned_abs()
+    } else if low > received {
+        (low - received).unsigned_abs()
+    } else {
+        0
+    }
+}
+
 /// One of IBKR's 1-minute TRADES bars as ours, labelled historical; `None` if its prices don't fit together.
 pub fn historical_bar(
     symbol: &Symbol,
@@ -505,6 +632,49 @@ mod tests {
         for code in [1102, 2104, 2105, 2106, 2158, 2119, 399, 201] {
             assert_eq!(link_for(code, ""), None, "{code}");
         }
+    }
+
+    #[test]
+    fn a_refusal_of_live_prices_is_logged_once_per_reason_in_a_row() {
+        let mut last = None;
+        let (sub, live) = (
+            "10089: needs a subscription",
+            "10197: competing live session",
+        );
+        assert!(first_refusal(&mut last, sub));
+        assert!(!first_refusal(&mut last, sub), "again: not logged");
+        assert!(first_refusal(&mut last, live), "another reason");
+        assert!(first_refusal(&mut last, sub), "back to the first");
+    }
+
+    #[test]
+    fn skew_is_how_far_ibkr_s_time_falls_outside_the_request() {
+        // IBKR's clock agrees: no skew, however slow the answer.
+        assert_eq!(skew_ms(1_001, 1_501, 2_001), 0);
+        assert_eq!(skew_ms(1_001, 1_001, 2_001), 0, "read at the very start");
+        // 2.5 s ahead, on a 100 ms round trip: 2.45 s at least.
+        assert_eq!(skew_ms(10_000, 12_550, 10_100), 2_450);
+        // Behind, the same.
+        assert_eq!(skew_ms(10_000, 7_550, 10_100), 2_450);
+        // A clock that went backwards in between still gives a number.
+        assert_eq!(skew_ms(10_100, 12_550, 10_000), 2_450);
+    }
+
+    #[test]
+    fn a_time_cut_to_the_second_stands_for_the_whole_second() {
+        // What Ravni's PC saw: right to 54 ms, the request sent at 12:00:00.970 and answered at 12:00:01.010, and
+        // IBKR's time cut to 12:00:00. Read as exact, that is about a second behind; it is no skew at all.
+        let noon = 1_764_590_400_000; // a whole second
+        assert_eq!(skew_ms(noon + 970, noon, noon + 1_010), 0);
+        assert_eq!(
+            skew_ms(noon + 1_016, noon, noon + 1_020),
+            17,
+            "only past the end of the second"
+        );
+        // A real skew still shows: 2.5 s behind is still more than 1.5 s, past Degraded.
+        assert_eq!(skew_ms(noon + 2_500, noon, noon + 2_500), 1_501);
+        // Ahead, the second starts where it says.
+        assert_eq!(skew_ms(noon - 1_500, noon, noon - 1_400), 1_400);
     }
 
     #[test]

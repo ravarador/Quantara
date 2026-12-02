@@ -88,6 +88,11 @@ pub struct SymbolStream {
     /// The last refused trade tick, for the log.
     pub last_bad_tick: Option<(String, ticks::TickError)>,
     pub stats: StreamStats,
+    /// Delayed prices are taken as prices, labelled delayed (`[virtual] delayed_prices`): a stock's bars then come
+    /// from its last-price and day-volume ticks, since delayed data has no RT Trade Volume.
+    accept_delayed: bool,
+    /// The day's volume as the last volume tick gave it, when delayed prices are accepted.
+    day_volume: Option<Decimal>,
 }
 
 impl SymbolStream {
@@ -108,7 +113,16 @@ impl SymbolStream {
             cause: GapReason::Subscribed,
             last_bad_tick: None,
             stats: StreamStats::default(),
+            accept_delayed: false,
+            day_volume: None,
         }
+    }
+
+    /// The same stream taking delayed prices as prices, labelled delayed: for the Virtual account alone, when the
+    /// IBKR account has no live US stock data. A delayed price is then no reason to call the stock stale.
+    pub fn accepting_delayed(mut self) -> Self {
+        self.accept_delayed = true;
+        self
     }
 
     pub fn symbol(&self) -> &Symbol {
@@ -131,17 +145,24 @@ impl SymbolStream {
             TickTypes::Price(p) => {
                 self.price(p.tick_type, p.price, now_ms, &mut out);
                 self.quote(now_ms, &mut out);
+                self.last_tick(p.tick_type, now_ms, &mut out);
             }
             TickTypes::PriceSize(p) => {
                 self.price(p.price_tick_type, p.price, now_ms, &mut out);
                 self.size(p.size_tick_type, p.size);
                 self.quote(now_ms, &mut out);
+                self.last_tick(p.price_tick_type, now_ms, &mut out);
             }
             TickTypes::Size(s) => {
                 self.size(s.tick_type, s.size);
                 self.quote(now_ms, &mut out);
+                self.volume_tick(s.tick_type, s.size, now_ms, &mut out);
             }
-            TickTypes::String(s) if s.tick_type == TickType::RtTrdVolume => {
+            // With delayed prices accepted the bars come from the last-price and volume ticks alone, so a trade
+            // tick, were one to come, isn't counted twice.
+            TickTypes::String(s)
+                if s.tick_type == TickType::RtTrdVolume && !self.accept_delayed =>
+            {
                 self.trade(&s.value, now_ms, &mut out);
             }
             TickTypes::MarketDataType(t) => {
@@ -196,7 +217,7 @@ impl SymbolStream {
             return;
         }
         self.label = label;
-        if label != PriceLabel::Live {
+        if label != PriceLabel::Live && !self.accept_delayed {
             out.extend(self.on_lost(GapReason::NoLiveData, now_ms));
         }
     }
@@ -260,8 +281,63 @@ impl SymbolStream {
         if let Some(p) = t.price {
             self.last = Some(p);
         }
+        self.take(&t, now_ms, out);
+    }
+
+    /// A last-price tick while delayed prices are accepted: the price of a trade at the day's volume so far.
+    fn last_tick(&mut self, t: TickType, now_ms: i64, out: &mut Vec<MarketEvent>) {
+        if !self.accept_delayed
+            || self.kind != Kind::Stock
+            || !matches!(t, TickType::Last | TickType::DelayedLast)
+        {
+            return;
+        }
+        // Before the first volume tick the day's volume is unknown, and a bar can't start without it.
+        let (Some(price), Some(total)) = (self.last, self.day_volume) else {
+            return;
+        };
+        self.synthetic_trade(Some(price), total, now_ms, out);
+    }
+
+    /// A day-volume tick while delayed prices are accepted: the shares traded since the last one.
+    fn volume_tick(&mut self, t: TickType, size: f64, now_ms: i64, out: &mut Vec<MarketEvent>) {
+        if !self.accept_delayed
+            || self.kind != Kind::Stock
+            || !matches!(t, TickType::Volume | TickType::DelayedVolume)
+        {
+            return;
+        }
+        let Some(total) = decimal(size).filter(|v| !v.is_sign_negative()) else {
+            return;
+        };
+        self.day_volume = Some(total);
+        self.synthetic_trade(None, total, now_ms, out);
+    }
+
+    /// A trade made from IBKR's last-price and day-volume ticks, timed by this PC's clock: delayed data carries
+    /// no trade times, so a delayed bar is the market of about 15 minutes before its own start.
+    fn synthetic_trade(
+        &mut self,
+        price: Option<Decimal>,
+        total_volume: Decimal,
+        now_ms: i64,
+        out: &mut Vec<MarketEvent>,
+    ) {
+        self.stats.trade_ticks += 1;
+        let t = ticks::Trade {
+            price,
+            size: Decimal::ZERO,
+            time_ms: now_ms,
+            total_volume,
+            vwap: None,
+            single_market_maker: false,
+        };
+        self.take(&t, now_ms, out);
+    }
+
+    fn take(&mut self, t: &ticks::Trade, now_ms: i64, out: &mut Vec<MarketEvent>) {
         let resets = self.bars.stats.volume_resets;
-        let done = self.bars.on_trade(&t);
+        let done = self.bars.on_trade(t);
         // The bars this tick closed came before it, so they are published before its own reset counts.
         self.publish(done, out);
         if self.bars.stats.volume_resets > resets {
@@ -593,6 +669,66 @@ mod tests {
         let mut s = SymbolStream::new(sym("AAPL"));
         assert_eq!(s.on_no_live_data(T0).len(), 1);
         assert_eq!(s.label(), PriceLabel::Delayed);
+    }
+
+    #[test]
+    fn with_delayed_prices_accepted_a_stock_s_bars_come_from_its_last_and_volume_ticks() {
+        let mut s = SymbolStream::new(sym("AAPL")).accepting_delayed();
+        // The delayed mark and the delayed ticks label the prices; nothing calls the stock stale.
+        let ev = s.on_tick(&TickTypes::MarketDataType(MarketDataType::Delayed), T0);
+        assert!(ev.is_empty(), "{ev:?}");
+        s.on_tick(&price(TickType::DelayedBid, 10.0), T0);
+        let ev = s.on_tick(&price(TickType::DelayedAsk, 10.02), T0);
+        assert_eq!(quotes(&ev)[0].label, PriceLabel::Delayed);
+        // A last price before the day's volume is known starts no bar.
+        s.on_tick(&price(TickType::DelayedLast, 10.01), T0);
+        assert_eq!(s.stats.trade_ticks, 0);
+        // Two minutes: the day's volume grows by 100 a second, and the last price steps each second.
+        let mut out = Vec::new();
+        let mut total = 50_000.0;
+        for i in 0..180 {
+            let ms = T0 + i * 1_000;
+            total += 100.0;
+            out.extend(s.on_tick(&size(TickType::DelayedVolume, total), ms + 10));
+            let p = if i % 2 == 0 { 10.01 } else { 10.03 };
+            out.extend(s.on_tick(&price(TickType::DelayedLast, p), ms + 20));
+        }
+        let minutes = bars(&out, 60);
+        assert!(!minutes.is_empty(), "a complete minute");
+        let m = minutes[0];
+        assert_eq!(m.label, PriceLabel::Delayed);
+        assert_eq!(m.volume, d("6000"), "100 a second");
+        assert_eq!((m.low, m.high), (d("10.01"), d("10.03")));
+        assert!(bars(&out, 5).iter().all(|b| b.label == PriceLabel::Delayed));
+        // A trade tick, were one to come, isn't counted on top.
+        let before = s.stats.trade_ticks;
+        assert!(
+            s.on_tick(&trade("10.02", T0 + 181_000, 99), T0 + 181_000)
+                .is_empty()
+        );
+        assert_eq!(s.stats.trade_ticks, before);
+        // Live ticks later (a subscription added): the same bars, labelled live.
+        let ev = s.on_tick(
+            &TickTypes::MarketDataType(MarketDataType::Realtime),
+            T0 + 182_000,
+        );
+        assert!(ev.is_empty());
+        assert_eq!(s.label(), PriceLabel::Live);
+        // The pair has quotes only, as ever.
+        let mut fx = SymbolStream::new(sym("USD.CAD")).accepting_delayed();
+        fx.on_tick(&size(TickType::Volume, 5.0), T0);
+        fx.on_tick(&price(TickType::Last, 1.35), T0);
+        assert_eq!(fx.stats.trade_ticks, 0);
+    }
+
+    #[test]
+    fn without_it_a_delayed_price_still_makes_the_stock_stale_and_volume_ticks_make_no_bar() {
+        let mut s = SymbolStream::new(sym("AAPL"));
+        s.on_tick(&size(TickType::Volume, 5_000.0), T0);
+        s.on_tick(&price(TickType::Last, 10.0), T0);
+        assert_eq!(s.stats.trade_ticks, 0);
+        let ev = s.on_tick(&price(TickType::DelayedLast, 10.01), T0 + 4);
+        assert!(matches!(ev[..], [MarketEvent::Stale { .. }]));
     }
 
     #[test]

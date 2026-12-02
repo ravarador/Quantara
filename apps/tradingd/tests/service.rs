@@ -321,6 +321,7 @@ fn wiring(
         db_dir: db_dir.to_path_buf(),
         api: None,
         disk: None,
+        day: None,
     }
 }
 
@@ -1338,5 +1339,126 @@ async fn live_comes_back_disarmed_after_every_restart() {
         .unwrap();
     assert_eq!(check[0].get::<i64, _>(0), None, "the chain verifies");
     assert!(check[0].get::<i64, _>(1).unwrap() >= 5);
+    db.drop_db().await;
+}
+
+/// The bot's `trd.Bot.Status`, or `None` before the account exists.
+async fn bot_status(db: &TestDb) -> Option<String> {
+    let rows = db
+        .admin()
+        .await
+        .simple_query("SELECT Status FROM trd.Bot WHERE Env = 'VIRTUAL'")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    rows.first()
+        .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn with_virtual_turned_on_the_day_starts_beside_the_api_waits_for_the_gateway_and_stops_with_the_service()
+ {
+    let db = TestDb::create("day", true).await;
+    let engine = db.engine_login().await;
+    let limits = risk::Limits::virtual_defaults(rust_decimal::Decimal::from(25_000));
+    store::accounts::create_virtual(
+        &mut db.admin().await,
+        &store::accounts::NewVirtual {
+            name: "Virtual",
+            starting_cad: rust_decimal::Decimal::from(25_000),
+            bot_name: "Momentum",
+            limits: &limits,
+            created_by: "test",
+        },
+    )
+    .await
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut w = wiring(
+        data.path(),
+        FakeDpapi(7),
+        on_test_server(&db.name, engine),
+        &repo_db(),
+    );
+    w.api = Some(api_on(port, None));
+    // No Gateway listens on this port, as when IB Gateway isn't running yet.
+    w.day = Some(tradingd::DayWiring {
+        gateway: tradingd::day_ibkr::IbkrGateway {
+            address: format!("127.0.0.1:{}", closed_port()),
+            client_id: 12,
+            account: "DU1234567".into(),
+            session: tradingd::day_ibkr::Session::Paper,
+            delayed_prices: false,
+        },
+        settings: tradingd::day::DaySettings::default(),
+    });
+
+    let (r, took) = run_until(w, logs.path(), || async {
+        db.events()
+            .await
+            .iter()
+            .any(|(e, env, _)| e == "VIRTUAL_DAY_STARTED" && env.as_deref() == Some("VIRTUAL"))
+            && bot_status(&db).await.as_deref() == Some("STARTING")
+            && log_events(&log_lines(logs.path()))
+                .iter()
+                .any(|(_, e)| e == "GATEWAY_UNAVAILABLE")
+    })
+    .await;
+    assert_eq!(r, Ok(()));
+    assert!(took < Duration::from_secs(15), "stopping took {took:?}");
+    let lines = log_lines(logs.path());
+    if std::env::var("DAY_LOG").is_ok() {
+        for l in &lines {
+            println!("{l}");
+        }
+    }
+    let ev = log_events(&lines);
+    let names = names(&ev);
+    for e in [
+        "VIRTUAL_DAY_STARTING",
+        "VIRTUAL_DAY_STARTED",
+        "GATEWAY_UNAVAILABLE",
+        "VIRTUAL_DAY_STOPPING",
+        "VIRTUAL_DAY_STOPPED",
+        "SERVICE_STOPPED",
+    ] {
+        assert!(names.contains(&e), "{e} missing from {names:?}");
+    }
+    assert!(!names.contains(&"VIRTUAL_DAY_FAILED"), "{names:?}");
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| **n == "VIRTUAL_DAY_STOPPED")
+            .count(),
+        1
+    );
+    // Started in the evening, or at any time after the scanner's: one alert for the events already past, not one
+    // each.
+    let late: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["fields"]["event"] == "TRADING_ALERT")
+        .filter_map(|l| l["fields"]["detail"].as_str())
+        .filter(|d| d.contains(" due at ") || d.contains("the engine started at"))
+        .collect();
+    let now_ny = chrono::Utc::now().with_timezone(&chrono_tz::America::New_York);
+    let cal = calendar::Calendar::nyse();
+    let after_scanner = cal
+        .day(now_ny.date_naive())
+        .ok()
+        .and_then(|d| d.session().cloned())
+        .is_some_and(|s| chrono::Utc::now() > s.plan(&calendar::Schedule::default()).scanner);
+    if after_scanner {
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert!(late[0].starts_with("the engine started at "), "{late:?}");
+    } else {
+        assert!(late.is_empty(), "{late:?}");
+    }
+    // The run waited for the day, which left the bot Stopped.
+    assert_eq!(bot_status(&db).await.as_deref(), Some("STOPPED"));
     db.drop_db().await;
 }

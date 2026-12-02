@@ -2,7 +2,7 @@
 //!
 //! * `GET /api/v1/alerts` and `POST /api/v1/alerts/{id}/ack`: the service's alert list, from memory, so it still
 //!   answers while the database is down.
-//! * `GET /api/v1/secrets`, `PUT` and `DELETE /api/v1/secrets/{name}`: the three secrets, stored with your PIN and
+//! * `GET /api/v1/secrets`, `PUT` and `DELETE /api/v1/secrets/{name}`: the four secrets, stored with your PIN and
 //!   encrypted at once. A value is never returned, logged, put in the database or in an alert.
 //! * [`run`]: the service's alert loop. It saves each alert in `ops.AlertLog` (retrying while the database is away),
 //!   tells the open dashboards, raises a condition for every health check that is down or has gone quiet, and sends
@@ -132,6 +132,10 @@ pub fn describe_secret(name: &str) -> (&'static str, &'static str) {
             "healthchecks.io ping URL",
             "The heartbeat that emails you when the service goes quiet. Without it, there is no heartbeat.",
         ),
+        "alphavantage_api_key" => (
+            "Alpha Vantage API key",
+            "The earnings calendar each morning (Doc 8, 8.11). Without it, no new earnings dates are fetched.",
+        ),
         _ => (
             "Anthropic API key",
             "The AI's calls (Doc 6). Without it, the AI stays off.",
@@ -242,6 +246,9 @@ pub fn check_secret(name: &str, value: &str) -> Result<(), String> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         }),
         "healthchecks_ping_url" => value.starts_with("https://") && value.len() > "https://".len(),
+        "alphavantage_api_key" => {
+            (8..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
         _ => value.starts_with("sk-ant-"),
     };
     if ok {
@@ -253,6 +260,9 @@ pub fn check_secret(name: &str, value: &str) -> Result<(), String> {
             }
             "healthchecks_ping_url" => {
                 "That isn't a ping URL. healthchecks.io's start with https://, such as https://hc-ping.com/…"
+            }
+            "alphavantage_api_key" => {
+                "That isn't an Alpha Vantage key. Theirs are letters and digits only, usually 16 of them."
             }
             _ => "That isn't an Anthropic API key. They start with sk-ant-.",
         }

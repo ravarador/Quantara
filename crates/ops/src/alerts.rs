@@ -148,6 +148,10 @@ pub fn rule_for(key: &str) -> Rule {
         "feed" => r(Severity::Warning, Some(2 * MIN), Some(30 * MIN)),
         "disk_low" | "backup" => r(Severity::Warning, Some(0), Some(6 * 60 * MIN)),
         "ai_budget" => r(Severity::Info, Some(0), None),
+        // The Virtual day's own news (B54): what went wrong in the engine or the morning jobs, and the summary
+        // after the close (Doc 5, 5.1: "Telegram summary").
+        "trading" => r(Severity::Warning, Some(0), None),
+        "summary" => r(Severity::Info, Some(0), None),
         "security" => r(Severity::Warning, Some(0), None),
         _ => r(Severity::Warning, None, None),
     }

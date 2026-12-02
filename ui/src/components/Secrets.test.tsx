@@ -15,7 +15,7 @@ async function open(env: Env = 'virtual') {
   signedIn(true)
   const view = renderAt(`/${env}/settings`)
   await screen.findByRole('heading', { level: 2, name: 'Secrets' })
-  await waitFor(() => expect(screen.getAllByTestId(/^secret-/)).toHaveLength(3))
+  await waitFor(() => expect(screen.getAllByTestId(/^secret-/)).toHaveLength(4))
   return view
 }
 
@@ -35,7 +35,8 @@ test('each secret says what it is for and whether it is stored, never its value'
   storedSecret('anthropic_api_key', '2026-11-28T10:00:00.000Z')
   await open()
   const lines = screen.getAllByTestId(/^secret-/).map((li) => li.querySelector('strong')?.textContent)
-  expect(lines).toEqual(['Anthropic API key', 'Telegram bot token', 'healthchecks.io ping URL'])
+  expect(lines).toEqual(['Anthropic API key', 'Telegram bot token', 'healthchecks.io ping URL', 'Alpha Vantage API key'])
+  expect(item('alphavantage_api_key').textContent).toContain('The earnings calendar each morning')
   expect(item('anthropic_api_key').textContent).toContain('Stored 2026-11-28 10:00:00')
   expect(within(item('anthropic_api_key')).getByRole('button', { name: 'Replace' })).toBeTruthy()
   expect(within(item('anthropic_api_key')).getByRole('button', { name: 'Remove' })).toBeTruthy()

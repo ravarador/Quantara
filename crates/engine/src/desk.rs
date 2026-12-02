@@ -348,6 +348,11 @@ impl Desk {
         &self.limits
     }
 
+    /// The limits in effect from now on, after you change them in Settings (Doc 7, 7.7).
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
     pub fn actor_positions(&self) -> &BTreeMap<Symbol, Decimal> {
         self.actor.positions()
     }

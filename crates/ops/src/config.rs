@@ -29,6 +29,23 @@ pub struct Config {
     /// Added with the backups (Stage 5's B46); without it the service watches no backup copy.
     #[serde(default)]
     pub backup: Option<Backup>,
+    /// `[virtual]`, added with the Virtual day (Stage 5's B54). Without it, or with `enabled = false`, the service
+    /// trades nothing and makes no AI calls.
+    #[serde(default, rename = "virtual")]
+    pub virtual_day: VirtualDay,
+}
+
+/// `[virtual]`: whether the service runs the Virtual account's trading day (Doc 5, 5.1).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualDay {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Lets Virtual, and only Virtual, run on IBKR's free delayed prices (about 15 minutes old) when the account
+    /// has no live US stock data for the API. Off unless set: without it, a delayed price stops entries. Refused
+    /// with the live Gateway enabled or supplying prices, so real orders never follow old prices.
+    #[serde(default)]
+    pub delayed_prices: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,6 +339,22 @@ impl Config {
                 data_gateway.0
             ));
         }
+        if self.virtual_day.delayed_prices {
+            if self.market_data.session == Session::Live {
+                out.push(
+                    "[virtual] delayed_prices needs [market_data] session = \"paper\": the live session's prices \
+                     are never delayed ones"
+                        .to_string(),
+                );
+            }
+            if self.ibkr.live.enabled {
+                out.push(
+                    "[virtual] delayed_prices can't be on while [ibkr.live] is enabled: real orders never follow \
+                     delayed prices"
+                        .to_string(),
+                );
+            }
+        }
         if !(1..=MAX_SYMBOLS).contains(&self.market_data.max_symbols) {
             out.push(format!(
                 "[market_data] max_symbols must be 1 to {MAX_SYMBOLS}, not {}",
@@ -415,6 +448,60 @@ mod tests {
         assert_eq!(c.secrets.dpapi_scope, DpapiScope::User);
         assert!(c.backup.is_none(), "added with the backups, in B46");
         assert_eq!(c.disk_path(), Path::new(r"C:\ProgramData\Trading"));
+        assert!(
+            !c.virtual_day.enabled,
+            "the Virtual day is off until you turn it on"
+        );
+    }
+
+    #[test]
+    fn delayed_prices_are_for_virtual_on_the_paper_session_with_live_off() {
+        let v = "\n[virtual]\nenabled = true\ndelayed_prices = true\n";
+        let on = parse(&format!("{EXAMPLE}{v}"), Path::new("t")).unwrap();
+        assert!(on.virtual_day.delayed_prices);
+        let off = parse(
+            &format!("{EXAMPLE}\n[virtual]\nenabled = true\n"),
+            Path::new("t"),
+        )
+        .unwrap();
+        assert!(!off.virtual_day.delayed_prices, "off unless set");
+        // Never with the live Gateway trading, or supplying the prices.
+        let live_on = EXAMPLE.replacen("enabled = false", "enabled = true", 1);
+        assert_ne!(live_on, EXAMPLE);
+        let e = parse(&format!("{live_on}{v}"), Path::new("t"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("can't be on while [ibkr.live] is enabled"),
+            "{e}"
+        );
+        let live_session = EXAMPLE.replacen("session = \"paper\"", "session = \"live\"", 1);
+        assert_ne!(live_session, EXAMPLE);
+        let e = parse(&format!("{live_session}{v}"), Path::new("t"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("needs [market_data] session = \"paper\""), "{e}");
+    }
+
+    #[test]
+    fn the_virtual_section_turns_the_day_on_and_nothing_else_goes_in_it() {
+        let on = parse(
+            &format!("{EXAMPLE}\n[virtual]\nenabled = true\n"),
+            Path::new("t"),
+        )
+        .unwrap();
+        assert!(on.virtual_day.enabled);
+        let off = parse(&format!("{EXAMPLE}\n[virtual]\n"), Path::new("t")).unwrap();
+        assert!(!off.virtual_day.enabled);
+        let typo = parse(
+            &format!("{EXAMPLE}\n[virtual]\nenable = true\n"),
+            Path::new("t"),
+        );
+        assert!(
+            typo.unwrap_err()
+                .to_string()
+                .contains("unknown field `enable`")
+        );
     }
 
     /// Doc 11, 11.10's section, as the backups' setup adds it.

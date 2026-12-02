@@ -1100,12 +1100,12 @@ pub struct AlertsView {
     pub recent: Vec<AlertView>,
 }
 
-/// One of the three secrets (Doc 10, 10.3), never with its value.
+/// One of the four secrets (Doc 10, 10.3), never with its value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.gen.ts")]
 pub struct SecretView {
-    /// `anthropic_api_key`, `telegram_bot_token` or `healthchecks_ping_url`.
+    /// `anthropic_api_key`, `telegram_bot_token`, `healthchecks_ping_url` or `alphavantage_api_key`.
     pub name: String,
     pub label: String,
     /// What it is for, and what happens without it.

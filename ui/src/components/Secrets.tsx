@@ -1,4 +1,5 @@
-// Settings → Secrets (Doc 10, 10.3): the Telegram bot token, the healthchecks.io ping URL and the Anthropic API key.
+// Settings → Secrets (Doc 10, 10.3): the Telegram bot token, the healthchecks.io ping URL, the Anthropic API key and
+// the Alpha Vantage API key.
 // They are stored on the PC, encrypted for its account with Windows DPAPI, and never come back: the page knows only
 // whether each is stored and when. Storing, replacing and removing each take the PIN and write an audit row with the
 // name only.
@@ -18,6 +19,7 @@ const WITHOUT: Record<string, string> = {
   telegram_bot_token: 'Alerts stay on the dashboard, and /status and /halt stop answering.',
   healthchecks_ping_url: 'The heartbeat stops, so nothing emails you if the service goes quiet.',
   anthropic_api_key: 'The AI stays off.',
+  alphavantage_api_key: 'No new earnings dates are fetched each morning.',
 }
 
 export function Secrets() {

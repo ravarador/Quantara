@@ -52,6 +52,12 @@ TD = "apps/tradingd/src/lib.rs"
 # The engine's call records as ai.[Call] rows (B53).
 TDAI = "apps/tradingd/src/ai_calls.rs"
 TRADINGD_LIB = ["cargo", "test", "-q", "-p", "tradingd", "--lib"]
+# The Virtual day (B54): the runner, its SQL Server store, and the service starting it.
+TDD = "apps/tradingd/src/day.rs"
+TDS = "apps/tradingd/src/day_sql.rs"
+DAY_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "day"]
+DAY_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "day_sql", "--", "--include-ignored"]
+DAY_SERVICE_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "service", "--", "--include-ignored", "with_virtual"]
 
 
 TRADINGCTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--", "--include-ignored"]
@@ -848,6 +854,8 @@ CASES = {
         case("SA4 the trigger note not cut to its column", [(SAI, "clip(&r.trigger_note, 200)", "clip(&r.trigger_note, 4000)")], STORE_AI),
     ],
     "api": [
+        # The Alpha Vantage key in Settings (B54).
+        case("AV1 any text taken as an Alpha Vantage key", [("crates/api/src/alerts.rs", "(8..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric())", "(1..=64).contains(&value.len())")], ["cargo", "test", "-q", "-p", "api", "--test", "alerts"], expect="alpha_vantage"),
         # The dashboard files: the spike's 4 (spikes/apicheck/mutate_ui_files.py), now in the API's own router.
         case("U1 client routes get a 404", [(AS, ".fallback(ServeFile::new(", ".not_found_service(ServeFile::new(")], API_TEST),
         case("U2 no API fallback, so unknown API routes get the page", [(AS, "        .fallback(no_such_route)\n", "")], API_TEST),
@@ -1216,6 +1224,17 @@ CASES = {
         # The engine's call records as ai.[Call] rows (B53).
         case("TA1 the request id not saved", [(TDAI, "        provider_request_id: ex.and_then(|x| x.request_id.clone()),", "        provider_request_id: None,")], TRADINGD_LIB),
         case("TA2 a blank trigger saved as an empty string", [(TDAI, "        trigger_note: (!rec.trigger.is_empty()).then(|| rec.trigger.clone()),", "        trigger_note: Some(rec.trigger.clone()),")], TRADINGD_LIB),
+        case("TA3 a call's row ends when it began", [(TDAI, "            f.max(rec.at + took)", "            f.max(rec.at)")], TRADINGD_LIB),
+        # The Virtual day (B54).
+        case("TD2 the AI calls' rows dropped", [(TDD, "                store.save_call(&call_row(c, id, bot_id, ENV)).await", "                Ok::<(), String>(()).map(|()| drop(call_row(c, id, bot_id, ENV)))")], DAY_TEST, expect="a_whole_virtual_day"),
+        case("TD3 a row the database refused dropped instead of kept", [(TDD, "                        \"the Virtual day's rows wait for the database\"\n                    );\n                }\n                return;", "                        \"the Virtual day's rows wait for the database\"\n                    );\n                }\n                pending.pop_front();\n                return;")], DAY_TEST, expect="the Suspended state was saved"),
+        case("TD4 no new connection after the Gateway's session ends", [(TDD, "        let Some(why) = why else { return };", "        let Some(why) = why.filter(|_| false) else { return };")], DAY_TEST, expect="a_whole_virtual_day"),
+        case("TD5 entries sized before the first USD.CAD quote", [(TDD, "HubEvent::Health(Status::Healthy) if !self.fx_seen => Some(Input::Report(", "HubEvent::Health(Status::Healthy) if !self.fx_seen && false => Some(Input::Report(")], TRADINGD_LIB, expect="usd_cad_is_the_rate"),
+        case("TD6 a stock's missing daily bars never fetched from IBKR", [(TDD, "    let Some(feed) = feed else {\n        return Ok((h, false, false));", "    let Some(feed) = feed.filter(|_| false) else {\n        return Ok((h, false, false));")], DAY_TEST, expect="a_whole_virtual_day"),
+        case("TD7 the events missed before a start alerted one by one", [(TDD, "                match missed_before(a, started) {", "                match None::<String> {")], DAY_SERVICE_TEST, expect="with_virtual_turned_on"),
+        case("TD8 the scanner never run", [(TDD, "            if scanned != Some(day) && t >= p.scanner && t < p.hold_or_exit {", "            if scanned != Some(day) && t >= p.scanner && t < p.scanner {")], DAY_TEST, expect="a_whole_virtual_day"),
+        case("TD9 the day started without [virtual]", [(TD, "    if !config.virtual_day.enabled {\n        return None;", "    if config.virtual_day.enabled && false {\n        return None;")], TRADINGD_LIB, expect="the_virtual_day_runs_only_when_turned_on"),
+        case("TD10 another bot's approvals read", [(TDS, "            .filter(|e| e.bot_id == bot)", "            .filter(|e| e.bot_id == bot || bot != 0)")], DAY_SQL_TEST, expect="the_virtual_day_reads_and_writes"),
     ],
     "tradingctl": [
         # The user commands (B12): how they ask, what they check, and what they store.
