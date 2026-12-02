@@ -1,0 +1,398 @@
+//! The Virtual day's side of SQL Server ([`crate::day::DayStore`]), through `store` as `app_engine`, with the
+//! scanner's, the earnings job's and the market data hub's own stores beside it on the same pool.
+
+use crate::day::{
+    DAILY_SESSIONS, DayStore, ENV, History, VOLUME_SESSIONS, Watched, previous_session,
+};
+use ai::budget::{BudgetPolicy, month_bounds};
+use calendar::Calendar;
+use calendar::earnings::Release;
+use chrono::{DateTime, Duration as Span, NaiveDate, Utc};
+use domain::{Bar, PriceLabel, Symbol};
+use engine::universe::{ActionKind, Approval, CorporateAction};
+use marketdata::earnings::EarningsStore;
+use marketdata::hub::GapKey;
+use marketdata::scanner::{Pick, ScanStore, Taken};
+use marketdata::{Batch, Sink, SinkError, StoreScan, StoreSink};
+use ports::{DailyBar, ScanHit};
+use risk::Limits;
+use rust_decimal::Decimal;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use store::stocks::Interval;
+
+/// SQL Server's error numbers for a duplicate key.
+const DUPLICATE: [u32; 2] = [2627, 2601];
+
+pub struct SqlDayStore {
+    pool: store::Pool,
+    scan: StoreScan,
+    sink: StoreSink,
+}
+
+impl SqlDayStore {
+    pub fn new(pool: store::Pool) -> SqlDayStore {
+        SqlDayStore {
+            scan: StoreScan::new(pool.clone()),
+            sink: StoreSink::new(pool.clone()),
+            pool,
+        }
+    }
+
+    async fn conn(&self) -> Result<store::Pooled<'_>, String> {
+        self.pool.get().await.map_err(|e| e.to_string())
+    }
+}
+
+fn text(e: store::StoreError) -> String {
+    e.to_string()
+}
+
+/// The limits in effect for `account` in a snapshot: its newest row whose time has come.
+pub fn effective(s: &store::limits::Snapshot, account: u128) -> Option<Limits> {
+    s.sets
+        .iter()
+        .filter(|l| l.account_id == account && l.effective_from_utc <= s.db_now)
+        .max_by_key(|l| (l.effective_from_utc, l.seq))
+        .map(|l| l.limits.clone())
+}
+
+/// An approval as the engine holds it, from `trd.UniverseEntry`.
+pub fn approval_of(e: &store::stocks::Entry) -> Option<Watched> {
+    if e.instrument.currency != "USD" {
+        return None;
+    }
+    let symbol = Symbol::new(&e.instrument.symbol).ok()?;
+    Some(Watched {
+        approval: Approval {
+            symbol,
+            day: if e.scope == "DAY" {
+                e.trading_date
+            } else {
+                None
+            },
+            can_monitor: e.can_monitor,
+            can_trade: e.can_trade,
+        },
+        instrument_id: e.instrument.instrument_id,
+    })
+}
+
+/// A corporate action as the engine holds it; a dividend without a pay date, or not in USD, is left out.
+pub fn action_of(a: &store::earnings::CorporateAction) -> Option<CorporateAction> {
+    let symbol = Symbol::new(&a.instrument.symbol).ok()?;
+    let kind = match a.kind.as_str() {
+        "SPLIT" => ActionKind::Split {
+            ratio: a.split_ratio?,
+        },
+        "DIVIDEND" if a.currency.as_deref().is_none_or(|c| c == "USD") => ActionKind::Dividend {
+            cash_per_share: a.cash_per_share?,
+            pay_date: a.pay_date?,
+        },
+        _ => return None,
+    };
+    Some(CorporateAction {
+        id: a.action_id,
+        symbol,
+        ex_date: a.ex_date,
+        kind,
+    })
+}
+
+/// Each session's 1-minute volumes from its open, until the first missing minute, oldest session first: at most
+/// [`VOLUME_SESSIONS`] of them.
+pub fn volumes_of(cal: &Calendar, bars: &[store::stocks::Bar]) -> Vec<Vec<Decimal>> {
+    let mut by_day: BTreeMap<NaiveDate, Vec<&store::stocks::Bar>> = BTreeMap::new();
+    for b in bars {
+        by_day
+            .entry(cal.exchange_date(b.start_utc))
+            .or_default()
+            .push(b);
+    }
+    let mut out = Vec::new();
+    for (date, mut day) in by_day {
+        let Some(open) = cal.day(date).ok().and_then(|d| d.session()).map(|s| s.open) else {
+            continue;
+        };
+        day.sort_by_key(|b| b.start_utc);
+        let mut v = Vec::new();
+        for b in day {
+            if b.start_utc != open + Span::minutes(v.len() as i64) {
+                break;
+            }
+            v.push(b.volume);
+        }
+        if !v.is_empty() {
+            out.push(v);
+        }
+    }
+    let n = out.len().saturating_sub(VOLUME_SESSIONS);
+    out.split_off(n)
+}
+
+impl DayStore for SqlDayStore {
+    async fn setup(&self, now: DateTime<Utc>) -> Result<Option<crate::day::Setup>, String> {
+        let mut c = self.conn().await?;
+        let Some(a) = store::accounts::virtual_account(&mut c)
+            .await
+            .map_err(text)?
+        else {
+            return Ok(None);
+        };
+        let snapshot = store::limits::snapshot(&mut c, ENV).await.map_err(text)?;
+        let limits = effective(&snapshot, a.account_id)
+            .unwrap_or_else(|| Limits::virtual_defaults(a.starting_cad));
+        let budget = match store::ai::budget_policy(&mut c, now).await.map_err(text)? {
+            Some((cap, a1, a2)) => BudgetPolicy::new(cap, a1, a2).map_err(|e| format!("{e:?}"))?,
+            None => BudgetPolicy::default(),
+        };
+        let (from, to) = month_bounds(now);
+        let spent = store::ai::spent_between(&mut c, from, to)
+            .await
+            .map_err(text)?;
+        Ok(Some(crate::day::Setup {
+            account_id: a.account_id,
+            bot_id: a.bot_id,
+            starting_cad: a.starting_cad,
+            limits,
+            budget,
+            spent_this_month_usd: spent,
+        }))
+    }
+
+    async fn universe(&self, bot: u128, day: NaiveDate) -> Result<Vec<Watched>, String> {
+        let mut c = self.conn().await?;
+        let u = store::stocks::universe(&mut c, ENV, Some(day))
+            .await
+            .map_err(text)?;
+        Ok(u.entries
+            .iter()
+            .filter(|e| e.bot_id == bot)
+            .filter_map(approval_of)
+            .collect())
+    }
+
+    async fn limits(&self, account: u128) -> Result<Option<Limits>, String> {
+        let mut c = self.conn().await?;
+        let s = store::limits::snapshot(&mut c, ENV).await.map_err(text)?;
+        Ok(effective(&s, account))
+    }
+
+    async fn earnings(
+        &self,
+        instruments: &[u128],
+        from: NaiveDate,
+    ) -> Result<BTreeMap<u128, Vec<Release>>, String> {
+        if instruments.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut c = self.conn().await?;
+        let rows = store::earnings::upcoming(&mut c, from, Some(instruments))
+            .await
+            .map_err(text)?;
+        Ok(marketdata::earnings::releases_of(&rows)
+            .into_iter()
+            .collect())
+    }
+
+    async fn actions(&self, from: NaiveDate) -> Result<Vec<CorporateAction>, String> {
+        let mut c = self.conn().await?;
+        let rows = store::earnings::actions(&mut c, Some(from))
+            .await
+            .map_err(text)?;
+        Ok(rows.iter().filter_map(action_of).collect())
+    }
+
+    async fn history(
+        &self,
+        symbol: &Symbol,
+        instrument: u128,
+        before: NaiveDate,
+    ) -> Result<History, String> {
+        let cal = Calendar::nyse();
+        let mut c = self.conn().await?;
+        let end = before.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+        let daily = store::stocks::bars(
+            &mut c,
+            instrument,
+            Interval::OneDay,
+            end - Span::days(i64::from(DAILY_SESSIONS) * 2 + 30),
+            end,
+            i64::from(DAILY_SESSIONS),
+        )
+        .await
+        .map_err(text)?;
+        let daily = daily
+            .into_iter()
+            .map(|b| {
+                let date = b.start_utc.date_naive();
+                let start = cal
+                    .day(date)
+                    .ok()
+                    .and_then(|d| d.session().map(|s| s.open))
+                    .unwrap_or(b.start_utc);
+                (
+                    date,
+                    Bar {
+                        symbol: symbol.clone(),
+                        start,
+                        seconds: 23_400,
+                        open: b.open,
+                        high: b.high,
+                        low: b.low,
+                        close: b.close,
+                        volume: b.volume,
+                        label: PriceLabel::Historical,
+                    },
+                )
+            })
+            .collect();
+        // The minutes of the last sessions before the day, from the first of them.
+        let mut first = before;
+        for _ in 0..VOLUME_SESSIONS {
+            match previous_session(&cal, first) {
+                Some(d) => first = d,
+                None => break,
+            }
+        }
+        let from = first.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+        let minutes = store::stocks::bars(
+            &mut c,
+            instrument,
+            Interval::OneMinute,
+            from,
+            end,
+            (VOLUME_SESSIONS as i64) * 400,
+        )
+        .await
+        .map_err(text)?;
+        Ok(History {
+            daily,
+            volumes: volumes_of(&cal, &minutes),
+        })
+    }
+
+    async fn keep_daily_bars(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
+        let rows: Vec<store::scanner::DailyRow> = bars
+            .iter()
+            .filter(|b| b.is_consistent())
+            .map(|b| store::scanner::DailyRow {
+                date: b.date,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: b.volume,
+            })
+            .collect();
+        let mut c = self.conn().await?;
+        store::scanner::insert_daily(&mut c, instrument, &rows)
+            .await
+            .map(|_| ())
+            .map_err(text)
+    }
+
+    async fn save_call(&self, row: &store::ai::CallRow) -> Result<(), String> {
+        let mut c = self.conn().await?;
+        match store::ai::save_call(&mut c, row).await {
+            Ok(()) => Ok(()),
+            // Saved already, by a try whose answer was lost.
+            Err(e) if e.code().is_some_and(|n| DUPLICATE.contains(&n)) => Ok(()),
+            Err(e) => Err(text(e)),
+        }
+    }
+
+    async fn record_event(&self, event: &str, details: &str) -> Result<(), String> {
+        let mut c = self.conn().await?;
+        store::tables::record_event(&mut c, event, Some(ENV), Some(details))
+            .await
+            .map_err(text)
+    }
+
+    async fn bot_status(&self, bot: u128, status: &str) -> Result<(), String> {
+        let mut c = self.conn().await?;
+        store::accounts::set_bot_status(&mut c, bot, status)
+            .await
+            .map(|_| ())
+            .map_err(text)
+    }
+}
+
+impl ScanStore for SqlDayStore {
+    fn expire(&self) -> impl Future<Output = Result<u64, String>> + Send {
+        self.scan.expire()
+    }
+    fn settings(
+        &self,
+        env: &'static str,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send {
+        self.scan.settings(env)
+    }
+    fn context(
+        &self,
+        env: &'static str,
+        day: NaiveDate,
+    ) -> impl Future<Output = Result<(Vec<u128>, Taken), String>> + Send {
+        self.scan.context(env, day)
+    }
+    fn instruments(
+        &self,
+        hits: &[ScanHit],
+    ) -> impl Future<Output = Result<Vec<u128>, String>> + Send {
+        self.scan.instruments(hits)
+    }
+    fn keep_daily(
+        &self,
+        instrument: u128,
+        bars: &[DailyBar],
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        ScanStore::keep_daily(&self.scan, instrument, bars)
+    }
+    fn releases(
+        &self,
+        instruments: &[u128],
+        from: NaiveDate,
+    ) -> impl Future<Output = Result<HashMap<u128, Vec<Release>>, String>> + Send {
+        self.scan.releases(instruments, from)
+    }
+    fn write(
+        &self,
+        env: &'static str,
+        bot: u128,
+        day: NaiveDate,
+        picks: &[Pick],
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        ScanStore::write(&self.scan, env, bot, day, picks)
+    }
+}
+
+impl EarningsStore for SqlDayStore {
+    fn known(&self) -> impl Future<Output = Result<Vec<(String, u128)>, String>> + Send {
+        self.scan.known()
+    }
+    fn keep(
+        &self,
+        rows: &[(u128, NaiveDate)],
+    ) -> impl Future<Output = Result<(u64, u64), String>> + Send {
+        self.scan.keep(rows)
+    }
+    fn failed(&self, why: &str) -> impl Future<Output = Result<(), String>> + Send {
+        self.scan.failed(why)
+    }
+    fn fetches(&self) -> impl Future<Output = Result<Vec<(DateTime<Utc>, bool)>, String>> + Send {
+        self.scan.fetches()
+    }
+}
+
+impl Sink for SqlDayStore {
+    fn write(&self, batch: &Batch) -> impl Future<Output = Result<(), SinkError>> + Send {
+        Sink::write(&self.sink, batch)
+    }
+    fn backfilled(
+        &self,
+        key: GapKey,
+        bars: &[Bar],
+    ) -> impl Future<Output = Result<(), SinkError>> + Send {
+        self.sink.backfilled(key, bars)
+    }
+}

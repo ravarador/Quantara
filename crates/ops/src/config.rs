@@ -29,6 +29,18 @@ pub struct Config {
     /// Added with the backups (Stage 5's B46); without it the service watches no backup copy.
     #[serde(default)]
     pub backup: Option<Backup>,
+    /// `[virtual]`, added with the Virtual day (Stage 5's B54). Without it, or with `enabled = false`, the service
+    /// trades nothing and makes no AI calls.
+    #[serde(default, rename = "virtual")]
+    pub virtual_day: VirtualDay,
+}
+
+/// `[virtual]`: whether the service runs the Virtual account's trading day (Doc 5, 5.1).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualDay {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -415,6 +427,31 @@ mod tests {
         assert_eq!(c.secrets.dpapi_scope, DpapiScope::User);
         assert!(c.backup.is_none(), "added with the backups, in B46");
         assert_eq!(c.disk_path(), Path::new(r"C:\ProgramData\Trading"));
+        assert!(
+            !c.virtual_day.enabled,
+            "the Virtual day is off until you turn it on"
+        );
+    }
+
+    #[test]
+    fn the_virtual_section_turns_the_day_on_and_nothing_else_goes_in_it() {
+        let on = parse(
+            &format!("{EXAMPLE}\n[virtual]\nenabled = true\n"),
+            Path::new("t"),
+        )
+        .unwrap();
+        assert!(on.virtual_day.enabled);
+        let off = parse(&format!("{EXAMPLE}\n[virtual]\n"), Path::new("t")).unwrap();
+        assert!(!off.virtual_day.enabled);
+        let typo = parse(
+            &format!("{EXAMPLE}\n[virtual]\nenable = true\n"),
+            Path::new("t"),
+        );
+        assert!(
+            typo.unwrap_err()
+                .to_string()
+                .contains("unknown field `enable`")
+        );
     }
 
     /// Doc 11, 11.10's section, as the backups' setup adds it.

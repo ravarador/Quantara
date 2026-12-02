@@ -14,6 +14,9 @@
 //! Everything here runs the same way in the tests, with a stand-in for DPAPI and a SQL login for the service's.
 
 pub mod ai_calls;
+pub mod day;
+pub mod day_ibkr;
+pub mod day_sql;
 
 use ops::backoff::{Backoff, Jitter};
 use ops::secrets::{DpapiScope, Protector};
@@ -74,7 +77,21 @@ pub struct Wiring<P> {
     /// The folder whose disk the Disk check measures: the backups' folder, else `[paths] data`; `None` measures
     /// nothing.
     pub disk: Option<PathBuf>,
+    /// The Virtual day (Doc 5, 5.1), from `[virtual] enabled`; `None` trades nothing. It runs only beside the API,
+    /// whose halts, alerts, health board and secrets it uses.
+    pub day: Option<DayWiring>,
 }
+
+/// The Virtual day's market data session and settings.
+pub struct DayWiring {
+    pub gateway: day_ibkr::IbkrGateway,
+    pub settings: day::DaySettings,
+}
+
+/// The Virtual day's connections to the database.
+const DAY_POOL_SIZE: u32 = 4;
+/// How long a stop waits for the Virtual day to write what it still holds.
+const DAY_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// Where the API listens, the Host headers it accepts and where the dashboard's files are.
 pub struct ApiWiring {
@@ -174,18 +191,38 @@ pub async fn run<P: Protector>(
 
     // The health board: the heartbeats report the database into it, and the health page reads it (Doc 10, 10.5).
     let monitor = api::Monitor::new(&version);
+    // What the heartbeats and the Disk check find, for the Virtual engine's own checks.
+    let taps = day::Taps::new();
     let disk = w.disk.clone().map(|path| {
-        tokio::spawn(disk_loop(
+        tokio::spawn(disk_loop_tapped(
             path,
             monitor.clone(),
             stop.clone(),
             ops::disk::space,
             DISK_EVERY,
+            Some(taps.clone()),
         ))
     });
     let server = match &w.api {
         Some(a) => Some(ApiServer::start(a, &w.database, monitor.clone()).await?),
         None => None,
+    };
+    let virtual_day = match (&w.day, &server) {
+        (Some(d), Some(server)) => Some(start_day(
+            d,
+            &w.database,
+            &server.state,
+            taps.clone(),
+            stop.clone(),
+        )),
+        (Some(_), None) => {
+            warn!(
+                event = "VIRTUAL_DAY_OFF",
+                "the Virtual day needs the dashboard's API, which isn't wired"
+            );
+            None
+        }
+        _ => None,
     };
 
     // Written to ops.SystemEvent once the database answers, in this order.
@@ -197,7 +234,21 @@ pub async fn run<P: Protector>(
         ),
     ];
 
-    let result = database_loop(&w, &files, unsent, &mut stop, &monitor).await;
+    let health = Health {
+        monitor: &monitor,
+        taps: &taps,
+    };
+    let result = database_loop(&w, &files, unsent, &mut stop, &health).await;
+    if let Some(d) = virtual_day {
+        let mut d = d;
+        if tokio::time::timeout(DAY_STOP_GRACE, &mut d).await.is_err() {
+            warn!(
+                event = "VIRTUAL_DAY_STOP_SLOW",
+                "the Virtual day didn't stop in time"
+            );
+            d.abort();
+        }
+    }
     if let Some(server) = server {
         server.stop().await;
     }
@@ -205,6 +256,47 @@ pub async fn run<P: Protector>(
         d.abort();
     }
     result
+}
+
+/// Starts the Virtual day beside the API: IB Gateway's market data, Claude and Alpha Vantage with the stored keys,
+/// the dashboard's alerts and health board, and the service's halts. It stops with the service.
+fn start_day(
+    d: &DayWiring,
+    database: &store::Settings,
+    api: &api::Api<api::sql::SqlBackend>,
+    taps: day::Taps,
+    stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let store = day_sql::SqlDayStore::new(store::pool(database.clone(), DAY_POOL_SIZE));
+    let deps = day::Deps {
+        store: std::sync::Arc::new(store),
+        gateway: std::sync::Arc::new(d.gateway.clone()),
+        earnings: std::sync::Arc::new(day_ibkr::VaultEarnings {
+            vault: api.vault.clone(),
+        }),
+        notify: std::sync::Arc::new(day_ibkr::ApiNotifier {
+            alerts: api.alerts.clone(),
+            monitor: api.monitor.clone(),
+        }),
+        halts: api.halts.subscribe(),
+        taps,
+        now: std::sync::Arc::new(chrono::Utc::now),
+        settings: d.settings.clone(),
+    };
+    let advisor = day_ibkr::VaultClaude {
+        vault: api.vault.clone(),
+        settings: d.settings.call.clone(),
+        base: None,
+    };
+    info!(
+        event = "VIRTUAL_DAY_STARTING",
+        gateway = %d.gateway.address,
+        client_id = d.gateway.client_id,
+        "the Virtual day is starting"
+    );
+    tokio::spawn(async move {
+        day::run(deps, advisor, stop).await;
+    })
 }
 
 /// What measures a disk: [`ops::disk::space`] in the service, a stand-in in the tests.
@@ -215,9 +307,21 @@ pub type Measure = fn(&Path) -> std::io::Result<ops::disk::Space>;
 pub async fn disk_loop(
     path: PathBuf,
     monitor: api::Monitor,
+    stop: watch::Receiver<bool>,
+    measure: Measure,
+    every: Duration,
+) {
+    disk_loop_tapped(path, monitor, stop, measure, every, None).await;
+}
+
+/// [`disk_loop`], also telling the Virtual engine the free space.
+async fn disk_loop_tapped(
+    path: PathBuf,
+    monitor: api::Monitor,
     mut stop: watch::Receiver<bool>,
     measure: Measure,
     every: Duration,
+    taps: Option<day::Taps>,
 ) {
     let mut failed = false;
     loop {
@@ -229,6 +333,9 @@ pub async fn disk_loop(
                     failed = false;
                 }
                 monitor.report(ops::health::Check::Disk, ops::disk::status(s));
+                if let (Some(t), Some(pct)) = (&taps, day::free_pct(s)) {
+                    t.disk(pct);
+                }
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
                 info!(event = "DISK_NOT_MEASURED", detail = %e, "the Disk check isn't measured here");
@@ -357,13 +464,26 @@ impl ApiServer {
     }
 }
 
+/// Where the heartbeat's Database result goes: the health board, and the Virtual engine's own check.
+struct Health<'a> {
+    monitor: &'a api::Monitor,
+    taps: &'a day::Taps,
+}
+
+impl Health<'_> {
+    fn database(&self, s: ops::health::Status) {
+        self.taps.database(s.clone());
+        self.monitor.report(ops::health::Check::Database, s);
+    }
+}
+
 /// Connects, checks the schema and beats, again after every failure, until a stop (Ok) or a refusal.
 async fn database_loop<P>(
     w: &Wiring<P>,
     files: &[Migration],
     mut unsent: Vec<(&'static str, String)>,
     stop: &mut watch::Receiver<bool>,
-    monitor: &api::Monitor,
+    health: &Health<'_>,
 ) -> Result<(), Refusal> {
     let clock = Instant::now();
     let ms = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -376,8 +496,7 @@ async fn database_loop<P>(
     let mut failures: u64 = 0;
 
     loop {
-        let failure = match session(w, files, &mut unsent, stop, &mut backoff, ms(), monitor).await
-        {
+        let failure = match session(w, files, &mut unsent, stop, &mut backoff, ms(), health).await {
             End::Stopped => {
                 info!(event = "SERVICE_STOPPED", "tradingd stopped");
                 return Ok(());
@@ -392,10 +511,7 @@ async fn database_loop<P>(
             }
             End::Failed(e) => e,
         };
-        monitor.report(
-            ops::health::Check::Database,
-            ops::health::Status::Down(failure.to_string()),
-        );
+        health.database(ops::health::Status::Down(failure.to_string()));
         backoff.disconnected(ms());
         failures += 1;
         if last_unavailable_log.is_none_or(|t| t.elapsed() >= UNAVAILABLE_LOG_EVERY) {
@@ -459,9 +575,9 @@ async fn session<P>(
     stop: &mut watch::Receiver<bool>,
     backoff: &mut Backoff,
     now_ms: u64,
-    monitor: &api::Monitor,
+    health: &Health<'_>,
 ) -> End {
-    match session_steps(w, files, unsent, stop, backoff, now_ms, monitor).await {
+    match session_steps(w, files, unsent, stop, backoff, now_ms, health).await {
         Ok(never) => match never {},
         Err(end) => end,
     }
@@ -474,7 +590,7 @@ async fn session_steps<P>(
     stop: &mut watch::Receiver<bool>,
     backoff: &mut Backoff,
     now_ms: u64,
-    monitor: &api::Monitor,
+    health: &Health<'_>,
 ) -> Result<std::convert::Infallible, End> {
     // No limit of its own here: store::connect gives up after 15 seconds. Duration::MAX sets no deadline.
     let mut c = step(stop, Duration::MAX, store::connect(&w.database)).await?;
@@ -513,13 +629,11 @@ async fn session_steps<P>(
                 return Err(End::Stopped);
             }
         };
-        monitor.report(
-            ops::health::Check::Database,
-            match beat_status(Some(took)) {
-                (BeatStatus::Degraded, Some(d)) => ops::health::Status::Degraded(d),
-                _ => ops::health::Status::Healthy,
-            },
-        );
+        let status = match beat_status(Some(took)) {
+            (BeatStatus::Degraded, Some(d)) => ops::health::Status::Degraded(d),
+            _ => ops::health::Status::Healthy,
+        };
+        health.database(status);
         if took > SLOW_BEAT {
             warn!(
                 event = "DATABASE_SLOW",
@@ -625,6 +739,37 @@ pub fn backups_watched(config: &ops::config::Config) -> api::backups::Backups {
     watched.monitoring(&config.database.database)
 }
 
+/// The Virtual day from tradingd.toml: `None` unless `[virtual] enabled`. Prices come from the Gateway that
+/// `[market_data] session` names, through its `data_client_id`, checked against its `expected_account`. The
+/// watchdog is on: a loop that stops going round for a minute aborts the service, which Windows restarts.
+pub fn day_wiring(config: &ops::config::Config) -> Option<DayWiring> {
+    if !config.virtual_day.enabled {
+        return None;
+    }
+    let (g, session) = match config.market_data.session {
+        ops::config::Session::Paper => (&config.ibkr.paper, day_ibkr::Session::Paper),
+        ops::config::Session::Live => (&config.ibkr.live, day_ibkr::Session::Live),
+    };
+    // ops::config refuses a session whose Gateway has no data_client_id.
+    let client_id = g.data_client_id?;
+    let mut settings = day::DaySettings {
+        watchdog: true,
+        ..day::DaySettings::default()
+    };
+    // `max_symbols` leaves three of the hub's lines for SPY, QQQ and USD.CAD (Doc 2).
+    settings.hub.max_lines =
+        usize::try_from(config.market_data.max_symbols + 3).unwrap_or(marketdata::hub::MAX_LINES);
+    Some(DayWiring {
+        gateway: day_ibkr::IbkrGateway {
+            address: format!("{}:{}", g.host, g.port),
+            client_id,
+            account: g.expected_account.clone(),
+            session,
+        },
+        settings,
+    })
+}
+
 /// Production wiring from tradingd.toml: DPAPI, the service's Windows login, and the `db` folder next to the program.
 #[cfg(windows)]
 pub fn production(
@@ -648,6 +793,7 @@ pub fn production(
         },
         db_dir,
         disk: Some(config.disk_path().to_path_buf()),
+        day: day_wiring(config),
         api: Some(ApiWiring {
             listen: config.server.listen,
             config: api::Config {
@@ -678,6 +824,31 @@ mod tests {
         assert_eq!(environments_in_use(&c), [Virtual]);
         c.ibkr.live.enabled = true;
         assert_eq!(environments_in_use(&c), [Virtual, Live]);
+    }
+
+    #[test]
+    fn the_virtual_day_runs_only_when_turned_on_with_the_data_session_s_gateway() {
+        let example = include_str!("../../../config/tradingd.example.toml");
+        let mut c = ops::config::parse(example, Path::new("tradingd.toml")).unwrap();
+        assert!(day_wiring(&c).is_none());
+        c.virtual_day.enabled = true;
+        let d = day_wiring(&c).unwrap();
+        let p = &c.ibkr.paper;
+        assert_eq!(d.gateway.address, format!("{}:{}", p.host, p.port));
+        assert_eq!(Some(d.gateway.client_id), p.data_client_id);
+        assert_eq!(d.gateway.account, p.expected_account);
+        assert_eq!(d.gateway.session, day_ibkr::Session::Paper);
+        assert!(d.settings.watchdog);
+        assert_eq!(
+            d.settings.hub.max_lines,
+            c.market_data.max_symbols as usize + 3
+        );
+        c.market_data.session = ops::config::Session::Live;
+        c.ibkr.live.data_client_id = Some(13);
+        let d = day_wiring(&c).unwrap();
+        assert_eq!(d.gateway.session, day_ibkr::Session::Live);
+        assert_eq!(d.gateway.client_id, 13);
+        assert_eq!(d.gateway.account, c.ibkr.live.expected_account);
     }
 
     #[test]

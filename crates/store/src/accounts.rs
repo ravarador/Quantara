@@ -87,3 +87,77 @@ fn refusal(e: StoreError) -> StoreError {
         _ => e,
     }
 }
+
+/// The Virtual account and its bot, as tradingd's Virtual day reads them at its start (Stage 5, B54).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualAccount {
+    pub account_id: u128,
+    pub name: String,
+    /// In CAD.
+    pub starting_cad: Decimal,
+    /// `ACTIVE`, `SUSPENDED` or `CLOSED`.
+    pub status: String,
+    pub bot_id: u128,
+    pub bot_name: String,
+    pub bot_status: String,
+}
+
+/// The Virtual account and its first bot by name, if `tradingctl account add-virtual` has made them.
+pub async fn virtual_account(c: &mut Client) -> Result<Option<VirtualAccount>, StoreError> {
+    let row = c
+        .query(
+            "SELECT TOP (1) a.AccountId, a.Name, a.StartingCapital, a.Status, b.BotId, b.Name, b.Status
+             FROM trd.Account a JOIN trd.Bot b ON b.AccountId = a.AccountId AND b.Env = a.Env
+             WHERE a.Env = 'VIRTUAL'
+             ORDER BY a.CreatedUtc, b.Name, b.BotId;",
+            &[],
+        )
+        .await?
+        .into_row()
+        .await?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let id = |i: usize, what: &'static str| {
+        r.get::<Uuid, _>(i)
+            .map(|u| u.as_u128())
+            .ok_or(StoreError::Shape(what))
+    };
+    let text = |i: usize, what: &'static str| {
+        r.get::<&str, _>(i)
+            .map(str::to_string)
+            .ok_or(StoreError::Shape(what))
+    };
+    Ok(Some(VirtualAccount {
+        account_id: id(0, "AccountId")?,
+        name: text(1, "Account.Name")?,
+        starting_cad: r
+            .get::<Decimal, _>(2)
+            .ok_or(StoreError::Shape("StartingCapital"))?,
+        status: text(3, "Account.Status")?,
+        bot_id: id(4, "BotId")?,
+        bot_name: text(5, "Bot.Name")?,
+        bot_status: text(6, "Bot.Status")?,
+    }))
+}
+
+/// Writes the bot's state as the engine has it (`trd.Bot.Status`), so the dashboard shows it. Returns whether the
+/// bot was there.
+pub async fn set_bot_status(
+    c: &mut Client,
+    bot_id: u128,
+    status: &str,
+) -> Result<bool, StoreError> {
+    let b = Uuid::from_u128(bot_id);
+    let row = c
+        .query(
+            "SET NOCOUNT ON;
+             UPDATE trd.Bot SET Status = @P2 WHERE BotId = @P1 AND Status <> @P2;
+             SELECT COUNT(*) FROM trd.Bot WHERE BotId = @P1;",
+            &[&b, &status],
+        )
+        .await?
+        .into_row()
+        .await?;
+    Ok(row.and_then(|r| r.get::<i32, _>(0)).unwrap_or(0) == 1)
+}

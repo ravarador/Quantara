@@ -1,0 +1,1653 @@
+//! The Virtual trading day in the service (Doc 5, 5.1; Stage 5, B54): everything around the engine that makes a day
+//! run by itself, from the 8:00 earnings fetch to the after-close review, and through the Gateway's and the
+//! database's outages.
+//!
+//! * **The account.** At its start the day reads the Virtual account, its bot and its limits, the AI's monthly cap
+//!   and what this month's `ai.[Call]` rows already cost, so the spend counter starts where it was. Until
+//!   `tradingctl account add-virtual` has made the account it waits, and says so once an hour.
+//! * **The engine** runs in [`engine::driver`]'s loop: the halts first, then prices, health and the database's news,
+//!   and the clock every second. After every step the day takes what the step added: each AI call's row is saved in
+//!   `ai.[Call]` once its answer has been checked, the engine's alerts go to the dashboard and Telegram, and the
+//!   after-close review is saved as a system event and sent as the day's summary.
+//! * **Prices** come from the Gateway's market data session (client id 12 on the paper Gateway, Doc 8, 8.2) through
+//!   the market data hub, which stores the bars and backfills the gaps. ibapi repairs a dropped link itself, and the
+//!   feed resubscribes; when ibapi gives up, or the Gateway isn't there at all, the day connects again with a
+//!   back-off, from 1 to 30 seconds. Meanwhile the MarketData check is down, so no entry goes, and stops and
+//!   targets keep working in the simulator. USD.CAD's quotes give the engine its rate, and until the first one
+//!   comes the MarketData check stays down, so nothing is sized at a made-up rate. The clock's skew against IBKR's
+//!   is measured every minute (RISK-3).
+//! * **The database's news**, every 15 seconds: your approvals (UNI-3, UNI-4), each with the lines it needs on the
+//!   feed, and the limits in effect (Doc 7, 7.7); and every 15 minutes the earnings dates and corporate actions. A
+//!   stock's history (60 sessions of daily bars and 10 sessions of 1-minute volumes) is loaded each session from
+//!   `md.BarDaily` and `md.Bar1m`; daily bars the database lacks come from IBKR and are kept.
+//! * **The morning jobs** on every trading day: Alpha Vantage's earnings calendar at 8:00 (Doc 8, 8.11), and the
+//!   scanner's list for your approval at 8:30 (UNI-4), both from the scanner's time so they move with the calendar.
+//! * **Health.** The service's own heartbeat says whether the database works, and its Disk check how full the disk
+//!   is; the day passes both on to the engine, and reports the MarketData and Clock checks to the health page.
+//!
+//! The day owns no clock: it is given the time ([`Now`]) and measures intervals on Tokio's clock, so a test can run
+//! a whole day, outages included, in a few seconds with Tokio's time paused.
+
+use crate::ai_calls::call_row;
+use ai::budget::BudgetPolicy;
+use ai::request::CallSettings;
+use calendar::earnings::Release;
+use calendar::{Calendar, Session};
+use chrono::{DateTime, Duration as Span, NaiveDate, Utc};
+use domain::{AccountId, Bar, BotId, Symbol};
+use engine::bot::State;
+use engine::driver::{self, Input, Shown};
+use engine::engine::{Advisor, Answer, Call, CallRecord, DayReport, Engine, Failure};
+use engine::universe::{Approval, CorporateAction};
+use marketdata::earnings::EarningsStore;
+use marketdata::scanner::ScanStore;
+use marketdata::{HubEvent, Sink};
+use ops::Millis;
+use ops::halts::HaltSet;
+use ops::health::{Check, Status};
+use ports::{DailyBar, DailyHistory, EarningsSource, HistorySource, MarketDataFeed, ScannerSource};
+use risk::Limits;
+use rust_decimal::Decimal;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use tracing::{error, info, warn};
+
+/// The environment the day trades in, as the database names it.
+pub const ENV: &str = "VIRTUAL";
+/// The currency pair whose quotes give the engine its rate (Doc 8, 8.10).
+pub const FX: &str = "USD.CAD";
+/// How often the approvals and the limits are read.
+pub const POLL_EVERY: Duration = Duration::from_secs(15);
+/// How often the earnings dates and corporate actions are read again.
+pub const SLOW_POLL_EVERY: Duration = Duration::from_secs(15 * 60);
+/// How often the morning jobs look whether one is due.
+pub const JOBS_EVERY: Duration = Duration::from_secs(20);
+/// How often the clock's skew against IBKR's is measured.
+pub const SKEW_EVERY: Duration = Duration::from_secs(60);
+/// How often the database's and the disk's health are passed on to the engine.
+pub const HEALTH_EVERY: Duration = Duration::from_secs(2);
+/// How long a heartbeat's result counts: the Database check's time to live (Doc 10, 10.5).
+pub const DATABASE_FRESH: Duration = Duration::from_secs(30);
+/// How long a disk measurement counts: the Disk check's time to live.
+pub const DISK_FRESH: Duration = Duration::from_secs(660);
+/// How often a write that failed is tried again.
+pub const RETRY_EVERY: Duration = Duration::from_secs(5);
+/// How long a stop waits for the last rows to be saved.
+pub const STOP_GRACE: Duration = Duration::from_secs(5);
+/// The engine's input queue. An AI call can hold the engine for half a minute while quotes keep coming.
+pub const INPUT_QUEUE: usize = 1 << 16;
+/// Daily bars a stock's history holds: enough for the 50-day average (Doc 5, 5.7).
+pub const DAILY_SESSIONS: u32 = 60;
+/// Fewer daily bars than this, or none from the last session, and they are fetched from IBKR.
+pub const MIN_DAILY: usize = 50;
+/// Sessions of 1-minute volumes a stock's history holds: what relative volume averages over.
+pub const VOLUME_SESSIONS: usize = strategy::indicators::REL_VOLUME_SESSIONS;
+/// How often a stock whose daily bars couldn't be fetched is tried again.
+pub const HISTORY_RETRY: Duration = Duration::from_secs(5 * 60);
+/// The earnings fetch runs this long before the scanner: 8:00 ET (Doc 8, 8.11).
+pub const EARNINGS_BEFORE_SCANNER: Span = Span::minutes(30);
+/// The longest back-off between two attempts to connect to the Gateway.
+pub const CONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// How often an outage that goes on is logged again.
+pub const LOG_AGAIN: Duration = Duration::from_secs(10 * 60);
+
+/// The time: UTC, from the PC's clock in the service and from the test's in the tests.
+pub type Now = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// What the day reads at its start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setup {
+    pub account_id: u128,
+    pub bot_id: u128,
+    pub starting_cad: Decimal,
+    pub limits: Limits,
+    /// The cap in force, or the default when none was ever saved.
+    pub budget: BudgetPolicy,
+    /// What this month's `ai.[Call]` rows cost, in USD.
+    pub spent_this_month_usd: Decimal,
+}
+
+/// One approval in force, with the instrument it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watched {
+    pub approval: Approval,
+    pub instrument_id: u128,
+}
+
+/// A stock's earlier sessions, from the database.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct History {
+    /// Daily bars before the day, oldest first, each with its trading date.
+    pub daily: Vec<(NaiveDate, Bar)>,
+    /// Each earlier session's 1-minute volumes from the open, oldest session first.
+    pub volumes: Vec<Vec<Decimal>>,
+}
+
+/// The day's side of the database: SQL Server through `store` in the service ([`crate::day_sql::SqlDayStore`]),
+/// memory in the tests. Errors are text, for the log.
+pub trait DayStore: Send + Sync + 'static {
+    /// The Virtual account, its bot and limits, the AI cap and this month's spend; `None` before the account exists.
+    fn setup(
+        &self,
+        now: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Option<Setup>, String>> + Send;
+    /// The bot's approvals in force on `day`.
+    fn universe(
+        &self,
+        bot: u128,
+        day: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send;
+    /// The account's limits in effect now; `None` when it has none.
+    fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send;
+    /// The earnings dates in force from `from` on, by instrument.
+    fn earnings(
+        &self,
+        instruments: &[u128],
+        from: NaiveDate,
+    ) -> impl Future<Output = Result<BTreeMap<u128, Vec<Release>>, String>> + Send;
+    /// The corporate actions with an ex-date or pay date from `from` on.
+    fn actions(
+        &self,
+        from: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send;
+    /// A stock's sessions before `before`: [`DAILY_SESSIONS`] daily bars and [`VOLUME_SESSIONS`] of volumes.
+    fn history(
+        &self,
+        symbol: &Symbol,
+        instrument: u128,
+        before: NaiveDate,
+    ) -> impl Future<Output = Result<History, String>> + Send;
+    /// Keeps daily bars fetched from IBKR.
+    fn keep_daily_bars(
+        &self,
+        instrument: u128,
+        bars: &[DailyBar],
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    /// Saves one AI call's row. Saving the same call again changes nothing.
+    fn save_call(
+        &self,
+        row: &store::ai::CallRow,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    /// One `ops.SystemEvent` row for Virtual.
+    fn record_event(
+        &self,
+        event: &str,
+        details: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    /// The bot's state, as the dashboard shows it (`trd.Bot.Status`).
+    fn bot_status(
+        &self,
+        bot: u128,
+        status: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// Everything the day keeps in the database: its own rows, the scanner's and the earnings job's, and the market data
+/// hub's bars.
+pub trait Store: DayStore + ScanStore + EarningsStore + Sink {}
+impl<T: DayStore + ScanStore + EarningsStore + Sink> Store for T {}
+
+/// The Gateway's market data session: IBKR's in the service ([`crate::day_ibkr::IbkrGateway`]), scripted in the
+/// tests.
+pub trait Gateway: Send + Sync + 'static {
+    type Feed: MarketDataFeed + HistorySource + ScannerSource + DailyHistory;
+    /// Opens a connection and checks it; why not, in words.
+    fn connect(&self) -> impl Future<Output = Result<Arc<Self::Feed>, String>> + Send;
+    /// Resolves once the connection is gone for good, with why: ibapi gave up reconnecting.
+    fn ended(&self, feed: &Arc<Self::Feed>) -> impl Future<Output = String> + Send;
+    /// This PC's clock against IBKR's, in milliseconds.
+    fn skew_ms(&self, feed: &Arc<Self::Feed>) -> impl Future<Output = Result<u64, String>> + Send;
+}
+
+/// Where the earnings calendar comes from: Alpha Vantage with the key stored in Settings, in the service.
+pub trait Earnings: Send + Sync + 'static {
+    type Source: EarningsSource;
+    /// The source, or why there is none today (no key stored).
+    fn source(&self) -> impl Future<Output = Result<Self::Source, String>> + Send;
+}
+
+/// The dashboard's alerts and health page.
+pub trait Notifier: Send + Sync + 'static {
+    /// Something that happened once (Doc 10, 10.9): `trading.virtual`, `ai_budget.virtual` or `summary.virtual`.
+    fn event(&self, key: &str, message: &str);
+    /// A health check's state (Doc 10, 10.5).
+    fn health(&self, check: Check, status: Status);
+}
+
+/// What the service's own checks last found, for the engine: the heartbeat's Database result and the Disk check's
+/// free space, each with when it was measured. The service's loops write them; the day reads them.
+#[derive(Clone)]
+pub struct Taps {
+    pub database: watch::Sender<Option<(Status, Instant)>>,
+    pub disk: watch::Sender<Option<(Decimal, Instant)>>,
+}
+
+impl Default for Taps {
+    fn default() -> Self {
+        Taps::new()
+    }
+}
+
+impl Taps {
+    pub fn new() -> Taps {
+        Taps {
+            database: watch::channel(None).0,
+            disk: watch::channel(None).0,
+        }
+    }
+
+    pub fn database(&self, s: Status) {
+        self.database.send_replace(Some((s, Instant::now())));
+    }
+
+    /// The free space, in percent.
+    pub fn disk(&self, free_pct: Decimal) {
+        self.disk.send_replace(Some((free_pct, Instant::now())));
+    }
+}
+
+/// The free space of a disk measurement, in percent to one decimal.
+pub fn free_pct(s: ops::disk::Space) -> Option<Decimal> {
+    if s.total == 0 {
+        return None;
+    }
+    let tenths = u128::from(s.free) * 1000 / u128::from(s.total);
+    Some(Decimal::new(i64::try_from(tenths).ok()?, 1))
+}
+
+/// How the day runs.
+#[derive(Debug, Clone)]
+pub struct DaySettings {
+    /// The AI calls' model and effort (Doc 6).
+    pub call: CallSettings,
+    pub times: calendar::Schedule,
+    pub hub: marketdata::Settings,
+    /// Abort the process after [`engine::supervisor::WATCHDOG_LIMIT`] without a beat from the engine's loop
+    /// (Doc 10, 10.6). Off in the tests, whose time is Tokio's.
+    pub watchdog: bool,
+}
+
+impl Default for DaySettings {
+    fn default() -> Self {
+        DaySettings {
+            call: CallSettings::doc6(),
+            times: calendar::Schedule::default(),
+            hub: marketdata::Settings::default(),
+            watchdog: false,
+        }
+    }
+}
+
+/// What the day is given.
+pub struct Deps<S, G, E, N> {
+    pub store: Arc<S>,
+    pub gateway: Arc<G>,
+    pub earnings: Arc<E>,
+    pub notify: Arc<N>,
+    /// The service's halts (RISK-4).
+    pub halts: watch::Receiver<HaltSet>,
+    pub taps: Taps,
+    pub now: Now,
+    pub settings: DaySettings,
+}
+
+/// The engine's clock in the loop: the time it is given, and Tokio's monotonic clock.
+#[derive(Clone)]
+pub struct DayClock {
+    now: Now,
+    start: Instant,
+}
+
+impl DayClock {
+    pub fn new(now: Now) -> DayClock {
+        DayClock {
+            now,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl driver::Clock for DayClock {
+    fn now(&self) -> DateTime<Utc> {
+        (self.now)()
+    }
+    fn mono(&self) -> Millis {
+        Millis::try_from(self.start.elapsed().as_millis()).unwrap_or(Millis::MAX)
+    }
+}
+
+/// The advisor, beating the watchdog while a call is out: an AI call is bounded by its own timeout (Doc 6), so the
+/// loop waiting on it isn't hung.
+pub struct Beating<A> {
+    inner: A,
+    beat: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl<A: Advisor> Advisor for Beating<A> {
+    fn ask(&mut self, call: &Call) -> impl Future<Output = Result<Answer, Failure>> + Send {
+        let beat = self.beat.clone();
+        let asked = self.inner.ask(call);
+        async move {
+            let ticker = beat.map(|b| {
+                tokio::spawn(async move {
+                    loop {
+                        b();
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                })
+            });
+            let r = asked.await;
+            if let Some(t) = ticker {
+                t.abort();
+            }
+            r
+        }
+    }
+}
+
+impl<A> Beating<A> {
+    pub fn inner(&self) -> &A {
+        &self.inner
+    }
+}
+
+/// What a step added, for the writer.
+#[derive(Debug, Clone)]
+enum Output {
+    Call(CallRecord),
+    Alert(String),
+    Report(DayReport),
+    Status(State),
+}
+
+/// The session on `date`, if the exchange has one and the calendar covers the date.
+fn session_on(cal: &Calendar, date: NaiveDate) -> Option<Session> {
+    cal.day(date).ok().and_then(|d| d.session().cloned())
+}
+
+/// The session before `date`, within the last two weeks.
+pub fn previous_session(cal: &Calendar, date: NaiveDate) -> Option<NaiveDate> {
+    (1..=14)
+        .map(|n| date - Span::days(n))
+        .find(|d| session_on(cal, *d).is_some())
+}
+
+/// Whether `now` is in the hours the day watches the Gateway closely: from the earnings fetch to an hour after the
+/// after-close work starts, on a trading day. Outside them a Gateway that's away (its nightly restart, a weekend)
+/// is only a warning on the dashboard, never a Telegram alert.
+pub fn watched_hours(cal: &Calendar, times: &calendar::Schedule, now: DateTime<Utc>) -> bool {
+    let Some(s) = session_on(cal, cal.exchange_date(now)) else {
+        return false;
+    };
+    let p = s.plan(times);
+    now >= p.scanner - EARNINGS_BEFORE_SCANNER && now < p.after_close + Span::hours(1)
+}
+
+/// Resolves once a stop is asked for, or once nobody can ask any more.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+/// Waits `d`, or less if asked to stop. True when asked to stop.
+async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = stopped(stop) => true,
+        () = tokio::time::sleep(d) => false,
+    }
+}
+
+/// A log line for something that goes on, at most every [`LOG_AGAIN`].
+#[derive(Default)]
+struct Quiet(Option<Instant>);
+
+impl Quiet {
+    fn due(&mut self) -> bool {
+        if self.0.is_none_or(|t| t.elapsed() >= LOG_AGAIN) {
+            self.0 = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
+/// Runs the Virtual day until `stop`, and gives the engine back at the end, or `None` if it never started.
+pub async fn run<S, G, E, N, A>(
+    deps: Deps<S, G, E, N>,
+    advisor: A,
+    mut stop: watch::Receiver<bool>,
+) -> Option<Engine<Beating<A>>>
+where
+    S: Store,
+    G: Gateway,
+    E: Earnings,
+    N: Notifier,
+    A: Advisor + 'static,
+{
+    let now = deps.now.clone();
+    let setup = wait_for_setup(deps.store.as_ref(), &now, &mut stop).await?;
+    info!(
+        event = "VIRTUAL_DAY_STARTED",
+        account = %uuid(setup.account_id),
+        bot = %uuid(setup.bot_id),
+        starting_cad = %setup.starting_cad,
+        spent_this_month_usd = %setup.spent_this_month_usd,
+        "the Virtual day is running"
+    );
+    let _ = deps
+        .store
+        .record_event(
+            "VIRTUAL_DAY_STARTED",
+            &json!({
+                "account": uuid(setup.account_id),
+                "bot": uuid(setup.bot_id),
+                "spentThisMonthUsd": setup.spent_this_month_usd.to_string(),
+            })
+            .to_string(),
+        )
+        .await;
+
+    // The watchdog (Doc 10, 10.6) on the PC's monotonic clock, beaten after every step and while an AI call is out.
+    let origin = std::time::Instant::now();
+    let mono = move || Millis::try_from(origin.elapsed().as_millis()).unwrap_or(Millis::MAX);
+    let supervisor: Arc<Mutex<Option<engine::supervisor::Supervisor>>> =
+        Arc::new(Mutex::new(deps.settings.watchdog.then(|| {
+            engine::supervisor::Supervisor::start(
+                mono,
+                engine::supervisor::WATCHDOG_LIMIT,
+                engine::supervisor::WATCHDOG_POLL,
+                |age| {
+                    error!(
+                        event = "WATCHDOG_ABORT",
+                        silent_ms = age,
+                        "the engine's loop hasn't gone round for over 60 s: aborting, so the service restarts"
+                    );
+                    std::process::abort();
+                },
+            )
+        })));
+    let beat: Option<Arc<dyn Fn() + Send + Sync>> = deps.settings.watchdog.then(|| {
+        let s = supervisor.clone();
+        let f: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(s) = s.lock().unwrap().as_ref() {
+                s.beat(mono());
+            }
+        });
+        f
+    });
+
+    let clock = DayClock::new(now.clone());
+    let settings = engine::engine::Settings {
+        account: AccountId::from_u128(setup.account_id),
+        bot: BotId::from_u128(setup.bot_id),
+        starting_cad: setup.starting_cad,
+        limits: setup.limits.clone(),
+        times: deps.settings.times,
+        budget: setup.budget,
+        call: deps.settings.call.clone(),
+        spent_this_month_usd: setup.spent_this_month_usd,
+    };
+    let advisor = Beating {
+        inner: advisor,
+        beat: beat.clone(),
+    };
+    let mut engine = match Engine::new(settings, advisor, now(), driver::Clock::mono(&clock)) {
+        Ok(e) => e,
+        Err(m) => {
+            error!(event = "VIRTUAL_DAY_FAILED", detail = %m, "the Virtual engine didn't start");
+            deps.notify.event(
+                "trading.virtual",
+                &format!("The Virtual engine didn't start: {m}"),
+            );
+            let _ = stop.wait_for(|s| *s).await;
+            return None;
+        }
+    };
+    // The engine's own health checks start healthy where nothing else reports them: the account's actor is the
+    // engine itself.
+    engine.report(
+        Check::Database,
+        Status::Healthy,
+        driver::Clock::mono(&clock),
+    );
+
+    let (in_tx, in_rx) = mpsc::channel::<Input>(INPUT_QUEUE);
+    let (shown_tx, shown_rx) = watch::channel(Shown {
+        entries_open: false,
+        halted: false,
+        state: State::Created,
+    });
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<Output>();
+    let (lines_tx, lines_rx) = watch::channel::<Vec<Symbol>>(fx_only());
+    let (feed_tx, feed_rx) = watch::channel::<Option<Arc<G::Feed>>>(None);
+
+    let observer = {
+        let out = out_tx.clone();
+        let (mut calls, mut alerts, mut reports) = (0usize, 0usize, 0usize);
+        let mut state = None;
+        let beat = beat.clone();
+        let started = now();
+        move |e: &Engine<Beating<A>>| {
+            if let Some(b) = &beat {
+                b();
+            }
+            for c in &e.calls()[calls..] {
+                let _ = out.send(Output::Call(c.clone()));
+            }
+            calls = e.calls().len();
+            // Today's events that were due before the day started are one alert, not one each: a restart in the
+            // evening would otherwise send a dozen.
+            let mut missed = Vec::new();
+            for a in &e.alerts()[alerts..] {
+                match missed_before(a, started) {
+                    Some(m) => missed.push(m),
+                    None => {
+                        let _ = out.send(Output::Alert(a.clone()));
+                    }
+                }
+            }
+            if !missed.is_empty() {
+                let _ = out.send(Output::Alert(started_late(started, &missed)));
+            }
+            alerts = e.alerts().len();
+            for r in &e.reports()[reports..] {
+                let _ = out.send(Output::Report(r.clone()));
+            }
+            reports = e.reports().len();
+            let s = e.bot().state();
+            if state != Some(s) {
+                state = Some(s);
+                let _ = out.send(Output::Status(s));
+            }
+        }
+    };
+    let driver = tokio::spawn(driver::run_observed(
+        engine,
+        deps.halts.clone(),
+        in_rx,
+        clock.clone(),
+        shown_tx,
+        observer,
+    ));
+    let writer = tokio::spawn(writer(
+        deps.store.clone(),
+        deps.notify.clone(),
+        setup.bot_id,
+        out_rx,
+    ));
+    let entries = tokio::spawn(watch_entries(shown_rx));
+    let market = tokio::spawn(market_data(
+        deps.gateway.clone(),
+        deps.store.clone(),
+        deps.notify.clone(),
+        deps.settings.clone(),
+        now.clone(),
+        in_tx.clone(),
+        lines_rx,
+        feed_tx,
+        stop.clone(),
+    ));
+    let poll = tokio::spawn(database_poll(
+        deps.store.clone(),
+        setup.clone(),
+        now.clone(),
+        in_tx.clone(),
+        lines_tx,
+        feed_rx.clone(),
+        stop.clone(),
+    ));
+    let jobs = tokio::spawn(morning_jobs(
+        deps.store.clone(),
+        deps.earnings.clone(),
+        deps.notify.clone(),
+        deps.settings.times,
+        now.clone(),
+        feed_rx,
+        stop.clone(),
+    ));
+    let health = tokio::spawn(pass_health(deps.taps.clone(), in_tx.clone(), stop.clone()));
+    drop(in_tx);
+    drop(out_tx);
+
+    let _ = stop.wait_for(|s| *s).await;
+    info!(
+        event = "VIRTUAL_DAY_STOPPING",
+        "the Virtual day is stopping"
+    );
+    // The watchdog first, so the time the stop takes is never mistaken for a hang.
+    drop(supervisor.lock().unwrap().take());
+    for t in [&poll, &jobs, &health] {
+        t.abort();
+    }
+    let _ = tokio::time::timeout(STOP_GRACE, market).await;
+    let (_, _, _) = (poll.await, jobs.await, health.await);
+    // Every sender of the engine's inputs is gone now, so its loop ends and gives the engine back.
+    let mut engine = match driver.await {
+        Ok(e) => e,
+        Err(e) => {
+            error!(event = "VIRTUAL_DAY_FAILED", detail = %e, "the engine's loop ended with a fault");
+            return None;
+        }
+    };
+    engine.shutdown(now());
+    entries.abort();
+    if tokio::time::timeout(STOP_GRACE, writer).await.is_err() {
+        warn!(
+            event = "VIRTUAL_DAY_UNSAVED",
+            "some of the day's rows weren't saved before the stop"
+        );
+    }
+    let _ = tokio::time::timeout(
+        STOP_GRACE,
+        deps.store
+            .bot_status(setup.bot_id, engine.bot().state().db_name()),
+    )
+    .await;
+    info!(event = "VIRTUAL_DAY_STOPPED", "the Virtual day stopped");
+    Some(engine)
+}
+
+/// An engine alert about one of today's events that was due before `started` (the schedule's catch-up on a late
+/// start): the event's code and what happened to it, such as `MORNING ran late`. `None` for any other alert.
+pub fn missed_before(alert: &str, started: DateTime<Utc>) -> Option<String> {
+    let (code, rest, what) = if let Some((code, rest)) = alert.split_once(" ran late: due at ") {
+        (code, rest.split_once(", run at ")?.0, "ran late")
+    } else {
+        let (code, rest) = alert.split_once(" due at ")?;
+        (
+            code,
+            rest.strip_suffix(" was skipped: too late to run")?,
+            "skipped",
+        )
+    };
+    if code.is_empty()
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    let due = chrono::NaiveDateTime::parse_from_str(rest, "%Y-%m-%d %H:%M:%S%.f UTC")
+        .ok()?
+        .and_utc();
+    (due < started).then(|| format!("{code} {what}"))
+}
+
+/// The one alert for today's events missed before a start.
+fn started_late(started: DateTime<Utc>, missed: &[String]) -> String {
+    let at = started.with_timezone(&chrono_tz::America::New_York);
+    format!(
+        "the engine started at {} New York time, after {} of today's events were due: {}",
+        at.format("%-I:%M %p"),
+        missed.len(),
+        missed.join(", ")
+    )
+}
+
+fn uuid(id: u128) -> String {
+    uuid::Uuid::from_u128(id).to_string()
+}
+
+fn fx_only() -> Vec<Symbol> {
+    vec![Symbol::new(FX).expect("USD.CAD is a symbol")]
+}
+
+/// Reads the account until it is there. `None` when asked to stop first.
+async fn wait_for_setup<S: DayStore>(
+    store: &S,
+    now: &Now,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<Setup> {
+    let mut missing = Quiet::default();
+    let mut failing = Quiet::default();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match store.setup(now()).await {
+            Ok(Some(s)) => return Some(s),
+            Ok(None) => {
+                if missing.due() {
+                    warn!(
+                        event = "VIRTUAL_NOT_SET_UP",
+                        "there is no Virtual account yet: run tradingctl account add-virtual"
+                    );
+                }
+                backoff = Duration::from_secs(60);
+            }
+            Err(e) => {
+                if failing.due() {
+                    warn!(event = "VIRTUAL_SETUP_UNREADABLE", detail = %e, "can't read the Virtual account yet");
+                }
+                backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);
+            }
+        }
+        if pause(stop, backoff).await {
+            return None;
+        }
+    }
+}
+
+/// Saves what the engine's steps added, in order, trying again while the database is away; and passes the alerts
+/// and the summary on at once. Ends once the engine's loop has ended and everything is saved.
+async fn writer<S: Store, N: Notifier>(
+    store: Arc<S>,
+    notify: Arc<N>,
+    bot_id: u128,
+    mut rx: mpsc::UnboundedReceiver<Output>,
+) {
+    let mut pending: VecDeque<Output> = VecDeque::new();
+    let mut open = true;
+    let mut failing = Quiet::default();
+    loop {
+        if open {
+            let next = if pending.is_empty() {
+                rx.recv().await
+            } else {
+                tokio::select! {
+                    o = rx.recv() => o,
+                    () = tokio::time::sleep(RETRY_EVERY) => {
+                        flush(&store, bot_id, &mut pending, &mut failing).await;
+                        continue;
+                    }
+                }
+            };
+            match next {
+                Some(o) => {
+                    tell(notify.as_ref(), &o);
+                    pending.push_back(o);
+                }
+                None => open = false,
+            }
+        }
+        flush(&store, bot_id, &mut pending, &mut failing).await;
+        if !open {
+            if pending.is_empty() {
+                return;
+            }
+            tokio::time::sleep(RETRY_EVERY).await;
+        }
+    }
+}
+
+/// The alerts and the summary, the moment a step adds them.
+fn tell<N: Notifier>(notify: &N, o: &Output) {
+    match o {
+        Output::Alert(text) => {
+            warn!(event = "TRADING_ALERT", detail = %text, "the Virtual engine's alert");
+            let key = if text.starts_with("ai_budget:") {
+                "ai_budget.virtual"
+            } else {
+                "trading.virtual"
+            };
+            notify.event(key, &format!("Virtual: {text}"));
+        }
+        Output::Report(r) => {
+            info!(event = "DAY_REVIEWED", session = %r.session, differences = r.differences.len(), "after-close review");
+            notify.event("summary.virtual", &r.summary);
+            if !r.differences.is_empty() {
+                notify.event(
+                    "trading.virtual",
+                    &format!(
+                        "Virtual's reconciliation after the close found differences: {}",
+                        r.differences.join("; ")
+                    ),
+                );
+            }
+        }
+        Output::Status(s) => {
+            info!(
+                event = "BOT_STATE",
+                state = s.db_name(),
+                "the Virtual bot's state"
+            );
+        }
+        Output::Call(c) => {
+            info!(
+                event = "AI_CALL",
+                purpose = c.purpose.db_name(),
+                outcome = c.outcome,
+                cost_usd = %c.cost_usd,
+                attempt = c.attempt,
+                "an AI call ended"
+            );
+        }
+    }
+}
+
+/// Saves the pending rows in order, stopping at the first failure so nothing is saved out of order.
+async fn flush<S: Store>(
+    store: &Arc<S>,
+    bot_id: u128,
+    pending: &mut VecDeque<Output>,
+    failing: &mut Quiet,
+) {
+    while let Some(o) = pending.front() {
+        let r = match o {
+            Output::Call(c) => {
+                let id = call_id(c, bot_id);
+                store.save_call(&call_row(c, id, bot_id, ENV)).await
+            }
+            Output::Report(r) => {
+                let details = json!({
+                    "session": r.session.to_string(),
+                    "differences": r.differences,
+                    "equityCad": r.snapshot.equity_cad.round_dp(2).to_string(),
+                    "summary": r.summary,
+                    "auditAnchor": { "seq": r.anchor.0, "hash": r.anchor.1 },
+                });
+                store
+                    .record_event("DAY_REVIEWED", &details.to_string())
+                    .await
+            }
+            Output::Status(s) => store.bot_status(bot_id, s.db_name()).await,
+            Output::Alert(_) => Ok(()),
+        };
+        match r {
+            Ok(()) => {
+                failing.reset();
+                pending.pop_front();
+            }
+            Err(e) => {
+                if failing.due() {
+                    warn!(
+                        event = "DAY_SAVE_FAILED",
+                        detail = %e,
+                        waiting = pending.len(),
+                        "the Virtual day's rows wait for the database"
+                    );
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// A call's row id, the same every time the same call is saved, so a retry after a lost answer changes nothing:
+/// from the bot, the purpose, the start and the attempt.
+pub fn call_id(c: &CallRecord, bot_id: u128) -> u128 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bot_id.to_be_bytes());
+    h.update(c.purpose.db_name().as_bytes());
+    h.update(c.at.timestamp_micros().to_be_bytes());
+    h.update([c.attempt]);
+    h.update(c.request_hash);
+    let d = h.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d[..16]);
+    // A version-4 shape, so it reads as a GUID like the others.
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    u128::from_be_bytes(b)
+}
+
+/// Logs each change of whether Virtual's entries are open.
+async fn watch_entries(mut shown: watch::Receiver<Shown>) {
+    let mut last: Option<(bool, bool)> = None;
+    while shown.changed().await.is_ok() {
+        let s = *shown.borrow_and_update();
+        let now = (s.entries_open, s.halted);
+        if last != Some(now) {
+            last = Some(now);
+            info!(
+                event = "VIRTUAL_ENTRIES",
+                open = s.entries_open,
+                halted = s.halted,
+                state = s.state.db_name(),
+                "Virtual's entries"
+            );
+        }
+    }
+}
+
+/// The hub's clock: the time, and whether the exchange is in regular hours.
+fn hub_clock(now: Now) -> marketdata::Clock {
+    let cal = Calendar::nyse();
+    Arc::new(move || {
+        let t = now();
+        let open =
+            session_on(&cal, cal.exchange_date(t)).is_some_and(|s| t >= s.open && t < s.close);
+        (t.timestamp_millis(), open)
+    })
+}
+
+/// The skew as the Clock check reports it (RISK-3): degraded over 1 s, down over 2 s.
+pub fn skew_status(ms: u64) -> Status {
+    if ms > 2_000 {
+        Status::Down(format!("{ms} ms of skew against IBKR's clock"))
+    } else if ms > 1_000 {
+        Status::Degraded(format!("{ms} ms of skew against IBKR's clock"))
+    } else {
+        Status::Healthy
+    }
+}
+
+/// What the engine gets for one of the hub's events. USD.CAD's quotes are the rate; the hub's health stays down
+/// until the first one, so nothing is sized at a rate nobody knows.
+struct Bridge {
+    fx_seen: bool,
+}
+
+impl Bridge {
+    fn input(&mut self, e: HubEvent) -> Option<Input> {
+        match e {
+            HubEvent::Quote(q) if q.symbol.as_str() == FX => {
+                if q.bid <= Decimal::ZERO || q.ask < q.bid {
+                    return None;
+                }
+                self.fx_seen = true;
+                Some(Input::Fx {
+                    mid: (q.bid + q.ask) / Decimal::TWO,
+                    ask: q.ask,
+                })
+            }
+            HubEvent::Quote(q) => Some(Input::Quote(q)),
+            HubEvent::Bar(b) if b.symbol.as_str() == FX => None,
+            HubEvent::Bar(b) => Some(Input::Bar(b)),
+            HubEvent::Stale(s) if s.as_str() == FX => None,
+            HubEvent::Stale(s) => Some(Input::Stale(s)),
+            HubEvent::Health(Status::Healthy) if !self.fx_seen => Some(Input::Report(
+                Check::MarketData,
+                Status::Down(
+                    "no USD.CAD quote yet, so there is no rate to size entries with".into(),
+                ),
+            )),
+            HubEvent::Health(s) => Some(Input::Report(Check::MarketData, s)),
+        }
+    }
+}
+
+/// The Gateway's market data session, connected again whenever it ends, with the hub on it.
+#[allow(clippy::too_many_arguments)]
+async fn market_data<G: Gateway, S: Store, N: Notifier>(
+    gateway: Arc<G>,
+    store: Arc<S>,
+    notify: Arc<N>,
+    settings: DaySettings,
+    now: Now,
+    inputs: mpsc::Sender<Input>,
+    mut lines: watch::Receiver<Vec<Symbol>>,
+    feed_tx: watch::Sender<Option<Arc<G::Feed>>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let cal = Calendar::nyse();
+    let mut bridge = Bridge { fx_seen: false };
+    let mut backoff = Duration::from_secs(1);
+    let mut refused = Quiet::default();
+    // Reports the Gateway away: down for the engine; for the health page, down in the watched hours and a warning
+    // outside them.
+    let away = |why: &str| {
+        let t = now();
+        let text = format!("IB Gateway's market data session isn't connected: {why}");
+        let page = if watched_hours(&cal, &settings.times, t) {
+            Status::Down(text.clone())
+        } else {
+            Status::Degraded(format!("{text} (outside market hours)"))
+        };
+        notify.health(Check::MarketData, page);
+        notify.health(
+            Check::Clock,
+            Status::Degraded("not measured: IB Gateway isn't connected".into()),
+        );
+        Input::Report(Check::MarketData, Status::Down(text))
+    };
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let connected = tokio::select! {
+            biased;
+            () = stopped(&mut stop) => return,
+            c = gateway.connect() => c,
+        };
+        let feed = match connected {
+            Ok(f) => f,
+            Err(e) => {
+                if refused.due() {
+                    warn!(event = "GATEWAY_UNAVAILABLE", detail = %e, "can't open the market data session; trying again");
+                }
+                let _ = inputs.send(away(&e)).await;
+                // Down is said again every couple of seconds while waiting, so the checks stay current.
+                let until = Instant::now() + backoff;
+                while Instant::now() < until {
+                    let left = until
+                        .saturating_duration_since(Instant::now())
+                        .min(HEALTH_EVERY);
+                    if pause(&mut stop, left).await {
+                        return;
+                    }
+                    let _ = inputs.send(away(&e)).await;
+                }
+                backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);
+                continue;
+            }
+        };
+        backoff = Duration::from_secs(1);
+        refused.reset();
+        info!(
+            event = "GATEWAY_CONNECTED",
+            "the market data session is open"
+        );
+        feed_tx.send_replace(Some(feed.clone()));
+        let (hub_tx, mut hub_rx) = mpsc::channel(8192);
+        let (handle, hub) = marketdata::start(
+            feed.clone(),
+            feed.clone(),
+            store.clone(),
+            settings.hub,
+            hub_clock(now.clone()),
+            hub_tx,
+        );
+        let first = lines.borrow_and_update().clone();
+        follow(&handle, first, notify.as_ref()).await;
+        let mut skew = tokio::time::interval(SKEW_EVERY);
+        skew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let ended = gateway.ended(&feed);
+        tokio::pin!(ended);
+        let why = loop {
+            tokio::select! {
+                biased;
+                () = stopped(&mut stop) => break None,
+                why = &mut ended => break Some(why),
+                changed = lines.changed() => {
+                    if changed.is_err() {
+                        break None;
+                    }
+                    let l = lines.borrow_and_update().clone();
+                    follow(&handle, l, notify.as_ref()).await;
+                }
+                e = hub_rx.recv() => {
+                    let Some(e) = e else { break Some("the market data hub stopped".into()) };
+                    if let HubEvent::Health(s) = &e {
+                        let page = match s {
+                            Status::Down(m) if !watched_hours(&cal, &settings.times, now()) => {
+                                Status::Degraded(format!("{m} (outside market hours)"))
+                            }
+                            other => other.clone(),
+                        };
+                        notify.health(Check::MarketData, page);
+                    }
+                    if let Some(i) = bridge.input(e)
+                        && inputs.send(i).await.is_err()
+                    {
+                        break None;
+                    }
+                }
+                _ = skew.tick() => match gateway.skew_ms(&feed).await {
+                    Ok(ms) => {
+                        notify.health(Check::Clock, skew_status(ms));
+                        let _ = inputs.send(Input::Skew(ms)).await;
+                    }
+                    Err(e) => {
+                        warn!(event = "CLOCK_UNMEASURED", detail = %e, "can't read IBKR's clock");
+                        notify.health(Check::Clock, Status::Degraded(format!("not measured: {e}")));
+                    }
+                },
+            }
+        };
+        feed_tx.send_replace(None);
+        drop(handle);
+        if tokio::time::timeout(STOP_GRACE, hub).await.is_err() {
+            warn!(
+                event = "HUB_STOP_SLOW",
+                "the market data hub didn't stop in time"
+            );
+        }
+        let Some(why) = why else { return };
+        warn!(event = "GATEWAY_LOST", detail = %why, "the market data session ended; connecting again");
+        let _ = inputs.send(away(&why)).await;
+        if pause(&mut stop, backoff).await {
+            return;
+        }
+    }
+}
+
+/// Tells the hub the lines the approvals need.
+async fn follow<N: Notifier>(handle: &marketdata::Handle, symbols: Vec<Symbol>, notify: &N) {
+    match handle.universe(symbols).await {
+        Ok(f) => {
+            if !(f.added.is_empty() && f.removed.is_empty() && f.refused.is_empty()) {
+                info!(
+                    event = "LINES_CHANGED",
+                    added = ?f.added.iter().map(Symbol::as_str).collect::<Vec<_>>(),
+                    removed = ?f.removed.iter().map(Symbol::as_str).collect::<Vec<_>>(),
+                    refused = ?f.refused,
+                    "the market data lines follow the approvals"
+                );
+            }
+            for (s, why) in f.refused {
+                notify.event(
+                    "trading.virtual",
+                    &format!("IB Gateway refused {s}'s prices: {why}"),
+                );
+            }
+        }
+        Err(e) => {
+            warn!(event = "TOO_MANY_LINES", detail = %e, "the approvals need more lines than the hub allows");
+            notify.event("trading.virtual", &format!("Too many approved stocks: {e}"));
+        }
+    }
+}
+
+/// Each stock's history, loaded once a session.
+struct Loaded {
+    session: NaiveDate,
+    /// Whether the daily bars reach the last session; false while they wait for IBKR.
+    complete: bool,
+    last_try: Option<Instant>,
+}
+
+/// The day's view of the database: approvals and limits every [`POLL_EVERY`], earnings dates and corporate actions
+/// every [`SLOW_POLL_EVERY`] and when the approvals change, and each watched stock's history once a session.
+async fn database_poll<S: Store, F: DailyHistory>(
+    store: Arc<S>,
+    setup: Setup,
+    now: Now,
+    inputs: mpsc::Sender<Input>,
+    lines: watch::Sender<Vec<Symbol>>,
+    feed: watch::Receiver<Option<Arc<F>>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let cal = Calendar::nyse();
+    let mut approvals: Option<Vec<Watched>> = None;
+    let mut limits: Option<Limits> = Some(setup.limits.clone());
+    let mut loaded: BTreeMap<Symbol, Loaded> = BTreeMap::new();
+    let mut slow_at: Option<Instant> = None;
+    let mut failing = Quiet::default();
+    loop {
+        let t = now();
+        let today = cal.exchange_date(t);
+        // The session the engine works on: today's, else the next one.
+        let day = if session_on(&cal, today).is_some() {
+            today
+        } else {
+            cal.next_session(today).map_or(today, |s| s.date)
+        };
+        let mut problems = Vec::new();
+        let mut changed = false;
+        match store.universe(setup.bot_id, day).await {
+            Ok(list) => {
+                if approvals.as_ref() != Some(&list) {
+                    changed = true;
+                    let a: Vec<Approval> = list.iter().map(|w| w.approval.clone()).collect();
+                    info!(
+                        event = "UNIVERSE_READ",
+                        approvals = a.len(),
+                        "Virtual's approvals in force"
+                    );
+                    if inputs.send(Input::Universe(a)).await.is_err() {
+                        return;
+                    }
+                    let mut l: Vec<Symbol> = watched(&list, day).into_keys().collect();
+                    l.extend(fx_only());
+                    lines.send_replace(l);
+                    approvals = Some(list);
+                }
+            }
+            Err(e) => problems.push(format!("approvals: {e}")),
+        }
+        match store.limits(setup.account_id).await {
+            Ok(Some(l)) if limits.as_ref() != Some(&l) => {
+                info!(event = "LIMITS_READ", "Virtual's limits in effect changed");
+                limits = Some(l.clone());
+                if inputs.send(Input::Limits(l)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => problems.push(format!("limits: {e}")),
+        }
+        let w = approvals
+            .as_ref()
+            .map(|a| watched(a, day))
+            .unwrap_or_default();
+        if changed || slow_at.is_none_or(|s| s.elapsed() >= SLOW_POLL_EVERY) {
+            let ids: Vec<u128> = w.values().copied().collect();
+            let mut ok = true;
+            match store.earnings(&ids, day).await {
+                Ok(by) => {
+                    for (s, id) in &w {
+                        let r = by.get(id).cloned().unwrap_or_default();
+                        if inputs.send(Input::Earnings(s.clone(), r)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    ok = false;
+                    problems.push(format!("earnings dates: {e}"));
+                }
+            }
+            match store.actions(day - Span::days(30)).await {
+                Ok(a) => {
+                    if inputs.send(Input::Actions(a)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    ok = false;
+                    problems.push(format!("corporate actions: {e}"));
+                }
+            }
+            if ok {
+                slow_at = Some(Instant::now());
+            }
+        }
+        let current = feed.borrow().clone();
+        for (s, id) in &w {
+            let due = match loaded.get(s) {
+                None => true,
+                Some(l) if l.session != day => true,
+                Some(l) => {
+                    !l.complete
+                        && current.is_some()
+                        && l.last_try.is_none_or(|t| t.elapsed() >= HISTORY_RETRY)
+                }
+            };
+            if !due {
+                continue;
+            }
+            match load_history(store.as_ref(), current.as_deref(), &cal, s, *id, day).await {
+                Ok((h, complete, tried)) => {
+                    let was = loaded.get(s).map(|l| (l.session, l.complete));
+                    if was != Some((day, complete)) {
+                        let daily = h.daily.into_iter().map(|(_, b)| b).collect();
+                        if inputs
+                            .send(Input::History {
+                                symbol: s.clone(),
+                                daily,
+                                volumes: h.volumes,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let last_try = if tried {
+                        Some(Instant::now())
+                    } else {
+                        loaded.get(s).and_then(|l| l.last_try)
+                    };
+                    loaded.insert(
+                        s.clone(),
+                        Loaded {
+                            session: day,
+                            complete,
+                            last_try,
+                        },
+                    );
+                }
+                Err(e) => problems.push(format!("{s}'s history: {e}")),
+            }
+        }
+        loaded.retain(|s, _| w.contains_key(s));
+        if problems.is_empty() {
+            failing.reset();
+        } else if failing.due() {
+            warn!(event = "DAY_READ_FAILED", detail = %problems.join("; "), "the Virtual day couldn't read everything");
+        }
+        if pause(&mut stop, POLL_EVERY).await {
+            return;
+        }
+    }
+}
+
+/// The stocks an approval in force on `day` lets the bot watch, with their instruments.
+fn watched(list: &[Watched], day: NaiveDate) -> BTreeMap<Symbol, u128> {
+    list.iter()
+        .filter(|w| w.approval.in_force(day) && w.approval.can_monitor)
+        .map(|w| (w.approval.symbol.clone(), w.instrument_id))
+        .collect()
+}
+
+/// A stock's history for `day`, with daily bars fetched from IBKR when the database lacks them: the history, whether
+/// its daily bars reach the last session, and whether IBKR was asked.
+async fn load_history<S: Store, F: DailyHistory>(
+    store: &S,
+    feed: Option<&F>,
+    cal: &Calendar,
+    s: &Symbol,
+    id: u128,
+    day: NaiveDate,
+) -> Result<(History, bool, bool), String> {
+    let last = previous_session(cal, day);
+    let enough =
+        |h: &History| h.daily.len() >= MIN_DAILY && h.daily.last().map(|(d, _)| *d) >= last;
+    let h = store.history(s, id, day).await?;
+    if enough(&h) {
+        return Ok((h, true, false));
+    }
+    let Some(feed) = feed else {
+        return Ok((h, false, false));
+    };
+    match feed.daily_bars(s, DAILY_SESSIONS).await {
+        Ok(bars) => {
+            let bars: Vec<DailyBar> = bars.into_iter().filter(|b| b.date < day).collect();
+            DayStore::keep_daily_bars(store, id, &bars).await?;
+            let h = store.history(s, id, day).await?;
+            let complete = enough(&h);
+            info!(
+                event = "HISTORY_FETCHED",
+                symbol = s.as_str(),
+                daily = h.daily.len(),
+                complete,
+                "daily bars from IBKR"
+            );
+            Ok((h, complete, true))
+        }
+        Err(e) => {
+            warn!(event = "HISTORY_UNAVAILABLE", symbol = s.as_str(), detail = %e, "no daily bars from IBKR yet");
+            Ok((h, false, true))
+        }
+    }
+}
+
+/// The 8:00 earnings fetch and the 8:30 scanner, once each trading day.
+async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + DailyHistory>(
+    store: Arc<S>,
+    earnings: Arc<E>,
+    notify: Arc<N>,
+    times: calendar::Schedule,
+    now: Now,
+    feed: watch::Receiver<Option<Arc<F>>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let cal = Calendar::nyse();
+    let mut fetched: Option<NaiveDate> = None;
+    let mut scanned: Option<NaiveDate> = None;
+    let mut warned: Option<NaiveDate> = None;
+    loop {
+        let t = now();
+        let day = cal.exchange_date(t);
+        if let Some(session) = session_on(&cal, day) {
+            let p = session.plan(&times);
+            if fetched != Some(day) && t >= p.scanner - EARNINGS_BEFORE_SCANNER && t < p.close {
+                fetched = Some(day);
+                match earnings.source().await {
+                    Ok(src) => {
+                        let f = marketdata::earnings::fetch(store.as_ref(), &src).await;
+                        match &f.error {
+                            None => info!(
+                                event = "EARNINGS_FETCHED",
+                                rows = f.rows,
+                                kept = f.kept,
+                                new = f.new,
+                                "the earnings calendar"
+                            ),
+                            Some(e) => {
+                                warn!(event = "EARNINGS_FETCH_FAILED", detail = %e, "the earnings calendar")
+                            }
+                        }
+                        if f.alert {
+                            notify.event(
+                                "trading.virtual",
+                                "The earnings calendar couldn't be fetched two days running, so held stocks may have \
+                                 stale dates. Enter them by hand on the Scanner page.",
+                            );
+                        }
+                    }
+                    Err(why) => {
+                        info!(event = "EARNINGS_SKIPPED", detail = %why, "no earnings fetch today")
+                    }
+                }
+            }
+            if scanned != Some(day) && t >= p.scanner && t < p.hold_or_exit {
+                let current = feed.borrow().clone();
+                match current {
+                    Some(f) => {
+                        let r = marketdata::scanner::run(
+                            store.as_ref(),
+                            f.as_ref(),
+                            f.as_ref(),
+                            &cal,
+                            day,
+                        )
+                        .await;
+                        info!(
+                            event = "SCANNER_RAN",
+                            summary = %r.summary(),
+                            errors = ?r.errors,
+                            "the morning's list for your approval"
+                        );
+                        if r.no_list() {
+                            if t >= p.morning_evaluation && warned != Some(day) {
+                                warned = Some(day);
+                                notify.event(
+                                    "trading.virtual",
+                                    &format!("No scanner list today: {}", r.summary()),
+                                );
+                            }
+                        } else {
+                            scanned = Some(day);
+                        }
+                    }
+                    None => {
+                        if t >= p.morning_evaluation && warned != Some(day) {
+                            warned = Some(day);
+                            notify.event(
+                                "trading.virtual",
+                                "No scanner list yet today: IB Gateway's market data session isn't connected. \
+                                 Standing approvals still trade.",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if pause(&mut stop, JOBS_EVERY).await {
+            return;
+        }
+    }
+}
+
+/// The service's Database and Disk checks, passed on to the engine while they are fresh.
+async fn pass_health(taps: Taps, inputs: mpsc::Sender<Input>, mut stop: watch::Receiver<bool>) {
+    let (db, disk) = (taps.database.subscribe(), taps.disk.subscribe());
+    loop {
+        let d = db.borrow().clone();
+        if let Some((s, at)) = d
+            && at.elapsed() < DATABASE_FRESH
+            && inputs
+                .send(Input::Report(Check::Database, s))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        let k = *disk.borrow();
+        if let Some((pct, at)) = k
+            && at.elapsed() < DISK_FRESH
+            && inputs.send(Input::Disk(pct)).await.is_err()
+        {
+            return;
+        }
+        if pause(&mut stop, HEALTH_EVERY).await {
+            return;
+        }
+    }
+}
+
+/// The stocks whose prices the approvals need, for the logs.
+pub fn line_names(lines: &[Symbol]) -> BTreeSet<String> {
+    lines.iter().map(|s| s.as_str().to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use chrono_tz::America::New_York;
+
+    fn et(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
+        New_York
+            .with_ymd_and_hms(y, m, d, h, min, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn the_events_missed_before_a_start_are_told_apart_from_the_day_s_other_alerts() {
+        let started = Utc.with_ymd_and_hms(2026, 12, 2, 0, 23, 44).unwrap();
+        assert_eq!(
+            missed_before(
+                "SCANNER due at 2026-12-01 13:30:00 UTC was skipped: too late to run",
+                started
+            )
+            .as_deref(),
+            Some("SCANNER skipped")
+        );
+        assert_eq!(
+            missed_before(
+                "AFTER_CLOSE ran late: due at 2026-12-01 21:05:00 UTC, run at 2026-12-02 00:23:44.888939327 UTC",
+                started
+            )
+            .as_deref(),
+            Some("AFTER_CLOSE ran late")
+        );
+        // Due after the start: the PC slept or the loop stalled while running, which is worth its own alert.
+        assert_eq!(
+            missed_before(
+                "HOURLY_2 due at 2026-12-02 15:00:00 UTC was skipped: too late to run",
+                started
+            ),
+            None
+        );
+        for other in [
+            "ai: the DAILY_REVIEW call failed (HTTP_ERROR): not sent",
+            "ai_budget: 50% of the cap, USD 15 of 30",
+            "due at 2026-12-01 13:30:00 UTC was skipped: too late to run",
+            "SCANNER due at yesterday was skipped: too late to run",
+        ] {
+            assert_eq!(missed_before(other, started), None, "{other}");
+        }
+        assert_eq!(
+            started_late(
+                started,
+                &["SCANNER skipped".into(), "CLOSE ran late".into()]
+            ),
+            "the engine started at 7:23 PM New York time, after 2 of today's events were due: SCANNER skipped, CLOSE ran late"
+        );
+    }
+
+    #[test]
+    fn the_watched_hours_run_from_the_earnings_fetch_to_an_hour_after_the_close_work() {
+        let cal = Calendar::nyse();
+        let t = calendar::Schedule::default();
+        assert!(!watched_hours(&cal, &t, et(2026, 12, 1, 7, 59)));
+        assert!(watched_hours(&cal, &t, et(2026, 12, 1, 8, 0)));
+        assert!(watched_hours(&cal, &t, et(2026, 12, 1, 17, 4)));
+        assert!(!watched_hours(&cal, &t, et(2026, 12, 1, 17, 5)));
+        assert!(
+            !watched_hours(&cal, &t, et(2026, 12, 5, 10, 0)),
+            "a Saturday"
+        );
+        // 24 December closes at 1:00 PM: the after-close work at 1:05, watched until 2:05.
+        assert!(watched_hours(&cal, &t, et(2026, 12, 24, 14, 4)));
+        assert!(!watched_hours(&cal, &t, et(2026, 12, 24, 14, 5)));
+        assert!(
+            !watched_hours(&cal, &t, et(2026, 12, 25, 10, 0)),
+            "Christmas"
+        );
+    }
+
+    #[test]
+    fn the_session_before_skips_weekends_and_holidays() {
+        let cal = Calendar::nyse();
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        assert_eq!(previous_session(&cal, d(12, 1)), Some(d(11, 30)));
+        assert_eq!(previous_session(&cal, d(11, 30)), Some(d(11, 27)));
+        assert_eq!(previous_session(&cal, d(12, 28)), Some(d(12, 24)));
+    }
+
+    #[test]
+    fn skew_is_degraded_over_a_second_and_down_over_two() {
+        assert_eq!(skew_status(1_000), Status::Healthy);
+        assert!(matches!(skew_status(1_001), Status::Degraded(_)));
+        assert!(matches!(skew_status(2_000), Status::Degraded(_)));
+        assert!(matches!(skew_status(2_001), Status::Down(_)));
+    }
+
+    #[test]
+    fn free_space_in_percent_to_a_tenth() {
+        let s = |free, total| ops::disk::Space { free, total };
+        assert_eq!(free_pct(s(48, 100)), Some(Decimal::new(480, 1)));
+        assert_eq!(free_pct(s(1, 3)), Some(Decimal::new(333, 1)));
+        assert_eq!(free_pct(s(0, 0)), None);
+    }
+
+    #[test]
+    fn usd_cad_is_the_rate_and_the_feed_waits_for_it() {
+        let mut b = Bridge { fx_seen: false };
+        let q = |s: &str, bid: &str, ask: &str| domain::Quote {
+            symbol: Symbol::new(s).unwrap(),
+            bid: bid.parse().unwrap(),
+            ask: ask.parse().unwrap(),
+            bid_size: Decimal::ONE,
+            ask_size: Decimal::ONE,
+            last: None,
+            at: et(2026, 12, 1, 9, 0),
+            label: domain::PriceLabel::Live,
+        };
+        assert!(matches!(
+            b.input(HubEvent::Health(Status::Healthy)),
+            Some(Input::Report(Check::MarketData, Status::Down(_)))
+        ));
+        assert!(
+            b.input(HubEvent::Quote(q(FX, "0", "1.40"))).is_none(),
+            "no bid is no rate"
+        );
+        match b.input(HubEvent::Quote(q(FX, "1.3998", "1.4002"))) {
+            Some(Input::Fx { mid, ask }) => {
+                assert_eq!(
+                    (mid, ask),
+                    ("1.4000".parse().unwrap(), "1.4002".parse().unwrap())
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            b.input(HubEvent::Health(Status::Healthy)),
+            Some(Input::Report(Check::MarketData, Status::Healthy))
+        ));
+        assert!(matches!(
+            b.input(HubEvent::Quote(q("AAPL", "190", "190.02"))),
+            Some(Input::Quote(_))
+        ));
+        assert!(b.input(HubEvent::Stale(Symbol::new(FX).unwrap())).is_none());
+    }
+
+    #[test]
+    fn a_call_s_row_id_is_the_same_every_time_and_differs_between_calls() {
+        let at = et(2026, 12, 1, 9, 0);
+        let rec = |attempt: u8| CallRecord {
+            purpose: ai::Purpose::Morning,
+            at,
+            finished: Some(at),
+            attempt,
+            outcome: "OK",
+            cost_usd: Decimal::ZERO,
+            trigger: String::new(),
+            model_requested: "claude-opus-5-5".into(),
+            effort: "medium".into(),
+            request_hash: [1; 32],
+            request_json: None,
+            exchange: None,
+            note: None,
+        };
+        assert_eq!(call_id(&rec(1), 9), call_id(&rec(1), 9));
+        assert_ne!(call_id(&rec(1), 9), call_id(&rec(2), 9));
+        assert_ne!(call_id(&rec(1), 9), call_id(&rec(1), 10));
+        let u = uuid::Uuid::from_u128(call_id(&rec(1), 9));
+        assert_eq!(u.get_version_num(), 4);
+    }
+}

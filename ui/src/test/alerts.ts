@@ -78,6 +78,7 @@ const LABELS: [string, string, string][] = [
   ['anthropic_api_key', 'Anthropic API key', 'The AI’s calls (Doc 6). Without it, the AI stays off.'],
   ['telegram_bot_token', 'Telegram bot token', 'Alerts on your phone, and /status and /halt. Without it, alerts stay on the dashboard.'],
   ['healthchecks_ping_url', 'healthchecks.io ping URL', 'The heartbeat that emails you when the service goes quiet. Without it, there is no heartbeat.'],
+  ['alphavantage_api_key', 'Alpha Vantage API key', 'The earnings calendar each morning (Doc 8, 8.11). Without it, no new earnings dates are fetched.'],
 ]
 
 function secretsView(): SecretsView {

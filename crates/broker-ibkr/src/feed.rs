@@ -178,6 +178,39 @@ impl IbkrFeed {
         &self.client
     }
 
+    /// Whether the connection is still usable: false once ibapi gave up reconnecting, or was shut down.
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
+
+    /// Resolves once ibapi has given up reconnecting this connection, or it was shut down: from then on every request
+    /// fails, so the service opens a new one (Doc 8, 8.9). A drop that ibapi repairs on its own never resolves it.
+    pub async fn ended(&self) -> String {
+        loop {
+            match self.client.wait_connected().await {
+                Err(e) => return e.to_string(),
+                Ok(()) => {
+                    // Connected: look again in a second, as ibapi has no signal for a connection that drops.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    /// How far this PC's clock is from IBKR's server time, in milliseconds (RISK-3's Clock check, Doc 10, 10.5).
+    pub async fn clock_skew_ms(&self) -> Result<u64, GatewayError> {
+        let sent = (self.clock)();
+        let server =
+            tokio::time::timeout(Duration::from_secs(10), self.client.server_time_millis())
+                .await
+                .map_err(|_| GatewayError("IBKR's time: no answer in 10 s".into()))?
+                .map_err(|e| GatewayError(format!("IBKR's time: {e}")))?;
+        let received = (self.clock)();
+        let server_ms = i64::try_from(server.unix_timestamp_nanos() / 1_000_000)
+            .map_err(|_| GatewayError("IBKR's time is out of range".into()))?;
+        Ok(skew_ms(sent, server_ms, received))
+    }
+
     /// The same feed with another limit on history requests; the tests shorten it.
     pub fn with_history_timeout(mut self, t: Duration) -> Self {
         self.history_timeout = t;
@@ -464,6 +497,17 @@ impl HistorySource for IbkrFeed {
     }
 }
 
+/// The skew between this PC's clock and IBKR's, from one request sent at `sent` and answered at `received` (both
+/// this PC's Unix milliseconds) with IBKR's time `server`. IBKR read its clock somewhere in between, so the skew is
+/// IBKR's time against the middle of the request, less half the round trip: a slow answer never looks like skew.
+pub fn skew_ms(sent: i64, server: i64, received: i64) -> u64 {
+    let (sent, received) = (sent.min(received), sent.max(received));
+    let middle = sent + (received - sent) / 2;
+    let half_trip = (received - sent) / 2;
+    let off = (server - middle).unsigned_abs();
+    off.saturating_sub(half_trip.unsigned_abs())
+}
+
 /// One of IBKR's 1-minute TRADES bars as ours, labelled historical; `None` if its prices don't fit together.
 pub fn historical_bar(
     symbol: &Symbol,
@@ -505,6 +549,19 @@ mod tests {
         for code in [1102, 2104, 2105, 2106, 2158, 2119, 399, 201] {
             assert_eq!(link_for(code, ""), None, "{code}");
         }
+    }
+
+    #[test]
+    fn skew_is_ibkr_s_time_against_the_middle_of_the_request_less_half_the_round_trip() {
+        // IBKR's clock agrees: no skew, however slow the answer.
+        assert_eq!(skew_ms(1_000, 1_500, 2_000), 0);
+        assert_eq!(skew_ms(1_000, 1_000, 2_000), 0, "read at the very start");
+        // 2.5 s ahead, on a 100 ms round trip: 2.45 s at least.
+        assert_eq!(skew_ms(10_000, 12_550, 10_100), 2_450);
+        // Behind, the same.
+        assert_eq!(skew_ms(10_000, 7_550, 10_100), 2_450);
+        // A clock that went backwards in between still gives a number.
+        assert_eq!(skew_ms(10_100, 12_550, 10_000), 2_450);
     }
 
     #[test]

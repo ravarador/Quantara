@@ -7,14 +7,29 @@ publish.workspace = true
 description = "The trading service: the DPAPI self-test, the database start-up checks and heartbeats (Stage 5, B05 and B07), and the dashboard's API (B40)."
 
 [dependencies]
+ai = { workspace = true }
 api = { workspace = true }
+# The market data session on IB Gateway, for the Virtual day (B54).
+broker-ibkr = { workspace = true }
+calendar = { workspace = true }
 chrono = { workspace = true }
-# The engine's AI call records, saved as ai.[Call] rows (B53); the whole Virtual day comes in B54.
+chrono-tz = { workspace = true }
+domain = { workspace = true }
+# The Virtual day's engine, and its AI call records saved as ai.[Call] rows (B53, B54).
 engine = { workspace = true }
+fx = { workspace = true }
+marketdata = { workspace = true }
+notify = { workspace = true }
 ops = { workspace = true }
+ports = { workspace = true }
+risk = { workspace = true }
+rust_decimal = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 store = { workspace = true }
+strategy = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -23,15 +38,9 @@ tracing-subscriber = { workspace = true }
 windows-service = { workspace = true }
 
 [dev-dependencies]
-# examples/ai_smoke.rs, the AI smoke test on your PC (Stage 5, B53).
-ai = { workspace = true }
-calendar = { workspace = true }
-chrono-tz = { workspace = true }
-domain = { workspace = true }
-risk = { workspace = true }
-rust_decimal = { workspace = true }
-uuid = { workspace = true }
+testkit = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 zeroize = { workspace = true }
 
 [lints]

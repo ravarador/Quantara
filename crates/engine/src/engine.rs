@@ -461,6 +461,24 @@ impl<A: Advisor> Engine<A> {
         self.desk.seed_history(s, daily, volumes);
     }
 
+    /// The limits in effect from now on: a change you made in Settings, once its time has come (Doc 7, 7.7). The
+    /// change is in the audit chain, with what it was before.
+    pub fn set_limits(&mut self, limits: Limits, now: DateTime<Utc>) {
+        if limits == self.settings.limits {
+            return;
+        }
+        self.now = self.now.max(now);
+        let e = Event::new(Actor::User, "LIMITS_IN_EFFECT")
+            .env(HealthEnv::Virtual)
+            .details(&json!({
+                "before": format!("{:?}", self.settings.limits),
+                "after": format!("{limits:?}"),
+            }));
+        self.settings.limits = limits.clone();
+        self.desk.set_limits(limits);
+        self.record(e);
+    }
+
     /// Today's USD.CAD: the mid for valuing USD, and the ask the automatic conversion pays.
     pub fn set_fx(&mut self, mid: Decimal, ask: Decimal) {
         self.usd_cad = (mid, ask);

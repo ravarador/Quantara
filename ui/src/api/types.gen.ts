@@ -599,11 +599,11 @@ export type ScannerSettings = { scanCodes: Array<string>, location: string, minP
 export type Scope = "day" | "standing";
 
 /**
- * One of the three secrets (Doc 10, 10.3), never with its value.
+ * One of the four secrets (Doc 10, 10.3), never with its value.
  */
 export type SecretView = { 
 /**
- * `anthropic_api_key`, `telegram_bot_token` or `healthchecks_ping_url`.
+ * `anthropic_api_key`, `telegram_bot_token`, `healthchecks_ping_url` or `alphavantage_api_key`.
  */
 name: string, label: string, 
 /**

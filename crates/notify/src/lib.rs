@@ -28,7 +28,14 @@ use uuid::Uuid;
 pub const RECENT: usize = 100;
 
 /// The categories that are events. Everything else is a condition.
-pub const EVENTS: [&str; 3] = ["security", "manual_order", "ai_budget"];
+/// `trading` is what the Virtual day and its engine tell you (B54), `summary` the day's after-close summary.
+pub const EVENTS: [&str; 5] = [
+    "security",
+    "manual_order",
+    "ai_budget",
+    "trading",
+    "summary",
+];
 
 /// The longest message kept, as `ops.AlertLog.Message` allows.
 pub const MAX_MESSAGE: usize = 1000;

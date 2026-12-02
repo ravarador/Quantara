@@ -37,10 +37,11 @@ impl DpapiScope {
 }
 
 /// The only names the store accepts, so a typo can't create a secret nobody reads.
-pub const KNOWN: [&str; 3] = [
+pub const KNOWN: [&str; 4] = [
     "anthropic_api_key",
     "telegram_bot_token",
     "healthchecks_ping_url",
+    "alphavantage_api_key",
 ];
 
 pub struct Secret(Zeroizing<String>);

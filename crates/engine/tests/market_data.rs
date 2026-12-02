@@ -268,6 +268,8 @@ async fn a_stock_with_a_gap_is_blocked_until_two_fresh_bars_after_its_backfill()
                 Input::Report(c, s) => e.report(c, s, mono),
                 Input::Skew(ms) => e.report_skew(ms, mono),
                 Input::Disk(free) => e.report_disk(free, mono),
+                // The database's inputs never come from the hub.
+                _ => unreachable!("the hub sends prices and health only"),
             }
         }
     };

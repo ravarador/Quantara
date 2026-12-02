@@ -1,0 +1,1083 @@
+//! A whole Virtual trading day through the service's day runner (Stage 5, B54; Doc 5, 5.1), on Tuesday 1 December
+//! 2026, with Tokio's time paused so the day takes seconds. Everything outside is scripted in memory: the database,
+//! IB Gateway's market data session, Alpha Vantage, the dashboard and a Claude that takes 30 seconds to answer.
+//!
+//! The day starts at 7:50 in New York before the Gateway is up, and it has to manage alone:
+//!
+//! * the Gateway comes up at 8:05, and its session ends for good at 11:00 (ibapi gave up) until 11:02;
+//! * the database fails from 11:30 to 11:36, while the heartbeat says so;
+//! * the earnings calendar at 8:00 and the scanner at 8:30, and an approval of one of its picks at 9:05, whose
+//!   line and history (fetched from IBKR, the database having too little) arrive mid-morning;
+//! * the AI's calls, trading and the after-close review, and a stop at 5:30. The day's one trade closes on its
+//!   stop before noon, so nothing is held at 3:30 and there is no hold-or-exit call; the engine's five-day test
+//!   covers that call.
+
+use chrono::{DateTime, Duration as Span, NaiveDate, TimeZone, Utc};
+use chrono_tz::America::New_York;
+use domain::{Bar, MarketEvent, PriceLabel, Quote, Symbol};
+use engine::engine::{Advisor, Answer, Call, Failure};
+use engine::universe::{Approval, CorporateAction};
+use marketdata::hub::GapKey;
+use marketdata::scanner::{Pick, ScanStore, Taken};
+use marketdata::{Batch, Sink, SinkError};
+use ops::halts::HaltSet;
+use ops::health::{Check, Status};
+use ports::{
+    DailyBar, DailyHistory, EarningsSource, FeedError, HistorySource, MarketDataFeed, ScanHit,
+    ScanRequest, ScannerSource,
+};
+use risk::Limits;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, watch};
+use tradingd::day::{self, DayStore, Deps, Earnings, Gateway, History, Notifier, Setup, Watched};
+
+/// What the feed was asked, with when.
+type Log = Arc<Mutex<Vec<(DateTime<Utc>, String)>>>;
+/// Each AI call: when, and its purpose.
+type Asked = (DateTime<Utc>, &'static str);
+
+const ACCOUNT: u128 = 0xA1;
+const BOT: u128 = 0xB1;
+const IDS: [(&str, u128); 4] = [("AAPL", 1), ("MSFT", 2), ("NVDA", 3), ("AMD", 4)];
+
+fn d(x: &str) -> Decimal {
+    Decimal::from_str(x).unwrap()
+}
+
+fn sym(s: &str) -> Symbol {
+    Symbol::new(s).unwrap()
+}
+
+fn id_of(s: &str) -> u128 {
+    IDS.iter().find(|(n, _)| *n == s).unwrap().1
+}
+
+fn date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+}
+
+fn et(h: u32, m: u32) -> DateTime<Utc> {
+    New_York
+        .from_local_datetime(&date().and_hms_opt(h, m, 0).unwrap())
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn at_et(day: NaiveDate, h: u32, m: u32) -> DateTime<Utc> {
+    New_York
+        .from_local_datetime(&day.and_hms_opt(h, m, 0).unwrap())
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+/// The sessions before the day, oldest first.
+fn sessions_before(n: usize) -> Vec<NaiveDate> {
+    let cal = calendar::Calendar::nyse();
+    let mut out = Vec::new();
+    let mut day = date();
+    while out.len() < n {
+        day = day::previous_session(&cal, day).unwrap();
+        out.push(day);
+    }
+    out.reverse();
+    out
+}
+
+/// Sixty sessions of an orderly uptrend, as the engine's five-day test has them, so the swing strategy has its
+/// averages and its 20-day high.
+fn trend(base: Decimal, high: Decimal, low: Decimal) -> Vec<DailyBar> {
+    sessions_before(60)
+        .into_iter()
+        .enumerate()
+        .map(|(i, date)| {
+            let close = base * (Decimal::ONE - Decimal::new(60 - i as i64, 3));
+            DailyBar {
+                date,
+                open: close - d("0.20"),
+                high: close + high,
+                low: close - low,
+                close,
+                volume: Decimal::from(3_900_000),
+            }
+        })
+        .collect()
+}
+
+/// The time an event happens.
+fn time_of(e: &MarketEvent) -> DateTime<Utc> {
+    match e {
+        MarketEvent::Bar(b) => b.end(),
+        MarketEvent::Quote(q) => q.at,
+        MarketEvent::Gap { to, .. } => *to,
+        _ => panic!("not scripted"),
+    }
+}
+
+fn quote(symbol: &Symbol, mid: Decimal, half_spread: Decimal, at: DateTime<Utc>) -> MarketEvent {
+    MarketEvent::Quote(Quote {
+        symbol: symbol.clone(),
+        bid: mid - half_spread,
+        ask: mid + half_spread,
+        bid_size: Decimal::from(100),
+        ask_size: Decimal::from(100),
+        last: Some(mid),
+        at,
+        label: PriceLabel::Live,
+    })
+}
+
+/// Everything IB Gateway sends on the day: each stock's 1-minute bars with a quote every 2 seconds between them, and
+/// USD.CAD quoted all day.
+struct Script {
+    events: HashMap<Symbol, Vec<MarketEvent>>,
+    /// IBKR's daily bars, by symbol.
+    daily: HashMap<String, Vec<DailyBar>>,
+    /// What the scans find.
+    scans: Vec<&'static str>,
+}
+
+fn script() -> Script {
+    let cal = calendar::Calendar::nyse();
+    let s = cal.day(date()).unwrap().session().unwrap().clone();
+    let specs = [
+        ("AAPL", 14_940, 12),
+        ("MSFT", 39_840, 12),
+        ("NVDA", 11_950, 4),
+    ]
+    .map(|(name, open, vol)| {
+        let mut spec = testkit::SymbolSpec::new(name, open);
+        spec.volatility_bp = vol;
+        spec
+    })
+    .to_vec();
+    let built = testkit::DaySpec {
+        open: s.open,
+        close: s.close,
+        bar_seconds: 60,
+        seed: 7,
+        symbols: specs,
+    }
+    .build();
+    let mut events: HashMap<Symbol, Vec<MarketEvent>> = HashMap::new();
+    for b in built.bars() {
+        let b = Bar {
+            label: PriceLabel::Live,
+            ..b.clone()
+        };
+        let list = events.entry(b.symbol.clone()).or_default();
+        for k in 1..30 {
+            let mid =
+                (b.open + (b.close - b.open) * Decimal::from(k) / Decimal::from(30)).round_dp(2);
+            list.push(quote(
+                &b.symbol,
+                mid,
+                d("0.01"),
+                b.start + Span::seconds(2 * k),
+            ));
+        }
+        list.push(MarketEvent::Bar(b.clone()));
+        list.push(quote(&b.symbol, b.close, d("0.01"), b.end()));
+    }
+    let fx = sym(day::FX);
+    let mut t = et(7, 45);
+    let mut fx_events = Vec::new();
+    while t < et(17, 45) {
+        fx_events.push(quote(&fx, d("1.3950"), d("0.0005"), t));
+        t += if t >= s.open - Span::minutes(1) && t < s.close + Span::minutes(1) {
+            Span::seconds(2)
+        } else {
+            Span::seconds(30)
+        };
+    }
+    events.insert(fx, fx_events);
+    // Ranges wide enough for the scanner's ATR filter (1.5% to 10%), with NVDA's highs close under its open.
+    Script {
+        events,
+        daily: HashMap::from([
+            ("NVDA".to_string(), trend(d("120"), d("0.30"), d("2.00"))),
+            ("AMD".to_string(), trend(d("140"), d("2.00"), d("2.00"))),
+        ]),
+        scans: vec!["NVDA", "AMD"],
+    }
+}
+
+/// One connection to the scripted Gateway. Its subscriptions play the script from the moment they are made; once
+/// the connection ends, nothing more comes.
+struct Feed {
+    script: Arc<Script>,
+    now: day::Now,
+    /// When ibapi gives up on this connection, if it does.
+    ends_at: Option<DateTime<Utc>>,
+    dead: Arc<AtomicBool>,
+    tasks: Mutex<HashMap<Symbol, tokio::task::JoinHandle<()>>>,
+    log: Log,
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        for (_, t) in self.tasks.lock().unwrap().drain() {
+            t.abort();
+        }
+    }
+}
+
+impl MarketDataFeed for Feed {
+    async fn subscribe(&self, symbol: &Symbol) -> Result<mpsc::Receiver<MarketEvent>, FeedError> {
+        let now = (self.now)();
+        self.log
+            .lock()
+            .unwrap()
+            .push((now, format!("subscribe {symbol}")));
+        let Some(all) = self.script.events.get(symbol) else {
+            return Err(FeedError(format!("no security definition for {symbol}")));
+        };
+        let events: Vec<MarketEvent> = all.iter().filter(|e| time_of(e) >= now).cloned().collect();
+        let (tx, rx) = mpsc::channel(1024);
+        let (clock, dead) = (self.now.clone(), self.dead.clone());
+        let task = tokio::spawn(async move {
+            for e in events {
+                let wait = time_of(&e) - clock();
+                if wait > Span::zero() {
+                    tokio::time::sleep(wait.to_std().unwrap()).await;
+                }
+                if dead.load(Ordering::SeqCst) || tx.send(e).await.is_err() {
+                    return;
+                }
+            }
+            // The line stays open, quiet, as IBKR's does after the close.
+            std::future::pending::<()>().await;
+        });
+        if let Some(old) = self.tasks.lock().unwrap().insert(symbol.clone(), task) {
+            old.abort();
+        }
+        Ok(rx)
+    }
+
+    async fn unsubscribe(&self, symbol: &Symbol) {
+        if let Some(t) = self.tasks.lock().unwrap().remove(symbol) {
+            t.abort();
+        }
+    }
+}
+
+impl HistorySource for Feed {
+    async fn minute_bars(
+        &self,
+        _symbol: &Symbol,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<Vec<Bar>, FeedError> {
+        Ok(Vec::new())
+    }
+}
+
+impl ScannerSource for Feed {
+    async fn scan(&self, request: &ScanRequest) -> Result<Vec<ScanHit>, FeedError> {
+        Ok(self
+            .script
+            .scans
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ScanHit {
+                scan_code: request.scan_code.clone(),
+                rank: i as u32,
+                symbol: sym(s),
+                primary_exchange: "NASDAQ".into(),
+                currency: "USD".into(),
+                con_id: None,
+            })
+            .collect())
+    }
+}
+
+impl DailyHistory for Feed {
+    async fn daily_bars(&self, symbol: &Symbol, sessions: u32) -> Result<Vec<DailyBar>, FeedError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(((self.now)(), format!("daily {symbol} {sessions}")));
+        let all = self
+            .script
+            .daily
+            .get(symbol.as_str())
+            .ok_or_else(|| FeedError(format!("no history for {symbol}")))?;
+        Ok(all[all.len().saturating_sub(sessions as usize)..].to_vec())
+    }
+}
+
+/// The scripted Gateway: up from 8:05; its session ends at 11:00 and connections are refused until 11:02.
+struct ScriptGateway {
+    script: Arc<Script>,
+    now: day::Now,
+    up_from: DateTime<Utc>,
+    lost: (DateTime<Utc>, DateTime<Utc>),
+    /// Each connection tried: when, and whether it opened.
+    connects: Mutex<Vec<(DateTime<Utc>, bool)>>,
+    log: Log,
+}
+
+impl Gateway for ScriptGateway {
+    type Feed = Feed;
+
+    async fn connect(&self) -> Result<Arc<Feed>, String> {
+        let t = (self.now)();
+        let up = t >= self.up_from && !(t >= self.lost.0 && t < self.lost.1);
+        self.connects.lock().unwrap().push((t, up));
+        if !up {
+            return Err("connection refused".into());
+        }
+        Ok(Arc::new(Feed {
+            script: self.script.clone(),
+            now: self.now.clone(),
+            ends_at: (t < self.lost.0).then_some(self.lost.0),
+            dead: Arc::new(AtomicBool::new(false)),
+            tasks: Mutex::new(HashMap::new()),
+            log: self.log.clone(),
+        }))
+    }
+
+    async fn ended(&self, feed: &Arc<Feed>) -> String {
+        match feed.ends_at {
+            Some(end) => {
+                let wait = end - (self.now)();
+                if wait > Span::zero() {
+                    tokio::time::sleep(wait.to_std().unwrap()).await;
+                }
+                feed.dead.store(true, Ordering::SeqCst);
+                "ibapi gave up reconnecting after 20 attempts".into()
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn skew_ms(&self, _feed: &Arc<Feed>) -> Result<u64, String> {
+        Ok(15)
+    }
+}
+
+/// Alpha Vantage's calendar, with a date for a stock the database knows.
+struct Calendar;
+
+impl EarningsSource for Calendar {
+    async fn calendar(&self) -> Result<String, FeedError> {
+        Ok(
+            "symbol,name,reportDate,fiscalDateEnding,estimate,currency\r\n\
+            AAPL,Apple Inc,2027-01-28,2026-12-31,2.35,USD\r\n\
+            ZZZZ,Unknown Corp,2027-01-29,2026-12-31,,USD\r\n"
+                .into(),
+        )
+    }
+}
+
+struct Key;
+
+impl Earnings for Key {
+    type Source = Calendar;
+    async fn source(&self) -> Result<Calendar, String> {
+        Ok(Calendar)
+    }
+}
+
+/// The dashboard: every event and health report, with its time.
+struct Board {
+    now: day::Now,
+    events: Mutex<Vec<(DateTime<Utc>, String, String)>>,
+    health: Mutex<Vec<(DateTime<Utc>, Check, Status)>>,
+}
+
+impl Notifier for Board {
+    fn event(&self, key: &str, message: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(((self.now)(), key.into(), message.into()));
+    }
+
+    fn health(&self, check: Check, status: Status) {
+        self.health
+            .lock()
+            .unwrap()
+            .push(((self.now)(), check, status));
+    }
+}
+
+/// The database in memory. Between `outage.0` and `outage.1` every write and read fails, as SQL Server's would.
+#[derive(Default)]
+struct Rows {
+    universe: Vec<Watched>,
+    daily: HashMap<u128, Vec<DailyBar>>,
+    calls: BTreeMap<u128, store::ai::CallRow>,
+    events: Vec<(DateTime<Utc>, String, String)>,
+    statuses: Vec<(DateTime<Utc>, String)>,
+    suggestions: Vec<(u128, NaiveDate, Pick)>,
+    earnings: Vec<(u128, NaiveDate)>,
+    batches: usize,
+    /// Failed writes: (what, when).
+    refused: Vec<(&'static str, DateTime<Utc>)>,
+}
+
+struct Memory {
+    now: day::Now,
+    outage: (DateTime<Utc>, DateTime<Utc>),
+    rows: Mutex<Rows>,
+}
+
+impl Memory {
+    fn up(&self, what: &'static str) -> Result<std::sync::MutexGuard<'_, Rows>, String> {
+        let t = (self.now)();
+        let mut rows = self.rows.lock().unwrap();
+        if t >= self.outage.0 && t < self.outage.1 {
+            rows.refused.push((what, t));
+            return Err("TCP: the connection was forcibly closed".into());
+        }
+        Ok(rows)
+    }
+
+    fn keep(rows: &mut Rows, instrument: u128, bars: &[DailyBar]) {
+        let have = rows.daily.entry(instrument).or_default();
+        for b in bars {
+            have.retain(|x| x.date != b.date);
+            have.push(b.clone());
+        }
+        have.sort_by_key(|b| b.date);
+    }
+}
+
+impl DayStore for Memory {
+    async fn setup(&self, _now: DateTime<Utc>) -> Result<Option<Setup>, String> {
+        drop(self.up("setup")?);
+        Ok(Some(Setup {
+            account_id: ACCOUNT,
+            bot_id: BOT,
+            starting_cad: Decimal::from(100_000),
+            limits: Limits::virtual_defaults(Decimal::from(100_000)),
+            budget: ai::budget::BudgetPolicy::new(d("50"), 50, 80).unwrap(),
+            spent_this_month_usd: d("1.25"),
+        }))
+    }
+
+    async fn universe(&self, _bot: u128, _day: NaiveDate) -> Result<Vec<Watched>, String> {
+        Ok(self.up("universe")?.universe.clone())
+    }
+
+    async fn limits(&self, _account: u128) -> Result<Option<Limits>, String> {
+        drop(self.up("limits")?);
+        Ok(Some(Limits::virtual_defaults(Decimal::from(100_000))))
+    }
+
+    async fn earnings(
+        &self,
+        _instruments: &[u128],
+        _from: NaiveDate,
+    ) -> Result<BTreeMap<u128, Vec<calendar::earnings::Release>>, String> {
+        drop(self.up("earnings")?);
+        Ok(BTreeMap::new())
+    }
+
+    async fn actions(&self, _from: NaiveDate) -> Result<Vec<CorporateAction>, String> {
+        drop(self.up("actions")?);
+        Ok(Vec::new())
+    }
+
+    async fn history(
+        &self,
+        symbol: &Symbol,
+        instrument: u128,
+        before: NaiveDate,
+    ) -> Result<History, String> {
+        let rows = self.up("history")?;
+        let bars: Vec<&DailyBar> = rows
+            .daily
+            .get(&instrument)
+            .map(|v| v.iter().filter(|b| b.date < before).collect())
+            .unwrap_or_default();
+        let daily = bars[bars.len().saturating_sub(60)..]
+            .iter()
+            .map(|b| {
+                (
+                    b.date,
+                    Bar {
+                        symbol: symbol.clone(),
+                        start: at_et(b.date, 9, 30),
+                        seconds: 23_400,
+                        open: b.open,
+                        high: b.high,
+                        low: b.low,
+                        close: b.close,
+                        volume: b.volume,
+                        label: PriceLabel::Historical,
+                    },
+                )
+            })
+            .collect();
+        Ok(History {
+            daily,
+            volumes: vec![vec![Decimal::from(10_000); 390]; day::VOLUME_SESSIONS],
+        })
+    }
+
+    async fn keep_daily_bars(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
+        let mut rows = self.up("daily bars")?;
+        Memory::keep(&mut rows, instrument, bars);
+        Ok(())
+    }
+
+    async fn save_call(&self, row: &store::ai::CallRow) -> Result<(), String> {
+        self.up("ai call")?.calls.insert(row.call_id, row.clone());
+        Ok(())
+    }
+
+    async fn record_event(&self, event: &str, details: &str) -> Result<(), String> {
+        let t = (self.now)();
+        self.up("event")?
+            .events
+            .push((t, event.into(), details.into()));
+        Ok(())
+    }
+
+    async fn bot_status(&self, _bot: u128, status: &str) -> Result<(), String> {
+        let t = (self.now)();
+        self.up("bot status")?.statuses.push((t, status.into()));
+        Ok(())
+    }
+}
+
+impl ScanStore for Memory {
+    async fn expire(&self) -> Result<u64, String> {
+        drop(self.up("expire")?);
+        Ok(0)
+    }
+
+    async fn settings(&self, _env: &'static str) -> Result<Option<String>, String> {
+        drop(self.up("scanner settings")?);
+        Ok(None)
+    }
+
+    async fn context(
+        &self,
+        env: &'static str,
+        _day: NaiveDate,
+    ) -> Result<(Vec<u128>, Taken), String> {
+        let rows = self.up("scanner context")?;
+        let bots = if env == day::ENV {
+            vec![BOT]
+        } else {
+            Vec::new()
+        };
+        let taken = rows
+            .universe
+            .iter()
+            .map(|w| (BOT, w.approval.symbol.as_str().to_string()))
+            .collect();
+        Ok((bots, taken))
+    }
+
+    async fn instruments(&self, hits: &[ScanHit]) -> Result<Vec<u128>, String> {
+        drop(self.up("instruments")?);
+        Ok(hits.iter().map(|h| id_of(h.symbol.as_str())).collect())
+    }
+
+    async fn keep_daily(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
+        let mut rows = self.up("scanner daily bars")?;
+        Memory::keep(&mut rows, instrument, bars);
+        Ok(())
+    }
+
+    async fn releases(
+        &self,
+        _instruments: &[u128],
+        _from: NaiveDate,
+    ) -> Result<HashMap<u128, Vec<calendar::earnings::Release>>, String> {
+        drop(self.up("releases")?);
+        Ok(HashMap::new())
+    }
+
+    async fn write(
+        &self,
+        _env: &'static str,
+        bot: u128,
+        day: NaiveDate,
+        picks: &[Pick],
+    ) -> Result<u64, String> {
+        let mut rows = self.up("suggestions")?;
+        for p in picks {
+            rows.suggestions.push((bot, day, p.clone()));
+        }
+        Ok(picks.len() as u64)
+    }
+}
+
+impl marketdata::earnings::EarningsStore for Memory {
+    async fn known(&self) -> Result<Vec<(String, u128)>, String> {
+        drop(self.up("known")?);
+        Ok(IDS.iter().map(|(s, i)| (s.to_string(), *i)).collect())
+    }
+
+    async fn keep(&self, rows: &[(u128, NaiveDate)]) -> Result<(u64, u64), String> {
+        let mut r = self.up("earnings rows")?;
+        r.earnings.extend_from_slice(rows);
+        Ok((rows.len() as u64, rows.len() as u64))
+    }
+
+    async fn failed(&self, _why: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn fetches(&self) -> Result<Vec<(DateTime<Utc>, bool)>, String> {
+        Ok(Vec::new())
+    }
+}
+
+impl Sink for Memory {
+    async fn write(&self, _batch: &Batch) -> Result<(), SinkError> {
+        self.up("bars").map_err(SinkError)?.batches += 1;
+        Ok(())
+    }
+
+    async fn backfilled(&self, _key: GapKey, _bars: &[Bar]) -> Result<(), SinkError> {
+        drop(self.up("backfill").map_err(SinkError)?);
+        Ok(())
+    }
+}
+
+/// Claude, scripted as in the engine's five-day test, taking 30 seconds to answer each call.
+struct SlowClaude {
+    log: Arc<Mutex<Vec<Asked>>>,
+    now: day::Now,
+}
+
+impl Advisor for SlowClaude {
+    fn ask(
+        &mut self,
+        call: &Call,
+    ) -> impl std::future::Future<Output = Result<Answer, Failure>> + Send {
+        let list = |block: &str| engine::prompt::symbols_in(&call.user, block);
+        let (stocks, held) = (list("stocks"), list("positions"));
+        let purpose = call.purpose.db_name();
+        self.log.lock().unwrap().push(((self.now)(), purpose));
+        let positions = |action: &str| -> Value {
+            held.iter()
+                .map(|s| json!({"symbol": s, "action": action, "confidence": 0.6, "explanation": "trend intact"}))
+                .collect()
+        };
+        let mut answer = json!({ "summary": "Scripted answer." });
+        match purpose {
+            // The morning's call, and the one an approval during the day brings, give each stock a strategy.
+            "MORNING" | "EVENT" => {
+                let assignments: Vec<Value> = stocks
+                    .iter()
+                    .map(|s| match s.as_str() {
+                        "AAPL" => json!({"symbol": s, "strategy": "ORB_V1", "params": [
+                            {"name": "range_minutes", "value": 5}, {"name": "rel_volume", "value": 1.0},
+                            {"name": "deadline_minute", "value": 270}, {"name": "max_stop_pct", "value": 3.0}],
+                            "confidence": 0.7, "explanation": "opening range on volume"}),
+                        "MSFT" => json!({"symbol": s, "strategy": "VWAP_RECLAIM_V1", "params": [
+                            {"name": "min_minutes_below", "value": 5}, {"name": "rel_volume", "value": 1.0},
+                            {"name": "max_stop_pct", "value": 3.0}],
+                            "confidence": 0.6, "explanation": "back above VWAP"}),
+                        _ => json!({"symbol": s, "strategy": "BREAKOUT_SWING_V1", "params": [
+                            {"name": "near_high_pct", "value": 5}, {"name": "rel_volume", "value": 1.0},
+                            {"name": "atr_mult", "value": 2.0}, {"name": "max_days", "value": 5}],
+                            "confidence": 0.65, "explanation": "at the 20-day high"}),
+                    })
+                    .collect();
+                if !stocks.is_empty() {
+                    answer["assignments"] = Value::Array(assignments);
+                }
+                if !held.is_empty() {
+                    answer["positions"] = positions("HOLD");
+                }
+            }
+            "HOURLY" => {
+                if !stocks.is_empty() {
+                    answer["assignments"] = json!([]);
+                }
+                if !held.is_empty() {
+                    answer["positions"] = json!([]);
+                }
+            }
+            "HOLD_EXIT" => answer["positions"] = positions("HOLD"),
+            _ => {
+                answer = json!({"summary": "A scripted review.", "strategy_notes": [], "suggestions": []});
+            }
+        }
+        let text = answer.to_string();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(Answer::new(text, d("0.10")))
+        }
+    }
+}
+
+fn standing(s: &str) -> Watched {
+    Watched {
+        approval: Approval::standing(sym(s)),
+        instrument_id: id_of(s),
+    }
+}
+
+/// How long `f` held between two times.
+fn during<T>(list: &[(DateTime<Utc>, T)], from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<&T> {
+    list.iter()
+        .filter(|(t, _)| *t >= from && *t < to)
+        .map(|(_, x)| x)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_database_outage() {
+    if std::env::var("DAY_LOG").is_ok() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    }
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let script = Arc::new(script());
+    let feed_log = Arc::new(Mutex::new(Vec::new()));
+    let gateway = Arc::new(ScriptGateway {
+        script: script.clone(),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: (et(11, 0), et(11, 2)),
+        connects: Mutex::new(Vec::new()),
+        log: feed_log.clone(),
+    });
+    let outage = (et(11, 30), et(11, 36));
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL"), standing("MSFT")],
+            daily: HashMap::from([
+                (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+            ]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let (stop_tx, stop) = watch::channel(false);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+
+    // The service's heartbeat every 10 seconds, failing while the database is down, and its Disk check.
+    let heartbeat = {
+        let (taps, now) = (taps.clone(), now.clone());
+        tokio::spawn(async move {
+            loop {
+                let t = now();
+                taps.database(if t >= outage.0 && t < outage.1 {
+                    Status::Down("the heartbeat's write failed".into())
+                } else {
+                    Status::Healthy
+                });
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    // At 9:05 you approve NVDA from the scanner's list, for the day.
+    let approve = {
+        let (memory, now) = (memory.clone(), now.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep((et(9, 5) - now()).to_std().unwrap()).await;
+            memory.rows.lock().unwrap().universe.push(Watched {
+                approval: Approval {
+                    symbol: sym("NVDA"),
+                    day: Some(date()),
+                    can_monitor: true,
+                    can_trade: true,
+                },
+                instrument_id: id_of("NVDA"),
+            });
+        })
+    };
+
+    let deps = Deps {
+        store: memory.clone(),
+        gateway: gateway.clone(),
+        earnings: Arc::new(Key),
+        notify: board.clone(),
+        halts,
+        taps,
+        now: now.clone(),
+        settings: day::DaySettings::default(),
+    };
+    let advisor = SlowClaude {
+        log: calls.clone(),
+        now: now.clone(),
+    };
+    let day = tokio::spawn(day::run(deps, advisor, stop));
+    tokio::time::sleep((et(17, 30) - now()).to_std().unwrap()).await;
+    let asked_to_stop = now();
+    stop_tx.send(true).unwrap();
+    let engine = day.await.unwrap().expect("the day ran");
+    let stopped_in = now() - asked_to_stop;
+    heartbeat.abort();
+    approve.abort();
+
+    let rows = memory.rows.lock().unwrap();
+    let events = board.events.lock().unwrap().clone();
+    let health = board.health.lock().unwrap().clone();
+    let connects = gateway.connects.lock().unwrap().clone();
+    let trades = engine.desk().ledger().trades();
+    println!(
+        "{} trades, {} AI calls, {} audit rows, {} bar batches, {} writes refused, stopped in {}s",
+        trades.len(),
+        engine.calls().len(),
+        engine.audit().len(),
+        rows.batches,
+        rows.refused.len(),
+        stopped_in.num_seconds()
+    );
+    for c in engine.calls() {
+        println!(
+            "call {} {} {} {}",
+            c.at,
+            c.purpose.db_name(),
+            c.outcome,
+            c.cost_usd
+        );
+    }
+    for (t, k, m) in &events {
+        println!("event {t} {k}: {m}");
+    }
+    if std::env::var("DAY_AUDIT").is_ok() {
+        for r in engine.audit().rows() {
+            println!(
+                "audit {} {} {}",
+                r.at,
+                r.event.action,
+                r.event.details_json.as_deref().unwrap_or("")
+            );
+        }
+        for n in engine.journal() {
+            println!("journal {n:?}");
+        }
+    }
+    for t in trades {
+        println!(
+            "trade {} {} {} bought {} sold {}",
+            t.symbol,
+            t.context.strategy.as_deref().unwrap_or("-"),
+            t.opened_at,
+            t.bought_qty,
+            t.sold_qty
+        );
+    }
+
+    // 1. The Gateway: refused until 8:05, then open; lost at 11:00, refused until 11:02, then open again, with the
+    //    back-off between tries never over 30 seconds.
+    let opened: Vec<DateTime<Utc>> = connects
+        .iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(opened.len(), 2, "{connects:?}");
+    assert!(
+        opened[0] >= et(8, 5) && opened[0] <= et(8, 5) + Span::seconds(31),
+        "{opened:?}"
+    );
+    assert!(
+        opened[1] >= et(11, 2) && opened[1] <= et(11, 2) + Span::seconds(31),
+        "{opened:?}"
+    );
+    assert!(
+        connects.iter().any(|(t, ok)| !ok && *t >= et(11, 0)),
+        "it tried during the loss"
+    );
+    // After a refusal the next try comes within the back-off's 30 seconds.
+    for w in connects.windows(2).filter(|w| !w[0].1) {
+        assert!(w[1].0 - w[0].0 <= Span::seconds(31), "{w:?}");
+    }
+    assert!(
+        connects[0].0 < et(7, 51),
+        "it tried from the start: {connects:?}"
+    );
+    // MarketData down on the health page while the session was lost, healthy again once prices came back.
+    let md = |from, to| -> Vec<Status> {
+        health
+            .iter()
+            .filter(|(t, c, _)| *c == Check::MarketData && *t >= from && *t < to)
+            .map(|(_, _, s)| s.clone())
+            .collect()
+    };
+    assert!(
+        md(et(11, 0), et(11, 2))
+            .iter()
+            .all(|s| matches!(s, Status::Down(_))),
+        "{:?}",
+        md(et(11, 0), et(11, 2))
+    );
+    assert!(!md(et(11, 0), et(11, 2)).is_empty());
+    assert!(md(et(11, 5), et(11, 10)).contains(&Status::Healthy));
+    assert!(
+        md(et(10, 0), et(10, 59))
+            .iter()
+            .all(|s| *s == Status::Healthy)
+    );
+    // Before the Gateway came up: down for the engine, a warning only on the page before 8:00.
+    assert!(
+        md(t0, et(8, 0))
+            .iter()
+            .all(|s| matches!(s, Status::Degraded(_)))
+    );
+    assert!(
+        md(et(8, 0), et(8, 5))
+            .iter()
+            .all(|s| matches!(s, Status::Down(_)))
+    );
+
+    // 2. The morning jobs: the earnings calendar kept AAPL's date; the scanner wrote NVDA and AMD for approval.
+    assert_eq!(
+        rows.earnings,
+        [(id_of("AAPL"), NaiveDate::from_ymd_opt(2027, 1, 28).unwrap())]
+    );
+    let picked: Vec<&str> = rows
+        .suggestions
+        .iter()
+        .map(|(_, _, p)| p.symbol.as_str())
+        .collect();
+    assert!(
+        picked.contains(&"NVDA") && picked.contains(&"AMD"),
+        "{picked:?}"
+    );
+    assert!(
+        rows.suggestions
+            .iter()
+            .all(|(b, day, _)| *b == BOT && *day == date())
+    );
+
+    // 3. NVDA, approved at 9:05: its line was added within a poll, and its daily bars, too few in the database,
+    //    came from IBKR and were kept.
+    let log = feed_log.lock().unwrap().clone();
+    let nvda = log
+        .iter()
+        .find(|(_, l)| l == "subscribe NVDA")
+        .map(|(t, _)| *t)
+        .expect("NVDA's line was added");
+    assert!(
+        nvda >= et(9, 5) && nvda <= et(9, 5) + Span::seconds(16),
+        "{nvda}"
+    );
+    assert!(
+        log.iter()
+            .any(|(t, l)| l == "daily NVDA 60" && *t >= et(9, 5)),
+        "{log:?}"
+    );
+    assert!(rows.daily[&id_of("NVDA")].len() >= day::MIN_DAILY);
+    // Each line again after the reconnect.
+    assert_eq!(
+        log.iter().filter(|(_, l)| l == "subscribe AAPL").count(),
+        2,
+        "{log:?}"
+    );
+
+    // 4. The AI: the morning call, the call NVDA's approval brought, and the review, each answered after 30 seconds;
+    //    and every call's row saved once.
+    let purposes: Vec<&str> = engine.calls().iter().map(|c| c.purpose.db_name()).collect();
+    assert_eq!(purposes, ["MORNING", "EVENT", "DAILY_REVIEW"]);
+    assert_eq!(engine.calls()[0].at, et(9, 0));
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert_eq!(rows.calls.len(), engine.calls().len());
+    for c in engine.calls() {
+        let row = &rows.calls[&day::call_id(c, BOT)];
+        assert_eq!(row.purpose, c.purpose.db_name());
+        assert_eq!(row.env, "VIRTUAL");
+        assert_eq!(row.cost_usd, c.cost_usd);
+    }
+
+    // 5. The database outage: writes were refused, and everything waiting was saved once it came back.
+    assert!(
+        during(
+            &rows
+                .refused
+                .iter()
+                .map(|(w, t)| (*t, *w))
+                .collect::<Vec<_>>(),
+            outage.0,
+            outage.1
+        )
+        .contains(&&"bars")
+    );
+    assert!(
+        rows.refused
+            .iter()
+            .all(|(_, t)| *t >= outage.0 && *t < outage.1)
+    );
+    // The bot went Suspended as the database failed; that row waited, and was saved, in order, once it came back.
+    let suspended = rows
+        .statuses
+        .iter()
+        .find(|(t, s)| s == "SUSPENDED" && *t >= outage.0)
+        .expect("the Suspended state was saved");
+    assert!(
+        suspended.0 >= outage.1 && suspended.0 <= outage.1 + Span::seconds(6),
+        "{suspended:?}"
+    );
+    let audit: Vec<(&str, String)> = engine
+        .audit()
+        .rows()
+        .iter()
+        .map(|r| {
+            (
+                r.event.action.as_str(),
+                r.event.details_json.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        audit
+            .iter()
+            .any(|(a, j)| *a == "ENTRIES_SUSPENDED" && j.contains("Database")),
+        "the engine stopped entries while the database was down"
+    );
+
+    // 6. Trading happened, and nothing was sold that wasn't bought.
+    assert!(!trades.is_empty(), "no trades");
+    for t in trades {
+        assert!(t.sold_qty <= t.bought_qty);
+    }
+
+    // 7. The after-close review: clean, saved as a system event and sent as the day's summary.
+    assert_eq!(engine.reports().len(), 1);
+    let report = &engine.reports()[0];
+    assert_eq!(report.session, date());
+    assert!(report.differences.is_empty(), "{:?}", report.differences);
+    let reviewed: Vec<&(DateTime<Utc>, String, String)> = rows
+        .events
+        .iter()
+        .filter(|(_, e, _)| e == "DAY_REVIEWED")
+        .collect();
+    assert_eq!(reviewed.len(), 1);
+    let details: Value = serde_json::from_str(&reviewed[0].2).unwrap();
+    assert_eq!(details["session"], "2026-12-01");
+    assert!(
+        events
+            .iter()
+            .any(|(_, k, m)| k == "summary.virtual" && *m == report.summary)
+    );
+    assert_eq!(rows.events[0].1, "VIRTUAL_DAY_STARTED");
+
+    // 8. Unattended: no alert but the session loss's, the bot ran, and the stop left it Stopped, quickly.
+    for (_, k, m) in &events {
+        assert!(k == "summary.virtual" || k == "trading.virtual", "{k}: {m}");
+    }
+    let statuses: Vec<&str> = rows.statuses.iter().map(|(_, s)| s.as_str()).collect();
+    assert!(statuses.contains(&"RUNNING"), "{statuses:?}");
+    assert_eq!(statuses.last(), Some(&"STOPPED"));
+    assert_eq!(engine.bot().state(), engine::bot::State::Stopped);
+    assert!(stopped_in <= Span::seconds(30), "{stopped_in}");
+    assert!(engine.audit().verify().is_whole());
+}
