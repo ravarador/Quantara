@@ -499,13 +499,24 @@ impl HistorySource for IbkrFeed {
 
 /// The skew between this PC's clock and IBKR's, from one request sent at `sent` and answered at `received` (both
 /// this PC's Unix milliseconds) with IBKR's time `server`. IBKR read its clock somewhere in between, so the skew is
-/// IBKR's time against the middle of the request, less half the round trip: a slow answer never looks like skew.
+/// how far IBKR's time falls outside the request: a slow answer never looks like skew.
+///
+/// IB Gateway may answer with a time cut to the whole second, so a time with no milliseconds stands for anywhere in
+/// that second: a PC that is right would otherwise look up to a second behind.
 pub fn skew_ms(sent: i64, server: i64, received: i64) -> u64 {
     let (sent, received) = (sent.min(received), sent.max(received));
-    let middle = sent + (received - sent) / 2;
-    let half_trip = (received - sent) / 2;
-    let off = (server - middle).unsigned_abs();
-    off.saturating_sub(half_trip.unsigned_abs())
+    let (low, high) = if server.rem_euclid(1_000) == 0 {
+        (server, server + 999)
+    } else {
+        (server, server)
+    };
+    if high < sent {
+        (sent - high).unsigned_abs()
+    } else if low > received {
+        (low - received).unsigned_abs()
+    } else {
+        0
+    }
 }
 
 /// One of IBKR's 1-minute TRADES bars as ours, labelled historical; `None` if its prices don't fit together.
@@ -552,16 +563,33 @@ mod tests {
     }
 
     #[test]
-    fn skew_is_ibkr_s_time_against_the_middle_of_the_request_less_half_the_round_trip() {
+    fn skew_is_how_far_ibkr_s_time_falls_outside_the_request() {
         // IBKR's clock agrees: no skew, however slow the answer.
-        assert_eq!(skew_ms(1_000, 1_500, 2_000), 0);
-        assert_eq!(skew_ms(1_000, 1_000, 2_000), 0, "read at the very start");
+        assert_eq!(skew_ms(1_001, 1_501, 2_001), 0);
+        assert_eq!(skew_ms(1_001, 1_001, 2_001), 0, "read at the very start");
         // 2.5 s ahead, on a 100 ms round trip: 2.45 s at least.
         assert_eq!(skew_ms(10_000, 12_550, 10_100), 2_450);
         // Behind, the same.
         assert_eq!(skew_ms(10_000, 7_550, 10_100), 2_450);
         // A clock that went backwards in between still gives a number.
         assert_eq!(skew_ms(10_100, 12_550, 10_000), 2_450);
+    }
+
+    #[test]
+    fn a_time_cut_to_the_second_stands_for_the_whole_second() {
+        // What Ravni's PC saw: right to 54 ms, the request sent at 12:00:00.970 and answered at 12:00:01.010, and
+        // IBKR's time cut to 12:00:00. Read as exact, that is about a second behind; it is no skew at all.
+        let noon = 1_764_590_400_000; // a whole second
+        assert_eq!(skew_ms(noon + 970, noon, noon + 1_010), 0);
+        assert_eq!(
+            skew_ms(noon + 1_016, noon, noon + 1_020),
+            17,
+            "only past the end of the second"
+        );
+        // A real skew still shows: 2.5 s behind is still more than 1.5 s, past Degraded.
+        assert_eq!(skew_ms(noon + 2_500, noon, noon + 2_500), 1_501);
+        // Ahead, the second starts where it says.
+        assert_eq!(skew_ms(noon - 1_500, noon, noon - 1_400), 1_400);
     }
 
     #[test]
