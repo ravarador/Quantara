@@ -29,6 +29,7 @@
 //! a whole day, outages included, in a few seconds with Tokio's time paused.
 
 use crate::ai_calls::call_row;
+use crate::book::Books;
 use ai::budget::BudgetPolicy;
 use ai::request::CallSettings;
 use calendar::earnings::Release;
@@ -37,7 +38,7 @@ use chrono::{DateTime, Duration as Span, NaiveDate, Utc};
 use domain::{AccountId, Bar, BotId, Symbol};
 use engine::bot::State;
 use engine::driver::{self, Input, Shown};
-use engine::engine::{Advisor, Answer, Call, CallRecord, DayReport, Engine, Failure};
+use engine::engine::{Advisor, Answer, Call, CallRecord, DayReport, Engine, Failure, Restored};
 use engine::universe::{Approval, CorporateAction};
 use marketdata::earnings::EarningsStore;
 use marketdata::scanner::ScanStore;
@@ -61,6 +62,9 @@ use tracing::{error, info, warn};
 pub const ENV: &str = "VIRTUAL";
 /// The currency pair whose quotes give the engine its rate (Doc 8, 8.10).
 pub const FX: &str = "USD.CAD";
+/// `trd.RiskDecision.EngineVersion` for this build.
+pub const ENGINE_VERSION: &str = concat!("tradingd ", env!("CARGO_PKG_VERSION"));
+
 /// How often the approvals and the limits are read.
 pub const POLL_EVERY: Duration = Duration::from_secs(15);
 /// How often the earnings dates and corporate actions are read again.
@@ -179,12 +183,43 @@ pub trait DayStore: Send + Sync + 'static {
         event: &str,
         details: &str,
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// At a start: the account's books since it last began, for the engine to take the account back from
+    /// (`store::book::load`).
+    fn load_book(
+        &self,
+        account: u128,
+    ) -> impl Future<Output = Result<store::book::Saved, String>> + Send;
+    /// Before a run's first [`DayStore::save_book`]: true when the account has rows from an earlier run, which
+    /// are closed off with RESET rows because the engine starts the account again (`store::book::begin_run`).
+    fn begin_book(
+        &self,
+        account: u128,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<bool, String>> + Send;
+    /// Saves what one of the engine's steps added to the account's books, whole or not at all. Saving the same
+    /// step again changes nothing.
+    fn save_book(
+        &self,
+        account: u128,
+        bot: u128,
+        step: &store::book::Step,
+    ) -> impl Future<Output = Result<(), BookError>> + Send;
     /// The bot's state, as the dashboard shows it (`trd.Bot.Status`).
     fn bot_status(
         &self,
         bot: u128,
         status: &str,
     ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// Why a step of the books wasn't saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookError {
+    /// The database is away or busy: the same step is tried again.
+    Away(String),
+    /// The database refused the rows themselves, and would again. The step is dropped with an alert, so the day's
+    /// other rows aren't held up behind it.
+    Refused(String),
 }
 
 /// Everything the day keeps in the database: its own rows, the scanner's and the earnings job's, and the market data
@@ -364,6 +399,8 @@ enum Output {
     Report(DayReport),
     /// The bot's state, and what holds its entries when something does.
     Status(State, Vec<String>),
+    /// What a step added to the account's books.
+    Book(Box<store::book::Step>),
 }
 
 /// The session on `date`, if the exchange has one and the calendar covers the date.
@@ -524,7 +561,69 @@ where
         inner: advisor,
         beat: beat.clone(),
     };
-    let mut engine = match Engine::new(settings, advisor, now(), driver::Clock::mono(&clock)) {
+    // An account with books is taken back from them. One whose books can't be read back whole begins again.
+    let started = now();
+    let saved = read_books(deps.store.as_ref(), setup.account_id, &mut stop).await?;
+    let mut taken_back = None;
+    if !saved.cash.is_empty() {
+        let rebuilt = match crate::book::rebuild(&saved, setup.bot_id) {
+            Ok(r) => match Restored::read(&settings, started, r.ledger.clone(), &r.kept).await {
+                Ok(restored) => Ok((r, restored)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match rebuilt {
+            Ok(pair) => taken_back = Some(pair),
+            Err(m) => {
+                error!(
+                    event = "VIRTUAL_RESTORE_FAILED",
+                    detail = %m,
+                    "the Virtual account's books couldn't be taken back: it begins again from its starting capital"
+                );
+                deps.notify.event(
+                    "trading.virtual",
+                    &format!(
+                        "Virtual: the account couldn't be picked up where it stopped, so it begins again from its \
+                         starting capital. Its earlier trades stay in the Journal. Detail: {m}"
+                    ),
+                );
+            }
+        }
+    }
+    let mono_now = driver::Clock::mono(&clock);
+    let (made, mut books, book_begun) = match taken_back {
+        Some((rebuilt, restored)) => {
+            let made = Engine::restore(settings, advisor, started, mono_now, restored);
+            let books = made
+                .as_ref()
+                .ok()
+                .map(|e| Books::resumed(setup.bot_id, started, ENGINE_VERSION, e, &rebuilt));
+            if let Ok(e) = &made {
+                let ledger = e.desk().ledger();
+                let held: Vec<String> = ledger
+                    .positions()
+                    .iter()
+                    .map(|(s, p)| format!("{} {s}", p.qty.normalize()))
+                    .collect();
+                info!(
+                    event = "VIRTUAL_ACCOUNT_RESTORED",
+                    cad = %ledger.cash(domain::Currency::Cad),
+                    usd = %ledger.cash(domain::Currency::Usd),
+                    positions = %held.join(", "),
+                    trades = ledger.trades().len(),
+                    "the Virtual account carries on where it stopped; each position's target and stop are placed again"
+                );
+            }
+            (made, books, true)
+        }
+        None => (
+            Engine::new(settings, advisor, started, mono_now),
+            Some(Books::new(setup.bot_id, started, ENGINE_VERSION)),
+            false,
+        ),
+    };
+    let mut engine = match made {
         Ok(e) => e,
         Err(m) => {
             error!(event = "VIRTUAL_DAY_FAILED", detail = %m, "the Virtual engine didn't start");
@@ -559,7 +658,7 @@ where
         let (mut calls, mut alerts, mut reports) = (0usize, 0usize, 0usize);
         let mut state = None;
         let beat = beat.clone();
-        let started = now();
+        let mut books = books.take().expect("made with the engine");
         move |e: &Engine<Beating<A>>| {
             if let Some(b) = &beat {
                 b();
@@ -587,6 +686,10 @@ where
                 let _ = out.send(Output::Report(r.clone()));
             }
             reports = e.reports().len();
+            let step = books.step(e);
+            if !step.is_empty() {
+                let _ = out.send(Output::Book(Box::new(step)));
+            }
             // Again when what holds the entries changes, so the log names each cause as it comes and goes.
             let s = (e.bot().state(), e.bot().triggers().clone());
             if state.as_ref() != Some(&s) {
@@ -606,7 +709,13 @@ where
     let writer = tokio::spawn(writer(
         deps.store.clone(),
         deps.notify.clone(),
-        setup.bot_id,
+        Ids {
+            account: setup.account_id,
+            bot: setup.bot_id,
+            started,
+            book_begun,
+            refusal_told: false,
+        },
         out_rx,
     ));
     let entries = tokio::spawn(watch_entries(shown_rx));
@@ -760,14 +869,49 @@ async fn wait_for_setup<S: DayStore>(
     }
 }
 
+/// The account's books at a start, tried again while the database is away. `None` when the service stops first.
+async fn read_books<S: DayStore>(
+    store: &S,
+    account: u128,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<store::book::Saved> {
+    let mut failing = Quiet::default();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match store.load_book(account).await {
+            Ok(saved) => return Some(saved),
+            Err(e) => {
+                if failing.due() {
+                    warn!(event = "VIRTUAL_BOOKS_UNREADABLE", detail = %e, "can't read the Virtual account's books yet");
+                }
+                backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);
+            }
+        }
+        if pause(stop, backoff).await {
+            return None;
+        }
+    }
+}
+
+/// Whose rows the writer saves, and whether this run's books have been begun in the database.
+struct Ids {
+    account: u128,
+    bot: u128,
+    started: DateTime<Utc>,
+    book_begun: bool,
+    /// The alert about a refused step went out; one a run is enough.
+    refusal_told: bool,
+}
+
 /// Saves what the engine's steps added, in order, trying again while the database is away; and passes the alerts
 /// and the summary on at once. Ends once the engine's loop has ended and everything is saved.
 async fn writer<S: Store, N: Notifier>(
     store: Arc<S>,
     notify: Arc<N>,
-    bot_id: u128,
+    ids: Ids,
     mut rx: mpsc::UnboundedReceiver<Output>,
 ) {
+    let mut ids = ids;
     let mut pending: VecDeque<Output> = VecDeque::new();
     let mut open = true;
     let mut failing = Quiet::default();
@@ -779,7 +923,7 @@ async fn writer<S: Store, N: Notifier>(
                 tokio::select! {
                     o = rx.recv() => o,
                     () = tokio::time::sleep(RETRY_EVERY) => {
-                        flush(&store, bot_id, &mut pending, &mut failing).await;
+                        flush(&store, notify.as_ref(), &mut ids, &mut pending, &mut failing).await;
                         continue;
                     }
                 }
@@ -792,7 +936,14 @@ async fn writer<S: Store, N: Notifier>(
                 None => open = false,
             }
         }
-        flush(&store, bot_id, &mut pending, &mut failing).await;
+        flush(
+            &store,
+            notify.as_ref(),
+            &mut ids,
+            &mut pending,
+            &mut failing,
+        )
+        .await;
         if !open {
             if pending.is_empty() {
                 return;
@@ -835,6 +986,7 @@ fn tell<N: Notifier>(notify: &N, o: &Output) {
                 "the Virtual bot's state"
             );
         }
+        Output::Book(_) => {}
         Output::Call(c) => {
             info!(
                 event = "AI_CALL",
@@ -849,12 +1001,14 @@ fn tell<N: Notifier>(notify: &N, o: &Output) {
 }
 
 /// Saves the pending rows in order, stopping at the first failure so nothing is saved out of order.
-async fn flush<S: Store>(
+async fn flush<S: Store, N: Notifier>(
     store: &Arc<S>,
-    bot_id: u128,
+    notify: &N,
+    ids: &mut Ids,
     pending: &mut VecDeque<Output>,
     failing: &mut Quiet,
 ) {
+    let bot_id = ids.bot;
     while let Some(o) = pending.front() {
         let r = match o {
             Output::Call(c) => {
@@ -875,6 +1029,49 @@ async fn flush<S: Store>(
             }
             Output::Status(s, _) => store.bot_status(bot_id, s.db_name()).await,
             Output::Alert(_) => Ok(()),
+            Output::Book(step) => {
+                let begun = match ids.book_begun {
+                    true => Ok(()),
+                    false => store
+                        .begin_book(ids.account, ids.started)
+                        .await
+                        .map(|earlier| {
+                            ids.book_begun = true;
+                            if earlier {
+                                warn!(
+                                    event = "VIRTUAL_ACCOUNT_BEGINS_AGAIN",
+                                    "the Virtual account has rows from an earlier run: its cash is reset in the \
+                                     books and it starts again from its starting capital"
+                                );
+                            }
+                        }),
+                };
+                match begun {
+                    Ok(()) => match store.save_book(ids.account, ids.bot, step).await {
+                        Ok(()) => Ok(()),
+                        Err(BookError::Away(e)) => Err(e),
+                        Err(BookError::Refused(e)) => {
+                            error!(
+                                event = "BOOK_REFUSED",
+                                detail = %e,
+                                "the database refused a step of the Virtual account's books; it is not saved"
+                            );
+                            if !ids.refusal_told {
+                                ids.refusal_told = true;
+                                notify.event(
+                                    "trading.virtual",
+                                    &format!(
+                                        "Virtual: the database refused part of the account's books, so the Trades \
+                                         and Journal pages will miss rows. The trading itself goes on. Detail: {e}"
+                                    ),
+                                );
+                            }
+                            Ok(())
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
+            }
         };
         match r {
             Ok(()) => {

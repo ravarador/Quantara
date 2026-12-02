@@ -109,7 +109,7 @@ impl TestDb {
         let r = store::migrate::run(&mut db.admin().await, &repo_db())
             .await
             .unwrap();
-        assert_eq!(r.applied.len(), 1, "V001 applied");
+        assert_eq!(r.applied.len(), 2, "V001 and V002 applied");
         db
     }
 

@@ -7,6 +7,7 @@ pub mod accounts;
 pub mod ai;
 pub mod alerts;
 pub mod backups;
+pub mod book;
 pub mod conn;
 pub mod earnings;
 pub mod halts;

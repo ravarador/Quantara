@@ -12,12 +12,14 @@
 
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::America::New_York;
+use domain::Purpose;
 use domain::{AccountId, Bar, BotId, Clock, MarketEvent, PriceLabel, Symbol};
 use engine::bot::{State, Trigger};
-use engine::desk::Note;
-use engine::engine::{Answer, Call, Engine, Failure, Settings};
+use engine::desk::{Booked, Note};
+use engine::engine::{Answer, Call, Engine, Failure, Restored, Settings};
 use engine::snapshot::fx_from_rates;
 use engine::supervisor::{Supervisor, WATCHDOG_LIMIT};
+use execution::ledger::{Ledger, Past};
 use ops::Millis;
 use ops::audit::Actor;
 use ops::health::{Check, Status};
@@ -1310,4 +1312,226 @@ async fn dividends_are_credited_splits_are_stepped_around_and_a_missed_split_pau
         .collect();
     assert_eq!(acts, ["MISSED_SPLIT_SUSPECTED", "GAP_CONFIRMED"]);
     assert!(e.audit().verify().is_whole());
+}
+
+// ------------------------------------------------------------------ B54: the account taken back at a start
+
+/// Each session's prices, every stock opening where it closed the day before.
+fn specs() -> Vec<DaySpec> {
+    let mut opens = [14_940_i64, 39_840, 11_950];
+    let mut out = Vec::new();
+    for (day, date) in sessions().iter().enumerate() {
+        let spec = day_spec(*date, &opens, 7 + day as u64);
+        let built = spec.clone().build();
+        for (i, s) in SYMBOLS.iter().enumerate() {
+            let last = built
+                .bars()
+                .filter(|b| b.symbol.as_str() == *s)
+                .last()
+                .unwrap();
+            opens[i] = (last.close * Decimal::ONE_HUNDRED).try_into().unwrap();
+        }
+        out.push(spec);
+    }
+    out
+}
+
+/// What a start does with an account that has books: a new engine from the old one's ledger and what it kept, as
+/// the service reads them back from the database, with the history the old one had and the same approvals.
+async fn taken_back(
+    old: &Engine<Ai>,
+    limits: Limits,
+    t0: DateTime<Utc>,
+    now: DateTime<Utc>,
+    run: u32,
+) -> Engine<Ai> {
+    let ai: Ai = Box::new(advisor(Arc::new(Mutex::new(Vec::new()))));
+    let mono = (now - t0).num_milliseconds() as Millis;
+    // The simulator numbers its fills from 1 at every start, so the database's name for a fill carries its run.
+    let past = old
+        .desk()
+        .ledger()
+        .past()
+        .unwrap()
+        .into_iter()
+        .map(|p| match p {
+            Past::Fill(mut f) if f.exec_id.matches('-').count() == 1 => {
+                f.exec_id = f.exec_id.replace("SIM-", &format!("SIM-run{run}-"));
+                Past::Fill(f)
+            }
+            other => other,
+        });
+    let ledger = Ledger::replay(past).unwrap();
+    let settings = settings(limits);
+    let restored = Restored::read(&settings, now, ledger, &old.kept())
+        .await
+        .unwrap();
+    let mut e = Engine::restore(settings, ai, now, mono, restored).unwrap();
+    for s in SYMBOLS {
+        let h = old.desk().history(&sym(s)).unwrap();
+        e.seed_history(&sym(s), h.daily.to_vec(), h.volumes.to_vec());
+    }
+    let symbols: Vec<Symbol> = SYMBOLS.iter().map(|s| sym(s)).collect();
+    e.approve(&symbols, now);
+    e
+}
+
+/// The cash rows without the fills' names, which differ from run to run.
+fn cash_rows(e: &Engine<Ai>) -> Vec<String> {
+    e.desk()
+        .ledger()
+        .entries()
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {} {} {} {}",
+                c.seq,
+                c.currency,
+                c.amount,
+                c.kind.db_name(),
+                c.at
+            )
+        })
+        .collect()
+}
+
+fn trades_of(e: &Engine<Ai>) -> Vec<String> {
+    e.desk()
+        .ledger()
+        .trades()
+        .iter()
+        .map(|t| {
+            format!(
+                "{} {:?} {} {:?}",
+                t.symbol,
+                t.context.strategy,
+                t.opened_at,
+                t.closed
+                    .as_ref()
+                    .map(|c| (c.at, c.reason, c.net_usd, c.trading_pnl_cad))
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_account_taken_back_at_a_start_carries_on_as_if_it_had_never_stopped() {
+    let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
+    limits.max_holding_days = 5;
+    let dates = sessions();
+    let specs = specs();
+    let t0 = et(dates[0], 7, 0);
+    let nvda = sym("NVDA");
+
+    // The run that never stops.
+    let mut whole = started(limits.clone(), dates[0]);
+    for (day, date) in dates.iter().enumerate() {
+        let (mid, ask) = rate(day);
+        whole.set_fx(mid, ask);
+        drive_day(&mut whole, t0, *date, specs[day].clone(), (8, 0), (17, 10)).await;
+    }
+
+    // The same days with two starts in them: one overnight with a position held, one in the middle of a session.
+    let mut e = started(limits.clone(), dates[0]);
+    for day in 0..2 {
+        let (mid, ask) = rate(day);
+        e.set_fx(mid, ask);
+        drive_day(&mut e, t0, dates[day], specs[day].clone(), (8, 0), (17, 10)).await;
+    }
+    let before = e.desk().held();
+    assert_eq!(before.len(), 1, "NVDA is held over the second night");
+    let qty = e.desk().ledger().position(&nvda).unwrap().qty;
+
+    let mut e2 = taken_back(&e, limits.clone(), t0, et(dates[2], 7, 0), 1).await;
+    assert_eq!(format!("{:?}", e2.desk().held()), format!("{before:?}"));
+    assert_eq!(cash_rows(&e2), cash_rows(&e));
+    assert_eq!(e2.snapshots().len(), 1, "the last snapshot is kept");
+    assert_eq!(e2.snapshots()[0].equity_cad, e.snapshots()[1].equity_cad);
+    // Its target and its stop are placed again, the stop last, and nothing else is sent.
+    let legs: Vec<(Purpose, Decimal, Option<Decimal>, Option<Decimal>)> = e2
+        .desk()
+        .booked()
+        .iter()
+        .filter_map(|b| match b {
+            Booked::Intent(i) => Some((
+                i.intent.spec.purpose(),
+                i.intent.spec.qty(),
+                i.intent.spec.order_type().limit_price(),
+                i.intent.spec.order_type().stop_price(),
+            )),
+            Booked::Risk(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        legs,
+        [
+            (Purpose::Target, qty, Some(d("129.64")), None),
+            (Purpose::Stop, qty, None, Some(d("117.32"))),
+        ]
+    );
+    assert!(
+        e2.reconcile().await.is_empty(),
+        "{:?}",
+        e2.reconcile().await
+    );
+    assert!(e2.alerts().is_empty(), "{:?}", e2.alerts());
+
+    let (mid, ask) = rate(2);
+    e2.set_fx(mid, ask);
+    drive_day(&mut e2, t0, dates[2], specs[2].clone(), (8, 0), (17, 10)).await;
+    assert_eq!(e2.desk().held()[&nvda].sessions, 2);
+
+    // Books and notes that don't fit are refused whole: here the notes of a moment with nothing held, and notes
+    // of a version the engine doesn't read.
+    let s = settings(limits.clone());
+    let ledger = || Ledger::replay(e2.desk().ledger().past().unwrap()).unwrap();
+    let flat = started(limits.clone(), dates[0]).kept();
+    let refused = Restored::read(&s, et(dates[3], 7, 0), ledger(), &flat).await;
+    assert!(refused.err().unwrap().contains("NVDA"));
+    let other = e2.kept().replace("\"v\":1", "\"v\":2");
+    let refused = Restored::read(&s, et(dates[3], 7, 0), ledger(), &other).await;
+    assert!(refused.err().unwrap().contains("another version"));
+
+    // The fourth day stops at 12:20, with an AAPL trade open too, and starts again a minute later.
+    let (mid, ask) = rate(3);
+    e2.set_fx(mid, ask);
+    drive_day(&mut e2, t0, dates[3], specs[3].clone(), (8, 0), (12, 20)).await;
+    assert_eq!(e2.desk().held().len(), 2, "AAPL and NVDA at 12:20");
+    assert_eq!(e2.desk().entries_today(), 1);
+    let mut e3 = taken_back(&e2, limits.clone(), t0, et(dates[3], 12, 21), 2).await;
+    e3.set_fx(mid, ask);
+    drive_day(&mut e3, t0, dates[3], specs[3].clone(), (12, 21), (17, 10)).await;
+    assert_eq!(
+        e3.desk().entries_today(),
+        1,
+        "the morning's entry still counts"
+    );
+    assert_eq!(
+        e3.desk().held()[&nvda].sessions,
+        3,
+        "the session opened twice counts once"
+    );
+    let (mid, ask) = rate(4);
+    e3.set_fx(mid, ask);
+    drive_day(&mut e3, t0, dates[4], specs[4].clone(), (8, 0), (17, 10)).await;
+
+    assert_eq!(trades_of(&e3), trades_of(&whole));
+    let (a, b) = (e3.desk().ledger(), whole.desk().ledger());
+    assert_eq!(
+        (a.cash(domain::Currency::Cad), a.cash(domain::Currency::Usd)),
+        (b.cash(domain::Currency::Cad), b.cash(domain::Currency::Usd))
+    );
+    assert_eq!(
+        cash_rows(&e3),
+        cash_rows(&whole),
+        "every cash row, in order"
+    );
+    assert_eq!(e3.snapshots().last(), whole.snapshots().last());
+    assert!(e3.desk().held().is_empty());
+    assert!(a.check().is_ok());
+    assert!(
+        e3.reconcile().await.is_empty(),
+        "{:?}",
+        e3.reconcile().await
+    );
 }

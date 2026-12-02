@@ -14,6 +14,7 @@
 //! Everything here runs the same way in the tests, with a stand-in for DPAPI and a SQL login for the service's.
 
 pub mod ai_calls;
+pub mod book;
 pub mod day;
 pub mod day_ibkr;
 pub mod day_sql;

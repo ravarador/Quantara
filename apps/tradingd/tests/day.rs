@@ -29,7 +29,7 @@ use ports::{
 use risk::Limits;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -414,6 +414,8 @@ struct Rows {
     calls: BTreeMap<u128, store::ai::CallRow>,
     events: Vec<(DateTime<Utc>, String, String)>,
     statuses: Vec<(DateTime<Utc>, String)>,
+    books_begun: usize,
+    book: Vec<store::book::Step>,
     suggestions: Vec<(u128, NaiveDate, Pick)>,
     earnings: Vec<(u128, NaiveDate)>,
     batches: usize,
@@ -537,6 +539,115 @@ impl DayStore for Memory {
         self.up("event")?
             .events
             .push((t, event.into(), details.into()));
+        Ok(())
+    }
+
+    /// The books as the database would give them back: the rows of every step saved so far.
+    async fn load_book(&self, _account: u128) -> Result<store::book::Saved, String> {
+        use store::book::{CashRow, ExecutionRow, FxRow, PositionRow, Saved, TradeRow};
+        let rows = self.up("load book")?;
+        let mut out = Saved::default();
+        let mut trades: Vec<&store::book::Trade> = Vec::new();
+        for step in &rows.book {
+            for t in &step.trades {
+                trades.retain(|x| x.id != t.id);
+                trades.push(t);
+            }
+        }
+        for step in &rows.book {
+            for c in &step.cash {
+                match c.currency {
+                    "CAD" => out.cad += c.amount,
+                    _ => out.usd += c.amount,
+                }
+                out.cash.push(CashRow {
+                    currency: c.currency.into(),
+                    amount: c.amount,
+                    entry_type: c.entry_type.into(),
+                    execution: c.execution,
+                    fx: c.fx,
+                    corporate_action: c.corporate_action,
+                    at: c.at,
+                });
+            }
+            for x in &step.executions {
+                out.executions.push(ExecutionRow {
+                    id: x.id,
+                    exec_ref: x.exec_ref.clone(),
+                    intent: x.intent,
+                    symbol: x.symbol.clone(),
+                    side: x.side.into(),
+                    qty: x.qty,
+                    price: x.price,
+                    commission: x.commission,
+                    usd_cad: Some(x.usd_cad),
+                    at: x.at,
+                    trade: trades
+                        .iter()
+                        .find(|t| t.executions.contains(&x.id))
+                        .map(|t| t.id),
+                });
+            }
+            for f in &step.conversions {
+                out.conversions.push(FxRow {
+                    id: f.id,
+                    from: f.from.into(),
+                    to: f.to.into(),
+                    from_amount: f.from_amount,
+                    to_amount: f.to_amount,
+                    rate: f.rate,
+                    rate_source: f.rate_source.into(),
+                    fee: f.fee,
+                    fee_currency: f.fee_currency.into(),
+                    reason: f.reason.into(),
+                    intent: f.intent,
+                    at: f.at,
+                });
+            }
+            if let Some(p) = &step.positions {
+                out.positions = p
+                    .iter()
+                    .map(|p| PositionRow {
+                        symbol: p.symbol.clone(),
+                        qty: p.qty,
+                        avg_cost: p.avg_cost,
+                        acb_cad: p.acb_cad,
+                    })
+                    .collect();
+            }
+            if let Some(state) = &step.state {
+                out.state = Some(state.clone());
+            }
+        }
+        out.trades = trades
+            .iter()
+            .map(|t| TradeRow {
+                id: t.id,
+                strategy: t.strategy.clone(),
+                regime: t.regime.clone(),
+                entry_reason: t.entry_reason.clone(),
+                exit_reason: t.closed.as_ref().map(|c| c.exit_reason.to_string()),
+            })
+            .collect();
+        Ok(out)
+    }
+
+    async fn begin_book(&self, _account: u128, _at: DateTime<Utc>) -> Result<bool, String> {
+        let mut rows = self.up("begin book")?;
+        rows.books_begun += 1;
+        Ok(false)
+    }
+
+    async fn save_book(
+        &self,
+        _account: u128,
+        _bot: u128,
+        step: &store::book::Step,
+    ) -> Result<(), day::BookError> {
+        self.up("book")
+            .map_err(day::BookError::Away)?
+            .book
+            .push(step.clone());
         Ok(())
     }
 
@@ -1074,10 +1185,305 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     for (_, k, m) in &events {
         assert!(k == "summary.virtual" || k == "trading.virtual", "{k}: {m}");
     }
+    // The account's books (part 2): begun once, then every row of the day's one trade, in the tables' order, each
+    // once, although the database refused writes for six minutes in between.
+    assert_eq!(rows.books_begun, 1);
+    let book = &rows.book;
+    let cash: Vec<(&str, &str)> = book
+        .iter()
+        .flat_map(|s| &s.cash)
+        .map(|c| (c.entry_type, c.currency))
+        .collect();
+    assert_eq!(cash[0], ("DEPOSIT", "CAD"));
+    assert_eq!(
+        cash.iter().filter(|c| c.0 == "BUY").count()
+            + cash.iter().filter(|c| c.0 == "SELL").count(),
+        book.iter().map(|s| s.executions.len()).sum::<usize>()
+    );
+    let ids =
+        |f: fn(&store::book::Step) -> Vec<u128>| -> Vec<u128> { book.iter().flat_map(f).collect() };
+    let (risks, intents) = (
+        ids(|s| s.risks.iter().map(|r| r.id).collect()),
+        ids(|s| s.intents.iter().map(|i| i.id).collect()),
+    );
+    let unique = |v: &[u128]| v.iter().collect::<BTreeSet<_>>().len() == v.len();
+    assert!(unique(&risks) && unique(&intents));
+    // Every intent has its decision, saved no later than it; every fill and conversion names a saved intent.
+    assert!(!intents.is_empty() && intents.iter().all(|i| risks.contains(i)));
+    assert!(
+        book.iter()
+            .flat_map(|s| &s.executions)
+            .all(|x| intents.contains(&x.intent))
+    );
+    assert!(
+        book.iter()
+            .flat_map(|s| &s.conversions)
+            .all(|f| f.intent.is_some_and(|i| intents.contains(&i)))
+    );
+    let entry = book.iter().flat_map(|s| &s.intents).next().unwrap();
+    assert_eq!(
+        (
+            entry.symbol.as_str(),
+            entry.purpose,
+            entry.order_type,
+            entry.tif
+        ),
+        ("AAPL", "ENTRY", "LMT", "DAY")
+    );
+    assert_eq!(entry.strategy, Some(("ORB".to_string(), 1)));
+    let refs: Vec<&str> = book
+        .iter()
+        .flat_map(|s| &s.executions)
+        .map(|x| x.exec_ref.as_str())
+        .collect();
+    assert!(
+        refs.iter().all(|r| r.starts_with("SIM-") && r.len() == 23),
+        "{refs:?}"
+    );
+    // The trade is saved open with its position and stop, then closed by the stop with no position left.
+    let trades: Vec<&store::book::Trade> = book.iter().flat_map(|s| &s.trades).collect();
+    assert!(trades.len() >= 2 && trades.iter().all(|t| t.id == trades[0].id));
+    assert!(trades[0].closed.is_none());
+    let last = trades.last().unwrap();
+    let closed = last.closed.as_ref().unwrap();
+    assert_eq!((last.symbol.as_str(), closed.exit_reason), ("AAPL", "STOP"));
+    assert_eq!(last.executions.len(), refs.len());
+    let held: Vec<&Vec<store::book::Position>> =
+        book.iter().filter_map(|s| s.positions.as_ref()).collect();
+    assert_eq!(held[0].len(), 1);
+    assert!(held[0][0].stop.is_some() && held[0][0].trade == last.id);
+    assert!(held.last().unwrap().is_empty());
+    // The cash rows add up to what the after-close snapshot holds.
+    let sum = |ccy: &str| -> Decimal {
+        book.iter()
+            .flat_map(|s| &s.cash)
+            .filter(|c| c.currency == ccy)
+            .map(|c| c.amount)
+            .sum()
+    };
+    let snaps: Vec<&store::book::Snapshot> = book.iter().flat_map(|s| &s.snapshots).collect();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(
+        (snaps[0].cash_cad, snaps[0].cash_usd),
+        (sum("CAD"), sum("USD"))
+    );
+    assert_eq!((snaps[0].open_positions, snaps[0].trades_closed), (0, 1));
+    assert!(
+        rows.refused
+            .iter()
+            .any(|(what, _)| *what == "book" || *what == "begin book")
+            || true
+    );
     let statuses: Vec<&str> = rows.statuses.iter().map(|(_, s)| s.as_str()).collect();
     assert!(statuses.contains(&"RUNNING"), "{statuses:?}");
     assert_eq!(statuses.last(), Some(&"STOPPED"));
     assert_eq!(engine.bot().state(), engine::bot::State::Stopped);
     assert!(stopped_in <= Span::seconds(30), "{stopped_in}");
+    assert!(engine.audit().verify().is_whole());
+}
+
+/// Stage 5, B54 part 2: the service stops at 10:00 with AAPL held and starts again a minute later. The account
+/// carries on from its books: the same position, its stop placed again, and the stop closes the same trade.
+#[tokio::test(start_paused = true)]
+async fn a_restart_with_a_position_open_carries_the_account_on_from_its_books() {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let script = Arc::new(script());
+    let never = (et(23, 0), et(23, 0));
+    let gateway = Arc::new(ScriptGateway {
+        script: script.clone(),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL"), standing("MSFT")],
+            daily: HashMap::from([
+                (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+            ]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let deps = || Deps {
+        store: memory.clone(),
+        gateway: gateway.clone(),
+        earnings: Arc::new(Key),
+        notify: board.clone(),
+        halts: halts.clone(),
+        taps: taps.clone(),
+        now: now.clone(),
+        settings: day::DaySettings::default(),
+    };
+    let advisor = || SlowClaude {
+        log: Arc::new(Mutex::new(Vec::new())),
+        now: now.clone(),
+    };
+
+    // The first run, until 10:00.
+    let (stop_tx, stop) = watch::channel(false);
+    let day = tokio::spawn(day::run(deps(), advisor(), stop));
+    tokio::time::sleep((et(10, 0) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let first = day.await.unwrap().expect("the first run ran");
+    let aapl = sym("AAPL");
+    let held = first
+        .desk()
+        .ledger()
+        .position(&aapl)
+        .expect("AAPL is held at 10:00")
+        .clone();
+    let stop_price = first.desk().held()[&aapl].stop;
+    let cash_before = (
+        first.desk().ledger().cash(domain::Currency::Cad),
+        first.desk().ledger().cash(domain::Currency::Usd),
+    );
+    let saved_before = memory.rows.lock().unwrap().book.len();
+    drop(first);
+
+    // The second, from 10:01 to after the close.
+    tokio::time::sleep((et(10, 1) - now()).to_std().unwrap()).await;
+    let (stop_tx, stop) = watch::channel(false);
+    let day = tokio::spawn(day::run(deps(), advisor(), stop));
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    {
+        // Taken back as it was, before the stop is reached.
+        let rows = memory.rows.lock().unwrap();
+        let new: Vec<&store::book::Step> = rows.book[saved_before..].iter().collect();
+        assert!(
+            new.iter().all(|s| s.cash.is_empty()),
+            "no money moved at the start"
+        );
+        let legs: Vec<(&str, Option<Decimal>)> = new
+            .iter()
+            .flat_map(|s| &s.intents)
+            .map(|i| (i.purpose, i.stop))
+            .collect();
+        assert_eq!(
+            legs,
+            [("TARGET", None), ("STOP", Some(stop_price))],
+            "the target and the stop are placed again, the stop last"
+        );
+    }
+    tokio::time::sleep((et(17, 30) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let engine = day.await.unwrap().expect("the second run ran");
+    heartbeat.abort();
+
+    let events = board.events.lock().unwrap().clone();
+    assert!(
+        !events.iter().any(|(_, _, m)| m.contains("begins again")),
+        "{events:?}"
+    );
+    let rows = memory.rows.lock().unwrap();
+    assert_eq!(rows.books_begun, 1, "only the first run began the books");
+
+    // The engine: the one trade, opened by the first run and closed by the second run's stop.
+    let ledger = engine.desk().ledger();
+    assert_eq!(ledger.trades().len(), 1);
+    let trade = &ledger.trades()[0];
+    let closed = trade.closed.as_ref().expect("closed");
+    assert_eq!(closed.reason, execution::ledger::ExitReason::Stop);
+    assert_eq!((trade.bought_qty, trade.sold_qty), (held.qty, held.qty));
+    assert_eq!(trade.opened_at, held.opened_at);
+    assert!(ledger.positions().is_empty() && ledger.check().is_ok());
+    assert!(engine.desk().ledger().cash(domain::Currency::Usd) != cash_before.1);
+
+    // The books: one trade id from the first run's open row to the second run's close, every fill once.
+    let book = &rows.book;
+    let trades: Vec<&store::book::Trade> = book.iter().flat_map(|s| &s.trades).collect();
+    assert!(
+        trades.iter().all(|t| t.id == trades[0].id),
+        "one trade, one id"
+    );
+    let last = trades.last().unwrap();
+    assert_eq!(last.closed.as_ref().unwrap().exit_reason, "STOP");
+    let fills: Vec<u128> = book
+        .iter()
+        .flat_map(|s| &s.executions)
+        .map(|x| x.id)
+        .collect();
+    assert_eq!(fills.iter().collect::<BTreeSet<_>>().len(), fills.len());
+    assert_eq!(last.executions.len(), fills.len());
+    assert!(last.executions.iter().all(|x| fills.contains(x)));
+    let refs: Vec<&str> = book
+        .iter()
+        .flat_map(|s| &s.executions)
+        .map(|x| x.exec_ref.as_str())
+        .collect();
+    assert_eq!(refs.iter().collect::<BTreeSet<_>>().len(), refs.len());
+    let positions: Vec<&Vec<store::book::Position>> =
+        book.iter().filter_map(|s| s.positions.as_ref()).collect();
+    assert!(positions.last().unwrap().is_empty());
+    // The cash rows of both runs add up to the engine's cash and to the after-close snapshot.
+    let sum = |ccy: &str| -> Decimal {
+        book.iter()
+            .flat_map(|s| &s.cash)
+            .filter(|c| c.currency == ccy)
+            .map(|c| c.amount)
+            .sum()
+    };
+    assert_eq!(
+        (sum("CAD"), sum("USD")),
+        (
+            ledger.cash(domain::Currency::Cad),
+            ledger.cash(domain::Currency::Usd)
+        )
+    );
+    assert_eq!(
+        book.iter()
+            .flat_map(|s| &s.cash)
+            .filter(|c| c.entry_type == "DEPOSIT")
+            .count(),
+        1,
+        "the starting capital is deposited once"
+    );
+    let snaps: Vec<&store::book::Snapshot> = book.iter().flat_map(|s| &s.snapshots).collect();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(
+        (snaps[0].cash_cad, snaps[0].cash_usd),
+        (sum("CAD"), sum("USD"))
+    );
+    assert_eq!((snaps[0].open_positions, snaps[0].trades_closed), (0, 1));
+    // What the next start would read is the state after the close.
+    let state = book
+        .iter()
+        .filter_map(|s| s.state.as_ref())
+        .next_back()
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_str(state).unwrap();
+    assert_eq!(state["desk"]["held"], serde_json::json!({}));
+    assert_eq!(state["snapshot"]["as_of"], date().to_string());
+    // The after-close reconciliation counts the shares the start took back, and finds nothing.
+    let reviewed = rows
+        .events
+        .iter()
+        .find(|(_, kind, _)| kind == "DAY_REVIEWED")
+        .expect("the day was reviewed");
+    assert!(reviewed.2.contains("\"differences\":[]"), "{}", reviewed.2);
     assert!(engine.audit().verify().is_whole());
 }

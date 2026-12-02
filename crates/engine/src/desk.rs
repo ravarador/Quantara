@@ -160,6 +160,36 @@ pub struct Context {
     pub drawdown_latched: bool,
 }
 
+/// One `trd.RiskDecision` row: an entry's risk check, approved or refused, or the approval a stop, a target or an
+/// exit gets as asked. An approval has its intent's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskRow {
+    pub id: u128,
+    pub symbol: Symbol,
+    pub is_entry: bool,
+    pub requested: Decimal,
+    pub approved: Option<Decimal>,
+    pub failed_rule: Option<&'static str>,
+    pub checks_json: String,
+    pub at: DateTime<Utc>,
+}
+
+/// One `trd.OrderIntent` row, as it was when the desk sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentRow {
+    pub intent: OrderIntent<Virtual>,
+    /// The stock's strategy and its version then.
+    pub strategy: Option<(&'static str, u32)>,
+    pub at: DateTime<Utc>,
+}
+
+/// What the desk decided and sent, in order, for the database: a risk decision always comes before its intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Booked {
+    Risk(RiskRow),
+    Intent(IntentRow),
+}
+
 #[derive(Debug, Clone)]
 struct Order {
     symbol: Symbol,
@@ -286,6 +316,7 @@ pub struct Desk {
     next_id: u128,
     /// The time of the last market input the simulator took.
     fed_ms: Ms,
+    booked: Vec<Booked>,
     epoch: DateTime<Utc>,
     now: DateTime<Utc>,
     session: NaiveDate,
@@ -298,6 +329,12 @@ pub struct Desk {
     notes: Vec<Note>,
     /// What each working entry's position will be, until the entry ends.
     pending_held: HashMap<IntentId, Held>,
+    /// The shares the account already held when this desk took it back at a start: the actor and the simulator
+    /// of this run never saw them bought.
+    baseline: BTreeMap<Symbol, Decimal>,
+    /// From the run before: the session it had opened, the entries it made in it and the stocks they were in.
+    /// The same session opened again carries on from them.
+    resumed: Option<(NaiveDate, u32, BTreeSet<Symbol>)>,
 }
 
 impl Desk {
@@ -308,9 +345,19 @@ impl Desk {
         starting_cad: Decimal,
         epoch: DateTime<Utc>,
     ) -> Result<Desk, LedgerError> {
-        let (tx, rx) = mpsc::channel(BROKER_INBOX);
         let mut ledger = Ledger::new();
         ledger.deposit(domain::Currency::Cad, starting_cad, epoch)?;
+        Desk::with_ledger(account, bot, limits, ledger, epoch)
+    }
+
+    fn with_ledger(
+        account: AccountId<Virtual>,
+        bot: BotId,
+        limits: Limits,
+        mut ledger: Ledger<Virtual>,
+        epoch: DateTime<Utc>,
+    ) -> Result<Desk, LedgerError> {
+        let (tx, rx) = mpsc::channel(BROKER_INBOX);
         ledger.set_allocation(bot, Decimal::ONE_HUNDRED)?;
         Ok(Desk {
             account,
@@ -324,7 +371,10 @@ impl Desk {
             orders: HashMap::new(),
             segments: HashMap::new(),
             next_id: 0,
-            fed_ms: Ms::MIN,
+            // Never before the desk's own start: an order placed first reaches the simulator at 0, and the
+            // simulator takes nothing dated before what it has had.
+            fed_ms: 0,
+            booked: Vec::new(),
             epoch,
             now: epoch,
             session: epoch.date_naive(),
@@ -336,7 +386,175 @@ impl Desk {
             reg: RegFees::default(),
             notes: Vec::new(),
             pending_held: HashMap::new(),
+            baseline: BTreeMap::new(),
+            resumed: None,
         })
+    }
+
+    /// What the desk knows that the account's books don't hold, as JSON, for the next start ([`Desk::restore`]):
+    /// each position's strategy, stop and target, and the session's entries so far.
+    pub fn kept(&self) -> serde_json::Value {
+        let held: serde_json::Map<String, serde_json::Value> = self
+            .stocks
+            .iter()
+            .filter_map(|(s, st)| {
+                let h = st.held.as_ref()?;
+                let params = st
+                    .runner
+                    .as_ref()
+                    .filter(|r| r.code() == h.strategy)
+                    .map(|r| r.params_json());
+                Some((
+                    s.as_str().to_string(),
+                    serde_json::json!({
+                        "strategy": h.strategy,
+                        "params": params,
+                        "entry_session": h.entry_session.to_string(),
+                        "sessions": h.sessions,
+                        "stop": h.stop.to_string(),
+                        "target": h.target.map(|t| t.to_string()),
+                        "one_r": h.one_r.to_string(),
+                        "ai_decision": h.ai_decision.map(|d| d.to_string()),
+                        "entry_reason": h.entry_reason,
+                    }),
+                ))
+            })
+            .collect();
+        let entered: Vec<&str> = self
+            .stocks
+            .iter()
+            .filter(|(_, st)| st.entered_today)
+            .map(|(s, _)| s.as_str())
+            .collect();
+        // Before this run's first open, what the run before left is still what is true.
+        let (session, entries, entered) = match &self.resumed {
+            Some((d, n, syms)) => (*d, *n, syms.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            None => (self.session, self.entries_today, entered),
+        };
+        serde_json::json!({
+            "session": session.to_string(),
+            "entries_today": entries,
+            "entered": entered,
+            "held": held,
+        })
+    }
+
+    /// The desk of an account taken back at a start: `ledger` is the account's books as they were saved, and
+    /// `kept` what [`Desk::kept`] gave when they were. Every position gets its target and stop placed again, the
+    /// stop last. A working entry isn't taken back: it ended with the run that sent it.
+    pub async fn restore(
+        account: AccountId<Virtual>,
+        bot: BotId,
+        limits: Limits,
+        ledger: Ledger<Virtual>,
+        epoch: DateTime<Utc>,
+        kept: &serde_json::Value,
+    ) -> Result<Desk, String> {
+        let mut desk =
+            Desk::with_ledger(account, bot, limits, ledger, epoch).map_err(|e| e.to_string())?;
+        let text = |v: &serde_json::Value, k: &str| -> Result<String, String> {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| format!("the kept state has no {k}"))
+        };
+        let dec = |v: &serde_json::Value, k: &str| -> Result<Decimal, String> {
+            text(v, k)?
+                .parse::<Decimal>()
+                .map_err(|e| format!("the kept state's {k}: {e}"))
+        };
+        let date = |v: &serde_json::Value, k: &str| -> Result<NaiveDate, String> {
+            text(v, k)?
+                .parse::<NaiveDate>()
+                .map_err(|e| format!("the kept state's {k}: {e}"))
+        };
+        let symbol = |s: &str| -> Result<Symbol, String> {
+            Symbol::new(s).map_err(|e| format!("the kept state's stock {s}: {e:?}"))
+        };
+        let held = kept
+            .get("held")
+            .and_then(|h| h.as_object())
+            .ok_or("the kept state has no positions list")?;
+        let positions: BTreeSet<&str> =
+            desk.ledger.positions().keys().map(|s| s.as_str()).collect();
+        let kept_for: BTreeSet<&str> = held.keys().map(String::as_str).collect();
+        if positions != kept_for {
+            return Err(format!(
+                "the books hold {positions:?} and the kept state knows {kept_for:?}"
+            ));
+        }
+        let catalogue = strategy::catalogue();
+        let mut protect = Vec::new();
+        for (name, h) in held {
+            let s = symbol(name)?;
+            let code = text(h, "strategy")?;
+            let info = catalogue.iter().find(|i| i.code == code).ok_or_else(|| {
+                format!("{name} was entered by {code}, which is no longer a strategy")
+            })?;
+            let runner = match h.get("params").and_then(|p| p.as_str()) {
+                Some(p) => Some(crate::runner::runner_from_json(info.code, p)?),
+                None => None,
+            };
+            let target = match h.get("target") {
+                Some(serde_json::Value::Null) | None => None,
+                Some(_) => Some(dec(h, "target")?),
+            };
+            let ai_decision = match h.get("ai_decision").and_then(|d| d.as_str()) {
+                Some(d) => Some(d.parse::<u128>().map_err(|e| format!("{name}: {e}"))?),
+                None => None,
+            };
+            let stop = dec(h, "stop")?;
+            let sessions = h
+                .get("sessions")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("{name}: the sessions held"))?;
+            let st = desk.stocks.entry(s.clone()).or_insert_with(Stock::new);
+            st.held = Some(Held {
+                strategy: info.code,
+                version: info.version,
+                horizon: info.horizon,
+                entry_session: date(h, "entry_session")?,
+                sessions,
+                stop,
+                target,
+                one_r: dec(h, "one_r")?,
+                ai_decision,
+                // Kept for as long as the process runs: a handful of short texts at a start.
+                entry_reason: Box::leak(text(h, "entry_reason")?.into_boxed_str()),
+            });
+            st.runner = runner;
+            st.ai_decision = ai_decision;
+            let qty = desk.ledger.position(&s).map_or(Decimal::ZERO, |p| p.qty);
+            desk.baseline.insert(s.clone(), qty);
+            protect.push((s, qty, stop, target));
+        }
+        let entered = kept
+            .get("entered")
+            .and_then(|e| e.as_array())
+            .ok_or("the kept state has no list of the stocks entered")?
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .ok_or("a stock entered".to_string())
+                    .and_then(symbol)
+            })
+            .collect::<Result<BTreeSet<Symbol>, String>>()?;
+        let entries = kept
+            .get("entries_today")
+            .and_then(|n| n.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("the kept state has no count of entries")?;
+        desk.resumed = Some((date(kept, "session")?, entries, entered));
+        for (s, qty, stop, target) in protect {
+            desk.protect(&s, qty, stop, target).await;
+        }
+        Ok(desk)
+    }
+
+    /// The shares held when the desk took the account back, which this run's actor and simulator never saw bought.
+    pub fn baseline(&self) -> &BTreeMap<Symbol, Decimal> {
+        &self.baseline
     }
 
     pub fn account(&self) -> AccountId<Virtual> {
@@ -376,6 +594,11 @@ impl Desk {
             .iter()
             .map(|i| (i.id, (i.symbol.clone(), i.spec.side())))
             .collect()
+    }
+
+    /// Every risk decision and order intent since the desk was made, oldest first. It only grows.
+    pub fn booked(&self) -> &[Booked] {
+        &self.booked
     }
 
     pub fn take_notes(&mut self) -> Vec<Note> {
@@ -522,6 +745,9 @@ impl Desk {
         self.now = at;
         self.session = session;
         self.entries_today = 0;
+        // The session the run before had opened already, opened again after a start: its entries still count,
+        // and its positions were counted a session older then.
+        let again = self.resumed.take().filter(|(d, _, _)| *d == session);
         for st in self.stocks.values_mut() {
             st.today.clear();
             st.entered_today = false;
@@ -532,8 +758,18 @@ impl Desk {
             ));
             if let Some(h) = &mut st.held
                 && h.entry_session != session
+                && again.is_none()
             {
                 h.sessions += 1;
+            }
+        }
+        if let Some((_, entries, entered)) = again {
+            self.entries_today = entries;
+            for s in entered {
+                self.stocks
+                    .entry(s)
+                    .or_insert_with(Stock::new)
+                    .entered_today = true;
             }
         }
         if let Some(first) = self.stocks.keys().next().cloned() {
@@ -913,9 +1149,22 @@ impl Desk {
             settings: &self.settings,
             now: self.now,
         });
+        let requested = qty;
+        let checks_json = decision.checks_json();
         let qty = match decision {
             Decision::Approve { qty, .. } => qty,
             Decision::Reject { rule, .. } => {
+                let id = self.id();
+                self.booked.push(Booked::Risk(RiskRow {
+                    id,
+                    symbol: s.clone(),
+                    is_entry: true,
+                    requested,
+                    approved: None,
+                    failed_rule: Some(rule),
+                    checks_json,
+                    at: self.now,
+                }));
                 self.notes.push(Note::Rejected {
                     symbol: s.clone(),
                     rule,
@@ -934,6 +1183,16 @@ impl Desk {
             return;
         }
         let id = IntentId::from_u128(self.id());
+        self.booked.push(Booked::Risk(RiskRow {
+            id: id.as_u128(),
+            symbol: s.clone(),
+            is_entry: true,
+            requested,
+            approved: Some(qty),
+            failed_rule: None,
+            checks_json,
+            at: self.now,
+        }));
         let costs = commission + Decimal::new(5, 2);
         if let Err(e) = self.ledger.reserve_entry(
             id,
@@ -1025,6 +1284,24 @@ impl Desk {
             spec,
             risk_decision: RiskDecisionId::from_u128(id.as_u128()),
         };
+        if purpose != Purpose::Entry {
+            // A stop, a target or an exit only reduces a position: approved as asked, with no entry checks to list.
+            self.booked.push(Booked::Risk(RiskRow {
+                id: id.as_u128(),
+                symbol: s.clone(),
+                is_entry: false,
+                requested: qty,
+                approved: Some(qty),
+                failed_rule: None,
+                checks_json: "[]".into(),
+                at: self.now,
+            }));
+        }
+        self.booked.push(Booked::Intent(IntentRow {
+            intent: intent.clone(),
+            strategy: self.assignment(s),
+            at: self.now,
+        }));
         self.orders.insert(
             id,
             Order {

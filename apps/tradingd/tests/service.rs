@@ -137,7 +137,7 @@ impl TestDb {
             let r = store::migrate::run(&mut db.admin().await, &repo_db())
                 .await
                 .unwrap();
-            assert_eq!(r.applied.len(), 1, "V001 applied");
+            assert_eq!(r.applied.len(), 2, "V001 and V002 applied");
         }
         db
     }
@@ -618,15 +618,13 @@ async fn refuses_a_database_that_doesnt_match_its_db_folder() {
     );
     assert_eq!(ev[2].0, "ERROR");
 
-    // A newer build's V002 that migrate hasn't applied yet.
+    // A newer build's V003 that migrate hasn't applied yet.
     let newer = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        repo_db().join("V001__baseline.sql"),
-        newer.path().join("V001__baseline.sql"),
-    )
-    .unwrap();
+    for file in ["V001__baseline.sql", "V002__engine_restore.sql"] {
+        std::fs::copy(repo_db().join(file), newer.path().join(file)).unwrap();
+    }
     std::fs::write(
-        newer.path().join("V002__next.sql"),
+        newer.path().join("V003__next.sql"),
         "CREATE TABLE ops.NextThing (Id INT NOT NULL);\nGO\n",
     )
     .unwrap();
@@ -641,7 +639,7 @@ async fn refuses_a_database_that_doesnt_match_its_db_folder() {
     assert_eq!(
         r,
         Err(Refusal::Schema(
-            "V002 (next) is not applied yet: run tradingctl migrate".into()
+            "V003 (next) is not applied yet: run tradingctl migrate".into()
         ))
     );
 
@@ -668,7 +666,9 @@ async fn refuses_a_database_where_migrate_never_ran() {
     assert_eq!(
         r,
         Err(Refusal::Schema(
-            "V001 (baseline) is not applied yet: run tradingctl migrate".into()
+            "V001 (baseline) is not applied yet: run tradingctl migrate\n\
+             V002 (engine_restore) is not applied yet: run tradingctl migrate"
+                .into()
         ))
     );
     db.drop_db().await;

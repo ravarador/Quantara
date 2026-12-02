@@ -3179,6 +3179,7 @@ dependencies = [
  "chrono-tz",
  "domain",
  "engine",
+ "execution",
  "fx",
  "marketdata",
  "notify",

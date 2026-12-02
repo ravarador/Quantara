@@ -410,6 +410,544 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         ["ACTIVE"]
     );
 
+    // 9. The account's books (B54 part 2), in the shapes the scripted day's ORB trade in AAPL gives them: the
+    // deposit, the entry with its conversion, two fills with the stop and target, the stop-out, the day's snapshot.
+    use store::book::{Cash, Closed, Execution, Fx, Intent, Position, Risk, Snapshot, Step, Trade};
+    let (acct, bot) = (made.account_id, made.bot_id);
+    let t = |h: u32, m: u32| Utc.with_ymd_and_hms(2026, 12, 1, h, m, 2).unwrap();
+    let cash = |id: u128, currency, amount: &str, entry_type, execution, fx, at| Cash {
+        id,
+        currency,
+        amount: d(amount),
+        entry_type,
+        execution,
+        fx,
+        corporate_action: None,
+        note: None,
+        at,
+    };
+    let risk = |id: u128, is_entry: bool, at| Risk {
+        id,
+        symbol: "AAPL".into(),
+        is_entry,
+        requested: d("119"),
+        approved: Some(d("119")),
+        failed_rule: None,
+        checks_json: if is_entry {
+            r#"[{"rule":"R00_INPUT","outcome":"PASS"}]"#.into()
+        } else {
+            "[]".into()
+        },
+        engine_version: "tradingd 0.1.0".into(),
+        at,
+    };
+    let intent =
+        |id: u128, purpose, side, order_type, limit: Option<&str>, stop: Option<&str>, tif, at| {
+            Intent {
+                id,
+                symbol: "AAPL".into(),
+                purpose,
+                side,
+                qty: d("119"),
+                order_type,
+                limit: limit.map(d),
+                stop: stop.map(d),
+                tif,
+                strategy: Some(("ORB".into(), 1)),
+                at,
+            }
+        };
+    let fill =
+        |id: u128, n: u32, intent: u128, side, qty: &str, price: &str, commission: &str, at| {
+            Execution {
+                id,
+                exec_ref: format!("SIM-4ca83a71-{n:010}"),
+                intent,
+                symbol: "AAPL".into(),
+                side,
+                qty: d(qty),
+                price: d(price),
+                commission: d(commission),
+                usd_cad: d("1.3950"),
+                at,
+            }
+        };
+    let trade = |executions: Vec<u128>, closed| Trade {
+        id: 0x7001,
+        symbol: "AAPL".into(),
+        strategy: Some("ORB".into()),
+        regime: None,
+        opened_at: t(14, 44),
+        max_qty: d("119"),
+        avg_entry: d("149.88159663865546218487394958"),
+        entry_reason: "ORB_BREAKOUT".into(),
+        executions,
+        closed,
+    };
+    let steps = [
+        Step {
+            cash: vec![cash(
+                0xC001,
+                "CAD",
+                "25000",
+                "DEPOSIT",
+                None,
+                None,
+                t(12, 50),
+            )],
+            ..Step::default()
+        },
+        Step {
+            // A refused entry has a decision and no intent.
+            risks: vec![
+                risk(0x1001, true, t(14, 43)),
+                Risk {
+                    id: 0x1009,
+                    approved: None,
+                    failed_rule: Some("R15_SPREAD".into()),
+                    ..risk(0x1009, true, t(14, 43))
+                },
+            ],
+            intents: vec![intent(
+                0x1001,
+                "ENTRY",
+                "BUY",
+                "LMT",
+                Some("149.94"),
+                None,
+                "DAY",
+                t(14, 43),
+            )],
+            conversions: vec![Fx {
+                id: 0xF001,
+                from: "CAD",
+                to: "USD",
+                from_amount: d("24901.18"),
+                to_amount: d("17843.91"),
+                rate: d("0.71658893"),
+                rate_source: "IBKR_QUOTE",
+                fee: d("7.48"),
+                fee_currency: "CAD",
+                reason: "AUTO_FOR_ORDER",
+                intent: Some(0x1001),
+                at: t(14, 43),
+            }],
+            cash: vec![
+                cash(
+                    0xC002,
+                    "CAD",
+                    "-24901.18",
+                    "FX_CONVERT",
+                    None,
+                    Some(0xF001),
+                    t(14, 43),
+                ),
+                cash(
+                    0xC003,
+                    "USD",
+                    "17843.91",
+                    "FX_CONVERT",
+                    None,
+                    Some(0xF001),
+                    t(14, 43),
+                ),
+                cash(
+                    0xC004,
+                    "CAD",
+                    "-7.48",
+                    "FX_FEE",
+                    None,
+                    Some(0xF001),
+                    t(14, 43),
+                ),
+            ],
+            ..Step::default()
+        },
+        Step {
+            risks: vec![
+                risk(0x1002, false, t(14, 44)),
+                risk(0x1003, false, t(14, 44)),
+            ],
+            intents: vec![
+                intent(
+                    0x1002,
+                    "TARGET",
+                    "SELL",
+                    "LMT",
+                    Some("151.21"),
+                    None,
+                    "GTC",
+                    t(14, 44),
+                ),
+                intent(
+                    0x1003,
+                    "STOP",
+                    "SELL",
+                    "STP",
+                    None,
+                    Some("149.20"),
+                    "GTC",
+                    t(14, 44),
+                ),
+            ],
+            executions: vec![
+                fill(
+                    0xE001,
+                    1,
+                    0x1001,
+                    "BUY",
+                    "100",
+                    "149.88",
+                    "1.0003",
+                    t(14, 44),
+                ),
+                fill(
+                    0xE002,
+                    2,
+                    0x1001,
+                    "BUY",
+                    "19",
+                    "149.89",
+                    "0.0001",
+                    t(14, 44),
+                ),
+            ],
+            cash: vec![
+                cash(
+                    0xC005,
+                    "USD",
+                    "-14988.00",
+                    "BUY",
+                    Some(0xE001),
+                    None,
+                    t(14, 44),
+                ),
+                cash(
+                    0xC006,
+                    "USD",
+                    "-1.0003",
+                    "COMMISSION",
+                    Some(0xE001),
+                    None,
+                    t(14, 44),
+                ),
+                cash(
+                    0xC007,
+                    "USD",
+                    "-2847.91",
+                    "BUY",
+                    Some(0xE002),
+                    None,
+                    t(14, 44),
+                ),
+                cash(
+                    0xC008,
+                    "USD",
+                    "-0.0001",
+                    "COMMISSION",
+                    Some(0xE002),
+                    None,
+                    t(14, 44),
+                ),
+            ],
+            trades: vec![trade(vec![0xE001, 0xE002], None)],
+            positions: Some(vec![Position {
+                symbol: "AAPL".into(),
+                qty: d("119"),
+                avg_cost: d("149.89000336134453781512605042"),
+                acb_cad: d("24882.49000800"),
+                trade: 0x7001,
+                stop: Some(d("149.20")),
+                opened_at: t(14, 44),
+                last_at: t(14, 44),
+            }]),
+            state: Some(r#"{"v":1,"held":"AAPL"}"#.into()),
+            ..Step::default()
+        },
+        Step {
+            executions: vec![fill(
+                0xE003,
+                3,
+                0x1003,
+                "SELL",
+                "119",
+                "148.9684",
+                "1.3657",
+                t(15, 21),
+            )],
+            cash: vec![
+                cash(
+                    0xC009,
+                    "USD",
+                    "17727.24",
+                    "SELL",
+                    Some(0xE003),
+                    None,
+                    t(15, 21),
+                ),
+                cash(
+                    0xC00A,
+                    "USD",
+                    "-1.3657",
+                    "COMMISSION",
+                    Some(0xE003),
+                    None,
+                    t(15, 21),
+                ),
+            ],
+            trades: vec![trade(
+                vec![0xE001, 0xE002, 0xE003],
+                Some(Closed {
+                    at: t(15, 21),
+                    avg_exit: d("148.96840336134453781512605042"),
+                    gross: d("-108.67"),
+                    net: d("-111.0360"),
+                    trading_pnl_cad: d("-154.8952"),
+                    fx_at_close: d("1.3950"),
+                    holding_minutes: 37,
+                    held_overnight: false,
+                    exit_reason: "STOP",
+                    mae_pct: d("-0.6149"),
+                    mfe_pct: d("0.1991"),
+                }),
+            )],
+            positions: Some(Vec::new()),
+            state: Some(r#"{"v":1,"held":"nothing"}"#.into()),
+            ..Step::default()
+        },
+        Step {
+            snapshots: vec![Snapshot {
+                as_of: day(),
+                cash_cad: d("91.34"),
+                cash_usd: d("17732.8740"),
+                market_value_usd: d("0"),
+                usd_cad: d("1.3950"),
+                rate_source: "IBKR_QUOTE",
+                equity_cad: d("24828.69923000"),
+                realized_trading_pnl_cad: d("-151.59465000"),
+                unrealized_pnl_cad: d("0"),
+                fx_pnl_cad: d("-8.92555000"),
+                fees_cad: d("10.78057000"),
+                high_water_mark_cad: d("25000"),
+                drawdown_pct: d("0.6852"),
+                open_positions: 0,
+                trades_closed: 1,
+                calc_version: "snapshot-v1".into(),
+            }],
+            ..Step::default()
+        },
+    ];
+    // A first run finds no earlier rows. Every step is saved twice, as after a lost answer: nothing doubles.
+    assert!(!s.begin_book(acct, t(12, 50)).await.unwrap());
+    for (i, step) in steps.iter().enumerate() {
+        s.save_book(acct, bot, step).await.unwrap();
+        s.save_book(acct, bot, step).await.unwrap();
+        if i == 2 {
+            assert_eq!(
+                text(
+                    &mut admin,
+                    "SELECT CONCAT(i.Symbol, ' ', CAST(p.Qty AS INT), ' ', p.AvgCost, ' ', p.ProtectiveStop)
+                     FROM trd.Position p JOIN ref.Instrument i ON i.InstrumentId = p.InstrumentId"
+                )
+                .await,
+                ["AAPL 119 149.890003 149.200000"]
+            );
+            assert_eq!(
+                text(
+                    &mut admin,
+                    "SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM trd.Trade WHERE ClosedUtc IS NULL"
+                )
+                .await,
+                ["1"]
+            );
+            // A start now reads the books back and makes the same ledger of them: the position at its exact
+            // cost, which the table itself keeps rounded, and the engine's notes as they were saved.
+            let saved = s.load_book(acct).await.unwrap();
+            assert_eq!(saved.cash.len(), 8);
+            let r = tradingd::book::rebuild(&saved, bot).unwrap();
+            let p = &r.ledger.positions()[&Symbol::new("AAPL").unwrap()];
+            assert_eq!(
+                (p.qty, p.avg_cost, p.acb_cad),
+                (
+                    d("119"),
+                    d("149.89000336134453781512605042"),
+                    d("24882.49000800")
+                )
+            );
+            assert_eq!(r.kept, r#"{"v":1,"held":"AAPL"}"#);
+            assert_eq!(r.trades, [0x7001]);
+            assert!(r.ledger.trades()[0].closed.is_none());
+            assert_eq!(r.ledger.trades()[0].context.reason, "ORB_BREAKOUT");
+        }
+    }
+    // And after the close: the trade closed as the journal has it, both balances to the cent of a cent, and
+    // each fill and trade under the id it has in the tables.
+    let saved = s.load_book(acct).await.unwrap();
+    let r = tradingd::book::rebuild(&saved, bot).unwrap();
+    assert_eq!(r.kept, r#"{"v":1,"held":"nothing"}"#);
+    assert!(r.ledger.positions().is_empty());
+    assert_eq!(
+        (
+            r.ledger.cash(domain::Currency::Cad),
+            r.ledger.cash(domain::Currency::Usd)
+        ),
+        (d("91.34"), d("17732.8739"))
+    );
+    let closed = r.ledger.trades()[0].closed.clone().unwrap();
+    assert_eq!(
+        (closed.reason, closed.net_usd, closed.trading_pnl_cad),
+        (
+            execution::ledger::ExitReason::Stop,
+            // The rows' own arithmetic: 17727.24 sold, 17835.91 bought, 2.3661 of commissions, at 1.3950.
+            d("-111.0361"),
+            d("-154.8954")
+        )
+    );
+    assert_eq!(r.trades, [0x7001]);
+    assert_eq!(
+        r.executions.values().copied().collect::<Vec<u128>>(),
+        [0xE001, 0xE002, 0xE003]
+    );
+    assert_eq!(r.ledger.conversions().len(), 1);
+    let counts = "SELECT CONCAT(
+        (SELECT COUNT(*) FROM trd.RiskDecision), ' ', (SELECT COUNT(*) FROM trd.OrderIntent), ' ',
+        (SELECT COUNT(*) FROM trd.Execution), ' ', (SELECT COUNT(*) FROM trd.Commission), ' ',
+        (SELECT COUNT(*) FROM trd.FxConversion), ' ', (SELECT COUNT(*) FROM trd.CashLedger), ' ',
+        (SELECT COUNT(*) FROM trd.Trade), ' ', (SELECT COUNT(*) FROM trd.TradeExecution), ' ',
+        (SELECT COUNT(*) FROM trd.Position), ' ', (SELECT COUNT(*) FROM trd.DailyAccountSnapshot))";
+    assert_eq!(text(&mut admin, counts).await, ["4 3 3 3 1 10 1 3 0 1"]);
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(Currency, ' ', Balance) FROM trd.vCashBalance ORDER BY Currency"
+        )
+        .await,
+        ["CAD 91.3400", "USD 17732.8739"]
+    );
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(Outcome, ' ', FailedRule, ' ', IsEntry) FROM trd.RiskDecision ORDER BY Seq"
+        )
+        .await,
+        ["APPROVE  1", "REJECT R15_SPREAD 1", "APPROVE  0", "APPROVE  0"]
+    );
+    // The journal reads the closed trade as the Trades page will.
+    let journal = {
+        let mut c = store::connect(&settings(&name, admin_login()))
+            .await
+            .unwrap();
+        store::journal::trades(
+            &mut c,
+            "VIRTUAL",
+            &store::journal::TradeQuery {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(journal.len(), 1);
+    let j = &journal[0];
+    assert_eq!((j.symbol.as_str(), j.max_qty), ("AAPL", d("119")));
+    assert_eq!(j.closed_utc, t(15, 21));
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(ExitReason, ' ', NetPnlNative, ' ', TradingPnlCad, ' ', HoldingMinutes, ' ', AvgExitPrice)
+             FROM trd.Trade"
+        )
+        .await,
+        ["STOP -111.0360 -154.8952 37 148.968403"]
+    );
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(EquityCad, ' ', TradesClosed, ' ', CalcVersion) FROM trd.DailyAccountSnapshot"
+        )
+        .await,
+        ["24828.6992 1 snapshot-v1"]
+    );
+
+    // A second run: the engine starts the account again, so the books take each currency to zero first, once.
+    assert!(s.begin_book(acct, t(20, 0)).await.unwrap());
+    assert!(s.begin_book(acct, t(20, 0)).await.unwrap());
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(Currency, ' ', Amount) FROM trd.CashLedger WHERE EntryType = 'RESET' ORDER BY Currency"
+        )
+        .await,
+        ["CAD -91.3400", "USD -17732.8739"]
+    );
+    s.save_book(
+        acct,
+        bot,
+        &Step {
+            cash: vec![cash(
+                0xD001,
+                "CAD",
+                "25000",
+                "DEPOSIT",
+                None,
+                None,
+                t(20, 0),
+            )],
+            ..Step::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(Currency, ' ', Balance) FROM trd.vCashBalance ORDER BY Currency"
+        )
+        .await,
+        ["CAD 25000.0000", "USD 0.0000"]
+    );
+    // What a start reads now is only what came after the account began again.
+    let saved = s.load_book(acct).await.unwrap();
+    assert_eq!(saved.cash.len(), 1);
+    assert!(saved.executions.is_empty() && saved.trades.is_empty());
+    let r = tradingd::book::rebuild(&saved, bot).unwrap();
+    assert_eq!(
+        (
+            r.ledger.cash(domain::Currency::Cad),
+            r.ledger.cash(domain::Currency::Usd)
+        ),
+        (d("25000"), d("0"))
+    );
+    assert!(r.ledger.trades().is_empty());
+
+    // A step the tables refuse saves none of itself: here its fill names an intent nobody saved.
+    let bad = Step {
+        cash: vec![cash(
+            0xD002,
+            "USD",
+            "-10",
+            "BUY",
+            Some(0xE009),
+            None,
+            t(20, 1),
+        )],
+        executions: vec![fill(0xE009, 9, 0x1FFF, "BUY", "1", "10", "0", t(20, 1))],
+        ..Step::default()
+    };
+    assert!(matches!(
+        s.save_book(acct, bot, &bad).await,
+        Err(day::BookError::Refused(m)) if m.contains("FK_Execution_Intent")
+    ));
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM trd.CashLedger"
+        )
+        .await,
+        ["13"]
+    );
+
     drop(s);
     drop(admin);
     batch(

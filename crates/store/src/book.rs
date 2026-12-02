@@ -1,0 +1,878 @@
+//! The Virtual account's books (Doc 3; Stage 5, B54 part 2): what the engine decided, sent, filled and holds, saved
+//! as the day runs so the Trades and Journal pages have something to show.
+//!
+//! The engine's day hands over one [`Step`] at a time: everything one of its steps added, saved in one transaction,
+//! so the database never holds half a fill. Every row has an id made from the run and the engine's own number for
+//! it, and a row that is already there is left alone: saving a step again after a lost answer changes nothing.
+//!
+//! At a start the engine takes the account back from these rows: [`load`] reads what it needs to do the account's
+//! history again, and the notes of its own that it saved with each step (`trd.EngineState`, V002). When it can't,
+//! the account begins again, and [`begin_run`] says so in the books with RESET rows.
+
+use crate::{Client, StoreError};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use rust_decimal::Decimal;
+use tiberius::{Row, Uuid};
+
+pub const ENV: &str = "VIRTUAL";
+/// `trd.Execution.SimModelVersion` for the fills of the built-in simulator.
+pub const SIM_MODEL: &str = "sim-1";
+
+/// `trd.RiskDecision`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Risk {
+    pub id: u128,
+    pub symbol: String,
+    pub is_entry: bool,
+    pub requested: Decimal,
+    /// The approved quantity; `None` for a refusal, which then names its rule.
+    pub approved: Option<Decimal>,
+    pub failed_rule: Option<String>,
+    pub checks_json: String,
+    pub engine_version: String,
+    pub at: DateTime<Utc>,
+}
+
+/// `trd.OrderIntent`. Its risk decision has the same id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Intent {
+    pub id: u128,
+    pub symbol: String,
+    pub purpose: &'static str,
+    pub side: &'static str,
+    pub qty: Decimal,
+    pub order_type: &'static str,
+    pub limit: Option<Decimal>,
+    pub stop: Option<Decimal>,
+    pub tif: &'static str,
+    /// `ref.Strategy`'s code and version, when the strategy is listed there.
+    pub strategy: Option<(String, i32)>,
+    pub at: DateTime<Utc>,
+}
+
+/// `trd.Execution` with its `trd.Commission`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Execution {
+    pub id: u128,
+    /// Unique in Virtual for good, so it carries the run.
+    pub exec_ref: String,
+    pub intent: u128,
+    pub symbol: String,
+    pub side: &'static str,
+    pub qty: Decimal,
+    pub price: Decimal,
+    pub commission: Decimal,
+    /// CAD for one USD at the fill (`UsdCadRate`, V002).
+    pub usd_cad: Decimal,
+    pub at: DateTime<Utc>,
+}
+
+/// `trd.FxConversion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fx {
+    pub id: u128,
+    pub from: &'static str,
+    pub to: &'static str,
+    pub from_amount: Decimal,
+    pub to_amount: Decimal,
+    pub rate: Decimal,
+    pub rate_source: &'static str,
+    pub fee: Decimal,
+    pub fee_currency: &'static str,
+    pub reason: &'static str,
+    pub intent: Option<u128>,
+    pub at: DateTime<Utc>,
+}
+
+/// `trd.CashLedger`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cash {
+    pub id: u128,
+    pub currency: &'static str,
+    pub amount: Decimal,
+    pub entry_type: &'static str,
+    pub execution: Option<u128>,
+    pub fx: Option<u128>,
+    /// `trd.CorporateAction`'s id, for a dividend.
+    pub corporate_action: Option<u128>,
+    pub note: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// What a trade's last fill made of it: `trd.Trade`'s columns from `ClosedUtc` on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closed {
+    pub at: DateTime<Utc>,
+    pub avg_exit: Decimal,
+    pub gross: Decimal,
+    pub net: Decimal,
+    pub trading_pnl_cad: Decimal,
+    pub fx_at_close: Decimal,
+    pub holding_minutes: i32,
+    pub held_overnight: bool,
+    pub exit_reason: &'static str,
+    pub mae_pct: Decimal,
+    pub mfe_pct: Decimal,
+}
+
+/// `trd.Trade`, as it stands now, with every execution it has so far. Saved again whenever it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trade {
+    pub id: u128,
+    pub symbol: String,
+    /// `ref.Strategy`'s code; the trade is filed under its latest version.
+    pub strategy: Option<String>,
+    pub regime: Option<String>,
+    pub opened_at: DateTime<Utc>,
+    pub max_qty: Decimal,
+    pub avg_entry: Decimal,
+    pub entry_reason: String,
+    pub executions: Vec<u128>,
+    pub closed: Option<Closed>,
+}
+
+/// `trd.Position`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Position {
+    pub symbol: String,
+    pub qty: Decimal,
+    pub avg_cost: Decimal,
+    pub acb_cad: Decimal,
+    pub trade: u128,
+    pub stop: Option<Decimal>,
+    pub opened_at: DateTime<Utc>,
+    pub last_at: DateTime<Utc>,
+}
+
+/// `trd.DailyAccountSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub as_of: NaiveDate,
+    pub cash_cad: Decimal,
+    pub cash_usd: Decimal,
+    pub market_value_usd: Decimal,
+    pub usd_cad: Decimal,
+    pub rate_source: &'static str,
+    pub equity_cad: Decimal,
+    pub realized_trading_pnl_cad: Decimal,
+    pub unrealized_pnl_cad: Decimal,
+    pub fx_pnl_cad: Decimal,
+    pub fees_cad: Decimal,
+    pub high_water_mark_cad: Decimal,
+    pub drawdown_pct: Decimal,
+    pub open_positions: i32,
+    pub trades_closed: i32,
+    pub calc_version: String,
+}
+
+/// Everything one step of the engine added, in the order the tables need it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Step {
+    pub risks: Vec<Risk>,
+    pub intents: Vec<Intent>,
+    pub executions: Vec<Execution>,
+    pub conversions: Vec<Fx>,
+    pub cash: Vec<Cash>,
+    pub trades: Vec<Trade>,
+    /// Every position the account holds now, when they changed; the table is made to match.
+    pub positions: Option<Vec<Position>>,
+    pub snapshots: Vec<Snapshot>,
+    /// The engine's own notes for its next start (`trd.EngineState`), when they changed.
+    pub state: Option<String>,
+}
+
+impl Step {
+    pub fn is_empty(&self) -> bool {
+        self.risks.is_empty()
+            && self.intents.is_empty()
+            && self.executions.is_empty()
+            && self.conversions.is_empty()
+            && self.cash.is_empty()
+            && self.trades.is_empty()
+            && self.positions.is_none()
+            && self.snapshots.is_empty()
+            && self.state.is_none()
+    }
+}
+
+/// The US stock listed under `symbol`. The books name stocks as the engine does, by symbol.
+const INSTRUMENT: &str = "(SELECT TOP (1) InstrumentId FROM ref.Instrument
+     WHERE Symbol = {s} AND SecType = 'STK' AND Currency = 'USD' ORDER BY IsActive DESC, CreatedUtc)";
+
+fn instrument(param: &str) -> String {
+    INSTRUMENT.replace("{s}", param)
+}
+
+async fn in_transaction<T>(
+    c: &mut Client,
+    work: impl AsyncFnOnce(&mut Client) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    c.simple_query("SET XACT_ABORT ON; BEGIN TRANSACTION;")
+        .await?
+        .into_results()
+        .await?;
+    match work(c).await {
+        Ok(v) => {
+            c.simple_query("COMMIT TRANSACTION;")
+                .await?
+                .into_results()
+                .await?;
+            Ok(v)
+        }
+        Err(e) => {
+            // XACT_ABORT has rolled back already after a server error; this covers every other failure.
+            if let Ok(s) = c
+                .simple_query("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;")
+                .await
+            {
+                let _ = s.into_results().await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Before a run's first step. True when the account has rows from an earlier run: the engine starts it again from
+/// its starting capital, so each currency is taken to zero with a RESET row and the positions it no longer holds
+/// are removed, as `Ledger::reset` would. The run's own DEPOSIT follows as its first cash row. Calling it again
+/// changes nothing more.
+pub async fn begin_run(
+    c: &mut Client,
+    account: u128,
+    at: DateTime<Utc>,
+) -> Result<bool, StoreError> {
+    let a = Uuid::from_u128(account);
+    let at = at.naive_utc();
+    in_transaction(c, async |c| {
+        let earlier = c
+            .query(
+                "SELECT COUNT_BIG(*) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL';",
+                &[&a],
+            )
+            .await?
+            .into_row()
+            .await?
+            .and_then(|r| r.get::<i64, _>(0))
+            .ok_or(StoreError::Shape("the cash rows' count"))?;
+        if earlier == 0 {
+            return Ok(false);
+        }
+        c.execute(
+            "INSERT trd.CashLedger (AccountId, Env, Currency, Amount, EntryType, Note, EntryUtc)
+             SELECT AccountId, Env, Currency, -SUM(Amount), 'RESET', N'tradingd started again: the Virtual account begins again', @P2
+             FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL'
+             GROUP BY AccountId, Env, Currency HAVING SUM(Amount) <> 0;
+             DELETE trd.Position WHERE AccountId = @P1 AND Env = 'VIRTUAL';",
+            &[&a, &at],
+        )
+        .await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Saves one step, whole or not at all.
+pub async fn save(c: &mut Client, account: u128, bot: u128, step: &Step) -> Result<(), StoreError> {
+    let (a, b) = (Uuid::from_u128(account), Uuid::from_u128(bot));
+    in_transaction(c, async |c| {
+        for r in &step.risks {
+            risk(c, a, b, r).await?;
+        }
+        for i in &step.intents {
+            intent(c, a, b, i).await?;
+        }
+        for x in &step.executions {
+            execution(c, a, x).await?;
+        }
+        for f in &step.conversions {
+            conversion(c, a, f).await?;
+        }
+        for e in &step.cash {
+            cash(c, a, e).await?;
+        }
+        for t in &step.trades {
+            trade(c, a, b, t).await?;
+        }
+        if let Some(p) = &step.positions {
+            positions(c, a, b, p).await?;
+        }
+        for s in &step.snapshots {
+            snapshot(c, a, s).await?;
+        }
+        if let Some(state) = &step.state {
+            c.execute(
+                "MERGE trd.EngineState AS t USING (SELECT @P1 AS AccountId) AS s ON t.AccountId = s.AccountId
+                 WHEN MATCHED THEN UPDATE SET StateJson = @P2, UpdatedUtc = SYSUTCDATETIME()
+                 WHEN NOT MATCHED THEN INSERT (AccountId, Env, StateJson) VALUES (@P1, 'VIRTUAL', @P2);",
+                &[&a, state],
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn risk(c: &mut Client, a: Uuid, b: Uuid, r: &Risk) -> Result<(), StoreError> {
+    let sql = format!(
+        "IF NOT EXISTS (SELECT 1 FROM trd.RiskDecision WHERE RiskDecisionId = @P1)
+         INSERT trd.RiskDecision (RiskDecisionId, AccountId, Env, BotId, InstrumentId, IsEntry, Outcome, RequestedQty,
+             ApprovedQty, FailedRule, ChecksJson, RiskLimitSetId, EngineVersion, DecidedUtc)
+         SELECT @P1, @P2, 'VIRTUAL', @P3, {instrument}, @P5, @P6, @P7, @P8, @P9, @P10,
+             (SELECT TOP (1) RiskLimitSetId FROM trd.RiskLimitSet WHERE AccountId = @P2
+              ORDER BY CASE WHEN EffectiveFromUtc <= @P12 THEN 0 ELSE 1 END,
+                       CASE WHEN EffectiveFromUtc <= @P12 THEN Seq END DESC, Seq),
+             @P11, @P12;",
+        instrument = instrument("@P4")
+    );
+    let outcome = if r.approved.is_some() {
+        "APPROVE"
+    } else {
+        "REJECT"
+    };
+    c.execute(
+        sql,
+        &[
+            &Uuid::from_u128(r.id),
+            &a,
+            &b,
+            &r.symbol,
+            &r.is_entry,
+            &outcome,
+            &r.requested,
+            &r.approved,
+            &r.failed_rule,
+            &r.checks_json,
+            &r.engine_version,
+            &r.at.naive_utc(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn intent(c: &mut Client, a: Uuid, b: Uuid, i: &Intent) -> Result<(), StoreError> {
+    let sql = format!(
+        "IF NOT EXISTS (SELECT 1 FROM trd.OrderIntent WHERE IntentId = @P1)
+         INSERT trd.OrderIntent (IntentId, AccountId, Env, BotId, InstrumentId, Purpose, Side, Qty, OrderType,
+             LimitPrice, StopPrice, TimeInForce, StrategyId, RiskDecisionId, CreatedUtc)
+         SELECT @P1, @P2, 'VIRTUAL', @P3, {instrument}, @P5, @P6, @P7, @P8, @P9, @P10, @P11,
+             (SELECT StrategyId FROM ref.Strategy WHERE Code = @P12 AND Version = @P13), @P1, @P14;",
+        instrument = instrument("@P4")
+    );
+    let (code, version) = match &i.strategy {
+        Some((c, v)) => (Some(c.as_str()), Some(*v)),
+        None => (None, None),
+    };
+    c.execute(
+        sql,
+        &[
+            &Uuid::from_u128(i.id),
+            &a,
+            &b,
+            &i.symbol,
+            &i.purpose,
+            &i.side,
+            &i.qty,
+            &i.order_type,
+            &i.limit,
+            &i.stop,
+            &i.tif,
+            &code,
+            &version,
+            &i.at.naive_utc(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn execution(c: &mut Client, a: Uuid, x: &Execution) -> Result<(), StoreError> {
+    let sql = format!(
+        "IF NOT EXISTS (SELECT 1 FROM trd.Execution WHERE ExecutionId = @P1)
+         BEGIN
+             INSERT trd.Execution (ExecutionId, IntentId, AccountId, Env, InstrumentId, Side, Qty, Price, Currency,
+                 Source, ExecRef, ExecUtc, SimModelVersion, UsdCadRate)
+             SELECT @P1, @P2, @P3, 'VIRTUAL', {instrument}, @P5, @P6, @P7, 'USD', 'SIMULATED', @P8, @P9, @P10, @P12;
+             INSERT trd.Commission (ExecutionId, Env, Amount, Currency) VALUES (@P1, 'VIRTUAL', @P11, 'USD');
+         END;",
+        instrument = instrument("@P4")
+    );
+    c.execute(
+        sql,
+        &[
+            &Uuid::from_u128(x.id),
+            &Uuid::from_u128(x.intent),
+            &a,
+            &x.symbol,
+            &x.side,
+            &x.qty,
+            &x.price,
+            &x.exec_ref,
+            &x.at.naive_utc(),
+            &SIM_MODEL,
+            &x.commission,
+            &x.usd_cad,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn conversion(c: &mut Client, a: Uuid, f: &Fx) -> Result<(), StoreError> {
+    c.execute(
+        "IF NOT EXISTS (SELECT 1 FROM trd.FxConversion WHERE FxConversionId = @P1)
+         INSERT trd.FxConversion (FxConversionId, AccountId, Env, FromCurrency, ToCurrency, FromAmount, ToAmount, Rate,
+             RateSource, FeeAmount, FeeCurrency, Reason, IntentId, ConvertedUtc)
+         VALUES (@P1, @P2, 'VIRTUAL', @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12, @P13);",
+        &[
+            &Uuid::from_u128(f.id),
+            &a,
+            &f.from,
+            &f.to,
+            &f.from_amount,
+            &f.to_amount,
+            &f.rate,
+            &f.rate_source,
+            &f.fee,
+            &f.fee_currency,
+            &f.reason,
+            &f.intent.map(Uuid::from_u128),
+            &f.at.naive_utc(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn cash(c: &mut Client, a: Uuid, e: &Cash) -> Result<(), StoreError> {
+    c.execute(
+        "IF NOT EXISTS (SELECT 1 FROM trd.CashLedger WHERE EntryId = @P1)
+         INSERT trd.CashLedger (EntryId, AccountId, Env, Currency, Amount, EntryType, ExecutionId, FxConversionId,
+             CorporateActionId, Note, EntryUtc)
+         VALUES (@P1, @P2, 'VIRTUAL', @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10);",
+        &[
+            &Uuid::from_u128(e.id),
+            &a,
+            &e.currency,
+            &e.amount,
+            &e.entry_type,
+            &e.execution.map(Uuid::from_u128),
+            &e.fx.map(Uuid::from_u128),
+            &e.corporate_action.map(Uuid::from_u128),
+            &e.note,
+            &e.at.naive_utc(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn trade(c: &mut Client, a: Uuid, b: Uuid, t: &Trade) -> Result<(), StoreError> {
+    let id = Uuid::from_u128(t.id);
+    let sql = format!(
+        "IF NOT EXISTS (SELECT 1 FROM trd.Trade WHERE TradeId = @P1)
+             INSERT trd.Trade (TradeId, AccountId, Env, BotId, InstrumentId, EntryStrategyId, RegimeAtEntry, Currency,
+                 OpenedUtc, MaxQty, AvgEntryPrice, EntryReason)
+             SELECT @P1, @P2, 'VIRTUAL', @P3, {instrument},
+                 (SELECT TOP (1) StrategyId FROM ref.Strategy WHERE Code = @P5 ORDER BY Version DESC), @P6, 'USD', @P7,
+                 @P8, @P9, @P10;
+         ELSE
+             UPDATE trd.Trade SET MaxQty = @P8, AvgEntryPrice = @P9 WHERE TradeId = @P1 AND ClosedUtc IS NULL;",
+        instrument = instrument("@P4")
+    );
+    c.execute(
+        sql,
+        &[
+            &id,
+            &a,
+            &b,
+            &t.symbol,
+            &t.strategy,
+            &t.regime,
+            &t.opened_at.naive_utc(),
+            &t.max_qty,
+            &t.avg_entry,
+            &t.entry_reason,
+        ],
+    )
+    .await?;
+    for x in &t.executions {
+        c.execute(
+            "IF NOT EXISTS (SELECT 1 FROM trd.TradeExecution WHERE ExecutionId = @P2)
+             INSERT trd.TradeExecution (TradeId, ExecutionId, Env) VALUES (@P1, @P2, 'VIRTUAL');",
+            &[&id, &Uuid::from_u128(*x)],
+        )
+        .await?;
+    }
+    if let Some(k) = &t.closed {
+        c.execute(
+            "UPDATE trd.Trade SET ClosedUtc = @P2, AvgExitPrice = @P3, GrossPnlNative = @P4, NetPnlNative = @P5,
+                 TradingPnlCad = @P6, FxRateAtClose = @P7, HoldingMinutes = @P8, HeldOvernight = @P9, ExitReason = @P10,
+                 MaePct = @P11, MfePct = @P12
+             WHERE TradeId = @P1 AND ClosedUtc IS NULL;",
+            &[
+                &id,
+                &k.at.naive_utc(),
+                &k.avg_exit,
+                &k.gross,
+                &k.net,
+                &k.trading_pnl_cad,
+                &k.fx_at_close,
+                &k.holding_minutes,
+                &k.held_overnight,
+                &k.exit_reason,
+                &k.mae_pct,
+                &k.mfe_pct,
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn positions(c: &mut Client, a: Uuid, b: Uuid, held: &[Position]) -> Result<(), StoreError> {
+    c.execute(
+        "DELETE trd.Position WHERE AccountId = @P1 AND Env = 'VIRTUAL';",
+        &[&a],
+    )
+    .await?;
+    let sql = format!(
+        "INSERT trd.Position (AccountId, Env, InstrumentId, OwnerBotId, Qty, AvgCost, AcbCad, Currency, TradeId,
+             ProtectiveStop, OpenedUtc, LastExecutionUtc, UpdatedUtc)
+         SELECT @P1, 'VIRTUAL', {instrument}, @P2, @P4, @P5, @P6, 'USD', @P7, @P8, @P9, @P10, SYSUTCDATETIME();",
+        instrument = instrument("@P3")
+    );
+    for p in held {
+        c.execute(
+            sql.as_str(),
+            &[
+                &a,
+                &b,
+                &p.symbol,
+                &p.qty,
+                &p.avg_cost,
+                &p.acb_cad,
+                &Uuid::from_u128(p.trade),
+                &p.stop,
+                &p.opened_at.naive_utc(),
+                &p.last_at.naive_utc(),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn snapshot(c: &mut Client, a: Uuid, s: &Snapshot) -> Result<(), StoreError> {
+    c.execute(
+        "MERGE trd.DailyAccountSnapshot AS t
+         USING (SELECT @P1 AS AccountId, @P2 AS AsOfDate) AS s ON t.AccountId = s.AccountId AND t.AsOfDate = s.AsOfDate
+         WHEN MATCHED THEN UPDATE SET CashCad = @P3, CashUsd = @P4, MarketValueUsd = @P5, UsdCadRate = @P6,
+             RateSource = @P7, EquityCad = @P8, RealizedTradingPnlCad = @P9, UnrealizedPnlCad = @P10, FxPnlCad = @P11,
+             FeesCad = @P12, HighWaterMarkCad = @P13, DrawdownPct = @P14, OpenPositions = @P15, TradesClosed = @P16,
+             CalcVersion = @P17, UpdatedUtc = SYSUTCDATETIME()
+         WHEN NOT MATCHED THEN INSERT (AccountId, Env, AsOfDate, CashCad, CashUsd, MarketValueUsd, UsdCadRate,
+             RateSource, EquityCad, RealizedTradingPnlCad, UnrealizedPnlCad, FxPnlCad, FeesCad, HighWaterMarkCad,
+             DrawdownPct, OpenPositions, TradesClosed, CalcVersion)
+         VALUES (@P1, 'VIRTUAL', @P2, @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12, @P13, @P14, @P15, @P16,
+             @P17);",
+        &[
+            &a,
+            &s.as_of,
+            &s.cash_cad,
+            &s.cash_usd,
+            &s.market_value_usd,
+            &s.usd_cad,
+            &s.rate_source,
+            &s.equity_cad,
+            &s.realized_trading_pnl_cad,
+            &s.unrealized_pnl_cad,
+            &s.fx_pnl_cad,
+            &s.fees_cad,
+            &s.high_water_mark_cad,
+            &s.drawdown_pct,
+            &s.open_positions,
+            &s.trades_closed,
+            &s.calc_version,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ reading the books back at a start
+
+/// One `trd.CashLedger` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CashRow {
+    pub currency: String,
+    pub amount: Decimal,
+    pub entry_type: String,
+    pub execution: Option<u128>,
+    pub fx: Option<u128>,
+    pub corporate_action: Option<u128>,
+    pub at: DateTime<Utc>,
+}
+
+/// One `trd.Execution` row with its commission and the trade it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRow {
+    pub id: u128,
+    pub exec_ref: String,
+    pub intent: u128,
+    pub symbol: String,
+    pub side: String,
+    pub qty: Decimal,
+    pub price: Decimal,
+    pub commission: Decimal,
+    /// `None` for a fill saved before V002.
+    pub usd_cad: Option<Decimal>,
+    pub at: DateTime<Utc>,
+    pub trade: Option<u128>,
+}
+
+/// One `trd.FxConversion` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FxRow {
+    pub id: u128,
+    pub from: String,
+    pub to: String,
+    pub from_amount: Decimal,
+    pub to_amount: Decimal,
+    pub rate: Decimal,
+    pub rate_source: String,
+    pub fee: Decimal,
+    pub fee_currency: String,
+    pub reason: String,
+    pub intent: Option<u128>,
+    pub at: DateTime<Utc>,
+}
+
+/// What a trade's fills don't say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeRow {
+    pub id: u128,
+    pub strategy: Option<String>,
+    pub regime: Option<String>,
+    pub entry_reason: String,
+    pub exit_reason: Option<String>,
+}
+
+/// One `trd.Position` row, to check the replay against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionRow {
+    pub symbol: String,
+    pub qty: Decimal,
+    pub avg_cost: Decimal,
+    pub acb_cad: Decimal,
+}
+
+/// A Virtual account's books since it last began: after its last RESET row, or all of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Saved {
+    /// Oldest first.
+    pub cash: Vec<CashRow>,
+    pub executions: Vec<ExecutionRow>,
+    pub conversions: Vec<FxRow>,
+    pub trades: Vec<TradeRow>,
+    pub positions: Vec<PositionRow>,
+    /// `trd.vCashBalance`: every row the account ever had, summed.
+    pub cad: Decimal,
+    pub usd: Decimal,
+    /// `trd.EngineState.StateJson`.
+    pub state: Option<String>,
+}
+
+fn utc(t: NaiveDateTime) -> DateTime<Utc> {
+    DateTime::from_naive_utc_and_offset(t, Utc)
+}
+
+fn text(r: &Row, i: usize, what: &'static str) -> Result<String, StoreError> {
+    r.get::<&str, _>(i)
+        .map(str::to_string)
+        .ok_or(StoreError::Shape(what))
+}
+
+fn dec(r: &Row, i: usize, what: &'static str) -> Result<Decimal, StoreError> {
+    r.get::<Decimal, _>(i).ok_or(StoreError::Shape(what))
+}
+
+fn id(r: &Row, i: usize, what: &'static str) -> Result<u128, StoreError> {
+    r.get::<Uuid, _>(i)
+        .map(|u| u.as_u128())
+        .ok_or(StoreError::Shape(what))
+}
+
+fn opt_id(r: &Row, i: usize) -> Option<u128> {
+    r.get::<Uuid, _>(i).map(|u| u.as_u128())
+}
+
+fn time(r: &Row, i: usize, what: &'static str) -> Result<DateTime<Utc>, StoreError> {
+    r.get::<NaiveDateTime, _>(i)
+        .map(utc)
+        .ok_or(StoreError::Shape(what))
+}
+
+/// The cash rows written after the account last began.
+const SINCE: &str = "l.AccountId = @P1 AND l.Env = 'VIRTUAL' AND l.Seq >
+    (SELECT ISNULL(MAX(Seq), 0) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL' AND EntryType = 'RESET')";
+
+/// Reads the account's books back, in one transaction so they are of one moment.
+pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
+    let a = Uuid::from_u128(account);
+    in_transaction(c, async |c| {
+        let mut out = Saved::default();
+        let rows = c
+            .query(
+                format!(
+                    "SELECT l.Currency, l.Amount, l.EntryType, l.ExecutionId, l.FxConversionId, l.CorporateActionId,
+                            l.EntryUtc
+                     FROM trd.CashLedger l WHERE {SINCE} ORDER BY l.Seq;"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.cash.push(CashRow {
+                currency: text(r, 0, "Currency")?,
+                amount: dec(r, 1, "Amount")?,
+                entry_type: text(r, 2, "EntryType")?,
+                execution: opt_id(r, 3),
+                fx: opt_id(r, 4),
+                corporate_action: opt_id(r, 5),
+                at: time(r, 6, "EntryUtc")?,
+            });
+        }
+        let rows = c
+            .query(
+                format!(
+                    "SELECT x.ExecutionId, x.ExecRef, x.IntentId, i.Symbol, x.Side, x.Qty, x.Price,
+                            ISNULL(k.Amount, 0), x.UsdCadRate, x.ExecUtc, te.TradeId
+                     FROM trd.Execution x
+                     JOIN ref.Instrument i ON i.InstrumentId = x.InstrumentId
+                     LEFT JOIN trd.Commission k ON k.ExecutionId = x.ExecutionId
+                     LEFT JOIN trd.TradeExecution te ON te.ExecutionId = x.ExecutionId
+                     WHERE x.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {SINCE})
+                     ORDER BY x.Seq;"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.executions.push(ExecutionRow {
+                id: id(r, 0, "ExecutionId")?,
+                exec_ref: text(r, 1, "ExecRef")?,
+                intent: id(r, 2, "IntentId")?,
+                symbol: text(r, 3, "Symbol")?,
+                side: text(r, 4, "Side")?,
+                qty: dec(r, 5, "Qty")?,
+                price: dec(r, 6, "Price")?,
+                commission: dec(r, 7, "Commission")?,
+                usd_cad: r.get::<Decimal, _>(8),
+                at: time(r, 9, "ExecUtc")?,
+                trade: opt_id(r, 10),
+            });
+        }
+        let rows = c
+            .query(
+                format!(
+                    "SELECT f.FxConversionId, f.FromCurrency, f.ToCurrency, f.FromAmount, f.ToAmount, f.Rate,
+                            f.RateSource, f.FeeAmount, f.FeeCurrency, f.Reason, f.IntentId, f.ConvertedUtc
+                     FROM trd.FxConversion f
+                     WHERE f.FxConversionId IN (SELECT l.FxConversionId FROM trd.CashLedger l WHERE {SINCE})
+                     ORDER BY f.Seq;"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.conversions.push(FxRow {
+                id: id(r, 0, "FxConversionId")?,
+                from: text(r, 1, "FromCurrency")?,
+                to: text(r, 2, "ToCurrency")?,
+                from_amount: dec(r, 3, "FromAmount")?,
+                to_amount: dec(r, 4, "ToAmount")?,
+                rate: dec(r, 5, "Rate")?,
+                rate_source: text(r, 6, "RateSource")?,
+                fee: dec(r, 7, "FeeAmount")?,
+                fee_currency: text(r, 8, "FeeCurrency")?,
+                reason: text(r, 9, "Reason")?,
+                intent: opt_id(r, 10),
+                at: time(r, 11, "ConvertedUtc")?,
+            });
+        }
+        let rows = c
+            .query(
+                format!(
+                    "SELECT t.TradeId, s.Code, t.RegimeAtEntry, t.EntryReason, t.ExitReason
+                     FROM trd.Trade t LEFT JOIN ref.Strategy s ON s.StrategyId = t.EntryStrategyId
+                     WHERE t.TradeId IN (SELECT te.TradeId FROM trd.TradeExecution te
+                         WHERE te.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {SINCE}));"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.trades.push(TradeRow {
+                id: id(r, 0, "TradeId")?,
+                strategy: r.get::<&str, _>(1).map(str::to_string),
+                regime: r.get::<&str, _>(2).map(str::to_string),
+                entry_reason: text(r, 3, "EntryReason")?,
+                exit_reason: r.get::<&str, _>(4).map(str::to_string),
+            });
+        }
+        let rows = c
+            .query(
+                "SELECT i.Symbol, p.Qty, p.AvgCost, p.AcbCad
+                 FROM trd.Position p JOIN ref.Instrument i ON i.InstrumentId = p.InstrumentId
+                 WHERE p.AccountId = @P1 AND p.Env = 'VIRTUAL' ORDER BY i.Symbol;",
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.positions.push(PositionRow {
+                symbol: text(r, 0, "Symbol")?,
+                qty: dec(r, 1, "Qty")?,
+                avg_cost: dec(r, 2, "AvgCost")?,
+                acb_cad: dec(r, 3, "AcbCad")?,
+            });
+        }
+        let rows = c
+            .query(
+                "SELECT Currency, SUM(Amount) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL'
+                 GROUP BY Currency;",
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            match text(r, 0, "Currency")?.as_str() {
+                "CAD" => out.cad = dec(r, 1, "the CAD balance")?,
+                _ => out.usd = dec(r, 1, "the USD balance")?,
+            }
+        }
+        out.state = c
+            .query(
+                "SELECT StateJson FROM trd.EngineState WHERE AccountId = @P1 AND Env = 'VIRTUAL';",
+                &[&a],
+            )
+            .await?
+            .into_row()
+            .await?
+            .and_then(|r| r.get::<&str, _>(0).map(str::to_string));
+        Ok(out)
+    })
+    .await
+}

@@ -1118,6 +1118,32 @@ fn close(t: &Trade, fill: &Fill, reason: ExitReason) -> Closed {
     }
 }
 
+/// One thing that happened to a Virtual account, for [`Ledger::replay`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Past {
+    Deposit {
+        currency: Currency,
+        amount: Decimal,
+        at: DateTime<Utc>,
+    },
+    /// `amount` is what was taken out, as a positive number.
+    Withdrawal {
+        currency: Currency,
+        amount: Decimal,
+        at: DateTime<Utc>,
+    },
+    Dividend {
+        corporate_action: u128,
+        currency: Currency,
+        amount: Decimal,
+        at: DateTime<Utc>,
+    },
+    /// An execution with its commission.
+    Fill(Fill),
+    /// A conversion with its fee. Its id is given again by the ledger, in order.
+    Conversion(FxConversion),
+}
+
 /// Pretend money, for Virtual only (CAP-3).
 impl Ledger<Virtual> {
     /// Starting capital, or more of it (Doc 9, 9.7).
@@ -1156,6 +1182,102 @@ impl Ledger<Virtual> {
             at,
             None,
         )
+    }
+
+    /// The account's history as [`Ledger::replay`] takes it, from the rows alone: one item for each thing that
+    /// happened, in the order its first cash row was written. It is an error when the rows hold something a
+    /// replay can't do again: a reset, an adjustment or interest.
+    pub fn past(&self) -> Result<Vec<Past>, LedgerError> {
+        let mut out = Vec::new();
+        let (mut fills, mut conversions) = (HashSet::new(), HashSet::new());
+        for e in &self.entries {
+            match (e.kind, &e.link) {
+                (EntryKind::Deposit, _) => out.push(Past::Deposit {
+                    currency: e.currency,
+                    amount: e.amount,
+                    at: e.at,
+                }),
+                (EntryKind::Withdrawal, _) => out.push(Past::Withdrawal {
+                    currency: e.currency,
+                    amount: -e.amount,
+                    at: e.at,
+                }),
+                (EntryKind::Dividend, Link::CorporateAction(id)) => out.push(Past::Dividend {
+                    corporate_action: *id,
+                    currency: e.currency,
+                    amount: e.amount,
+                    at: e.at,
+                }),
+                (EntryKind::Buy | EntryKind::Sell | EntryKind::Commission, Link::Execution(x)) => {
+                    if fills.insert(x.clone()) {
+                        let fill = self.executions.iter().find(|f| &f.exec_id == x);
+                        out.push(Past::Fill(fill.cloned().ok_or_else(|| {
+                            LedgerError::Rule(format!("no execution {x} for its cash row"))
+                        })?));
+                    }
+                }
+                (EntryKind::FxConvert | EntryKind::FxFee, Link::Fx(id)) => {
+                    if conversions.insert(*id) {
+                        let fx = self.conversions.iter().find(|f| f.id == *id);
+                        out.push(Past::Conversion(fx.cloned().ok_or_else(|| {
+                            LedgerError::Rule(format!("no conversion {id} for its cash row"))
+                        })?));
+                    }
+                }
+                (kind, _) => {
+                    return Err(LedgerError::Rule(format!(
+                        "a {} row can't be replayed",
+                        kind.db_name()
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A ledger made by doing an account's history again, oldest first, as a start does with the rows the
+    /// database kept (Stage 5, B54). The same history gives the same cash rows in the same order, the same
+    /// positions and the same journal, with two things a replay can't know: no money is reserved, and a trade's
+    /// lowest and highest prices come from its fills only, not from the prices seen in between.
+    pub fn replay(past: impl IntoIterator<Item = Past>) -> Result<Ledger<Virtual>, LedgerError> {
+        let mut l = Ledger::new();
+        for p in past {
+            match p {
+                Past::Deposit {
+                    currency,
+                    amount,
+                    at,
+                } => l.deposit(currency, amount, at)?,
+                Past::Withdrawal {
+                    currency,
+                    amount,
+                    at,
+                } => l.push(
+                    currency,
+                    -amount,
+                    EntryKind::Withdrawal,
+                    Link::None,
+                    at,
+                    None,
+                )?,
+                Past::Dividend {
+                    corporate_action,
+                    currency,
+                    amount,
+                    at,
+                } => l.record_dividend(corporate_action, currency, amount, at)?,
+                Past::Fill(f) => {
+                    let id = f.exec_id.clone();
+                    if !l.record_fill(f)? {
+                        return Err(LedgerError::Rule(format!("execution {id} is there twice")));
+                    }
+                }
+                Past::Conversion(fx) => {
+                    l.record_conversion(fx)?;
+                }
+            }
+        }
+        Ok(l)
     }
 
     /// Takes each currency to zero with RESET rows, then deposits the new starting capital in CAD. The account must

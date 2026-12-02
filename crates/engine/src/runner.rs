@@ -78,6 +78,29 @@ pub fn runner(
     }
 }
 
+fn remake<S: Strategy>(params_json: &str) -> Result<Box<dyn Step>, String> {
+    let p: S::Params =
+        serde_json::from_str(params_json).map_err(|e| format!("{}: {e}", S::CODE))?;
+    S::validate(&p).map_err(|e| format!("{}: {e}", S::CODE))?;
+    Ok(Box::new(Run::<S> {
+        params: p,
+        state: S::State::default(),
+    }))
+}
+
+/// The strategy with this code and exactly the parameters [`Step::params_json`] gave, for a position taken back at
+/// a start. Its state begins again: what it had learned from the session's bars so far is not kept.
+pub fn runner_from_json(code: &str, params_json: &str) -> Result<Box<dyn Step>, String> {
+    match code {
+        Orb::CODE => remake::<Orb>(params_json),
+        VwapReclaim::CODE => remake::<VwapReclaim>(params_json),
+        TrendPullback::CODE => remake::<TrendPullback>(params_json),
+        BreakoutSwing::CODE => remake::<BreakoutSwing>(params_json),
+        NoTrade::CODE => remake::<NoTrade>(params_json),
+        other => Err(format!("no strategy {other}")),
+    }
+}
+
 /// The days a strategy may hold a position, from its own parameters, against the holding-days limit: a multi-day
 /// strategy whose time stop is beyond the limit would be cut short by the limit every time (Stage 5, B23's note).
 pub fn max_days(step: &dyn Step) -> Option<u32> {
@@ -129,6 +152,20 @@ mod tests {
         far.insert("target_r", Decimal::from(99));
         assert!(runner("ORB", &far).is_err(), "outside the envelope");
         assert!(runner("MOMENTUM", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_runner_is_made_again_from_its_own_parameters() {
+        let mut p = BTreeMap::new();
+        p.insert("target_r", Decimal::new(25, 1));
+        let r = runner("ORB", &p).unwrap();
+        let again = runner_from_json(r.code(), &r.params_json()).unwrap();
+        assert_eq!(
+            (again.code(), again.params_json()),
+            (r.code(), r.params_json())
+        );
+        assert!(runner_from_json("ORB", "{}").is_err());
+        assert!(runner_from_json("MOMENTUM", &r.params_json()).is_err());
     }
 
     #[test]

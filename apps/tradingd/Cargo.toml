@@ -17,6 +17,7 @@ chrono-tz = { workspace = true }
 domain = { workspace = true }
 # The Virtual day's engine, and its AI call records saved as ai.[Call] rows (B53, B54).
 engine = { workspace = true }
+execution = { workspace = true }
 fx = { workspace = true }
 marketdata = { workspace = true }
 notify = { workspace = true }
