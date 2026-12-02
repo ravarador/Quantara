@@ -253,6 +253,8 @@ pub struct Engine<A: Advisor> {
     /// The service's halts, read at every entry, so a halt closes entries even while a step is still running.
     halt_line: Option<tokio::sync::watch::Receiver<ops::halts::HaltSet>>,
     ready_once: bool,
+    /// What the monitor holds raised, each with the checks behind it, as of the last look.
+    held_by: Vec<String>,
     entries_were_open: Option<bool>,
     usd_cad: (Decimal, Decimal),
     /// A new drawdown period started today, when you resolved the drawdown limit (Doc 7): its starting peak, before
@@ -325,6 +327,7 @@ impl<A: Advisor> Engine<A> {
             halted: false,
             halt_line: None,
             ready_once: false,
+            held_by: Vec::new(),
             entries_were_open: None,
             usd_cad: (Decimal::ONE, Decimal::ONE),
             peak_base: None,
@@ -348,6 +351,23 @@ impl<A: Advisor> Engine<A> {
 
     pub fn bot(&self) -> &Bot {
         &self.bot
+    }
+
+    /// Why the bot takes no entries, for the log: each trigger it holds, with the failing checks where a check
+    /// raised it. Empty while none is held.
+    pub fn held_by(&self) -> Vec<String> {
+        self.bot
+            .triggers()
+            .iter()
+            .map(|t| {
+                let code = t.code();
+                self.held_by
+                    .iter()
+                    .find(|h| h.split(" (").next() == Some(code))
+                    .cloned()
+                    .unwrap_or_else(|| code.to_string())
+            })
+            .collect()
     }
 
     pub fn desk(&self) -> &Desk {
@@ -1622,6 +1642,17 @@ impl<A: Advisor> Engine<A> {
     /// Applies the monitor's triggers to the bot, and moves a starting bot to its target once entries could go.
     async fn health(&mut self) {
         let raised = self.monitor.triggers(HealthEnv::Virtual, self.mono);
+        self.held_by = raised
+            .iter()
+            .map(|r| {
+                let checks: Vec<String> = r
+                    .checks
+                    .iter()
+                    .map(|(c, w)| format!("{}: {}", check_name(*c), why_text(w)))
+                    .collect();
+                format!("{} ({})", r.trigger.code(), checks.join("; "))
+            })
+            .collect();
         if self.ready_once {
             let now: BTreeSet<Trigger> = raised.iter().map(|r| r.trigger).collect();
             for r in &raised {

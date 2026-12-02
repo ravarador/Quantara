@@ -362,7 +362,8 @@ enum Output {
     Call(CallRecord),
     Alert(String),
     Report(DayReport),
-    Status(State),
+    /// The bot's state, and what holds its entries when something does.
+    Status(State, Vec<String>),
 }
 
 /// The session on `date`, if the exchange has one and the calendar covers the date.
@@ -586,10 +587,11 @@ where
                 let _ = out.send(Output::Report(r.clone()));
             }
             reports = e.reports().len();
-            let s = e.bot().state();
-            if state != Some(s) {
+            // Again when what holds the entries changes, so the log names each cause as it comes and goes.
+            let s = (e.bot().state(), e.bot().triggers().clone());
+            if state.as_ref() != Some(&s) {
+                let _ = out.send(Output::Status(s.0, e.held_by()));
                 state = Some(s);
-                let _ = out.send(Output::Status(s));
             }
         }
     };
@@ -825,10 +827,11 @@ fn tell<N: Notifier>(notify: &N, o: &Output) {
                 );
             }
         }
-        Output::Status(s) => {
+        Output::Status(s, held_by) => {
             info!(
                 event = "BOT_STATE",
                 state = s.db_name(),
+                held_by = %held_by.join(" | "),
                 "the Virtual bot's state"
             );
         }
@@ -870,7 +873,7 @@ async fn flush<S: Store>(
                     .record_event("DAY_REVIEWED", &details.to_string())
                     .await
             }
-            Output::Status(s) => store.bot_status(bot_id, s.db_name()).await,
+            Output::Status(s, _) => store.bot_status(bot_id, s.db_name()).await,
             Output::Alert(_) => Ok(()),
         };
         match r {
