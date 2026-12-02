@@ -1393,6 +1393,7 @@ async fn with_virtual_turned_on_the_day_starts_beside_the_api_waits_for_the_gate
             client_id: 12,
             account: "DU1234567".into(),
             session: tradingd::day_ibkr::Session::Paper,
+            delayed_prices: false,
         },
         settings: tradingd::day::DaySettings::default(),
     });

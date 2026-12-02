@@ -41,6 +41,11 @@ pub struct Config {
 pub struct VirtualDay {
     #[serde(default)]
     pub enabled: bool,
+    /// Lets Virtual, and only Virtual, run on IBKR's free delayed prices (about 15 minutes old) when the account
+    /// has no live US stock data for the API. Off unless set: without it, a delayed price stops entries. Refused
+    /// with the live Gateway enabled or supplying prices, so real orders never follow old prices.
+    #[serde(default)]
+    pub delayed_prices: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -334,6 +339,22 @@ impl Config {
                 data_gateway.0
             ));
         }
+        if self.virtual_day.delayed_prices {
+            if self.market_data.session == Session::Live {
+                out.push(
+                    "[virtual] delayed_prices needs [market_data] session = \"paper\": the live session's prices \
+                     are never delayed ones"
+                        .to_string(),
+                );
+            }
+            if self.ibkr.live.enabled {
+                out.push(
+                    "[virtual] delayed_prices can't be on while [ibkr.live] is enabled: real orders never follow \
+                     delayed prices"
+                        .to_string(),
+                );
+            }
+        }
         if !(1..=MAX_SYMBOLS).contains(&self.market_data.max_symbols) {
             out.push(format!(
                 "[market_data] max_symbols must be 1 to {MAX_SYMBOLS}, not {}",
@@ -431,6 +452,35 @@ mod tests {
             !c.virtual_day.enabled,
             "the Virtual day is off until you turn it on"
         );
+    }
+
+    #[test]
+    fn delayed_prices_are_for_virtual_on_the_paper_session_with_live_off() {
+        let v = "\n[virtual]\nenabled = true\ndelayed_prices = true\n";
+        let on = parse(&format!("{EXAMPLE}{v}"), Path::new("t")).unwrap();
+        assert!(on.virtual_day.delayed_prices);
+        let off = parse(
+            &format!("{EXAMPLE}\n[virtual]\nenabled = true\n"),
+            Path::new("t"),
+        )
+        .unwrap();
+        assert!(!off.virtual_day.delayed_prices, "off unless set");
+        // Never with the live Gateway trading, or supplying the prices.
+        let live_on = EXAMPLE.replacen("enabled = false", "enabled = true", 1);
+        assert_ne!(live_on, EXAMPLE);
+        let e = parse(&format!("{live_on}{v}"), Path::new("t"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("can't be on while [ibkr.live] is enabled"),
+            "{e}"
+        );
+        let live_session = EXAMPLE.replacen("session = \"paper\"", "session = \"live\"", 1);
+        assert_ne!(live_session, EXAMPLE);
+        let e = parse(&format!("{live_session}{v}"), Path::new("t"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("needs [market_data] session = \"paper\""), "{e}");
     }
 
     #[test]

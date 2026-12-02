@@ -51,3 +51,8 @@ dpapi_scope = "user"       # "machine" only if the DPAPI check fails under the s
 # AI's calls, which cost money under the monthly cap. Run tradingctl account add-virtual first.
 # [virtual]
 # enabled = true
+# delayed_prices = true lets Virtual, and only Virtual, trade on IBKR's free delayed prices (about 15 minutes old)
+# when the IBKR account has no live US stock data for the API. The Health page then shows Market data as Degraded,
+# "on DELAYED prices", and Virtual's results aren't the real market's. Leave it out once you have live data. The
+# service refuses to start with it while [ibkr.live] is enabled.
+# delayed_prices = true

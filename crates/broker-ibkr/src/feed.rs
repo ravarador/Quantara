@@ -24,9 +24,9 @@ use chrono::{DateTime, Utc};
 use domain::{Bar, GapReason, MarketEvent, PriceLabel, Symbol};
 use futures_util::StreamExt;
 use ibapi::contracts::Contract;
-use ibapi::market_data::TradingHours;
 use ibapi::market_data::historical::{BarSize, BarTimestamp, WhatToShow};
 use ibapi::market_data::realtime::TickTypes;
+use ibapi::market_data::{MarketDataType, TradingHours};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::{Client, RateLimiter};
 use ports::{FeedError, HistorySource, MarketDataFeed};
@@ -40,6 +40,9 @@ pub const EVENT_QUEUE: usize = 4096;
 
 /// How long a refused request waits before it is sent again.
 pub const RETRY: Duration = Duration::from_secs(5);
+
+/// IBKR's notice that it is sending delayed prices because the account has no live ones for this instrument.
+pub const DELAYED_INSTEAD: i32 = 10167;
 
 /// How long a history request may take.
 pub const HISTORY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -94,6 +97,8 @@ pub struct IbkrFeed {
     budget: Arc<Mutex<HistoryBudget>>,
     history_open: Arc<Semaphore>,
     history_timeout: Duration,
+    /// Ask IBKR for delayed prices where it has no live ones, and take them as prices, labelled delayed.
+    delayed: bool,
 }
 
 impl IbkrFeed {
@@ -139,6 +144,7 @@ impl IbkrFeed {
             budget: Arc::new(Mutex::new(HistoryBudget::new())),
             history_open: Arc::new(Semaphore::new(pacing::MAX_OPEN_LARGE)),
             history_timeout: HISTORY_TIMEOUT,
+            delayed: false,
         })
     }
 
@@ -211,6 +217,14 @@ impl IbkrFeed {
         Ok(skew_ms(sent, server_ms, received))
     }
 
+    /// The same feed asking IBKR for delayed prices where the account has no live ones, and taking them as prices,
+    /// labelled delayed (`[virtual] delayed_prices`): for the Virtual account alone. A stock's bars then come from
+    /// its last-price and day-volume ticks.
+    pub fn with_delayed_prices(mut self, on: bool) -> Self {
+        self.delayed = on;
+        self
+    }
+
     /// The same feed with another limit on history requests; the tests shorten it.
     pub fn with_history_timeout(mut self, t: Duration) -> Self {
         self.history_timeout = t;
@@ -225,7 +239,12 @@ impl MarketDataFeed for IbkrFeed {
         let task = Task {
             client: self.client.clone(),
             contract: contract_for(symbol),
-            stream: SymbolStream::new(symbol.clone()),
+            stream: if self.delayed {
+                SymbolStream::new(symbol.clone()).accepting_delayed()
+            } else {
+                SymbolStream::new(symbol.clone())
+            },
+            delayed: self.delayed,
             tx,
             links: self.links.subscribe(),
             clock: self.clock.clone(),
@@ -263,6 +282,8 @@ struct Task {
     stats: Arc<Mutex<HashMap<Symbol, StreamStats>>>,
     /// The last refusal of live prices logged, so a repeat isn't.
     refused: Option<String>,
+    /// Delayed prices are asked for and taken.
+    delayed: bool,
 }
 
 /// Why one subscription's reading stopped.
@@ -279,10 +300,19 @@ impl Task {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let opened = {
+                if self.delayed {
+                    // Type 3: live prices where the account has them, delayed ones where it doesn't. Sent before
+                    // every request, so it holds after a reconnect too; a failure shows in the request itself.
+                    let _ = self
+                        .client
+                        .switch_market_data_type(MarketDataType::Delayed)
+                        .await;
+                }
                 let b = self.client.market_data(&self.contract);
                 let b = match self.stream.kind() {
-                    Kind::Stock => b.generic_ticks(&[RT_TRADE_VOLUME]),
-                    Kind::Fx => b,
+                    // Delayed data has no RT Trade Volume: the bars come from the last-price and volume ticks.
+                    Kind::Stock if !self.delayed => b.generic_ticks(&[RT_TRADE_VOLUME]),
+                    Kind::Stock | Kind::Fx => b,
                 };
                 tokio::select! {
                     biased;
@@ -345,6 +375,11 @@ impl Task {
                 item = sub.next() => match item {
                     Some(Ok(SubscriptionItem::Data(t))) => (self.stream.on_tick(&t, self.now()), None),
                     Some(Ok(SubscriptionItem::Notice(n))) => match codes::classify(n.code, &n.message) {
+                        // 10167, "displaying delayed market data", is what was asked for: the ticks that follow
+                        // carry the delayed label themselves.
+                        Response::DataUnavailable if self.delayed && n.code == DELAYED_INSTEAD => {
+                            (Vec::new(), None)
+                        }
                         Response::DataUnavailable | Response::UnknownContract => {
                             self.log_refusal(format!("{}: {}", n.code, n.message));
                             (self.stream.on_no_live_data(self.now()), None)

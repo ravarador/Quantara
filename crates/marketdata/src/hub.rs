@@ -37,6 +37,10 @@ pub struct Settings {
     pub max_lines: usize,
     pub stale_after_ms: i64,
     pub backfill_retry_ms: i64,
+    /// Delayed prices count as prices (`[virtual] delayed_prices`): for the Virtual account alone, when the IBKR
+    /// account has no live US stock data. The MarketData check then says Degraded, with the reason, and never
+    /// Healthy while a delayed price is in use.
+    pub allow_delayed: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +49,7 @@ impl Default for Settings {
             max_lines: MAX_LINES,
             stale_after_ms: STALE_AFTER_MS,
             backfill_retry_ms: BACKFILL_RETRY_MS,
+            allow_delayed: false,
         }
     }
 }
@@ -137,6 +142,8 @@ struct Instrument {
     bar_since_outage: bool,
     /// A currency pair: quotes only, never a bar, so a live quote is its sign of being back.
     quotes_only: bool,
+    /// Its last price was a delayed one, taken because the settings allow it.
+    on_delayed: bool,
 }
 
 impl Instrument {
@@ -149,6 +156,7 @@ impl Instrument {
             delayed: false,
             gaps: BTreeSet::new(),
             bar_since_outage: true,
+            on_delayed: false,
         }
     }
 
@@ -156,14 +164,19 @@ impl Instrument {
         self.stale || self.delayed || !self.gaps.is_empty()
     }
 
-    fn update(&mut self, label: PriceLabel, now_ms: i64) {
-        if label == PriceLabel::Live {
+    /// Takes a price with this label; true if it counts as a fresh one. A delayed price does only when the
+    /// settings allow it.
+    fn update(&mut self, label: PriceLabel, now_ms: i64, allow_delayed: bool) -> bool {
+        let fresh = label == PriceLabel::Live || (allow_delayed && label == PriceLabel::Delayed);
+        if fresh {
             self.fresh_ms = Some(now_ms);
             self.stale = false;
             self.delayed = false;
+            self.on_delayed = label == PriceLabel::Delayed;
         } else {
             self.delayed = true;
         }
+        fresh
     }
 }
 
@@ -273,21 +286,21 @@ impl Hub {
     /// One event from the feed, at `now_ms` on the PC's clock.
     pub fn on_event(&mut self, ev: MarketEvent, now_ms: i64) -> Vec<Out> {
         let mut out = Vec::new();
+        let allow_delayed = self.settings.allow_delayed;
         let Some(st) = self.instruments.get_mut(ev.symbol()) else {
             // Late, from an instrument just unsubscribed.
             return out;
         };
         match ev {
             MarketEvent::Quote(q) => {
-                st.update(q.label, now_ms);
-                if st.quotes_only && q.label == PriceLabel::Live {
+                let fresh = st.update(q.label, now_ms, allow_delayed);
+                if st.quotes_only && fresh {
                     st.bar_since_outage = true;
                 }
                 out.push(Out::Event(HubEvent::Quote(q)));
             }
             MarketEvent::Bar(b) if b.seconds == 60 => {
-                st.update(b.label, now_ms);
-                if b.label == PriceLabel::Live {
+                if st.update(b.label, now_ms, allow_delayed) {
                     st.bar_since_outage = true;
                 }
                 out.push(Out::Write(Write::Bar1m(b.clone())));
@@ -300,7 +313,7 @@ impl Hub {
                 }
             }
             MarketEvent::Bar(b) => {
-                st.update(b.label, now_ms);
+                st.update(b.label, now_ms, allow_delayed);
                 if matches!(b.label, PriceLabel::Live | PriceLabel::Delayed) {
                     out.push(Out::Write(Write::Bar5s(b)));
                 }
@@ -454,15 +467,27 @@ impl Hub {
             .filter(|(_, st)| st.blocked())
             .map(|(s, _)| s.as_str())
             .collect();
-        if blocked.is_empty() {
-            Status::Healthy
-        } else {
-            Status::Degraded(format!(
+        let on_delayed = self.instruments.values().filter(|st| st.on_delayed).count();
+        let mut parts = Vec::new();
+        if on_delayed > 0 {
+            parts.push(format!(
+                "{on_delayed} of {} instruments on DELAYED prices, about 15 minutes old: for Virtual only \
+                 ([virtual] delayed_prices)",
+                self.instruments.len()
+            ));
+        }
+        if !blocked.is_empty() {
+            parts.push(format!(
                 "{} of {} instruments stale or waiting for a backfill: {}",
                 blocked.len(),
                 self.instruments.len(),
                 blocked.join(", ")
-            ))
+            ));
+        }
+        if parts.is_empty() {
+            Status::Healthy
+        } else {
+            Status::Degraded(parts.join("; "))
         }
     }
 }
@@ -736,6 +761,54 @@ mod tests {
         // History never goes to md.Bar5s.
         let out = h.on_event(bar("AAPL", 0, 5, PriceLabel::Historical), T0 + 2);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn delayed_prices_count_only_when_the_settings_allow_them_and_never_read_healthy() {
+        // Off, as shipped: a delayed price blocks the stock.
+        let mut h = hub(&["AAPL"]);
+        h.on_event(quote("AAPL", PriceLabel::Delayed), T0);
+        assert!(h.blocked(&sym("AAPL")));
+        // On, for Virtual: it counts as a price, and the check says so every time.
+        let mut h = Hub::new(Settings {
+            allow_delayed: true,
+            ..Settings::default()
+        });
+        for s in ["AAPL", "USD.CAD"] {
+            h.subscribe(&sym(s), T0).unwrap();
+        }
+        h.on_event(quote("USD.CAD", PriceLabel::Live), T0);
+        h.on_event(quote("AAPL", PriceLabel::Delayed), T0);
+        assert!(!h.blocked(&sym("AAPL")));
+        let s = health(&h.on_clock(T0 + 1_000, true));
+        assert!(
+            matches!(&s, Status::Degraded(m) if m.starts_with("1 of 2 instruments on DELAYED prices")),
+            "{s:?}"
+        );
+        // A delayed bar is kept, labelled, and passed on with no stale mark after it.
+        let out = h.on_event(bar("AAPL", 0, 60, PriceLabel::Delayed), T0 + 2_000);
+        assert!(matches!(&out[0], Out::Write(Write::Bar1m(b)) if b.label == PriceLabel::Delayed));
+        assert!(matches!(events(&out)[..], [HubEvent::Bar(_)]));
+        // Quiet for 10 s, it is stale like any other, and after the outage a delayed bar is the feed back.
+        h.on_event(quote("USD.CAD", PriceLabel::Live), T0 + 2_000);
+        assert!(matches!(
+            health(&h.on_clock(T0 + 20_000, true)),
+            Status::Down(_)
+        ));
+        h.on_event(quote("USD.CAD", PriceLabel::Live), T0 + 21_000);
+        h.on_event(quote("AAPL", PriceLabel::Delayed), T0 + 21_000);
+        assert!(matches!(
+            health(&h.on_clock(T0 + 21_500, true)),
+            Status::Down(m) if m.contains("waiting for 1 instruments' first bar")
+        ));
+        h.on_event(bar("AAPL", 1, 60, PriceLabel::Delayed), T0 + 22_000);
+        assert!(matches!(
+            health(&h.on_clock(T0 + 22_500, true)),
+            Status::Degraded(m) if m.contains("on DELAYED prices")
+        ));
+        // Live prices again: Healthy.
+        h.on_event(quote("AAPL", PriceLabel::Live), T0 + 23_000);
+        assert_eq!(health(&h.on_clock(T0 + 23_500, true)), Status::Healthy);
     }
 
     #[test]

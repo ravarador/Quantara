@@ -32,6 +32,9 @@ pub struct IbkrGateway {
     pub client_id: i32,
     pub account: String,
     pub session: Session,
+    /// `[virtual] delayed_prices`: ask for delayed prices where the account has no live ones, and take them,
+    /// labelled delayed.
+    pub delayed_prices: bool,
 }
 
 impl Gateway for IbkrGateway {
@@ -48,7 +51,7 @@ impl Gateway for IbkrGateway {
             Session::Live => check_hello::<Live>(&self.account, &hello),
         };
         checked.map_err(|r| format!("refused: {r}"))?;
-        Ok(Arc::new(feed))
+        Ok(Arc::new(feed.with_delayed_prices(self.delayed_prices)))
     }
 
     async fn ended(&self, feed: &Arc<IbkrFeed>) -> String {

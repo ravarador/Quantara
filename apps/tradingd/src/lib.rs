@@ -294,6 +294,13 @@ fn start_day(
         client_id = d.gateway.client_id,
         "the Virtual day is starting"
     );
+    if d.settings.hub.allow_delayed {
+        warn!(
+            event = "VIRTUAL_DELAYED_PRICES",
+            "[virtual] delayed_prices is on: where IBKR has no live prices for a stock, Virtual trades on its \
+             delayed ones, about 15 minutes old. Its results then aren't the real market's"
+        );
+    }
     tokio::spawn(async move {
         day::run(deps, advisor, stop).await;
     })
@@ -759,12 +766,15 @@ pub fn day_wiring(config: &ops::config::Config) -> Option<DayWiring> {
     // `max_symbols` leaves three of the hub's lines for SPY, QQQ and USD.CAD (Doc 2).
     settings.hub.max_lines =
         usize::try_from(config.market_data.max_symbols + 3).unwrap_or(marketdata::hub::MAX_LINES);
+    // ops::config refuses this with the live Gateway enabled or supplying the prices.
+    settings.hub.allow_delayed = config.virtual_day.delayed_prices;
     Some(DayWiring {
         gateway: day_ibkr::IbkrGateway {
             address: format!("{}:{}", g.host, g.port),
             client_id,
             account: g.expected_account.clone(),
             session,
+            delayed_prices: config.virtual_day.delayed_prices,
         },
         settings,
     })
@@ -843,6 +853,14 @@ mod tests {
             d.settings.hub.max_lines,
             c.market_data.max_symbols as usize + 3
         );
+        assert!(
+            !d.gateway.delayed_prices && !d.settings.hub.allow_delayed,
+            "delayed prices stop entries unless tradingd.toml turns them on"
+        );
+        c.virtual_day.delayed_prices = true;
+        let d = day_wiring(&c).unwrap();
+        assert!(d.gateway.delayed_prices && d.settings.hub.allow_delayed);
+        c.virtual_day.delayed_prices = false;
         c.market_data.session = ops::config::Session::Live;
         c.ibkr.live.data_client_id = Some(13);
         let d = day_wiring(&c).unwrap();

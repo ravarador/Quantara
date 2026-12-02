@@ -767,6 +767,105 @@ async fn quotes_and_trades_become_our_quotes_bars_and_the_first_gap() {
     s.no_orders();
 }
 
+/// IBKR's "use this kind of market data" request (reqMarketDataType).
+const OUT_REQ_MARKET_DATA_TYPE: i32 = 59;
+const DELAYED_BID: i32 = 66;
+const DELAYED_ASK: i32 = 67;
+const DELAYED_LAST: i32 = 68;
+const DELAYED_VOLUME: i32 = 74;
+
+#[tokio::test]
+async fn with_delayed_prices_on_the_feed_asks_for_them_and_builds_labelled_bars() {
+    let s = stand_in().await;
+    let (clock_ctl, clock) = TestClock::starting(t0());
+    let feed = connect(&s, clock).await.with_delayed_prices(true);
+    let mut rx = feed.subscribe(&sym("AAPL")).await.unwrap();
+    until("the request", || {
+        s.book.lock().unwrap().market_data.len() == 1
+    })
+    .await;
+    {
+        let b = s.book.lock().unwrap();
+        let (kind, data) = (
+            b.requests
+                .iter()
+                .position(|r| *r == OUT_REQ_MARKET_DATA_TYPE),
+            b.requests.iter().position(|r| *r == OUT_REQ_MKT_DATA),
+        );
+        assert!(
+            matches!((kind, data), (Some(k), Some(d)) if k < d),
+            "delayed data is asked for before the prices: {:?}",
+            b.requests
+        );
+        assert_eq!(
+            b.market_data[0].generic_tick_list.as_deref().unwrap_or(""),
+            "",
+            "no RT Trade Volume: delayed data has none"
+        );
+    }
+
+    // IBKR says it is sending delayed prices, and does: quotes labelled delayed, and the stock is never stale.
+    let req = s.req_id("AAPL");
+    s.code(
+        req,
+        10167,
+        "Requested market data is not subscribed. Displaying delayed market data.",
+    );
+    s.price(req, DELAYED_BID, 10.0);
+    s.price(req, DELAYED_ASK, 10.02);
+    let mut seen = Vec::new();
+    let label = next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        match e {
+            MarketEvent::Quote(q) => Some(q.label),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(label, PriceLabel::Delayed);
+
+    // The day's volume and a last price, then a later 5 seconds with 300 more shares at two prices.
+    s.size(req, DELAYED_VOLUME, "50000");
+    s.price(req, DELAYED_LAST, 10.01);
+    s.price(req, DELAYED_BID, 10.01);
+    next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        matches!(e, MarketEvent::Quote(q) if q.bid == d("10.01")).then_some(())
+    })
+    .await;
+    clock_ctl.jump(Span::seconds(60));
+    s.size(req, DELAYED_VOLUME, "50100");
+    s.price(req, DELAYED_LAST, 10.03);
+    s.size(req, DELAYED_VOLUME, "50300");
+    s.price(req, DELAYED_LAST, 10.02);
+    s.price(req, DELAYED_BID, 10.0);
+    next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        matches!(e, MarketEvent::Quote(q) if q.bid == d("10")).then_some(())
+    })
+    .await;
+    clock_ctl.jump(Span::seconds(10));
+    let bar = next_where(&mut rx, |e| {
+        seen.push(e.clone());
+        match e {
+            MarketEvent::Bar(b) if b.seconds == 5 && b.volume == d("300") => Some(b.clone()),
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(bar.label, PriceLabel::Delayed);
+    // It opens where the last one closed, since the volume tick that starts it carries no price.
+    assert_eq!(
+        (bar.open, bar.low, bar.high, bar.close),
+        (d("10.01"), d("10.01"), d("10.03"), d("10.02"))
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(e, MarketEvent::Stale { .. })),
+        "delayed prices were asked for, so they make nothing stale: {seen:?}"
+    );
+    s.no_orders();
+}
+
 #[tokio::test]
 async fn delayed_prices_and_a_lost_link_make_the_instruments_stale() {
     let s = stand_in().await;
