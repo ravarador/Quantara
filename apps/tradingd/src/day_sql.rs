@@ -310,6 +310,11 @@ impl DayStore for SqlDayStore {
             .map_err(text)
     }
 
+    async fn load_book(&self, account: u128) -> Result<store::book::Saved, String> {
+        let mut c = self.conn().await?;
+        store::book::load(&mut c, account).await.map_err(text)
+    }
+
     async fn begin_book(&self, account: u128, at: DateTime<Utc>) -> Result<bool, String> {
         let mut c = self.conn().await?;
         store::book::begin_run(&mut c, account, at)

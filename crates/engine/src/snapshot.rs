@@ -61,6 +61,84 @@ impl Snapshot {
     }
 }
 
+/// A snapshot as the engine keeps it for its next start: every figure, the working ones too, which
+/// `trd.DailyAccountSnapshot` doesn't hold.
+pub fn to_kept(s: &Snapshot) -> serde_json::Value {
+    serde_json::json!({
+        "as_of": s.as_of.to_string(),
+        "taken_at": s.taken_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        "rate_source": s.rate_source.db_name(),
+        "open_positions": s.open_positions,
+        "trades_closed": s.trades_closed,
+        "cash_cad": s.cash_cad.to_string(),
+        "cash_usd": s.cash_usd.to_string(),
+        "market_value_usd": s.market_value_usd.to_string(),
+        "usd_cad": s.usd_cad.to_string(),
+        "equity_cad": s.equity_cad.to_string(),
+        "flows_cad": s.flows_cad.to_string(),
+        "trading_pnl_cad": s.trading_pnl_cad.to_string(),
+        "realized_trading_pnl_cad": s.realized_trading_pnl_cad.to_string(),
+        "unrealized_pnl_cad": s.unrealized_pnl_cad.to_string(),
+        "fx_pnl_cad": s.fx_pnl_cad.to_string(),
+        "fees_cad": s.fees_cad.to_string(),
+        "trading_equity_cad": s.trading_equity_cad.to_string(),
+        "high_water_mark_cad": s.high_water_mark_cad.to_string(),
+        "drawdown_pct": s.drawdown_pct.to_string(),
+        "unrealized_usd": s.unrealized_usd.to_string(),
+    })
+}
+
+/// The snapshot [`to_kept`] wrote.
+pub fn from_kept(v: &serde_json::Value) -> Result<Snapshot, String> {
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| format!("the kept snapshot has no {k}"))
+    };
+    let dec = |k: &str| {
+        text(k)?
+            .parse::<Decimal>()
+            .map_err(|e| format!("the kept snapshot's {k}: {e}"))
+    };
+    let count = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("the kept snapshot has no {k}"))
+    };
+    Ok(Snapshot {
+        as_of: text("as_of")?
+            .parse()
+            .map_err(|e| format!("the kept snapshot's date: {e}"))?,
+        taken_at: DateTime::parse_from_rfc3339(text("taken_at")?)
+            .map_err(|e| format!("the kept snapshot's time: {e}"))?
+            .with_timezone(&Utc),
+        rate_source: match text("rate_source")? {
+            "IBKR_QUOTE" => RateSource::IbkrQuote,
+            "BOC_DAILY" => RateSource::BocDaily,
+            "BROKER_FILL" => RateSource::BrokerFill,
+            other => return Err(format!("the kept snapshot's rate source {other}")),
+        },
+        open_positions: count("open_positions")?,
+        trades_closed: count("trades_closed")?,
+        cash_cad: dec("cash_cad")?,
+        cash_usd: dec("cash_usd")?,
+        market_value_usd: dec("market_value_usd")?,
+        usd_cad: dec("usd_cad")?,
+        equity_cad: dec("equity_cad")?,
+        flows_cad: dec("flows_cad")?,
+        trading_pnl_cad: dec("trading_pnl_cad")?,
+        realized_trading_pnl_cad: dec("realized_trading_pnl_cad")?,
+        unrealized_pnl_cad: dec("unrealized_pnl_cad")?,
+        fx_pnl_cad: dec("fx_pnl_cad")?,
+        fees_cad: dec("fees_cad")?,
+        trading_equity_cad: dec("trading_equity_cad")?,
+        high_water_mark_cad: dec("high_water_mark_cad")?,
+        drawdown_pct: dec("drawdown_pct")?,
+        unrealized_usd: dec("unrealized_usd")?,
+    })
+}
+
 fn is_flow(kind: EntryKind) -> bool {
     matches!(
         kind,

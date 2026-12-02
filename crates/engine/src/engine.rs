@@ -32,7 +32,7 @@ use calendar::earnings::Release;
 use calendar::{Calendar, Schedule as Times, Session};
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::{AccountId, BotId, Env, Horizon, Purpose, Symbol, Virtual};
-use execution::ledger::{ExitReason, RateSource};
+use execution::ledger::{ExitReason, Ledger, RateSource};
 use ops::Millis;
 use ops::audit::{Actor, Chain, Event};
 use ops::health::{Check, Env as HealthEnv, Gate, Status};
@@ -43,6 +43,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 /// How often the engine reconciles the account during the day (Doc 10, 10.5: every 5 minutes and after events).
+/// The shape of [`Engine::kept`]; a start refuses any other.
+const KEPT_VERSION: u64 = 1;
 pub const RECONCILE_EVERY_MS: Millis = 300_000;
 /// Tokens the API adds to a request beyond its body's own, such as the instructions it builds from the output
 /// schema; an allowance, checked against `count_tokens` by the smoke test.
@@ -262,6 +264,115 @@ pub struct Engine<A: Advisor> {
     peak_base: Option<Decimal>,
 }
 
+/// A Virtual account's books and the engine's own notes, read back and checked, ready for [`Engine::restore`].
+pub struct Restored {
+    desk: Desk,
+    last_session: Option<NaiveDate>,
+    peak_base: Option<Decimal>,
+    next_decision: u128,
+    snapshot: Option<Snapshot>,
+    actions_done: BTreeSet<u128>,
+    dividends_due: BTreeMap<u128, (NaiveDate, Decimal)>,
+}
+
+impl Restored {
+    /// `ledger` is the account's books as the database has them, and `kept` what [`Engine::kept`] gave with the
+    /// last step that was saved. An error when the two don't fit, or the notes are of another version: nothing
+    /// is half taken back.
+    pub async fn read(
+        settings: &Settings,
+        now: DateTime<Utc>,
+        ledger: Ledger<Virtual>,
+        kept: &str,
+    ) -> Result<Restored, String> {
+        let kept: serde_json::Value =
+            serde_json::from_str(kept).map_err(|e| format!("the kept state: {e}"))?;
+        if kept.get("v").and_then(|v| v.as_u64()) != Some(KEPT_VERSION) {
+            return Err("the kept state is of another version".into());
+        }
+        if let Err(problems) = ledger.check() {
+            return Err(problems.join("; "));
+        }
+        let opt_text = |k: &str| kept.get(k).and_then(|x| x.as_str());
+        let last_session = match opt_text("last_session") {
+            Some(d) => Some(
+                d.parse()
+                    .map_err(|x| format!("the kept state's last session: {x}"))?,
+            ),
+            None => None,
+        };
+        let peak_base = match opt_text("peak_base") {
+            Some(d) => Some(
+                d.parse()
+                    .map_err(|x| format!("the kept state's peak: {x}"))?,
+            ),
+            None => None,
+        };
+        let next_decision = opt_text("next_decision")
+            .and_then(|d| d.parse().ok())
+            .ok_or("the kept state has no decision count")?;
+        let snapshot = match kept.get("snapshot").filter(|x| !x.is_null()) {
+            Some(snap) => {
+                let mut s = snapshot::from_kept(snap)?;
+                // The books' times come back from the database rounded to the millisecond, so a row written
+                // in the snapshot's own step can read as up to half of one later. It is still before it.
+                s.taken_at += chrono::TimeDelta::milliseconds(1);
+                Some(s)
+            }
+            None => None,
+        };
+        let mut actions_done = BTreeSet::new();
+        for id in kept
+            .get("actions_done")
+            .and_then(|a| a.as_array())
+            .ok_or("the kept state has no list of corporate actions")?
+        {
+            let id = id.as_str().and_then(|x| x.parse().ok());
+            actions_done.insert(id.ok_or("a corporate action's id")?);
+        }
+        let mut dividends_due = BTreeMap::new();
+        for (id, due) in kept
+            .get("dividends_due")
+            .and_then(|a| a.as_object())
+            .ok_or("the kept state has no list of dividends")?
+        {
+            let date = due
+                .get(0)
+                .and_then(|x| x.as_str())
+                .and_then(|x| x.parse().ok());
+            let usd = due
+                .get(1)
+                .and_then(|x| x.as_str())
+                .and_then(|x| x.parse().ok());
+            match (id.parse(), date, usd) {
+                (Ok(id), Some(date), Some(usd)) => {
+                    dividends_due.insert(id, (date, usd));
+                }
+                _ => return Err("a dividend that is due".into()),
+            }
+        }
+        // Last: it places the positions' orders again.
+        let desk = Desk::restore(
+            settings.account,
+            settings.bot,
+            settings.limits.clone(),
+            ledger,
+            now,
+            kept.get("desk").ok_or("the kept state has no desk")?,
+        )
+        .await?;
+        Ok(Restored {
+            desk,
+            last_session,
+            peak_base,
+            next_decision,
+            snapshot,
+            actions_done,
+            dividends_due,
+        })
+    }
+}
+
 fn sym_strings(s: &BTreeSet<Symbol>) -> Vec<String> {
     s.iter().map(|x| x.as_str().to_string()).collect()
 }
@@ -291,6 +402,60 @@ impl<A: Advisor> Engine<A> {
             now,
         )
         .map_err(|e| e.to_string())?;
+        Engine::with_desk(settings, advisor, now, mono, desk)
+    }
+
+    /// The engine of a Virtual account taken back at a start (Stage 5, B54 part 2), from what [`Restored::read`]
+    /// made of its books. Cash, positions, the journal and the last daily snapshot are as they were, and each
+    /// position has its target and stop placed again. What isn't taken back: an entry that was still working,
+    /// each strategy's own memory of the session's bars, and the worst and best prices an open trade had seen.
+    pub fn restore(
+        settings: Settings,
+        advisor: A,
+        now: DateTime<Utc>,
+        mono: Millis,
+        restored: Restored,
+    ) -> Result<Engine<A>, String> {
+        let mut e = Engine::with_desk(settings, advisor, now, mono, restored.desk)?;
+        e.last_session = restored.last_session;
+        e.peak_base = restored.peak_base;
+        e.next_decision = restored.next_decision;
+        e.snapshots.extend(restored.snapshot);
+        e.actions_done = restored.actions_done;
+        e.dividends_due = restored.dividends_due;
+        e.after_desk();
+        Ok(e)
+    }
+
+    /// What the engine knows that the account's books don't hold, for [`Engine::restore`]. It changes only when a
+    /// position, a stop, the day's entries or the daily snapshot does, so it is saved with the step that changed
+    /// it.
+    pub fn kept(&self) -> String {
+        let dividends: serde_json::Map<String, serde_json::Value> = self
+            .dividends_due
+            .iter()
+            .map(|(id, (date, usd))| (id.to_string(), json!([date.to_string(), usd.to_string()])))
+            .collect();
+        json!({
+            "v": KEPT_VERSION,
+            "desk": self.desk.kept(),
+            "last_session": self.last_session.map(|d| d.to_string()),
+            "peak_base": self.peak_base.map(|d| d.to_string()),
+            "next_decision": self.next_decision.to_string(),
+            "snapshot": self.snapshots.last().map(snapshot::to_kept),
+            "actions_done": self.actions_done.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "dividends_due": dividends,
+        })
+        .to_string()
+    }
+
+    fn with_desk(
+        settings: Settings,
+        advisor: A,
+        now: DateTime<Utc>,
+        mono: Millis,
+        desk: Desk,
+    ) -> Result<Engine<A>, String> {
         let catalogue = Catalogue::v1();
         let system = system_prompt(&catalogue);
         let spend = SpendCounter::new(settings.budget, now, settings.spent_this_month_usd);
@@ -1940,18 +2105,17 @@ impl<A: Advisor> Engine<A> {
             .iter()
             .map(|(s, p)| (s.clone(), p.qty))
             .collect();
-        let actor: BTreeMap<Symbol, Decimal> = self
-            .desk
-            .actor_positions()
-            .iter()
-            .filter(|(_, q)| !q.is_zero())
-            .map(|(s, q)| (s.clone(), *q))
-            .collect();
+        // What a start took back from the books was never bought in this run: it counts for both.
+        let mut actor: BTreeMap<Symbol, Decimal> = self.desk.baseline().clone();
+        for (s, q) in self.desk.actor_positions() {
+            *actor.entry(s.clone()).or_default() += *q;
+        }
+        actor.retain(|_, q| !q.is_zero());
         if actor != ledger {
             out.push(format!("the actor holds {actor:?}, the ledger {ledger:?}"));
         }
         let sent = self.desk.sent_symbols();
-        let mut sim: BTreeMap<Symbol, Decimal> = BTreeMap::new();
+        let mut sim: BTreeMap<Symbol, Decimal> = self.desk.baseline().clone();
         for x in self.desk.sim_executions().await {
             match sent.get(&x.intent) {
                 Some((s, side)) => {

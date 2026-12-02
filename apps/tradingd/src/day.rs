@@ -38,7 +38,7 @@ use chrono::{DateTime, Duration as Span, NaiveDate, Utc};
 use domain::{AccountId, Bar, BotId, Symbol};
 use engine::bot::State;
 use engine::driver::{self, Input, Shown};
-use engine::engine::{Advisor, Answer, Call, CallRecord, DayReport, Engine, Failure};
+use engine::engine::{Advisor, Answer, Call, CallRecord, DayReport, Engine, Failure, Restored};
 use engine::universe::{Approval, CorporateAction};
 use marketdata::earnings::EarningsStore;
 use marketdata::scanner::ScanStore;
@@ -183,6 +183,12 @@ pub trait DayStore: Send + Sync + 'static {
         event: &str,
         details: &str,
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// At a start: the account's books since it last began, for the engine to take the account back from
+    /// (`store::book::load`).
+    fn load_book(
+        &self,
+        account: u128,
+    ) -> impl Future<Output = Result<store::book::Saved, String>> + Send;
     /// Before a run's first [`DayStore::save_book`]: true when the account has rows from an earlier run, which
     /// are closed off with RESET rows because the engine starts the account again (`store::book::begin_run`).
     fn begin_book(
@@ -555,7 +561,69 @@ where
         inner: advisor,
         beat: beat.clone(),
     };
-    let mut engine = match Engine::new(settings, advisor, now(), driver::Clock::mono(&clock)) {
+    // An account with books is taken back from them. One whose books can't be read back whole begins again.
+    let started = now();
+    let saved = read_books(deps.store.as_ref(), setup.account_id, &mut stop).await?;
+    let mut taken_back = None;
+    if !saved.cash.is_empty() {
+        let rebuilt = match crate::book::rebuild(&saved, setup.bot_id) {
+            Ok(r) => match Restored::read(&settings, started, r.ledger.clone(), &r.kept).await {
+                Ok(restored) => Ok((r, restored)),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match rebuilt {
+            Ok(pair) => taken_back = Some(pair),
+            Err(m) => {
+                error!(
+                    event = "VIRTUAL_RESTORE_FAILED",
+                    detail = %m,
+                    "the Virtual account's books couldn't be taken back: it begins again from its starting capital"
+                );
+                deps.notify.event(
+                    "trading.virtual",
+                    &format!(
+                        "Virtual: the account couldn't be picked up where it stopped, so it begins again from its \
+                         starting capital. Its earlier trades stay in the Journal. Detail: {m}"
+                    ),
+                );
+            }
+        }
+    }
+    let mono_now = driver::Clock::mono(&clock);
+    let (made, mut books, book_begun) = match taken_back {
+        Some((rebuilt, restored)) => {
+            let made = Engine::restore(settings, advisor, started, mono_now, restored);
+            let books = made
+                .as_ref()
+                .ok()
+                .map(|e| Books::resumed(setup.bot_id, started, ENGINE_VERSION, e, &rebuilt));
+            if let Ok(e) = &made {
+                let ledger = e.desk().ledger();
+                let held: Vec<String> = ledger
+                    .positions()
+                    .iter()
+                    .map(|(s, p)| format!("{} {s}", p.qty.normalize()))
+                    .collect();
+                info!(
+                    event = "VIRTUAL_ACCOUNT_RESTORED",
+                    cad = %ledger.cash(domain::Currency::Cad),
+                    usd = %ledger.cash(domain::Currency::Usd),
+                    positions = %held.join(", "),
+                    trades = ledger.trades().len(),
+                    "the Virtual account carries on where it stopped; each position's target and stop are placed again"
+                );
+            }
+            (made, books, true)
+        }
+        None => (
+            Engine::new(settings, advisor, started, mono_now),
+            Some(Books::new(setup.bot_id, started, ENGINE_VERSION)),
+            false,
+        ),
+    };
+    let mut engine = match made {
         Ok(e) => e,
         Err(m) => {
             error!(event = "VIRTUAL_DAY_FAILED", detail = %m, "the Virtual engine didn't start");
@@ -590,8 +658,7 @@ where
         let (mut calls, mut alerts, mut reports) = (0usize, 0usize, 0usize);
         let mut state = None;
         let beat = beat.clone();
-        let started = now();
-        let mut books = Books::new(setup.bot_id, started, ENGINE_VERSION);
+        let mut books = books.take().expect("made with the engine");
         move |e: &Engine<Beating<A>>| {
             if let Some(b) = &beat {
                 b();
@@ -645,8 +712,8 @@ where
         Ids {
             account: setup.account_id,
             bot: setup.bot_id,
-            started: now(),
-            book_begun: false,
+            started,
+            book_begun,
             refusal_told: false,
         },
         out_rx,
@@ -792,6 +859,30 @@ async fn wait_for_setup<S: DayStore>(
             Err(e) => {
                 if failing.due() {
                     warn!(event = "VIRTUAL_SETUP_UNREADABLE", detail = %e, "can't read the Virtual account yet");
+                }
+                backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);
+            }
+        }
+        if pause(stop, backoff).await {
+            return None;
+        }
+    }
+}
+
+/// The account's books at a start, tried again while the database is away. `None` when the service stops first.
+async fn read_books<S: DayStore>(
+    store: &S,
+    account: u128,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<store::book::Saved> {
+    let mut failing = Quiet::default();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match store.load_book(account).await {
+            Ok(saved) => return Some(saved),
+            Err(e) => {
+                if failing.due() {
+                    warn!(event = "VIRTUAL_BOOKS_UNREADABLE", detail = %e, "can't read the Virtual account's books yet");
                 }
                 backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);
             }

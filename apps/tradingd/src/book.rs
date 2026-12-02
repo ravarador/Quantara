@@ -4,15 +4,24 @@
 //!
 //! The engine numbers its intents, fills and ledger rows from 1 at every start, so each row's id is made from the
 //! run and that number: the same row gets the same id however often it is saved, and two runs never share one.
+//!
+//! At a start, [`rebuild`] makes the account's ledger again from the rows the database kept, and checks it against
+//! them row by row. The engine carries on from it ([`Books::resumed`]), and the fills and trades it took back keep
+//! the ids they have in the database.
 
 use chrono::{DateTime, Utc};
+use chrono_tz::America::New_York;
+use domain::{BotId, Currency, IntentId, Side, Symbol, Virtual};
 use engine::desk::Booked;
 use engine::engine::{Advisor, Engine};
 use engine::snapshot::CALC_VERSION;
-use execution::ledger::{EntryKind, Link, Trade};
+use execution::ledger::{
+    EntryContext, EntryKind, ExitReason, Fill, FxConversion, FxReason, Ledger, Link, Past,
+    RateSource, Trade, Why, round4,
+};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use store::book as rows;
 
 /// How far the books have been read, and what was last saved of each trade.
@@ -29,6 +38,12 @@ pub struct Books {
     trades: Vec<(usize, bool)>,
     /// The engine's ids of the intents booked so far.
     sent: BTreeSet<u128>,
+    /// The engine's notes for its next start, as last handed over.
+    kept: Option<String>,
+    /// Taken back at the start: the database's id for each of those fills, by the ledger's name for it, and for
+    /// each of those trades, in the ledger's order.
+    old_executions: BTreeMap<String, u128>,
+    old_trades: Vec<u128>,
 }
 
 impl Books {
@@ -50,7 +65,35 @@ impl Books {
             snapshots: 0,
             trades: Vec::new(),
             sent: BTreeSet::new(),
+            kept: None,
+            old_executions: BTreeMap::new(),
+            old_trades: Vec::new(),
         }
+    }
+
+    /// The books of a run that took the account back: everything in `e`'s ledger now is in the database already,
+    /// under the ids `rebuilt` found there, and only what comes after it is new.
+    pub fn resumed<A: Advisor>(
+        bot: u128,
+        started: DateTime<Utc>,
+        engine_version: &str,
+        e: &Engine<A>,
+        rebuilt: &Rebuilt,
+    ) -> Books {
+        let ledger = e.desk().ledger();
+        let mut b = Books::new(bot, started, engine_version);
+        b.executions = ledger.executions().len();
+        b.conversions = ledger.conversions().len();
+        b.cash = ledger.entries().len();
+        b.snapshots = e.snapshots().len();
+        b.trades = ledger
+            .trades()
+            .iter()
+            .map(|t| (t.executions.len(), t.closed.is_some()))
+            .collect();
+        b.old_executions = rebuilt.executions.clone();
+        b.old_trades = rebuilt.trades.clone();
+        b
     }
 
     /// A row's id: from the run, the kind of row and the engine's own name for it.
@@ -73,7 +116,10 @@ impl Books {
     }
 
     fn execution(&self, exec_id: &str) -> u128 {
-        self.id("execution", exec_id)
+        match self.old_executions.get(exec_id) {
+            Some(id) => *id,
+            None => self.id("execution", exec_id),
+        }
     }
 
     fn fx(&self, id: u64) -> u128 {
@@ -81,7 +127,10 @@ impl Books {
     }
 
     fn trade(&self, index: usize) -> u128 {
-        self.id("trade", &index.to_string())
+        match self.old_trades.get(index) {
+            Some(id) => *id,
+            None => self.id("trade", &index.to_string()),
+        }
     }
 
     /// `trd.Execution.ExecRef` must be unique in Virtual for good, and the simulator counts from 1 at each start.
@@ -149,7 +198,8 @@ impl Books {
                 side: x.side.as_str(),
                 qty: x.qty,
                 price: x.price,
-                commission: x.commission,
+                commission: round4(x.commission),
+                usd_cad: x.usd_cad,
                 at: x.at,
             });
         }
@@ -254,6 +304,12 @@ impl Books {
             });
         }
         self.snapshots = e.snapshots().len();
+
+        let kept = e.kept();
+        if self.kept.as_deref() != Some(kept.as_str()) {
+            step.state = Some(kept.clone());
+            self.kept = Some(kept);
+        }
         step
     }
 
@@ -288,4 +344,270 @@ impl Books {
             }),
         }
     }
+}
+
+/// A Virtual account's ledger made again from the database's rows.
+#[derive(Debug, Clone)]
+pub struct Rebuilt {
+    pub ledger: Ledger<Virtual>,
+    /// The engine's notes that were saved with the last step.
+    pub kept: String,
+    /// The database's id for each fill, by the ledger's name for it (its `ExecRef`).
+    pub executions: BTreeMap<String, u128>,
+    /// The database's id for each trade, in the ledger's order.
+    pub trades: Vec<u128>,
+}
+
+fn currency(s: &str) -> Result<Currency, String> {
+    match s {
+        "CAD" => Ok(Currency::Cad),
+        "USD" => Ok(Currency::Usd),
+        other => Err(format!(
+            "the books hold {other}, which is no currency of the account"
+        )),
+    }
+}
+
+fn exit_reason(s: &str) -> Option<ExitReason> {
+    [
+        ExitReason::Target,
+        ExitReason::Stop,
+        ExitReason::Signal,
+        ExitReason::AiExit,
+        ExitReason::MaxHold,
+        ExitReason::Cutoff,
+        ExitReason::Manual,
+        ExitReason::Flatten,
+        ExitReason::Risk,
+    ]
+    .into_iter()
+    .find(|r| r.db_name() == s)
+}
+
+/// Does the account's history again from the rows since it last began, and checks the result against the same
+/// rows: every cash row in order, both balances and every position. Any difference is an error, and the caller
+/// begins the account again instead of trading on books it can't vouch for.
+pub fn rebuild(saved: &rows::Saved, bot: u128) -> Result<Rebuilt, String> {
+    let kept = saved
+        .state
+        .clone()
+        .ok_or("the engine's own notes were never saved with these books (they are from an earlier version)")?;
+    let fills: HashMap<u128, &rows::ExecutionRow> =
+        saved.executions.iter().map(|x| (x.id, x)).collect();
+    let conversions: HashMap<u128, &rows::FxRow> =
+        saved.conversions.iter().map(|f| (f.id, f)).collect();
+    let trades: HashMap<u128, &rows::TradeRow> = saved.trades.iter().map(|t| (t.id, t)).collect();
+
+    let mut past = Vec::new();
+    let (mut seen_fills, mut seen_fx) = (BTreeSet::new(), BTreeSet::new());
+    for c in &saved.cash {
+        let cur = currency(&c.currency)?;
+        match c.entry_type.as_str() {
+            "DEPOSIT" => past.push(Past::Deposit {
+                currency: cur,
+                amount: c.amount,
+                at: c.at,
+            }),
+            "WITHDRAWAL" => past.push(Past::Withdrawal {
+                currency: cur,
+                amount: -c.amount,
+                at: c.at,
+            }),
+            "DIVIDEND" => past.push(Past::Dividend {
+                corporate_action: c
+                    .corporate_action
+                    .ok_or("a dividend that names no corporate action")?,
+                currency: cur,
+                amount: c.amount,
+                at: c.at,
+            }),
+            "BUY" | "SELL" | "COMMISSION" => {
+                let id = c
+                    .execution
+                    .ok_or("a fill's cash row that names no execution")?;
+                if !seen_fills.insert(id) {
+                    continue;
+                }
+                let x = fills
+                    .get(&id)
+                    .ok_or("a cash row whose execution isn't there")?;
+                let trade = x.trade.and_then(|t| trades.get(&t));
+                // The simulator's price for a fill that walked several levels has more places than the table
+                // keeps, and the money that moved is what the books are made of: the price is taken from the
+                // fill's own cash row, so the replay moves exactly that money.
+                let price = match c.entry_type.as_str() {
+                    "COMMISSION" => x.price,
+                    _ if x.qty > Decimal::ZERO => c.amount.abs() / x.qty,
+                    _ => x.price,
+                };
+                let side = match x.side.as_str() {
+                    "BUY" => Side::Buy,
+                    _ => Side::Sell,
+                };
+                let why = match side {
+                    Side::Buy => Why::Entry(EntryContext {
+                        strategy: trade.and_then(|t| t.strategy.clone()),
+                        ai_decision: None,
+                        regime: trade.and_then(|t| t.regime.clone()),
+                        reason: trade.map(|t| t.entry_reason.clone()).unwrap_or_default(),
+                    }),
+                    // Only the fill that closes the trade uses it, and that fill is the one it was written for.
+                    Side::Sell => Why::Exit(
+                        trade
+                            .and_then(|t| t.exit_reason.as_deref())
+                            .and_then(exit_reason)
+                            .unwrap_or(ExitReason::Signal),
+                    ),
+                };
+                past.push(Past::Fill(Fill {
+                    exec_id: x.exec_ref.clone(),
+                    intent: Some(IntentId::from_u128(x.intent)),
+                    bot: Some(BotId::from_u128(bot)),
+                    symbol: Symbol::new(&x.symbol).map_err(|e| format!("{}: {e:?}", x.symbol))?,
+                    side,
+                    qty: x.qty,
+                    price,
+                    commission: x.commission,
+                    at: x.at,
+                    session: x.at.with_timezone(&New_York).date_naive(),
+                    usd_cad: x
+                        .usd_cad
+                        .ok_or("a fill saved without its USD.CAD rate (from an earlier version)")?,
+                    why,
+                }));
+            }
+            "FX_CONVERT" | "FX_FEE" => {
+                let id =
+                    c.fx.ok_or("a conversion's cash row that names no conversion")?;
+                if !seen_fx.insert(id) {
+                    continue;
+                }
+                let f = conversions
+                    .get(&id)
+                    .ok_or("a cash row whose conversion isn't there")?;
+                past.push(Past::Conversion(FxConversion {
+                    id: 0,
+                    from: currency(&f.from)?,
+                    to: currency(&f.to)?,
+                    from_amount: f.from_amount,
+                    to_amount: f.to_amount,
+                    rate: f.rate,
+                    fee: f.fee,
+                    fee_currency: currency(&f.fee_currency)?,
+                    source: [
+                        RateSource::IbkrQuote,
+                        RateSource::BocDaily,
+                        RateSource::BrokerFill,
+                    ]
+                    .into_iter()
+                    .find(|s| s.db_name() == f.rate_source)
+                    .ok_or("a conversion's rate source")?,
+                    reason: [
+                        FxReason::AutoForOrder,
+                        FxReason::Manual,
+                        FxReason::Sweep,
+                        FxReason::Broker,
+                    ]
+                    .into_iter()
+                    .find(|r| r.db_name() == f.reason)
+                    .ok_or("a conversion's reason")?,
+                    intent: f.intent.map(IntentId::from_u128),
+                    at: f.at,
+                }));
+            }
+            other => {
+                return Err(format!(
+                    "the books hold a {other} row, which a start can't do again"
+                ));
+            }
+        }
+    }
+    let ledger = Ledger::replay(past).map_err(|e| e.to_string())?;
+
+    // The replay against the rows it was made from.
+    if ledger.entries().len() != saved.cash.len() {
+        return Err(format!(
+            "the replay wrote {} cash rows and the books hold {}",
+            ledger.entries().len(),
+            saved.cash.len()
+        ));
+    }
+    for (mine, theirs) in ledger.entries().iter().zip(&saved.cash) {
+        if mine.currency.as_str() != theirs.currency
+            || mine.amount != theirs.amount
+            || mine.kind.db_name() != theirs.entry_type
+        {
+            return Err(format!(
+                "cash row {}: the replay has {} {} {}, the books {} {} {}",
+                mine.seq,
+                mine.kind.db_name(),
+                mine.amount,
+                mine.currency,
+                theirs.entry_type,
+                theirs.amount,
+                theirs.currency
+            ));
+        }
+    }
+    if let Err(problems) = ledger.check() {
+        return Err(problems.join("; "));
+    }
+    if (ledger.cash(Currency::Cad), ledger.cash(Currency::Usd)) != (saved.cad, saved.usd) {
+        return Err(format!(
+            "the replay holds CAD {} and USD {}, the books CAD {} and USD {}",
+            ledger.cash(Currency::Cad),
+            ledger.cash(Currency::Usd),
+            saved.cad,
+            saved.usd
+        ));
+    }
+    let held: BTreeMap<&str, Decimal> = ledger
+        .positions()
+        .iter()
+        .map(|(s, p)| (s.as_str(), p.qty))
+        .collect();
+    let theirs: BTreeMap<&str, Decimal> = saved
+        .positions
+        .iter()
+        .map(|p| (p.symbol.as_str(), p.qty))
+        .collect();
+    if held != theirs {
+        return Err(format!("the replay holds {held:?}, the books {theirs:?}"));
+    }
+    for p in &saved.positions {
+        let mine = &ledger.positions()[&Symbol::new(&p.symbol).map_err(|e| format!("{e:?}"))?];
+        // The table rounds the average cost to 6 places and the cost base to 4, and each fill's rate to 8.
+        if (mine.avg_cost - p.avg_cost).abs() > Decimal::new(1, 6)
+            || (mine.acb_cad - p.acb_cad).abs() > Decimal::new(1, 2)
+        {
+            return Err(format!(
+                "{}: the replay's cost is {} (CAD {}), the books' {} (CAD {})",
+                p.symbol, mine.avg_cost, mine.acb_cad, p.avg_cost, p.acb_cad
+            ));
+        }
+    }
+
+    let executions: BTreeMap<String, u128> = saved
+        .executions
+        .iter()
+        .map(|x| (x.exec_ref.clone(), x.id))
+        .collect();
+    let trade_ids = ledger
+        .trades()
+        .iter()
+        .map(|t| {
+            t.executions
+                .first()
+                .and_then(|x| executions.get(x))
+                .and_then(|id| fills.get(id))
+                .and_then(|x| x.trade)
+                .ok_or_else(|| format!("the {} trade opened {} has no row", t.symbol, t.opened_at))
+        })
+        .collect::<Result<Vec<u128>, String>>()?;
+    Ok(Rebuilt {
+        ledger,
+        kept,
+        executions,
+        trades: trade_ids,
+    })
 }

@@ -468,6 +468,7 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
                 qty: d(qty),
                 price: d(price),
                 commission: d(commission),
+                usd_cad: d("1.3950"),
                 at,
             }
         };
@@ -660,6 +661,7 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
                 opened_at: t(14, 44),
                 last_at: t(14, 44),
             }]),
+            state: Some(r#"{"v":1,"held":"AAPL"}"#.into()),
             ..Step::default()
         },
         Step {
@@ -710,6 +712,7 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
                 }),
             )],
             positions: Some(Vec::new()),
+            state: Some(r#"{"v":1,"held":"nothing"}"#.into()),
             ..Step::default()
         },
         Step {
@@ -757,8 +760,55 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
                 .await,
                 ["1"]
             );
+            // A start now reads the books back and makes the same ledger of them: the position at its exact
+            // cost, which the table itself keeps rounded, and the engine's notes as they were saved.
+            let saved = s.load_book(acct).await.unwrap();
+            assert_eq!(saved.cash.len(), 8);
+            let r = tradingd::book::rebuild(&saved, bot).unwrap();
+            let p = &r.ledger.positions()[&Symbol::new("AAPL").unwrap()];
+            assert_eq!(
+                (p.qty, p.avg_cost, p.acb_cad),
+                (
+                    d("119"),
+                    d("149.89000336134453781512605042"),
+                    d("24882.49000800")
+                )
+            );
+            assert_eq!(r.kept, r#"{"v":1,"held":"AAPL"}"#);
+            assert_eq!(r.trades, [0x7001]);
+            assert!(r.ledger.trades()[0].closed.is_none());
+            assert_eq!(r.ledger.trades()[0].context.reason, "ORB_BREAKOUT");
         }
     }
+    // And after the close: the trade closed as the journal has it, both balances to the cent of a cent, and
+    // each fill and trade under the id it has in the tables.
+    let saved = s.load_book(acct).await.unwrap();
+    let r = tradingd::book::rebuild(&saved, bot).unwrap();
+    assert_eq!(r.kept, r#"{"v":1,"held":"nothing"}"#);
+    assert!(r.ledger.positions().is_empty());
+    assert_eq!(
+        (
+            r.ledger.cash(domain::Currency::Cad),
+            r.ledger.cash(domain::Currency::Usd)
+        ),
+        (d("91.34"), d("17732.8739"))
+    );
+    let closed = r.ledger.trades()[0].closed.clone().unwrap();
+    assert_eq!(
+        (closed.reason, closed.net_usd, closed.trading_pnl_cad),
+        (
+            execution::ledger::ExitReason::Stop,
+            // The rows' own arithmetic: 17727.24 sold, 17835.91 bought, 2.3661 of commissions, at 1.3950.
+            d("-111.0361"),
+            d("-154.8954")
+        )
+    );
+    assert_eq!(r.trades, [0x7001]);
+    assert_eq!(
+        r.executions.values().copied().collect::<Vec<u128>>(),
+        [0xE001, 0xE002, 0xE003]
+    );
+    assert_eq!(r.ledger.conversions().len(), 1);
     let counts = "SELECT CONCAT(
         (SELECT COUNT(*) FROM trd.RiskDecision), ' ', (SELECT COUNT(*) FROM trd.OrderIntent), ' ',
         (SELECT COUNT(*) FROM trd.Execution), ' ', (SELECT COUNT(*) FROM trd.Commission), ' ',
@@ -857,6 +907,19 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         .await,
         ["CAD 25000.0000", "USD 0.0000"]
     );
+    // What a start reads now is only what came after the account began again.
+    let saved = s.load_book(acct).await.unwrap();
+    assert_eq!(saved.cash.len(), 1);
+    assert!(saved.executions.is_empty() && saved.trades.is_empty());
+    let r = tradingd::book::rebuild(&saved, bot).unwrap();
+    assert_eq!(
+        (
+            r.ledger.cash(domain::Currency::Cad),
+            r.ledger.cash(domain::Currency::Usd)
+        ),
+        (d("25000"), d("0"))
+    );
+    assert!(r.ledger.trades().is_empty());
 
     // A step the tables refuse saves none of itself: here its fill names an intent nobody saved.
     let bad = Step {

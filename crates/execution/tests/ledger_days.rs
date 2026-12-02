@@ -426,3 +426,35 @@ async fn the_same_five_days_give_the_same_rows() {
     assert_eq!(a.trades(), b.trades());
     assert_eq!(a.positions(), b.positions());
 }
+
+/// What a start does with the rows the database kept (Stage 5, B54): the history done again gives the same books.
+#[tokio::test]
+async fn five_days_done_again_from_their_own_rows_are_the_same_books() {
+    let (l, _, _) = five_days().await;
+    let again = Ledger::replay(l.past().unwrap()).unwrap();
+    assert_eq!(again.entries(), l.entries());
+    assert_eq!(again.executions(), l.executions());
+    assert_eq!(again.conversions(), l.conversions());
+    assert_eq!(again.positions(), l.positions());
+    for c in [Currency::Cad, Currency::Usd] {
+        assert_eq!(again.cash(c), l.cash(c));
+    }
+    assert!(again.reservations().is_empty());
+    assert!(again.check().is_ok());
+    // The journal is the same but for the prices seen between the fills, which no row holds.
+    let plain = |l: &Ledger<Virtual>| {
+        l.trades()
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                (t.low, t.high) = (Decimal::ZERO, Decimal::ZERO);
+                if let Some(c) = &mut t.closed {
+                    (c.mae_pct, c.mfe_pct) = (Decimal::ZERO, Decimal::ZERO);
+                }
+                t
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(plain(&again), plain(&l));
+    assert!(l.trades().len() > 100);
+}

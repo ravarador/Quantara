@@ -5,13 +5,14 @@
 //! so the database never holds half a fill. Every row has an id made from the run and the engine's own number for
 //! it, and a row that is already there is left alone: saving a step again after a lost answer changes nothing.
 //!
-//! The engine doesn't yet take its ledger back from these rows at a start. Until it does, a start with rows from an
-//! earlier run begins the account again, and [`begin_run`] says so in the books with RESET rows.
+//! At a start the engine takes the account back from these rows: [`load`] reads what it needs to do the account's
+//! history again, and the notes of its own that it saved with each step (`trd.EngineState`, V002). When it can't,
+//! the account begins again, and [`begin_run`] says so in the books with RESET rows.
 
 use crate::{Client, StoreError};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
-use tiberius::Uuid;
+use tiberius::{Row, Uuid};
 
 pub const ENV: &str = "VIRTUAL";
 /// `trd.Execution.SimModelVersion` for the fills of the built-in simulator.
@@ -61,6 +62,8 @@ pub struct Execution {
     pub qty: Decimal,
     pub price: Decimal,
     pub commission: Decimal,
+    /// CAD for one USD at the fill (`UsdCadRate`, V002).
+    pub usd_cad: Decimal,
     pub at: DateTime<Utc>,
 }
 
@@ -174,6 +177,8 @@ pub struct Step {
     /// Every position the account holds now, when they changed; the table is made to match.
     pub positions: Option<Vec<Position>>,
     pub snapshots: Vec<Snapshot>,
+    /// The engine's own notes for its next start (`trd.EngineState`), when they changed.
+    pub state: Option<String>,
 }
 
 impl Step {
@@ -186,6 +191,7 @@ impl Step {
             && self.trades.is_empty()
             && self.positions.is_none()
             && self.snapshots.is_empty()
+            && self.state.is_none()
     }
 }
 
@@ -293,6 +299,15 @@ pub async fn save(c: &mut Client, account: u128, bot: u128, step: &Step) -> Resu
         for s in &step.snapshots {
             snapshot(c, a, s).await?;
         }
+        if let Some(state) = &step.state {
+            c.execute(
+                "MERGE trd.EngineState AS t USING (SELECT @P1 AS AccountId) AS s ON t.AccountId = s.AccountId
+                 WHEN MATCHED THEN UPDATE SET StateJson = @P2, UpdatedUtc = SYSUTCDATETIME()
+                 WHEN NOT MATCHED THEN INSERT (AccountId, Env, StateJson) VALUES (@P1, 'VIRTUAL', @P2);",
+                &[&a, state],
+            )
+            .await?;
+        }
         Ok(())
     })
     .await
@@ -377,8 +392,8 @@ async fn execution(c: &mut Client, a: Uuid, x: &Execution) -> Result<(), StoreEr
         "IF NOT EXISTS (SELECT 1 FROM trd.Execution WHERE ExecutionId = @P1)
          BEGIN
              INSERT trd.Execution (ExecutionId, IntentId, AccountId, Env, InstrumentId, Side, Qty, Price, Currency,
-                 Source, ExecRef, ExecUtc, SimModelVersion)
-             SELECT @P1, @P2, @P3, 'VIRTUAL', {instrument}, @P5, @P6, @P7, 'USD', 'SIMULATED', @P8, @P9, @P10;
+                 Source, ExecRef, ExecUtc, SimModelVersion, UsdCadRate)
+             SELECT @P1, @P2, @P3, 'VIRTUAL', {instrument}, @P5, @P6, @P7, 'USD', 'SIMULATED', @P8, @P9, @P10, @P12;
              INSERT trd.Commission (ExecutionId, Env, Amount, Currency) VALUES (@P1, 'VIRTUAL', @P11, 'USD');
          END;",
         instrument = instrument("@P4")
@@ -397,6 +412,7 @@ async fn execution(c: &mut Client, a: Uuid, x: &Execution) -> Result<(), StoreEr
             &x.at.naive_utc(),
             &SIM_MODEL,
             &x.commission,
+            &x.usd_cad,
         ],
     )
     .await?;
@@ -583,4 +599,280 @@ async fn snapshot(c: &mut Client, a: Uuid, s: &Snapshot) -> Result<(), StoreErro
     )
     .await?;
     Ok(())
+}
+
+// ------------------------------------------------------------------ reading the books back at a start
+
+/// One `trd.CashLedger` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CashRow {
+    pub currency: String,
+    pub amount: Decimal,
+    pub entry_type: String,
+    pub execution: Option<u128>,
+    pub fx: Option<u128>,
+    pub corporate_action: Option<u128>,
+    pub at: DateTime<Utc>,
+}
+
+/// One `trd.Execution` row with its commission and the trade it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRow {
+    pub id: u128,
+    pub exec_ref: String,
+    pub intent: u128,
+    pub symbol: String,
+    pub side: String,
+    pub qty: Decimal,
+    pub price: Decimal,
+    pub commission: Decimal,
+    /// `None` for a fill saved before V002.
+    pub usd_cad: Option<Decimal>,
+    pub at: DateTime<Utc>,
+    pub trade: Option<u128>,
+}
+
+/// One `trd.FxConversion` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FxRow {
+    pub id: u128,
+    pub from: String,
+    pub to: String,
+    pub from_amount: Decimal,
+    pub to_amount: Decimal,
+    pub rate: Decimal,
+    pub rate_source: String,
+    pub fee: Decimal,
+    pub fee_currency: String,
+    pub reason: String,
+    pub intent: Option<u128>,
+    pub at: DateTime<Utc>,
+}
+
+/// What a trade's fills don't say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeRow {
+    pub id: u128,
+    pub strategy: Option<String>,
+    pub regime: Option<String>,
+    pub entry_reason: String,
+    pub exit_reason: Option<String>,
+}
+
+/// One `trd.Position` row, to check the replay against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionRow {
+    pub symbol: String,
+    pub qty: Decimal,
+    pub avg_cost: Decimal,
+    pub acb_cad: Decimal,
+}
+
+/// A Virtual account's books since it last began: after its last RESET row, or all of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Saved {
+    /// Oldest first.
+    pub cash: Vec<CashRow>,
+    pub executions: Vec<ExecutionRow>,
+    pub conversions: Vec<FxRow>,
+    pub trades: Vec<TradeRow>,
+    pub positions: Vec<PositionRow>,
+    /// `trd.vCashBalance`: every row the account ever had, summed.
+    pub cad: Decimal,
+    pub usd: Decimal,
+    /// `trd.EngineState.StateJson`.
+    pub state: Option<String>,
+}
+
+fn utc(t: NaiveDateTime) -> DateTime<Utc> {
+    DateTime::from_naive_utc_and_offset(t, Utc)
+}
+
+fn text(r: &Row, i: usize, what: &'static str) -> Result<String, StoreError> {
+    r.get::<&str, _>(i)
+        .map(str::to_string)
+        .ok_or(StoreError::Shape(what))
+}
+
+fn dec(r: &Row, i: usize, what: &'static str) -> Result<Decimal, StoreError> {
+    r.get::<Decimal, _>(i).ok_or(StoreError::Shape(what))
+}
+
+fn id(r: &Row, i: usize, what: &'static str) -> Result<u128, StoreError> {
+    r.get::<Uuid, _>(i)
+        .map(|u| u.as_u128())
+        .ok_or(StoreError::Shape(what))
+}
+
+fn opt_id(r: &Row, i: usize) -> Option<u128> {
+    r.get::<Uuid, _>(i).map(|u| u.as_u128())
+}
+
+fn time(r: &Row, i: usize, what: &'static str) -> Result<DateTime<Utc>, StoreError> {
+    r.get::<NaiveDateTime, _>(i)
+        .map(utc)
+        .ok_or(StoreError::Shape(what))
+}
+
+/// The cash rows written after the account last began.
+const SINCE: &str = "l.AccountId = @P1 AND l.Env = 'VIRTUAL' AND l.Seq >
+    (SELECT ISNULL(MAX(Seq), 0) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL' AND EntryType = 'RESET')";
+
+/// Reads the account's books back, in one transaction so they are of one moment.
+pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
+    let a = Uuid::from_u128(account);
+    in_transaction(c, async |c| {
+        let mut out = Saved::default();
+        let rows = c
+            .query(
+                format!(
+                    "SELECT l.Currency, l.Amount, l.EntryType, l.ExecutionId, l.FxConversionId, l.CorporateActionId,
+                            l.EntryUtc
+                     FROM trd.CashLedger l WHERE {SINCE} ORDER BY l.Seq;"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.cash.push(CashRow {
+                currency: text(r, 0, "Currency")?,
+                amount: dec(r, 1, "Amount")?,
+                entry_type: text(r, 2, "EntryType")?,
+                execution: opt_id(r, 3),
+                fx: opt_id(r, 4),
+                corporate_action: opt_id(r, 5),
+                at: time(r, 6, "EntryUtc")?,
+            });
+        }
+        let rows = c
+            .query(
+                format!(
+                    "SELECT x.ExecutionId, x.ExecRef, x.IntentId, i.Symbol, x.Side, x.Qty, x.Price,
+                            ISNULL(k.Amount, 0), x.UsdCadRate, x.ExecUtc, te.TradeId
+                     FROM trd.Execution x
+                     JOIN ref.Instrument i ON i.InstrumentId = x.InstrumentId
+                     LEFT JOIN trd.Commission k ON k.ExecutionId = x.ExecutionId
+                     LEFT JOIN trd.TradeExecution te ON te.ExecutionId = x.ExecutionId
+                     WHERE x.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {SINCE})
+                     ORDER BY x.Seq;"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.executions.push(ExecutionRow {
+                id: id(r, 0, "ExecutionId")?,
+                exec_ref: text(r, 1, "ExecRef")?,
+                intent: id(r, 2, "IntentId")?,
+                symbol: text(r, 3, "Symbol")?,
+                side: text(r, 4, "Side")?,
+                qty: dec(r, 5, "Qty")?,
+                price: dec(r, 6, "Price")?,
+                commission: dec(r, 7, "Commission")?,
+                usd_cad: r.get::<Decimal, _>(8),
+                at: time(r, 9, "ExecUtc")?,
+                trade: opt_id(r, 10),
+            });
+        }
+        let rows = c
+            .query(
+                format!(
+                    "SELECT f.FxConversionId, f.FromCurrency, f.ToCurrency, f.FromAmount, f.ToAmount, f.Rate,
+                            f.RateSource, f.FeeAmount, f.FeeCurrency, f.Reason, f.IntentId, f.ConvertedUtc
+                     FROM trd.FxConversion f
+                     WHERE f.FxConversionId IN (SELECT l.FxConversionId FROM trd.CashLedger l WHERE {SINCE})
+                     ORDER BY f.Seq;"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.conversions.push(FxRow {
+                id: id(r, 0, "FxConversionId")?,
+                from: text(r, 1, "FromCurrency")?,
+                to: text(r, 2, "ToCurrency")?,
+                from_amount: dec(r, 3, "FromAmount")?,
+                to_amount: dec(r, 4, "ToAmount")?,
+                rate: dec(r, 5, "Rate")?,
+                rate_source: text(r, 6, "RateSource")?,
+                fee: dec(r, 7, "FeeAmount")?,
+                fee_currency: text(r, 8, "FeeCurrency")?,
+                reason: text(r, 9, "Reason")?,
+                intent: opt_id(r, 10),
+                at: time(r, 11, "ConvertedUtc")?,
+            });
+        }
+        let rows = c
+            .query(
+                format!(
+                    "SELECT t.TradeId, s.Code, t.RegimeAtEntry, t.EntryReason, t.ExitReason
+                     FROM trd.Trade t LEFT JOIN ref.Strategy s ON s.StrategyId = t.EntryStrategyId
+                     WHERE t.TradeId IN (SELECT te.TradeId FROM trd.TradeExecution te
+                         WHERE te.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {SINCE}));"
+                ),
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.trades.push(TradeRow {
+                id: id(r, 0, "TradeId")?,
+                strategy: r.get::<&str, _>(1).map(str::to_string),
+                regime: r.get::<&str, _>(2).map(str::to_string),
+                entry_reason: text(r, 3, "EntryReason")?,
+                exit_reason: r.get::<&str, _>(4).map(str::to_string),
+            });
+        }
+        let rows = c
+            .query(
+                "SELECT i.Symbol, p.Qty, p.AvgCost, p.AcbCad
+                 FROM trd.Position p JOIN ref.Instrument i ON i.InstrumentId = p.InstrumentId
+                 WHERE p.AccountId = @P1 AND p.Env = 'VIRTUAL' ORDER BY i.Symbol;",
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            out.positions.push(PositionRow {
+                symbol: text(r, 0, "Symbol")?,
+                qty: dec(r, 1, "Qty")?,
+                avg_cost: dec(r, 2, "AvgCost")?,
+                acb_cad: dec(r, 3, "AcbCad")?,
+            });
+        }
+        let rows = c
+            .query(
+                "SELECT Currency, SUM(Amount) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL'
+                 GROUP BY Currency;",
+                &[&a],
+            )
+            .await?
+            .into_first_result()
+            .await?;
+        for r in &rows {
+            match text(r, 0, "Currency")?.as_str() {
+                "CAD" => out.cad = dec(r, 1, "the CAD balance")?,
+                _ => out.usd = dec(r, 1, "the USD balance")?,
+            }
+        }
+        out.state = c
+            .query(
+                "SELECT StateJson FROM trd.EngineState WHERE AccountId = @P1 AND Env = 'VIRTUAL';",
+                &[&a],
+            )
+            .await?
+            .into_row()
+            .await?
+            .and_then(|r| r.get::<&str, _>(0).map(str::to_string));
+        Ok(out)
+    })
+    .await
 }
