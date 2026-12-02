@@ -337,3 +337,33 @@ async fn a_stock_with_a_gap_is_blocked_until_two_fresh_bars_after_its_backfill()
     feed(&mut e, outs, now).await;
     assert!(e.desk().blocks(&aapl).is_empty(), "two fresh bars in a row");
 }
+
+#[tokio::test]
+async fn a_minute_bar_that_arrives_after_later_quotes_is_no_fault() {
+    // What Ravni's PC saw at the first live minute: a 1-minute bar is published about a second after it ends, and
+    // by then quotes from that second have gone by. The simulator takes its inputs in time order, so the bar's
+    // print, dated at the bar's end, was refused, and the account faulted (ACTOR_FAULT) on every start.
+    let mut e = ready_engine().await;
+    let start = t0() + Duration::minutes(1);
+    let late = start + Duration::milliseconds(60_200);
+    let MarketEvent::Quote(q) = quote("AAPL", late) else {
+        unreachable!()
+    };
+    let MarketEvent::Bar(b) = minute("AAPL", start) else {
+        unreachable!()
+    };
+    let now = late + Duration::milliseconds(800);
+    let mono = u64::try_from(ms(now) - ms(t0())).unwrap();
+    e.report(Check::Database, Status::Healthy, mono);
+    e.report(Check::MarketData, Status::Healthy, mono);
+    e.quote(&q, now, mono).await;
+    e.bar(&b, now, mono).await;
+    // A quote from another stock, dated before the last thing the simulator saw, is none either.
+    let MarketEvent::Quote(q) = quote("MSFT", late - Duration::milliseconds(50)) else {
+        unreachable!()
+    };
+    e.quote(&q, now, mono).await;
+    e.tick(now, mono).await;
+    assert!(e.bot().triggers().is_empty(), "{:?}", e.held_by());
+    assert_eq!(e.bot().state(), State::Running);
+}

@@ -365,7 +365,10 @@ impl<A: Advisor> Engine<A> {
                     .iter()
                     .find(|h| h.split(" (").next() == Some(code))
                     .cloned()
-                    .unwrap_or_else(|| code.to_string())
+                    .unwrap_or_else(|| match (t, self.account_status()) {
+                        (Trigger::ActorFault, Status::Down(m)) => format!("{code} ({m})"),
+                        _ => code.to_string(),
+                    })
             })
             .collect()
     }
