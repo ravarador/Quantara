@@ -262,7 +262,7 @@ struct Task {
     clock: Clock,
     stats: Arc<Mutex<HashMap<Symbol, StreamStats>>>,
     /// The last refusal of live prices logged, so a repeat isn't.
-    refused: Option<i32>,
+    refused: Option<String>,
 }
 
 /// Why one subscription's reading stopped.
@@ -346,15 +346,7 @@ impl Task {
                     Some(Ok(SubscriptionItem::Data(t))) => (self.stream.on_tick(&t, self.now()), None),
                     Some(Ok(SubscriptionItem::Notice(n))) => match codes::classify(n.code, &n.message) {
                         Response::DataUnavailable | Response::UnknownContract => {
-                            if first_refusal(&mut self.refused, n.code) {
-                                tracing::warn!(
-                                    event = "IBKR_NO_LIVE_DATA",
-                                    symbol = %self.stream.symbol(),
-                                    code = n.code,
-                                    detail = %n.message,
-                                    "IB Gateway refused this stock's live prices"
-                                );
-                            }
+                            self.log_refusal(format!("{}: {}", n.code, n.message));
                             (self.stream.on_no_live_data(self.now()), None)
                         }
                         // ibapi's in-band notice after its own reconnect.
@@ -368,8 +360,21 @@ impl Task {
                         }
                         return Next::Reopen;
                     }
-                    // Another error ends this request; it is sent again after a pause.
-                    Some(Err(_)) | None => {
+                    // Another error ends this request (10197 while a live session elsewhere holds the data, say);
+                    // it is sent again after a pause, so the prices come back by themselves once it ends.
+                    Some(Err(e)) => {
+                        self.log_refusal(e.to_string());
+                        let ev = self.stream.on_lost(GapReason::Incomplete, self.now());
+                        if !self.send(ev).await {
+                            return Next::Stop;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut *stopped => return Next::Stop,
+                            _ = tokio::time::sleep(RETRY) => return Next::Reopen,
+                        }
+                    }
+                    None => {
                         let ev = self.stream.on_lost(GapReason::Incomplete, self.now());
                         if !self.send(ev).await {
                             return Next::Stop;
@@ -388,6 +393,18 @@ impl Task {
             if let Some(n) = next {
                 return n;
             }
+        }
+    }
+
+    /// Logs why IB Gateway refused or ended this stock's prices, once in a row for the same reason.
+    fn log_refusal(&mut self, why: String) {
+        if first_refusal(&mut self.refused, &why) {
+            tracing::warn!(
+                event = "IBKR_NO_LIVE_DATA",
+                symbol = %self.stream.symbol(),
+                detail = %why,
+                "IB Gateway refused this stock's live prices"
+            );
         }
     }
 
@@ -509,11 +526,11 @@ impl HistorySource for IbkrFeed {
     }
 }
 
-/// Whether a refusal of live prices with `code` is new for this stream: each code is logged once in a row, so a
-/// stock refused every time it is opened again doesn't fill the log.
-pub fn first_refusal(last: &mut Option<i32>, code: i32) -> bool {
-    let new = *last != Some(code);
-    *last = Some(code);
+/// Whether a refusal of live prices for reason `why` is new for this stream: each reason is logged once in a row,
+/// so a stock refused every time it is opened again doesn't fill the log.
+pub fn first_refusal(last: &mut Option<String>, why: &str) -> bool {
+    let new = last.as_deref() != Some(why);
+    *last = Some(why.to_string());
     new
 }
 
@@ -583,12 +600,16 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_of_live_prices_is_logged_once_per_code_in_a_row() {
+    fn a_refusal_of_live_prices_is_logged_once_per_reason_in_a_row() {
         let mut last = None;
-        assert!(first_refusal(&mut last, 10089));
-        assert!(!first_refusal(&mut last, 10089), "again: not logged");
-        assert!(first_refusal(&mut last, 10197), "another reason");
-        assert!(first_refusal(&mut last, 10089), "back to the first");
+        let (sub, live) = (
+            "10089: needs a subscription",
+            "10197: competing live session",
+        );
+        assert!(first_refusal(&mut last, sub));
+        assert!(!first_refusal(&mut last, sub), "again: not logged");
+        assert!(first_refusal(&mut last, live), "another reason");
+        assert!(first_refusal(&mut last, sub), "back to the first");
     }
 
     #[test]
