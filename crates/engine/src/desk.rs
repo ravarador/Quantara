@@ -160,6 +160,36 @@ pub struct Context {
     pub drawdown_latched: bool,
 }
 
+/// One `trd.RiskDecision` row: an entry's risk check, approved or refused, or the approval a stop, a target or an
+/// exit gets as asked. An approval has its intent's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiskRow {
+    pub id: u128,
+    pub symbol: Symbol,
+    pub is_entry: bool,
+    pub requested: Decimal,
+    pub approved: Option<Decimal>,
+    pub failed_rule: Option<&'static str>,
+    pub checks_json: String,
+    pub at: DateTime<Utc>,
+}
+
+/// One `trd.OrderIntent` row, as it was when the desk sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentRow {
+    pub intent: OrderIntent<Virtual>,
+    /// The stock's strategy and its version then.
+    pub strategy: Option<(&'static str, u32)>,
+    pub at: DateTime<Utc>,
+}
+
+/// What the desk decided and sent, in order, for the database: a risk decision always comes before its intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Booked {
+    Risk(RiskRow),
+    Intent(IntentRow),
+}
+
 #[derive(Debug, Clone)]
 struct Order {
     symbol: Symbol,
@@ -286,6 +316,7 @@ pub struct Desk {
     next_id: u128,
     /// The time of the last market input the simulator took.
     fed_ms: Ms,
+    booked: Vec<Booked>,
     epoch: DateTime<Utc>,
     now: DateTime<Utc>,
     session: NaiveDate,
@@ -325,6 +356,7 @@ impl Desk {
             segments: HashMap::new(),
             next_id: 0,
             fed_ms: Ms::MIN,
+            booked: Vec::new(),
             epoch,
             now: epoch,
             session: epoch.date_naive(),
@@ -376,6 +408,11 @@ impl Desk {
             .iter()
             .map(|i| (i.id, (i.symbol.clone(), i.spec.side())))
             .collect()
+    }
+
+    /// Every risk decision and order intent since the desk was made, oldest first. It only grows.
+    pub fn booked(&self) -> &[Booked] {
+        &self.booked
     }
 
     pub fn take_notes(&mut self) -> Vec<Note> {
@@ -913,9 +950,22 @@ impl Desk {
             settings: &self.settings,
             now: self.now,
         });
+        let requested = qty;
+        let checks_json = decision.checks_json();
         let qty = match decision {
             Decision::Approve { qty, .. } => qty,
             Decision::Reject { rule, .. } => {
+                let id = self.id();
+                self.booked.push(Booked::Risk(RiskRow {
+                    id,
+                    symbol: s.clone(),
+                    is_entry: true,
+                    requested,
+                    approved: None,
+                    failed_rule: Some(rule),
+                    checks_json,
+                    at: self.now,
+                }));
                 self.notes.push(Note::Rejected {
                     symbol: s.clone(),
                     rule,
@@ -934,6 +984,16 @@ impl Desk {
             return;
         }
         let id = IntentId::from_u128(self.id());
+        self.booked.push(Booked::Risk(RiskRow {
+            id: id.as_u128(),
+            symbol: s.clone(),
+            is_entry: true,
+            requested,
+            approved: Some(qty),
+            failed_rule: None,
+            checks_json,
+            at: self.now,
+        }));
         let costs = commission + Decimal::new(5, 2);
         if let Err(e) = self.ledger.reserve_entry(
             id,
@@ -1025,6 +1085,24 @@ impl Desk {
             spec,
             risk_decision: RiskDecisionId::from_u128(id.as_u128()),
         };
+        if purpose != Purpose::Entry {
+            // A stop, a target or an exit only reduces a position: approved as asked, with no entry checks to list.
+            self.booked.push(Booked::Risk(RiskRow {
+                id: id.as_u128(),
+                symbol: s.clone(),
+                is_entry: false,
+                requested: qty,
+                approved: Some(qty),
+                failed_rule: None,
+                checks_json: "[]".into(),
+                at: self.now,
+            }));
+        }
+        self.booked.push(Booked::Intent(IntentRow {
+            intent: intent.clone(),
+            strategy: self.assignment(s),
+            at: self.now,
+        }));
         self.orders.insert(
             id,
             Order {

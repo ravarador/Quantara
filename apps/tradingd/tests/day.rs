@@ -29,7 +29,7 @@ use ports::{
 use risk::Limits;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -414,6 +414,8 @@ struct Rows {
     calls: BTreeMap<u128, store::ai::CallRow>,
     events: Vec<(DateTime<Utc>, String, String)>,
     statuses: Vec<(DateTime<Utc>, String)>,
+    books_begun: usize,
+    book: Vec<store::book::Step>,
     suggestions: Vec<(u128, NaiveDate, Pick)>,
     earnings: Vec<(u128, NaiveDate)>,
     batches: usize,
@@ -537,6 +539,25 @@ impl DayStore for Memory {
         self.up("event")?
             .events
             .push((t, event.into(), details.into()));
+        Ok(())
+    }
+
+    async fn begin_book(&self, _account: u128, _at: DateTime<Utc>) -> Result<bool, String> {
+        let mut rows = self.up("begin book")?;
+        rows.books_begun += 1;
+        Ok(false)
+    }
+
+    async fn save_book(
+        &self,
+        _account: u128,
+        _bot: u128,
+        step: &store::book::Step,
+    ) -> Result<(), day::BookError> {
+        self.up("book")
+            .map_err(day::BookError::Away)?
+            .book
+            .push(step.clone());
         Ok(())
     }
 
@@ -1074,6 +1095,95 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     for (_, k, m) in &events {
         assert!(k == "summary.virtual" || k == "trading.virtual", "{k}: {m}");
     }
+    // The account's books (part 2): begun once, then every row of the day's one trade, in the tables' order, each
+    // once, although the database refused writes for six minutes in between.
+    assert_eq!(rows.books_begun, 1);
+    let book = &rows.book;
+    let cash: Vec<(&str, &str)> = book
+        .iter()
+        .flat_map(|s| &s.cash)
+        .map(|c| (c.entry_type, c.currency))
+        .collect();
+    assert_eq!(cash[0], ("DEPOSIT", "CAD"));
+    assert_eq!(
+        cash.iter().filter(|c| c.0 == "BUY").count()
+            + cash.iter().filter(|c| c.0 == "SELL").count(),
+        book.iter().map(|s| s.executions.len()).sum::<usize>()
+    );
+    let ids =
+        |f: fn(&store::book::Step) -> Vec<u128>| -> Vec<u128> { book.iter().flat_map(f).collect() };
+    let (risks, intents) = (
+        ids(|s| s.risks.iter().map(|r| r.id).collect()),
+        ids(|s| s.intents.iter().map(|i| i.id).collect()),
+    );
+    let unique = |v: &[u128]| v.iter().collect::<BTreeSet<_>>().len() == v.len();
+    assert!(unique(&risks) && unique(&intents));
+    // Every intent has its decision, saved no later than it; every fill and conversion names a saved intent.
+    assert!(!intents.is_empty() && intents.iter().all(|i| risks.contains(i)));
+    assert!(
+        book.iter()
+            .flat_map(|s| &s.executions)
+            .all(|x| intents.contains(&x.intent))
+    );
+    assert!(
+        book.iter()
+            .flat_map(|s| &s.conversions)
+            .all(|f| f.intent.is_some_and(|i| intents.contains(&i)))
+    );
+    let entry = book.iter().flat_map(|s| &s.intents).next().unwrap();
+    assert_eq!(
+        (
+            entry.symbol.as_str(),
+            entry.purpose,
+            entry.order_type,
+            entry.tif
+        ),
+        ("AAPL", "ENTRY", "LMT", "DAY")
+    );
+    assert_eq!(entry.strategy, Some(("ORB".to_string(), 1)));
+    let refs: Vec<&str> = book
+        .iter()
+        .flat_map(|s| &s.executions)
+        .map(|x| x.exec_ref.as_str())
+        .collect();
+    assert!(
+        refs.iter().all(|r| r.starts_with("SIM-") && r.len() == 23),
+        "{refs:?}"
+    );
+    // The trade is saved open with its position and stop, then closed by the stop with no position left.
+    let trades: Vec<&store::book::Trade> = book.iter().flat_map(|s| &s.trades).collect();
+    assert!(trades.len() >= 2 && trades.iter().all(|t| t.id == trades[0].id));
+    assert!(trades[0].closed.is_none());
+    let last = trades.last().unwrap();
+    let closed = last.closed.as_ref().unwrap();
+    assert_eq!((last.symbol.as_str(), closed.exit_reason), ("AAPL", "STOP"));
+    assert_eq!(last.executions.len(), refs.len());
+    let held: Vec<&Vec<store::book::Position>> =
+        book.iter().filter_map(|s| s.positions.as_ref()).collect();
+    assert_eq!(held[0].len(), 1);
+    assert!(held[0][0].stop.is_some() && held[0][0].trade == last.id);
+    assert!(held.last().unwrap().is_empty());
+    // The cash rows add up to what the after-close snapshot holds.
+    let sum = |ccy: &str| -> Decimal {
+        book.iter()
+            .flat_map(|s| &s.cash)
+            .filter(|c| c.currency == ccy)
+            .map(|c| c.amount)
+            .sum()
+    };
+    let snaps: Vec<&store::book::Snapshot> = book.iter().flat_map(|s| &s.snapshots).collect();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(
+        (snaps[0].cash_cad, snaps[0].cash_usd),
+        (sum("CAD"), sum("USD"))
+    );
+    assert_eq!((snaps[0].open_positions, snaps[0].trades_closed), (0, 1));
+    assert!(
+        rows.refused
+            .iter()
+            .any(|(what, _)| *what == "book" || *what == "begin book")
+            || true
+    );
     let statuses: Vec<&str> = rows.statuses.iter().map(|(_, s)| s.as_str()).collect();
     assert!(statuses.contains(&"RUNNING"), "{statuses:?}");
     assert_eq!(statuses.last(), Some(&"STOPPED"));

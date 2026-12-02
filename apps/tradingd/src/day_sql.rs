@@ -1,6 +1,7 @@
 //! The Virtual day's side of SQL Server ([`crate::day::DayStore`]), through `store` as `app_engine`, with the
 //! scanner's, the earnings job's and the market data hub's own stores beside it on the same pool.
 
+use crate::day::BookError;
 use crate::day::{
     DAILY_SESSIONS, DayStore, ENV, History, VOLUME_SESSIONS, Watched, previous_session,
 };
@@ -307,6 +308,29 @@ impl DayStore for SqlDayStore {
         store::tables::record_event(&mut c, event, Some(ENV), Some(details))
             .await
             .map_err(text)
+    }
+
+    async fn begin_book(&self, account: u128, at: DateTime<Utc>) -> Result<bool, String> {
+        let mut c = self.conn().await?;
+        store::book::begin_run(&mut c, account, at)
+            .await
+            .map_err(text)
+    }
+
+    async fn save_book(
+        &self,
+        account: u128,
+        bot: u128,
+        step: &store::book::Step,
+    ) -> Result<(), BookError> {
+        let mut c = self.conn().await.map_err(BookError::Away)?;
+        store::book::save(&mut c, account, bot, step)
+            .await
+            .map_err(|e| match e.code() {
+                // A deadlock victim or a lock timeout: the next try can go through.
+                Some(1205 | 1222) | None => BookError::Away(text(e)),
+                Some(_) => BookError::Refused(text(e)),
+            })
     }
 
     async fn bot_status(&self, bot: u128, status: &str) -> Result<(), String> {
