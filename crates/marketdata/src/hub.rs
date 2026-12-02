@@ -160,8 +160,14 @@ impl Instrument {
         }
     }
 
+    /// Stale, on delayed prices nobody allowed, or with a gap not yet backfilled.
+    ///
+    /// On allowed delayed prices a gap doesn't block. Without a subscription IBKR's history runs about 15 minutes
+    /// behind too, so the minute a stock just missed can't be backfilled until then, and every stock would sit
+    /// blocked for its first quarter of an hour and again after each quiet minute. The backfill is still tried
+    /// until it works.
     fn blocked(&self) -> bool {
-        self.stale || self.delayed || !self.gaps.is_empty()
+        self.stale || self.delayed || (!self.gaps.is_empty() && !self.on_delayed)
     }
 
     /// Takes a price with this label; true if it counts as a fresh one. A delayed price does only when the
@@ -761,6 +767,51 @@ mod tests {
         // History never goes to md.Bar5s.
         let out = h.on_event(bar("AAPL", 0, 5, PriceLabel::Historical), T0 + 2);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn on_allowed_delayed_prices_a_gap_is_backfilled_but_does_not_block_the_stock() {
+        // What Ravni's PC saw: a minute after subscribing every stock had its first gap, IBKR had no history yet for
+        // a minute that recent, and all 45 stayed blocked.
+        let key = |out: &[Out]| {
+            out.iter()
+                .find_map(|o| match o {
+                    Out::Backfill(b) => Some(b.key),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mut h = Hub::new(Settings {
+            allow_delayed: true,
+            ..Settings::default()
+        });
+        h.subscribe(&sym("AAPL"), T0).unwrap();
+        h.on_event(quote("AAPL", PriceLabel::Delayed), T0);
+        let k = key(&h.on_event(gap("AAPL", 0, 1), T0 + 1_000));
+        assert!(!h.blocked(&sym("AAPL")));
+        let s = health(&h.on_clock(T0 + 2_000, true));
+        assert!(
+            matches!(&s, Status::Degraded(m) if !m.contains("waiting for a backfill")),
+            "{s:?}"
+        );
+        // The backfill fails, and is tried again until it works.
+        h.backfilled(k, false, T0 + 2_000);
+        assert_eq!(h.open_gaps(), 1);
+        let out = h.on_clock(T0 + 2_000 + BACKFILL_RETRY_MS, true);
+        assert_eq!(key(&out), k);
+        h.backfilled(k, true, T0 + 3_000 + BACKFILL_RETRY_MS);
+        assert_eq!(h.open_gaps(), 0);
+
+        // Back on live prices, a gap blocks as ever; and so does one on delayed prices nobody allowed.
+        h.on_event(quote("AAPL", PriceLabel::Live), T0 + 70_000);
+        h.on_event(gap("AAPL", 1, 2), T0 + 71_000);
+        assert!(h.blocked(&sym("AAPL")));
+        let mut h = hub(&["AAPL"]);
+        h.on_event(quote("AAPL", PriceLabel::Live), T0);
+        h.on_event(gap("AAPL", 0, 1), T0 + 1_000);
+        h.on_event(quote("AAPL", PriceLabel::Delayed), T0 + 2_000);
+        h.on_event(quote("AAPL", PriceLabel::Live), T0 + 3_000);
+        assert!(h.blocked(&sym("AAPL")));
     }
 
     #[test]

@@ -108,6 +108,7 @@ async fn a_start_waits_in_starting_until_its_checks_report_and_latches_nothing_m
     assert_eq!(e.bot().state(), State::Running);
     assert!(e.entries_open());
     assert_eq!(actions(&e), ["START", "ENTRIES_RESUMED"]);
+    assert!(e.held_by().is_empty());
 
     // From now on a failed check is a trigger, with its rows.
     healthy(&mut e, 660_000);
@@ -126,6 +127,8 @@ async fn a_start_waits_in_starting_until_its_checks_report_and_latches_nothing_m
         .find(|r| r.event.action == "TRIGGER_RAISED")
         .unwrap();
     assert_eq!(details(raised)["trigger"], "DATABASE");
+    // The log's line names the trigger and the check behind it.
+    assert_eq!(e.held_by(), ["DATABASE (Database: down: write failed)"]);
     let suspended = rows
         .iter()
         .find(|r| r.event.action == "ENTRIES_SUSPENDED")
