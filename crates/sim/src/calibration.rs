@@ -434,6 +434,25 @@ mod tests {
     }
 
     #[test]
+    fn the_cost_is_over_the_shares_ibkr_filled_not_the_shares_predicted() {
+        // A sell predicted for 200 shares at 30.00; IBKR filled 150 at 29.90. 0.10 a share worse on 150 shares is
+        // 15.00, not the 20.00 that 200 shares would give.
+        let rows = [sample(
+            "sim-1",
+            false,
+            Some((fill(0, 200, "30.00"), Basis::Marketable)),
+            Some(fill(10, 150, "29.90")),
+        )];
+        let r = report(&rows, &[], "sim-1", &Params::default());
+        assert_eq!(r.versions[0].worse_usd, d("15.00"));
+        assert_eq!(r.versions[0].worse_per_share, sp(1, "0.10", "0.10", "0.10"));
+        assert_eq!(
+            (r.versions[0].predicted_shares, r.versions[0].actual_shares),
+            (d("200"), d("150"))
+        );
+    }
+
+    #[test]
     fn the_middle_value() {
         assert_eq!(spread(&[]), None);
         assert_eq!(spread(&[d("7")]), sp(1, "7", "7", "7"));

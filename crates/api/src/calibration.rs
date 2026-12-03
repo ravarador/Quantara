@@ -161,6 +161,59 @@ mod tests {
     }
 
     #[test]
+    fn each_count_goes_to_its_own_field() {
+        use sim::calibration::{Fill, Sample};
+        use sim::engine::Basis;
+        let f = |qty: i64| Fill {
+            first_fill_ms: 0,
+            qty: rust_decimal::Decimal::from(qty),
+            avg_price: rust_decimal::Decimal::TEN,
+        };
+        let s = |predicted: Option<Fill>, actual: Option<Fill>| Sample {
+            version: "sim-0".into(),
+            buy: true,
+            predicted: predicted.map(|p| (p, Basis::Queue)),
+            actual,
+        };
+        // Four the simulator only, three IBKR only, two neither, one both.
+        let mut rows = vec![s(Some(f(7)), Some(f(5)))];
+        rows.extend((0..4).map(|_| s(Some(f(1)), None)));
+        rows.extend((0..3).map(|_| s(None, Some(f(1)))));
+        rows.extend((0..2).map(|_| s(None, None)));
+        let r = calibration::report(&rows, &[], "sim-1", &Params::default());
+        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        let v = view(
+            Env::Live,
+            d("2026-11-28"),
+            d("2026-12-04"),
+            d("2026-12-05"),
+            "sim-1",
+            &r,
+        );
+        assert_eq!(
+            (v.env, v.from, v.to, v.today),
+            (Env::Live, d("2026-11-28"), d("2026-12-04"), d("2026-12-05"))
+        );
+        assert_eq!(v.sim_model_version, "sim-1");
+        let one = &v.versions[0];
+        assert!(!one.current);
+        assert_eq!(
+            (
+                one.orders,
+                one.both,
+                one.sim_only,
+                one.broker_only,
+                one.neither
+            ),
+            (10, 1, 4, 3, 2)
+        );
+        assert_eq!(one.predicted_shares.to_string(), "11");
+        assert_eq!(one.actual_shares.to_string(), "8");
+        assert_eq!((one.by_basis[0].predicted, one.by_basis[0].both), (5, 1));
+        assert_eq!(one.by_basis[0].basis, "Queue");
+    }
+
+    #[test]
     fn a_time_too_large_for_the_json_number_is_capped() {
         assert_eq!(ms(250), 250);
         assert_eq!(ms(i64::MAX), i32::MAX);

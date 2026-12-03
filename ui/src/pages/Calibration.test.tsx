@@ -51,11 +51,11 @@ test('the orders of a version: how many filled where, how late, how much worse, 
   expect(within(v).getByRole('heading', { level: 2 }).textContent).toBe('Simulator version sim-1 (in force now)')
   const rows = [...v.querySelector('table')!.querySelectorAll('tr')].map((r) => cells(r))
   expect(rows).toEqual([
-    ['Orders', '7'],
+    ['Orders', '10'],
     ['Both filled', '4'],
     ['Only the simulator filled', '1'],
-    ['Only IBKR filled', '1'],
-    ['Neither filled', '1'],
+    ['Only IBKR filled', '2'],
+    ['Neither filled', '3'],
     ['IBKR’s first fill, against the prediction', '175 ms later (from 100 ms earlier to 400 ms later)'],
     ['IBKR’s price a share, against the prediction', '0.01 USD worse (from 0.01 USD better to 0.05 USD worse)'],
     ['That, over the shares IBKR filled', '6.50 USD worse'],

@@ -1,12 +1,12 @@
-// The stand-in tradingd's calibration report (B64), with the shapes of the generated types: the scripted Paper week
-// of the Rust tests, and whatever report a test sets instead.
+// The stand-in tradingd's calibration report (B64), with the shapes of the generated types: a Paper week, and
+// whatever report a test sets instead.
 import { http, HttpResponse, type HttpHandler } from 'msw'
 import type { CalibrationView, Env } from '../api/types.gen'
 import { asked, BASE, needsSession, problem } from './fixtures'
 
 const spread = (count: number, median: string, min: string, max: string) => ({ count, median, min, max })
 
-/** Seven Paper orders and twenty acknowledgements, with the figures the Rust tests work out by hand. */
+/** A Paper week of ten orders and twenty acknowledgements. Every count differs, so a swapped field shows. */
 export const WEEK: CalibrationView = {
   env: 'paper',
   from: '2026-11-28',
@@ -17,11 +17,11 @@ export const WEEK: CalibrationView = {
     {
       version: 'sim-1',
       current: true,
-      orders: 7,
+      orders: 10,
       both: 4,
       simOnly: 1,
-      brokerOnly: 1,
-      neither: 1,
+      brokerOnly: 2,
+      neither: 3,
       lateMs: spread(4, '175', '-100', '400'),
       worsePerShare: spread(4, '0.01', '-0.01', '0.05'),
       worseUsd: '6.50',
