@@ -322,6 +322,13 @@ impl DayStore for SqlDayStore {
             .map_err(text)
     }
 
+    async fn end_orders(&self, account: u128, at: DateTime<Utc>) -> Result<u64, String> {
+        let mut c = self.conn().await?;
+        store::book::end_orders(&mut c, account, at)
+            .await
+            .map_err(text)
+    }
+
     async fn save_book(
         &self,
         account: u128,

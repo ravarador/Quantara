@@ -30,6 +30,8 @@ pub struct Books {
     run: [u8; 16],
     engine_version: String,
     booked: usize,
+    /// Order events handed over so far: each one's number in this run.
+    events: usize,
     executions: usize,
     conversions: usize,
     cash: usize,
@@ -59,6 +61,7 @@ impl Books {
             run,
             engine_version: engine_version.chars().take(32).collect(),
             booked: 0,
+            events: 0,
             executions: 0,
             conversions: 0,
             cash: 0,
@@ -161,6 +164,24 @@ impl Books {
                     engine_version: self.engine_version.clone(),
                     at: r.at,
                 }),
+                Booked::Event(v) => {
+                    self.events += 1;
+                    step.events.push(rows::OrderEvent {
+                        id: self.id("event", &self.events.to_string()),
+                        intent: self.intent(v.intent.as_u128()),
+                        event_type: v.kind.db_name(),
+                        source: if v.kind.from_desk() {
+                            "SYSTEM"
+                        } else {
+                            "SIMULATED"
+                        },
+                        filled: v.filled,
+                        remaining: v.remaining,
+                        avg_fill_price: v.avg_fill_price,
+                        message: v.message.clone(),
+                        at: v.at,
+                    });
+                }
                 Booked::Intent(i) => {
                     self.sent.insert(i.intent.id.as_u128());
                     let spec = &i.intent.spec;

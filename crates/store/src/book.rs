@@ -50,6 +50,21 @@ pub struct Intent {
     pub at: DateTime<Utc>,
 }
 
+/// `trd.OrderEvent`, and through it the order's row in `trd.OrderState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderEvent {
+    pub id: u128,
+    pub intent: u128,
+    pub event_type: &'static str,
+    /// SIMULATED for what the simulator said, SYSTEM for the engine's own step.
+    pub source: &'static str,
+    pub filled: Decimal,
+    pub remaining: Decimal,
+    pub avg_fill_price: Option<Decimal>,
+    pub message: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
 /// `trd.Execution` with its `trd.Commission`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Execution {
@@ -170,6 +185,8 @@ pub struct Snapshot {
 pub struct Step {
     pub risks: Vec<Risk>,
     pub intents: Vec<Intent>,
+    /// Each after its intent, oldest first.
+    pub events: Vec<OrderEvent>,
     pub executions: Vec<Execution>,
     pub conversions: Vec<Fx>,
     pub cash: Vec<Cash>,
@@ -185,6 +202,7 @@ impl Step {
     pub fn is_empty(&self) -> bool {
         self.risks.is_empty()
             && self.intents.is_empty()
+            && self.events.is_empty()
             && self.executions.is_empty()
             && self.conversions.is_empty()
             && self.cash.is_empty()
@@ -280,6 +298,9 @@ pub async fn save(c: &mut Client, account: u128, bot: u128, step: &Step) -> Resu
         }
         for i in &step.intents {
             intent(c, a, b, i).await?;
+        }
+        for e in &step.events {
+            order_event(c, e).await?;
         }
         for x in &step.executions {
             execution(c, a, x).await?;
@@ -385,6 +406,87 @@ async fn intent(c: &mut Client, a: Uuid, b: Uuid, i: &Intent) -> Result<(), Stor
     )
     .await?;
     Ok(())
+}
+
+/// The event, once, and the order's current state made to follow it. A request to cancel changes no status.
+async fn order_event(c: &mut Client, e: &OrderEvent) -> Result<(), StoreError> {
+    let status = match e.event_type {
+        "SUBMIT_REQUESTED" => Some("PENDING_SUBMIT"),
+        "ACKNOWLEDGED" => Some("WORKING"),
+        "PARTIALLY_FILLED" => Some("PARTIALLY_FILLED"),
+        "FILLED" => Some("FILLED"),
+        "CANCELLED" => Some("CANCELLED"),
+        "REJECTED" => Some("REJECTED"),
+        _ => None,
+    };
+    c.execute(
+        "IF NOT EXISTS (SELECT 1 FROM trd.OrderEvent WHERE OrderEventId = @P1)
+         BEGIN
+             INSERT trd.OrderEvent (OrderEventId, IntentId, Env, EventType, Source, FilledQty, RemainingQty,
+                 AvgFillPrice, Message, EventUtc)
+             VALUES (@P1, @P2, 'VIRTUAL', @P3, @P4, @P5, @P6, @P7, @P8, @P9);
+             DECLARE @seq BIGINT = (SELECT Seq FROM trd.OrderEvent WHERE OrderEventId = @P1);
+             MERGE trd.OrderState AS t
+             USING (SELECT IntentId, Env, AccountId, InstrumentId, Qty, LimitPrice, StopPrice
+                    FROM trd.OrderIntent WHERE IntentId = @P2) AS i ON t.IntentId = i.IntentId
+             WHEN MATCHED THEN UPDATE SET Status = ISNULL(@P10, t.Status), FilledQty = @P5, AvgFillPrice = @P7,
+                 LastEventSeq = @seq, UpdatedUtc = @P9
+             WHEN NOT MATCHED THEN INSERT (IntentId, Env, AccountId, InstrumentId, Status, CurrentQty,
+                 CurrentLimitPrice, CurrentStopPrice, FilledQty, AvgFillPrice, LastEventSeq, UpdatedUtc)
+             VALUES (i.IntentId, i.Env, i.AccountId, i.InstrumentId, ISNULL(@P10, 'UNKNOWN'), i.Qty, i.LimitPrice,
+                 i.StopPrice, @P5, @P7, @seq, @P9);
+         END;",
+        &[
+            &Uuid::from_u128(e.id),
+            &Uuid::from_u128(e.intent),
+            &e.event_type,
+            &e.source,
+            &e.filled,
+            &e.remaining,
+            &e.avg_fill_price,
+            &e.message,
+            &e.at.naive_utc(),
+            &status,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// At a start: the orders an earlier run left working ended with it, since the simulator that held them is gone.
+/// Each gets a CANCELLED event that says so, and its state follows. Returns how many. Calling it again finds none.
+pub async fn end_orders(
+    c: &mut Client,
+    account: u128,
+    at: DateTime<Utc>,
+) -> Result<u64, StoreError> {
+    let a = Uuid::from_u128(account);
+    let at = at.naive_utc();
+    in_transaction(c, async |c| {
+        let n = c
+            .query(
+                "DECLARE @ended TABLE (IntentId UNIQUEIDENTIFIER NOT NULL, Seq BIGINT NOT NULL);
+                 INSERT trd.OrderEvent (IntentId, Env, EventType, Source, FilledQty, RemainingQty, AvgFillPrice,
+                     Message, EventUtc)
+                 OUTPUT inserted.IntentId, inserted.Seq INTO @ended
+                 SELECT IntentId, Env, 'CANCELLED', 'SYSTEM', FilledQty, CurrentQty - FilledQty, AvgFillPrice,
+                     N'ended with the run of tradingd that sent it', @P2
+                 FROM trd.OrderState
+                 WHERE AccountId = @P1 AND Env = 'VIRTUAL'
+                   AND Status IN ('PENDING_SUBMIT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED');
+                 UPDATE s SET Status = 'CANCELLED', LastEventSeq = e.Seq, UpdatedUtc = @P2
+                 FROM trd.OrderState s JOIN @ended e ON e.IntentId = s.IntentId;
+                 SELECT COUNT_BIG(*) FROM @ended;",
+                &[&a, &at],
+            )
+            .await?
+            .into_row()
+            .await?
+            .and_then(|r| r.get::<i64, _>(0))
+            .ok_or(StoreError::Shape("the count of orders ended"))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    })
+    .await
 }
 
 async fn execution(c: &mut Client, a: Uuid, x: &Execution) -> Result<(), StoreError> {

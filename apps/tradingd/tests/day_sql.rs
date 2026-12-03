@@ -870,6 +870,77 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         ["24828.6992 1 snapshot-v1"]
     );
 
+    // Each order's history, saved twice: every event once, and each order's state as its last event left it. A
+    // request to cancel changes no status.
+    let event =
+        |n: u128, intent: u128, kind: &'static str, filled: &str, left: &str, avg: Option<&str>| {
+            store::book::OrderEvent {
+                id: 0xEE00 + n,
+                intent,
+                event_type: kind,
+                source: if kind.ends_with("REQUESTED") {
+                    "SYSTEM"
+                } else {
+                    "SIMULATED"
+                },
+                filled: d(filled),
+                remaining: d(left),
+                avg_fill_price: avg.map(d),
+                message: None,
+                at: t(14, 44),
+            }
+        };
+    let history = Step {
+        events: vec![
+            event(1, 0x1001, "SUBMIT_REQUESTED", "0", "119", None),
+            event(2, 0x1001, "ACKNOWLEDGED", "0", "119", None),
+            event(3, 0x1001, "PARTIALLY_FILLED", "100", "19", Some("149.88")),
+            event(4, 0x1001, "FILLED", "119", "0", Some("149.881597")),
+            event(5, 0x1002, "SUBMIT_REQUESTED", "0", "119", None),
+            event(6, 0x1002, "ACKNOWLEDGED", "0", "119", None),
+            event(7, 0x1003, "SUBMIT_REQUESTED", "0", "119", None),
+            event(8, 0x1003, "ACKNOWLEDGED", "0", "119", None),
+            event(9, 0x1002, "CANCEL_REQUESTED", "0", "119", None),
+        ],
+        ..Step::default()
+    };
+    s.save_book(acct, bot, &history).await.unwrap();
+    s.save_book(acct, bot, &history).await.unwrap();
+    let states = "SELECT CONCAT(i.Purpose, ' ', o.Status, ' ', CAST(o.FilledQty AS INT), '/', CAST(o.CurrentQty AS INT),
+                         ' ', o.AvgFillPrice, ' ', e.EventType)
+                  FROM trd.OrderState o JOIN trd.OrderIntent i ON i.IntentId = o.IntentId
+                  JOIN trd.OrderEvent e ON e.Seq = o.LastEventSeq ORDER BY i.Purpose";
+    assert_eq!(
+        text(&mut admin, states).await,
+        [
+            "ENTRY FILLED 119/119 149.881597 FILLED",
+            "STOP WORKING 0/119  ACKNOWLEDGED",
+            "TARGET WORKING 0/119  CANCEL_REQUESTED"
+        ]
+    );
+    let events = "SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM trd.OrderEvent";
+    assert_eq!(text(&mut admin, events).await, ["9"]);
+    // At the next start the two orders still working are closed off, once, and say why.
+    assert_eq!(s.end_orders(acct, t(20, 0)).await.unwrap(), 2);
+    assert_eq!(s.end_orders(acct, t(20, 0)).await.unwrap(), 0);
+    assert_eq!(text(&mut admin, events).await, ["11"]);
+    assert_eq!(
+        text(&mut admin, states).await,
+        [
+            "ENTRY FILLED 119/119 149.881597 FILLED",
+            "STOP CANCELLED 0/119  CANCELLED",
+            "TARGET CANCELLED 0/119  CANCELLED"
+        ]
+    );
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT DISTINCT CONCAT(Source, ' ', Message) FROM trd.OrderEvent WHERE Message IS NOT NULL"
+        )
+        .await,
+        ["SYSTEM ended with the run of tradingd that sent it"]
+    );
+
     // A second run: the engine starts the account again, so the books take each currency to zero first, once.
     assert!(s.begin_book(acct, t(20, 0)).await.unwrap());
     assert!(s.begin_book(acct, t(20, 0)).await.unwrap());
