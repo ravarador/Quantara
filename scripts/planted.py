@@ -1312,7 +1312,7 @@ CASES = {
         case("PR14 a bot already promoted not said by the check", [(AP, "            .any(|t| t.promoted_from == Some(b.bot_id))", "            .any(|_| false)")], PROMO_API),
         case("PR15 a suspended account taken as a target", [(AP, '        .filter(|a| a.status == "ACTIVE")\n', "")], PROMO_API),
         case("PR16 only the gate's items block, not what is in the way outside it", [(AP, "        allowed: allowed && problems.is_empty(),", "        allowed,")], PROMO_API),
-        case("PR17 the check takes any account as the target", [(AP, "            found.then_some(id)", "            Some(id)")], PROMO_API),
+        case("PR17 the check takes any account as the target", [(AP, "            found.then_some(id)", "            Some(id)")], PROMO_API, same="the problem is still listed, so the verdict isn't allowed and the target is never used"),
         # The SQL backend: one transaction, committed only when the promotion was written.
         case("PR18 a blocked promotion's transaction committed", [(ASQL, "            _ => promotion::rollback(c).await,", "            _ => promotion::commit(c).await,")], PROMO_API_SQL, same="a blocked promotion has written nothing by then, so committing and rolling back leave the same rows"),
         case("PR19 the database's open-difference refusal reported as a bug", [(ASQL, """            Some(547) if e.to_string().contains("CK_Promotion_NoOpenDiffs") => {
