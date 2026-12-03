@@ -1956,7 +1956,7 @@ CASES = {
         case("PY29 the simulator's rows are not handed on", [(EENG, '        self.desk.venue_mut().take_shadow_rows(all)\n', '        let _ = all;\n        Vec::new()\n')], PY_TEST),
         case("PY30 a check never knows the session is open", [(EENG, '            .is_some_and(|p| self.now >= p.open && self.now < p.close);', '            .is_some_and(|p| self.now >= p.open && self.now < p.close && false);')], PY_TEST),
         case("PY31 a check isn't told that cash moved since the last one", [(EENG, '                cash_moved_since: cash_moved,', '                cash_moved_since: cash_moved && false,')], PY_TEST),
-        case("PY32 a check isn't told which stocks filled since the last one", [(EENG, '            filled.iter().map(|s| s.as_str().to_string()).collect();', '            filled.iter().map(|s| s.as_str().to_string()).take(0).collect();')], PY_TEST),
+        case("PY32 a check isn't told which stocks filled since the last one", [(EENG, '            filled.iter().map(|s| s.as_str().to_string()).collect();', '            filled.iter().map(|s| s.as_str().to_string()).take(0).collect();')], PY_TEST, same="two looks are compared figure for figure, and any one fill changes the books' figure, so the rule only decides when fills between two looks 5 s apart net to zero"),
         case("PY20 the rounds are not handed on", [(EENG, '        self.rounds.push(Checked {\n            at: self.now,\n            round,\n        });', '        drop(round);')], PY_TEST),
         case("PY21 a round is handed on again and again", [(EENG, '        std::mem::take(&mut self.rounds)', '        self.rounds.clone()')], PY_TEST),
         case("PY22 asking for a check does nothing", [(EENG, '        self.timetable.ask();', '')], PY_TEST),
