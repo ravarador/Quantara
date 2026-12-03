@@ -221,6 +221,80 @@ pub trait DayStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
+/// What a bot's poll of the database reads, whichever environment its account is in: [`DayStore`] has all of it
+/// for Virtual, and the Paper day's store ([`crate::paper::PaperStore`]) for Paper.
+pub trait Reads: Send + Sync + 'static {
+    /// The bot's approvals in force on `day`.
+    fn universe(
+        &self,
+        bot: u128,
+        day: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send;
+    /// The account's limits in effect now; `None` when it has none.
+    fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send;
+    fn earnings(
+        &self,
+        instruments: &[u128],
+        from: NaiveDate,
+    ) -> impl Future<Output = Result<BTreeMap<u128, Vec<Release>>, String>> + Send;
+    fn actions(
+        &self,
+        from: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send;
+    fn history(
+        &self,
+        symbol: &Symbol,
+        instrument: u128,
+        before: NaiveDate,
+    ) -> impl Future<Output = Result<History, String>> + Send;
+    fn keep_daily_bars(
+        &self,
+        instrument: u128,
+        bars: &[DailyBar],
+    ) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+impl<T: DayStore> Reads for T {
+    fn universe(
+        &self,
+        bot: u128,
+        day: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send {
+        DayStore::universe(self, bot, day)
+    }
+    fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send {
+        DayStore::limits(self, account)
+    }
+    fn earnings(
+        &self,
+        instruments: &[u128],
+        from: NaiveDate,
+    ) -> impl Future<Output = Result<BTreeMap<u128, Vec<Release>>, String>> + Send {
+        DayStore::earnings(self, instruments, from)
+    }
+    fn actions(
+        &self,
+        from: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send {
+        DayStore::actions(self, from)
+    }
+    fn history(
+        &self,
+        symbol: &Symbol,
+        instrument: u128,
+        before: NaiveDate,
+    ) -> impl Future<Output = Result<History, String>> + Send {
+        DayStore::history(self, symbol, instrument, before)
+    }
+    fn keep_daily_bars(
+        &self,
+        instrument: u128,
+        bars: &[DailyBar],
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        DayStore::keep_daily_bars(self, instrument, bars)
+    }
+}
+
 /// Why a step of the books wasn't saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookError {
@@ -259,6 +333,11 @@ pub trait Earnings: Send + Sync + 'static {
 pub trait Notifier: Send + Sync + 'static {
     /// Something that happened once (Doc 10, 10.9): `trading.virtual`, `ai_budget.virtual` or `summary.virtual`.
     fn event(&self, key: &str, message: &str);
+    /// The same for an account in another environment: `trading.paper`, say.
+    fn event_for(&self, env: HealthEnv, key: &str, message: &str) {
+        let _ = env;
+        self.event(key, message);
+    }
     /// A health check's state (Doc 10, 10.5).
     fn health(&self, check: Check, status: Status);
 }
@@ -395,6 +474,10 @@ impl<A: Advisor> Advisor for Beating<A> {
 }
 
 impl<A> Beating<A> {
+    pub(crate) fn new(inner: A, beat: Option<Arc<dyn Fn() + Send + Sync>>) -> Beating<A> {
+        Beating { inner, beat }
+    }
+
     pub fn inner(&self) -> &A {
         &self.inner
     }
@@ -414,14 +497,14 @@ pub struct AuditRow {
 
 /// What the engine and the AI did. What you did, such as approving a stock, is in `ops.AuditLog` already, written
 /// where you did it; the engine's chain notes it again each time it reads it, and that copy isn't saved.
-fn engines_own(r: &ops::audit::Row) -> bool {
+pub(crate) fn engines_own(r: &ops::audit::Row) -> bool {
     matches!(
         r.event.actor,
         ops::audit::Actor::System | ops::audit::Actor::Ai
     )
 }
 
-fn audit_row(r: &ops::audit::Row, started: DateTime<Utc>) -> AuditRow {
+pub(crate) fn audit_row(r: &ops::audit::Row, started: DateTime<Utc>) -> AuditRow {
     let mark = json!({
         "at": r.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "row": format!("{:x}-{}", started.timestamp_millis(), r.seq),
@@ -445,6 +528,106 @@ fn audit_row(r: &ops::audit::Row, started: DateTime<Utc>) -> AuditRow {
         env: r.event.env.map(|e| e.db_name()),
         entity: r.event.entity_type.clone().zip(r.event.entity_id),
         details_json: details.to_string(),
+    }
+}
+
+/// Where the inputs every engine needs go: the market's prices, the rate, and the health of what the engines
+/// share (the database, the disk, the market data session and the clock). The Virtual engine is the first; a
+/// Paper engine beside it gets a copy of each.
+///
+/// The Virtual engine's queue is waited for, as before. The other's is never waited for, so a Paper engine that
+/// has stopped taking its inputs can't hold up Virtual: what doesn't fit is dropped and counted. A delayed price
+/// never goes to it: only Virtual may trade on those.
+#[derive(Clone)]
+pub struct Fan {
+    first: mpsc::Sender<Input>,
+    also: Option<mpsc::Sender<Input>>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Fan {
+    pub fn new(first: mpsc::Sender<Input>, also: Option<mpsc::Sender<Input>>) -> Fan {
+        Fan {
+            first,
+            also,
+            dropped: Arc::default(),
+        }
+    }
+
+    /// How many inputs the second engine's full queue didn't take.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An error when the first engine's loop has ended: nobody takes inputs any more.
+    pub async fn send(&self, i: Input) -> Result<(), Closed> {
+        if let Some(also) = &self.also {
+            let delayed = match &i {
+                Input::Bar(b) => b.label == domain::PriceLabel::Delayed,
+                Input::Quote(q) => q.label == domain::PriceLabel::Delayed,
+                _ => false,
+            };
+            if !delayed && let Err(mpsc::error::TrySendError::Full(_)) = also.try_send(i.clone()) {
+                let n = self
+                    .dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n.is_multiple_of(10_000) {
+                    error!(
+                        event = "PAPER_INPUTS_DROPPED",
+                        dropped = n + 1,
+                        "the Paper engine isn't taking its inputs: prices and health reports are being dropped"
+                    );
+                }
+            }
+        }
+        self.first.send(i).await.map_err(|_| Closed)
+    }
+}
+
+/// The engine's loop has ended, so its queue takes nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closed;
+
+/// What the Virtual day shares with a Paper day beside it.
+pub struct Shared<F> {
+    /// The inputs both engines get, as [`Fan`] copies them.
+    pub inputs: mpsc::Receiver<Input>,
+    /// For the Paper day's own inputs: its approvals, limits and history, and its Gateway's health.
+    pub own: mpsc::Sender<Input>,
+    /// The stocks the Paper bot's approvals need prices for.
+    pub lines: watch::Sender<Vec<Symbol>>,
+    /// The market data session while it is connected, for daily bars the database lacks.
+    pub feed: watch::Receiver<Option<Arc<F>>>,
+    pub stop: watch::Receiver<bool>,
+}
+
+/// Starts the Paper day on what the Virtual day shares with it.
+pub type PaperStart<F> = Box<dyn FnOnce(Shared<F>) -> tokio::task::JoinHandle<()> + Send>;
+
+/// The lines both bots need: one list, each stock once.
+async fn both_lines(
+    mut a: watch::Receiver<Vec<Symbol>>,
+    mut b: watch::Receiver<Vec<Symbol>>,
+    out: watch::Sender<Vec<Symbol>>,
+) {
+    let (mut a_open, mut b_open) = (true, true);
+    loop {
+        let mut all: Vec<Symbol> = a.borrow_and_update().clone();
+        all.extend(b.borrow_and_update().iter().cloned());
+        all.sort();
+        all.dedup();
+        out.send_if_modified(|l| {
+            let changed = *l != all;
+            if changed {
+                *l = all;
+            }
+            changed
+        });
+        tokio::select! {
+            r = a.changed(), if a_open => a_open = r.is_ok(),
+            r = b.changed(), if b_open => b_open = r.is_ok(),
+            else => return,
+        }
     }
 }
 
@@ -485,12 +668,12 @@ pub fn watched_hours(cal: &Calendar, times: &calendar::Schedule, now: DateTime<U
 }
 
 /// Resolves once a stop is asked for, or once nobody can ask any more.
-async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
 /// Waits `d`, or less if asked to stop. True when asked to stop.
-async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
+pub(crate) async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
     tokio::select! {
         biased;
         () = stopped(stop) => true,
@@ -500,10 +683,10 @@ async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
 
 /// A log line for something that goes on, at most every [`LOG_AGAIN`].
 #[derive(Default)]
-struct Quiet(Option<Instant>);
+pub(crate) struct Quiet(Option<Instant>);
 
 impl Quiet {
-    fn due(&mut self) -> bool {
+    pub(crate) fn due(&mut self) -> bool {
         if self.0.is_none_or(|t| t.elapsed() >= LOG_AGAIN) {
             self.0 = Some(Instant::now());
             true
@@ -512,7 +695,7 @@ impl Quiet {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.0 = None;
     }
 }
@@ -543,6 +726,25 @@ impl Reasons {
 pub async fn run<S, G, E, N, A>(
     deps: Deps<S, G, E, N>,
     advisor: A,
+    stop: watch::Receiver<bool>,
+) -> Option<Engine<Beating<A>>>
+where
+    S: Store,
+    G: Gateway,
+    E: Earnings,
+    N: Notifier,
+    A: Advisor + 'static,
+{
+    run_with(deps, advisor, None, stop).await
+}
+
+/// [`run`], with a Paper day beside the Virtual one when `paper` starts one ([`crate::paper`]). The two share the
+/// market data session, its prices and the service's own health checks; each has its own engine, account, books
+/// and approvals.
+pub async fn run_with<S, G, E, N, A>(
+    deps: Deps<S, G, E, N>,
+    advisor: A,
+    paper: Option<PaperStart<G::Feed>>,
     mut stop: watch::Receiver<bool>,
 ) -> Option<Engine<Beating<A>>>
 where
@@ -720,6 +922,24 @@ where
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Output>();
     let (lines_tx, lines_rx) = watch::channel::<Vec<Symbol>>(fx_only());
     let (feed_tx, feed_rx) = watch::channel::<Option<Arc<G::Feed>>>(None);
+    // A Paper day beside this one gets a copy of the shared inputs, and its lines are followed with Virtual's.
+    let (fan, lines_rx, paper) = match paper {
+        Some(start) => {
+            let (p_tx, p_rx) = mpsc::channel::<Input>(INPUT_QUEUE);
+            let (p_lines_tx, p_lines_rx) = watch::channel::<Vec<Symbol>>(Vec::new());
+            let (all_tx, all_rx) = watch::channel::<Vec<Symbol>>(fx_only());
+            tokio::spawn(both_lines(lines_rx, p_lines_rx, all_tx));
+            let task = start(Shared {
+                inputs: p_rx,
+                own: p_tx.clone(),
+                lines: p_lines_tx,
+                feed: feed_rx.clone(),
+                stop: stop.clone(),
+            });
+            (Fan::new(in_tx.clone(), Some(p_tx)), all_rx, Some(task))
+        }
+        None => (Fan::new(in_tx.clone(), None), lines_rx, None),
+    };
 
     let observer = {
         let out = out_tx.clone();
@@ -819,13 +1039,14 @@ where
         deps.notify.clone(),
         deps.settings.clone(),
         now.clone(),
-        in_tx.clone(),
+        fan.clone(),
         lines_rx,
         feed_tx,
         stop.clone(),
     ));
     let poll = tokio::spawn(database_poll(
         deps.store.clone(),
+        "VIRTUAL",
         setup.clone(),
         now.clone(),
         in_tx.clone(),
@@ -842,7 +1063,8 @@ where
         feed_rx,
         stop.clone(),
     ));
-    let health = tokio::spawn(pass_health(deps.taps.clone(), in_tx.clone(), stop.clone()));
+    let health = tokio::spawn(pass_health(deps.taps.clone(), fan.clone(), stop.clone()));
+    drop(fan);
     drop(in_tx);
     drop(out_tx);
 
@@ -890,6 +1112,14 @@ where
             .bot_status(setup.bot_id, engine.bot().state().db_name()),
     )
     .await;
+    if let Some(p) = paper
+        && tokio::time::timeout(STOP_GRACE * 3, p).await.is_err()
+    {
+        warn!(
+            event = "PAPER_DAY_STOP_SLOW",
+            "the Paper day didn't stop in time"
+        );
+    }
     info!(event = "VIRTUAL_DAY_STOPPED", "the Virtual day stopped");
     Some(engine)
 }
@@ -921,7 +1151,7 @@ pub fn missed_before(alert: &str, started: DateTime<Utc>) -> Option<String> {
 }
 
 /// The one alert for today's events missed before a start.
-fn started_late(started: DateTime<Utc>, missed: &[String]) -> String {
+pub(crate) fn started_late(started: DateTime<Utc>, missed: &[String]) -> String {
     let at = started.with_timezone(&chrono_tz::America::New_York);
     format!(
         "the engine started at {} New York time, after {} of today's events were due: {}",
@@ -931,7 +1161,7 @@ fn started_late(started: DateTime<Utc>, missed: &[String]) -> String {
     )
 }
 
-fn uuid(id: u128) -> String {
+pub(crate) fn uuid(id: u128) -> String {
     uuid::Uuid::from_u128(id).to_string()
 }
 
@@ -1354,7 +1584,7 @@ async fn market_data<G: Gateway, S: Store, N: Notifier>(
     notify: Arc<N>,
     settings: DaySettings,
     now: Now,
-    inputs: mpsc::Sender<Input>,
+    inputs: Fan,
     mut lines: watch::Receiver<Vec<Symbol>>,
     feed_tx: watch::Sender<Option<Arc<G::Feed>>>,
     mut stop: watch::Receiver<bool>,
@@ -1528,8 +1758,10 @@ struct Loaded {
 
 /// The day's view of the database: approvals and limits every [`POLL_EVERY`], earnings dates and corporate actions
 /// every [`SLOW_POLL_EVERY`] and when the approvals change, and each watched stock's history once a session.
-async fn database_poll<S: Store, F: DailyHistory>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
     store: Arc<S>,
+    who: &'static str,
     setup: Setup,
     now: Now,
     inputs: mpsc::Sender<Input>,
@@ -1561,8 +1793,9 @@ async fn database_poll<S: Store, F: DailyHistory>(
                     let a: Vec<Approval> = list.iter().map(|w| w.approval.clone()).collect();
                     info!(
                         event = "UNIVERSE_READ",
+                        env = who,
                         approvals = a.len(),
-                        "Virtual's approvals in force"
+                        "the bot's approvals in force"
                     );
                     if inputs.send(Input::Universe(a)).await.is_err() {
                         return;
@@ -1577,7 +1810,11 @@ async fn database_poll<S: Store, F: DailyHistory>(
         }
         match store.limits(setup.account_id).await {
             Ok(Some(l)) if limits.as_ref() != Some(&l) => {
-                info!(event = "LIMITS_READ", "Virtual's limits in effect changed");
+                info!(
+                    event = "LIMITS_READ",
+                    env = who,
+                    "the account's limits in effect changed"
+                );
                 limits = Some(l.clone());
                 if inputs.send(Input::Limits(l)).await.is_err() {
                     return;
@@ -1674,7 +1911,7 @@ async fn database_poll<S: Store, F: DailyHistory>(
         if problems.is_empty() {
             failing.reset();
         } else if failing.due() {
-            warn!(event = "DAY_READ_FAILED", detail = %problems.join("; "), "the Virtual day couldn't read everything");
+            warn!(event = "DAY_READ_FAILED", env = who, detail = %problems.join("; "), "the day couldn't read everything");
         }
         if pause(&mut stop, POLL_EVERY).await {
             return;
@@ -1692,7 +1929,7 @@ fn watched(list: &[Watched], day: NaiveDate) -> BTreeMap<Symbol, u128> {
 
 /// A stock's history for `day`, with daily bars fetched from IBKR when the database lacks them: the history, whether
 /// its daily bars reach the last session, and whether IBKR was asked.
-async fn load_history<S: Store, F: DailyHistory>(
+async fn load_history<S: Reads, F: DailyHistory>(
     store: &S,
     feed: Option<&F>,
     cal: &Calendar,
@@ -1713,7 +1950,7 @@ async fn load_history<S: Store, F: DailyHistory>(
     match feed.daily_bars(s, DAILY_SESSIONS).await {
         Ok(bars) => {
             let bars: Vec<DailyBar> = bars.into_iter().filter(|b| b.date < day).collect();
-            DayStore::keep_daily_bars(store, id, &bars).await?;
+            Reads::keep_daily_bars(store, id, &bars).await?;
             let h = store.history(s, id, day).await?;
             let complete = enough(&h);
             info!(
@@ -1831,7 +2068,7 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
 }
 
 /// The service's Database and Disk checks, passed on to the engine while they are fresh.
-async fn pass_health(taps: Taps, inputs: mpsc::Sender<Input>, mut stop: watch::Receiver<bool>) {
+async fn pass_health(taps: Taps, inputs: Fan, mut stop: watch::Receiver<bool>) {
     let (db, disk) = (taps.database.subscribe(), taps.disk.subscribe());
     loop {
         let d = db.borrow().clone();

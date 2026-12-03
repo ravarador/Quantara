@@ -1382,6 +1382,13 @@ pub enum BrokerPast {
         usd: Decimal,
         at: DateTime<Utc>,
     },
+    /// A dividend credited on its pay date.
+    Dividend {
+        corporate_action: u128,
+        currency: Currency,
+        amount: Decimal,
+        at: DateTime<Utc>,
+    },
 }
 
 /// Paper and Live: the broker is the truth (Doc 2), so reconciliation can write a BROKER_SYNC row.
@@ -1414,6 +1421,12 @@ impl<E: BrokerEnv> Ledger<E> {
                         )));
                     }
                 }
+                BrokerPast::Dividend {
+                    corporate_action,
+                    currency,
+                    amount,
+                    at,
+                } => l.record_dividend(corporate_action, currency, amount, at)?,
             }
         }
         Ok(l)

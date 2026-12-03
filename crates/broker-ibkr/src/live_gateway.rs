@@ -65,6 +65,19 @@ impl IbapiGateway {
         .await
     }
 
+    /// Resolves once ibapi has given up reconnecting this connection, or it was shut down: from then on every
+    /// request fails, so the service opens a new one (Doc 8, 8.9). A drop that ibapi repairs on its own never
+    /// resolves it.
+    pub async fn ended(&self) -> String {
+        loop {
+            match self.client.wait_connected().await {
+                Err(e) => return e.to_string(),
+                // Connected: look again in a second, as ibapi has no signal for a connection that drops.
+                Ok(()) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+    }
+
     /// Connects to a Gateway at `address`. The tests point it at a stand-in.
     pub async fn connect_to(
         address: &str,

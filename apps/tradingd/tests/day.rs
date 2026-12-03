@@ -1622,3 +1622,181 @@ async fn a_restart_with_a_position_open_carries_the_account_on_from_its_books() 
     assert!(reviewed.2.contains("\"differences\":[]"), "{}", reviewed.2);
     assert!(engine.audit().verify().is_whole());
 }
+
+/// The Paper desk stage, part 4b: a Paper day beside the Virtual one gets a copy of everything both engines
+/// need, its stocks get lines on the one market data session, and it is waited for at the stop.
+#[tokio::test(start_paused = true)]
+async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_session() {
+    use engine::driver::Input;
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let script = Arc::new(script());
+    let never = (et(23, 0), et(23, 0));
+    let feed_log: Log = Arc::new(Mutex::new(Vec::new()));
+    let gateway = Arc::new(ScriptGateway {
+        script: script.clone(),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: feed_log.clone(),
+    });
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL")],
+            daily: HashMap::from([(id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00")))]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let deps = Deps {
+        store: memory.clone(),
+        gateway: gateway.clone(),
+        earnings: Arc::new(Key),
+        notify: board.clone(),
+        halts,
+        taps,
+        now: now.clone(),
+        settings: day::DaySettings::default(),
+    };
+    let advisor = SlowClaude {
+        log: Arc::new(Mutex::new(Vec::new())),
+        now: now.clone(),
+    };
+
+    // The Paper day's part: its bot's one stock is MSFT, which Virtual doesn't watch. It notes what it is given
+    // and whether the market data session was there for it.
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let ended = Arc::new(AtomicBool::new(false));
+    let paper: day::PaperStart<Feed> = {
+        let (got, ended) = (got.clone(), ended.clone());
+        Box::new(move |shared: day::Shared<Feed>| {
+            tokio::spawn(async move {
+                let day::Shared {
+                    mut inputs,
+                    own: _own,
+                    lines,
+                    feed,
+                    mut stop,
+                } = shared;
+                lines.send_replace(vec![sym("MSFT")]);
+                loop {
+                    tokio::select! {
+                        _ = stop.wait_for(|s| *s) => break,
+                        i = inputs.recv() => {
+                            let Some(i) = i else { break };
+                            let what = match i {
+                                Input::Bar(b) => format!("bar {} {:?}", b.symbol, b.label),
+                                Input::Quote(q) => format!("quote {} {:?}", q.symbol, q.label),
+                                Input::Report(c, s) => format!("report {c:?} {s:?}"),
+                                Input::Fx { .. } => "fx".into(),
+                                Input::Skew(_) => "skew".into(),
+                                Input::Disk(_) => "disk".into(),
+                                Input::Stale(s) => format!("stale {s}"),
+                                _ => "virtual's own".into(),
+                            };
+                            let mut got = got.lock().unwrap();
+                            if !got.contains(&what) {
+                                got.push(what);
+                            }
+                            if feed.borrow().is_some() && !got.iter().any(|g| g == "feed") {
+                                got.push("feed".into());
+                            }
+                        }
+                    }
+                }
+                // A stop takes the Paper day a moment, and the service waits for it.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                ended.store(true, Ordering::SeqCst);
+            })
+        })
+    };
+
+    let (stop_tx, stop) = watch::channel(false);
+    let day = tokio::spawn(day::run_with(deps, advisor, Some(paper), stop));
+    tokio::time::sleep((et(9, 45) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let engine = day.await.unwrap().expect("the Virtual day ran");
+    heartbeat.abort();
+    assert!(ended.load(Ordering::SeqCst), "the Paper day was waited for");
+
+    let got = got.lock().unwrap().clone();
+    let has = |what: &str| got.iter().any(|g| g == what);
+    // The prices of both bots' stocks, live, and the rate.
+    for what in [
+        "bar AAPL Live",
+        "quote AAPL Live",
+        "bar MSFT Live",
+        "quote MSFT Live",
+        "fx",
+        "skew",
+        "disk",
+        "feed",
+    ] {
+        assert!(has(what), "{what} is missing from {got:?}");
+    }
+    assert!(
+        has(&format!(
+            "report {:?} {:?}",
+            Check::Database,
+            Status::Healthy
+        )),
+        "{got:?}"
+    );
+    assert!(
+        has(&format!(
+            "report {:?} {:?}",
+            Check::MarketData,
+            Status::Healthy
+        )),
+        "{got:?}"
+    );
+    // Nothing that is only Virtual's: its approvals, limits, history and earnings dates stay with it.
+    assert!(!has("virtual's own"), "{got:?}");
+    // One session, with a line for each bot's stocks.
+    let subscribed: BTreeSet<String> = feed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, l)| l.starts_with("subscribe"))
+        .map(|(_, l)| l.clone())
+        .collect();
+    assert!(subscribed.contains("subscribe AAPL") && subscribed.contains("subscribe MSFT"));
+    assert_eq!(
+        gateway
+            .connects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.1)
+            .count(),
+        1
+    );
+    // Virtual saw Paper's stock go by and did nothing with it: it isn't approved for Virtual.
+    assert!(engine.desk().booked().iter().all(|b| match b {
+        engine::desk::Booked::Intent(i) => i.intent.symbol == sym("AAPL"),
+        _ => true,
+    }));
+    assert!(engine.desk().ledger().position(&sym("MSFT")).is_none());
+    assert!(engine.audit().verify().is_whole());
+}

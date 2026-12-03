@@ -275,12 +275,7 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
 /// A Virtual account's books and the engine's own notes, read back and checked, ready for [`Engine::restore`].
 pub struct Restored {
     desk: Desk,
-    last_session: Option<NaiveDate>,
-    peak_base: Option<Decimal>,
-    next_decision: u128,
-    snapshot: Option<Snapshot>,
-    actions_done: BTreeSet<u128>,
-    dividends_due: BTreeMap<u128, (NaiveDate, Decimal)>,
+    notes: Notes,
 }
 
 impl Restored {
@@ -293,14 +288,37 @@ impl Restored {
         ledger: Ledger<Virtual>,
         kept: &str,
     ) -> Result<Restored, String> {
-        let kept: serde_json::Value =
-            serde_json::from_str(kept).map_err(|e| format!("the kept state: {e}"))?;
-        if kept.get("v").and_then(|v| v.as_u64()) != Some(KEPT_VERSION) {
-            return Err("the kept state is of another version".into());
-        }
+        let kept = kept_json(kept)?;
         if let Err(problems) = ledger.check() {
             return Err(problems.join("; "));
         }
+        let notes = Notes::read(&kept)?;
+        // Last: it places the positions' orders again.
+        let desk = Desk::restore(
+            settings.account,
+            settings.bot,
+            settings.limits.clone(),
+            ledger,
+            now,
+            kept.get("desk").ok_or("the kept state has no desk")?,
+        )
+        .await?;
+        Ok(Restored { desk, notes })
+    }
+}
+
+/// What the engine itself knows beside the desk and the books ([`Engine::kept`]).
+struct Notes {
+    last_session: Option<NaiveDate>,
+    peak_base: Option<Decimal>,
+    next_decision: u128,
+    snapshot: Option<Snapshot>,
+    actions_done: BTreeSet<u128>,
+    dividends_due: BTreeMap<u128, (NaiveDate, Decimal)>,
+}
+
+impl Notes {
+    fn read(kept: &serde_json::Value) -> Result<Notes, String> {
         let opt_text = |k: &str| kept.get(k).and_then(|x| x.as_str());
         let last_session = match opt_text("last_session") {
             Some(d) => Some(
@@ -359,18 +377,7 @@ impl Restored {
                 _ => return Err("a dividend that is due".into()),
             }
         }
-        // Last: it places the positions' orders again.
-        let desk = Desk::restore(
-            settings.account,
-            settings.bot,
-            settings.limits.clone(),
-            ledger,
-            now,
-            kept.get("desk").ok_or("the kept state has no desk")?,
-        )
-        .await?;
-        Ok(Restored {
-            desk,
+        Ok(Notes {
             last_session,
             peak_base,
             next_decision,
@@ -379,6 +386,16 @@ impl Restored {
             dividends_due,
         })
     }
+}
+
+/// The kept state as JSON, refused when it is of another version.
+fn kept_json(kept: &str) -> Result<serde_json::Value, String> {
+    let kept: serde_json::Value =
+        serde_json::from_str(kept).map_err(|e| format!("the kept state: {e}"))?;
+    if kept.get("v").and_then(|v| v.as_u64()) != Some(KEPT_VERSION) {
+        return Err("the kept state is of another version".into());
+    }
+    Ok(kept)
 }
 
 fn sym_strings(s: &BTreeSet<Symbol>) -> Vec<String> {
@@ -425,12 +442,7 @@ impl<A: Advisor> Engine<A, SimVenue> {
         restored: Restored,
     ) -> Result<Engine<A>, String> {
         let mut e = Engine::on(settings, advisor, now, mono, restored.desk)?;
-        e.last_session = restored.last_session;
-        e.peak_base = restored.peak_base;
-        e.next_decision = restored.next_decision;
-        e.snapshots.extend(restored.snapshot);
-        e.actions_done = restored.actions_done;
-        e.dividends_due = restored.dividends_due;
+        e.take_notes(restored.notes);
         e.after_desk();
         Ok(e)
     }
@@ -450,6 +462,44 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         Env::Paper => HealthEnv::Paper,
         Env::Live => HealthEnv::Live,
     };
+
+    fn take_notes(&mut self, n: Notes) {
+        self.last_session = n.last_session;
+        self.peak_base = n.peak_base;
+        self.next_decision = n.next_decision;
+        self.snapshots.extend(n.snapshot);
+        self.actions_done = n.actions_done;
+        self.dividends_due = n.dividends_due;
+    }
+
+    /// An engine for a broker account taken back at a start (the Paper desk stage). `desk` is a new desk on the
+    /// account's books as the database has them, `kept` what [`Engine::kept`] gave with the last step that was
+    /// saved, and `open` every order the books hold as not ended ([`Desk::restore_broker`]). Nothing is placed
+    /// again, and nothing is half taken back: an error leaves no engine.
+    ///
+    /// The bot starts as on any start, and spends nothing until its first check with the broker has run.
+    pub async fn take_back(
+        settings: Settings<V::Env>,
+        advisor: A,
+        now: DateTime<Utc>,
+        mono: Millis,
+        desk: Desk<V>,
+        kept: &str,
+        open: Vec<crate::desk::OpenOrder<V::Env>>,
+    ) -> Result<Engine<A, V>, String> {
+        let kept = kept_json(kept)?;
+        if let Err(problems) = desk.ledger().check() {
+            return Err(problems.join("; "));
+        }
+        let notes = Notes::read(&kept)?;
+        let desk = desk
+            .restore_broker(kept.get("desk").ok_or("the kept state has no desk")?, open)
+            .await?;
+        let mut e = Engine::on(settings, advisor, now, mono, desk)?;
+        e.take_notes(notes);
+        e.after_desk();
+        Ok(e)
+    }
 
     /// What the engine knows that the account's books don't hold, for [`Engine::restore`]. It changes only when a
     /// position, a stop, the day's entries or the daily snapshot does, so it is saved with the step that changed
@@ -1964,10 +2014,22 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         }
     }
 
+    /// The equity the day's loss limit is a share of: the last daily snapshot's. Before an account's first
+    /// snapshot it is what the account began with: a Virtual account's starting capital, and for a broker account
+    /// the balance its books were opened with (its first check with the broker), at today's rate.
     fn start_of_day_equity(&self) -> Decimal {
-        self.snapshots
-            .last()
-            .map_or(self.settings.starting_cad, |s| s.equity_cad)
+        if let Some(s) = self.snapshots.last() {
+            return s.equity_cad;
+        }
+        let opened = self.desk.ledger().entries().first().filter(|e| {
+            V::BROKER
+                && e.kind == execution::ledger::EntryKind::BrokerSync
+                && e.currency == domain::Currency::Usd
+        });
+        match opened {
+            Some(e) => e.amount * self.usd_cad.0,
+            None => self.settings.starting_cad,
+        }
     }
 
     /// Entries go only with the bot Running, no trigger raised, every check an entry needs fresh and up, and no halt.

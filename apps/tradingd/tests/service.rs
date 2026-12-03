@@ -1401,6 +1401,7 @@ async fn with_virtual_turned_on_the_day_starts_beside_the_api_waits_for_the_gate
             delayed_prices: false,
         },
         settings: tradingd::day::DaySettings::default(),
+        paper: None,
     });
 
     let (r, took) = run_until(w, logs.path(), || async {
