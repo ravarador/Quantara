@@ -351,6 +351,17 @@ simModelVersion: string,
 versions: Array<CalibrationVersion>, arrival: CalibrationTuning, stop: CalibrationTuning, };
 
 /**
+ * `PUT /api/v1/env/{env}/cash-plan`.
+ */
+export type CashPlanRequest = { usdAmount: string, pin?: string, };
+
+/**
+ * The cash plan's Settings amount for Paper or Live (Doc 8, 8.10): the USD the account should hold before the
+ * open. 0 is off.
+ */
+export type CashPlanView = { env: Env, usdAmount: string, };
+
+/**
  * A new password; the current PIN goes with it (Doc 4, 4.3).
  */
 export type ChangePassword = { newPassword: string, pin?: string, };

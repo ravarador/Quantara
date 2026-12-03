@@ -8,6 +8,7 @@ use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
 use crate::backtests;
 use crate::calibration;
+use crate::cash_plan;
 use crate::halts;
 use crate::problem::ApiError;
 use crate::promotions;
@@ -336,6 +337,10 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         .route("/v1/promotions", post(promotions::promote::<B>))
         .route("/v1/backtests", post(backtests::run::<B>))
         .route("/v1/backtests/strategies", get(backtests::choices))
+        .route(
+            "/v1/env/{env}/cash-plan",
+            get(cash_plan::get::<B>).put(cash_plan::put::<B>),
+        )
         .route("/v1/env/{env}/reconciliation", get(recon::get::<B>))
         .route(
             "/v1/env/{env}/reconciliation/check",

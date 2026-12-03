@@ -207,7 +207,7 @@ pub struct FxPlan<'a> {
 
 pub fn buy_usd(p: &FxPlan) -> Result<(Contract, Order), OrderError> {
     let qty = shares(p.usd)?;
-    let limit = on_tick("FX limit", p.limit_cad_per_usd, p.tick)?;
+    let limit = fx_limit(p.limit_cad_per_usd, p.tick)?;
     let contract = Contract::forex("USD", "CAD").build();
     let order = Order {
         order_id: p.order_id,
@@ -222,6 +222,14 @@ pub fn buy_usd(p: &FxPlan) -> Result<(Contract, Order), OrderError> {
         ..Order::default()
     };
     Ok((contract, order))
+}
+
+/// A conversion's limit for ibapi: positive and on the pair's tick.
+pub fn fx_limit(limit_cad_per_usd: Decimal, tick: Decimal) -> Result<f64, OrderError> {
+    if tick <= Decimal::ZERO {
+        return Err(OrderError::NotOnTick("FX limit", limit_cad_per_usd));
+    }
+    on_tick("FX limit", limit_cad_per_usd, tick)
 }
 
 /// One order for one intent, as the account actor sends it through [`ports::ExecutionAdapter`]: a US stock on

@@ -345,6 +345,7 @@ pub async fn look<E: IbkrEnv, G: Gateway>(adapter: &IbkrAdapter<E, G>) -> Seen {
     let snapshot = adapter.snapshot().await.map_err(|e| e.to_string());
     let cash = adapter.cash().await.ok().map(|c| BrokerCash {
         usd: c.usd,
+        cad: c.cad,
         at_ms: c.at_ms,
     });
     Seen { snapshot, cash }
@@ -695,6 +696,7 @@ mod tests {
     fn cash(usd: &str) -> Option<BrokerCash> {
         Some(BrokerCash {
             usd: d(usd),
+            cad: None,
             at_ms: NOW,
         })
     }
@@ -1310,6 +1312,7 @@ mod tests {
         assert_eq!(r.cash.ibkr.map(|b| b.usd), Some(d("990")));
         let old = Some(BrokerCash {
             usd: d("990"),
+            cad: None,
             at_ms: NOW - CASH_MAX_AGE_MS - 1,
         });
         let r = c.judge(

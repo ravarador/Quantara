@@ -109,6 +109,8 @@ pub trait PaperStore: Reads {
     fn load(&self, account: u128) -> impl Future<Output = Result<Loaded, String>> + Send;
     /// The open differences and your shares again, after the reconciliation screen changed one.
     fn marked(&self, account: u128) -> impl Future<Output = Result<Marked, String>> + Send;
+    /// The cash plan's Settings amount in force for Paper ([`store::cash_plan`]): 0 when none was set.
+    fn cash_plan(&self) -> impl Future<Output = Result<Decimal, String>> + Send;
     /// Writes an order down before it is sent ([`crate::book::SqlJournal`]).
     fn journal(&self, account: u128, bot: u128) -> Self::Journal;
     /// Saves an order's number before the order is sent ([`crate::broker_log::order_id_saver`]).
@@ -611,6 +613,7 @@ where
     // The loop's inputs: the shared ones and the day's own, until the session is over. The shared queue comes
     // back for the next session.
     let (in_tx, in_rx) = mpsc::channel::<Input>(crate::day::INPUT_QUEUE);
+    let in_tx_plan = in_tx.clone();
     let screen = tokio::spawn(screen(
         deps.store.clone(),
         setup.account_id,
@@ -674,6 +677,7 @@ where
         account_rx,
         over.clone(),
     ));
+    let plan = tokio::spawn(cash_plan_poll(deps.store.clone(), in_tx_plan, over.clone()));
 
     let lost = tokio::select! {
         biased;
@@ -690,10 +694,16 @@ where
         ),
     }
     drop(supervisor.lock().unwrap().take());
-    for t in [&poll, &gateway, &account, &screen] {
+    for t in [&poll, &gateway, &account, &screen, &plan] {
         t.abort();
     }
-    let _ = (poll.await, gateway.await, account.await, screen.await);
+    let _ = (
+        poll.await,
+        gateway.await,
+        account.await,
+        screen.await,
+        plan.await,
+    );
     let inputs = forward.await.ok();
     let mut engine = match driver.await {
         Ok(e) => e,
@@ -935,6 +945,40 @@ async fn gateway_health<G: Gateway, N: Notifier>(
 
 /// How long the engine's loop may say nothing before the account's check stops being reported.
 const ACCOUNT_QUIET: Duration = Duration::from_secs(10);
+
+/// Passes the cash plan's Settings amount to the engine (Doc 8, 8.10): at once, then each time it changes, read
+/// every 15 seconds. An amount that can't be read leaves the engine with the last one it had, and is said once
+/// until it can be read again.
+async fn cash_plan_poll<P: PaperStore>(
+    store: Arc<P>,
+    inputs: mpsc::Sender<Input>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut last: Option<Decimal> = None;
+    let mut failing = Quiet::default();
+    loop {
+        match store.cash_plan().await {
+            Ok(usd) => {
+                failing.reset();
+                if last != Some(usd) {
+                    info!(event = "CASH_PLAN_READ", usd = %usd, "the cash plan's amount in force");
+                    if inputs.send(Input::CashPlan(usd)).await.is_err() {
+                        return;
+                    }
+                    last = Some(usd);
+                }
+            }
+            Err(e) => {
+                if failing.due() {
+                    warn!(event = "CASH_PLAN_UNREADABLE", detail = %e, "can't read the cash plan's amount; the last one read stays");
+                }
+            }
+        }
+        if pause(&mut stop, POLL_EVERY).await {
+            return;
+        }
+    }
+}
 
 /// Reports the Paper account's check to the health page every 2 seconds, as the engine's loop last found it.
 async fn account_health<N: Notifier>(

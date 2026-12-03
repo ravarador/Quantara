@@ -11,6 +11,7 @@
 //! start with checks not yet reported waits in Starting instead of latching triggers that need you.
 
 use crate::bot::{Bot, Command, State, Trigger};
+use crate::cashplan;
 use crate::desk::{Context, Desk, Held, Note};
 use crate::monitor::{Monitor, check_name, why_text};
 use crate::prompt;
@@ -30,6 +31,7 @@ use ai::json::Json;
 use ai::request::{CallSettings, body_with, request_hash, system_prompt};
 use ai::validate::{Decision, Rejection, Review, corrective_message, validate, validate_review};
 use ai::{Purpose as AiPurpose, schema};
+use broker_ibkr::fx::FxOrder;
 use calendar::earnings::Release;
 use calendar::{Calendar, Schedule as Times, Session};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -269,6 +271,13 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     held_by: Vec<String>,
     entries_were_open: Option<bool>,
     usd_cad: (Decimal, Decimal),
+    /// When the rate was last given, for the cash plan's limit.
+    fx_at: Option<DateTime<Utc>>,
+    /// The cash plan (Doc 8, 8.10): the Settings amount, this morning's order, and IBKR's balances as the last
+    /// check read them.
+    cash_plan_usd: Decimal,
+    morning: cashplan::Morning,
+    last_cash: Option<crate::cash::BrokerCash>,
     /// A new drawdown period started today, when you resolved the drawdown limit (Doc 7): its starting peak, before
     /// today's flows. The next snapshot carries it on.
     peak_base: Option<Decimal>,
@@ -578,6 +587,10 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             held_by: Vec::new(),
             entries_were_open: None,
             usd_cad: (Decimal::ONE, Decimal::ONE),
+            fx_at: None,
+            cash_plan_usd: Decimal::ZERO,
+            morning: cashplan::Morning::default(),
+            last_cash: None,
             peak_base: None,
         };
         e.record(Event::new(Actor::System, "START"));
@@ -759,7 +772,397 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     /// Today's USD.CAD: the mid for valuing USD, and the ask the automatic conversion pays.
     pub fn set_fx(&mut self, mid: Decimal, ask: Decimal) {
         self.usd_cad = (mid, ask);
+        self.fx_at = Some(self.now);
         self.desk.set_fx(mid, ask);
+    }
+
+    // ------------------------------------------------------------------ the cash plan (Doc 5, 5.11; Doc 8, 8.10)
+
+    /// The Settings amount: the USD the account should hold before the open. Zero turns the cash plan off.
+    pub fn set_cash_plan(&mut self, usd: Decimal) {
+        self.cash_plan_usd = usd.max(Decimal::ZERO);
+    }
+
+    pub fn cash_plan(&self) -> Decimal {
+        self.cash_plan_usd
+    }
+
+    /// Whether the books hold a conversion the cash plan booked on this session's date.
+    fn converted_on(&self, session: NaiveDate) -> bool {
+        self.desk.ledger().conversions().iter().any(|c| {
+            c.source == RateSource::BrokerFill && self.calendar.exchange_date(c.at) == session
+        })
+    }
+
+    /// One step of the cash plan, at a broker: sends the morning's conversion when USD is needed, follows it
+    /// (one re-price after 60 seconds, a cancel after 5 minutes or at 9:00), and books it when it has ended.
+    async fn cash_plan_step(&mut self) {
+        if !V::BROKER {
+            return;
+        }
+        let date = self.calendar.exchange_date(self.now);
+        let Some(open) = self
+            .calendar
+            .day(date)
+            .ok()
+            .and_then(|d| d.session().map(|s| s.open))
+        else {
+            return;
+        };
+        self.morning.for_session(date);
+        if self.morning.settled {
+            return;
+        }
+        let w = cashplan::window(open);
+        let reference = cashplan::reference(date);
+        match self.desk.venue().fx_order(&reference) {
+            None => self.fx_send(date, &reference, w).await,
+            Some(o) if !o.ended() => self.fx_follow(&reference, &o, w).await,
+            Some(o) => self.fx_settle(date, &reference, o).await,
+        }
+    }
+
+    /// The USD.CAD ask, if it is fresh enough to make a limit from.
+    fn fx_ask(&self) -> Option<Decimal> {
+        let ask = self.usd_cad.1;
+        (ask > Decimal::ZERO
+            && self
+                .fx_at
+                .is_some_and(|t| self.now - t <= cashplan::MAX_QUOTE_AGE))
+        .then_some(ask)
+    }
+
+    /// No order yet today: sends one if the plan needs USD and everything it is sized from is known.
+    async fn fx_send(&mut self, date: NaiveDate, reference: &str, w: cashplan::Window) {
+        let amount = self.cash_plan_usd;
+        if amount <= Decimal::ZERO || self.now < w.from {
+            return;
+        }
+        if self.converted_on(date) {
+            self.morning.settled = true;
+            return;
+        }
+        // A try that failed is not made again at every tick.
+        if !self.morning.read_due(self.now) {
+            return;
+        }
+        let late = self.now > w.last_start;
+        let now_ms = self.now.timestamp_millis();
+        let cash = self
+            .last_cash
+            .filter(|c| (0..=cashplan::MAX_CASH_AGE_MS).contains(&(now_ms - c.at_ms)));
+        let Some(cash) = cash else {
+            // Nothing to size from. In the window a check with IBKR is asked for; after it, whether USD was
+            // needed can't be known, so nothing is said.
+            if late {
+                self.morning.settled = true;
+            } else {
+                self.morning.read_at = Some(self.now);
+                self.timetable.ask();
+            }
+            return;
+        };
+        let held = self.desk.ledger().cash(domain::Currency::Usd).min(cash.usd);
+        let gap = (amount - held).min(amount).floor();
+        if gap < cashplan::MIN_GAP_USD {
+            return;
+        }
+        // USD is needed. What stands in the way, if anything.
+        let triggers: Vec<&str> = self.bot.triggers().iter().map(|t| t.code()).collect();
+        let ask = self.fx_ask();
+        let blocked = if self.halted() {
+            Some("the account is halted".to_string())
+        } else if !triggers.is_empty() {
+            Some(format!("the bot is held by {}", triggers.join(", ")))
+        } else if cash.cad.is_none() {
+            Some("IBKR reported no CAD balance".to_string())
+        } else if ask.is_none() {
+            Some("there is no USD.CAD quote under 60 seconds old".to_string())
+        } else {
+            None
+        };
+        if late {
+            let why = blocked
+                .or_else(|| self.morning.why.take())
+                .unwrap_or_else(|| "the service wasn't ready before 8:55".to_string());
+            // Said between 8:55 and the open only: a start later in the day doesn't bring the morning up again.
+            if self.now < w.open && self.morning.first("late") {
+                self.alerts.push(format!(
+                    "Cash plan: the account holds USD {} and Settings asks for USD {}, but no USD.CAD order \
+                     went this morning: {why}. Entries spend only the USD there is.",
+                    held.round_dp(2).normalize(),
+                    amount.normalize()
+                ));
+                let e = Event::new(Actor::System, "FX_ORDER_NOT_SENT")
+                    .env(Self::HENV)
+                    .details(&json!({ "reference": reference, "why": why, "usd_held": held.to_string() }));
+                self.record(e);
+            }
+            self.morning.settled = true;
+            return;
+        }
+        if let Some(why) = blocked {
+            self.morning.why = Some(why);
+            return;
+        }
+        let (Some(ask), Some(cad)) = (ask, cash.cad) else {
+            return;
+        };
+        let tick = match self.morning.tick {
+            Some(t) => t,
+            None => match self.desk.venue_mut().fx_tick().await {
+                Ok(t) => {
+                    self.morning.tick = Some(t);
+                    t
+                }
+                Err(e) => {
+                    self.morning.read_at = Some(self.now);
+                    self.morning.why = Some(format!("IBKR didn't give USD.CAD's tick ({e})"));
+                    return;
+                }
+            },
+        };
+        let Some(limit) = broker_ibkr::fx::limit_from_ask(ask, tick) else {
+            return;
+        };
+        let usd = match cashplan::size(amount, held, cad, limit) {
+            cashplan::Size::Buy(usd) => usd,
+            cashplan::Size::NoCad { gap, affordable } => {
+                if self.morning.first("no cad") {
+                    self.alerts.push(format!(
+                        "Cash plan: the account is USD {gap} short of the USD {} in Settings, and the CAD {} at \
+                         IBKR pays for only USD {affordable}, so no USD.CAD order went.",
+                        amount.normalize(),
+                        cad.round_dp(2).normalize()
+                    ));
+                }
+                self.morning.settled = true;
+                return;
+            }
+            cashplan::Size::Off | cashplan::Size::Enough => return,
+        };
+        match self
+            .desk
+            .venue_mut()
+            .fx_submit(reference, usd, limit, tick)
+            .await
+        {
+            Ok(()) => {
+                self.morning.since = Some(self.now);
+                self.morning.read_at = Some(self.now);
+                self.morning.why = None;
+                self.desk.cash_in_flight();
+                let e = Event::new(Actor::System, "FX_ORDER_SENT")
+                    .env(Self::HENV)
+                    .details(&json!({
+                        "reference": reference,
+                        "usd": usd.to_string(),
+                        "limit_cad_per_usd": limit.to_string(),
+                        "ask": ask.to_string(),
+                        "tick": tick.to_string(),
+                        "usd_held": held.to_string(),
+                        "cad_at_ibkr": cad.to_string(),
+                        "settings_usd": amount.to_string(),
+                    }));
+                self.record(e);
+            }
+            Err(e) => {
+                self.morning.read_at = Some(self.now);
+                self.morning.why = Some(format!("IBKR's adapter didn't send it ({e})"));
+            }
+        }
+    }
+
+    /// The order is working: one re-price after 60 seconds, a cancel after 5 minutes or at 9:00.
+    async fn fx_follow(&mut self, reference: &str, o: &FxOrder, w: cashplan::Window) {
+        self.desk.cash_in_flight();
+        let since = match self.morning.since {
+            Some(t) => t,
+            None => {
+                // Found working after a restart: whether it was re-priced can't be known, so it isn't again.
+                self.morning.since = Some(self.now);
+                self.morning.repriced = true;
+                self.now
+            }
+        };
+        let due = self.morning.read_due(self.now);
+        if self.morning.cancel_asked || o.cancel_asked {
+            // Cancelled when IBKR says so.
+            if due {
+                self.morning.read_at = Some(self.now);
+                let _ = self.desk.venue_mut().fx_refresh().await;
+            }
+            return;
+        }
+        if self.now >= w.end || self.now - since >= cashplan::CANCEL_AFTER {
+            if !due && self.morning.cancel_failed {
+                return;
+            }
+            self.morning.read_at = Some(self.now);
+            match self.desk.venue_mut().fx_cancel(reference).await {
+                Ok(()) => {
+                    self.morning.cancel_asked = true;
+                    let (filled, ordered) = (o.filled_usd(), o.usd.unwrap_or_default());
+                    self.alerts.push(format!(
+                        "Cash plan: the USD.CAD order didn't fill in time and was cancelled. USD {} of USD {} \
+                         was bought at up to {} CAD. Entries spend only the USD there is.",
+                        filled.normalize(),
+                        ordered.normalize(),
+                        o.limit.unwrap_or_default().normalize()
+                    ));
+                    let e = Event::new(Actor::System, "FX_ORDER_CANCELLED")
+                        .env(Self::HENV)
+                        .details(&json!({
+                            "reference": reference,
+                            "usd": ordered.to_string(),
+                            "filled_usd": filled.to_string(),
+                        }));
+                    self.record(e);
+                }
+                Err(e) => {
+                    self.morning.cancel_failed = true;
+                    if self.morning.first("cancel failed") {
+                        self.alerts.push(format!(
+                            "Cash plan: the USD.CAD order should be cancelled and the cancel didn't go ({e}). It \
+                             is tried again; the order is a Day order and ends by itself at IBKR."
+                        ));
+                    }
+                }
+            }
+            return;
+        }
+        if !self.morning.repriced && self.now - since >= cashplan::REPRICE_AFTER {
+            // Once, whether or not the price moved.
+            self.morning.repriced = true;
+            let limit = match (self.fx_ask(), self.morning.tick) {
+                (Some(ask), Some(tick)) => {
+                    broker_ibkr::fx::limit_from_ask(ask, tick).map(|l| (l, tick))
+                }
+                _ => None,
+            };
+            if let Some((limit, tick)) = limit
+                && Some(limit) != o.limit
+            {
+                match self
+                    .desk
+                    .venue_mut()
+                    .fx_reprice(reference, limit, tick)
+                    .await
+                {
+                    Ok(()) => {
+                        let e = Event::new(Actor::System, "FX_ORDER_REPRICED")
+                            .env(Self::HENV)
+                            .details(&json!({
+                                "reference": reference,
+                                "from": o.limit.map(|l| l.to_string()),
+                                "to": limit.to_string(),
+                            }));
+                        self.record(e);
+                    }
+                    Err(e) => self.alerts.push(format!(
+                        "Cash plan: the USD.CAD order's new price didn't go ({e}). It stays at its first price."
+                    )),
+                }
+            }
+            return;
+        }
+        if due {
+            self.morning.read_at = Some(self.now);
+            let _ = self.desk.venue_mut().fx_refresh().await;
+        }
+    }
+
+    /// The order has ended: what it bought is booked, once, with its commission.
+    async fn fx_settle(&mut self, date: NaiveDate, reference: &str, mut o: FxOrder) {
+        if self.converted_on(date) {
+            self.morning.settled = true;
+            return;
+        }
+        let ended_at = match self.morning.ended_at {
+            Some(t) => t,
+            None => {
+                // The lists once more, so no fill the stream lost is left out.
+                self.morning.ended_at = Some(self.now);
+                self.morning.read_at = Some(self.now);
+                let _ = self.desk.venue_mut().fx_refresh().await;
+                o = self.desk.venue().fx_order(reference).unwrap_or(o);
+                self.now
+            }
+        };
+        let usd = o.filled_usd();
+        if usd <= Decimal::ZERO {
+            self.morning.settled = true;
+            // A cancel said so already.
+            if !self.morning.cancel_asked {
+                self.alerts.push(format!(
+                    "Cash plan: the USD.CAD order ended with nothing bought{}. Entries spend only the USD there is.",
+                    o.rejected
+                        .as_ref()
+                        .map(|r| format!(" (IBKR: {r})"))
+                        .unwrap_or_default()
+                ));
+            }
+            let e = Event::new(Actor::System, "FX_ORDER_ENDED")
+                .env(Self::HENV)
+                .details(
+                    &json!({ "reference": reference, "filled_usd": "0", "rejected": o.rejected }),
+                );
+            self.record(e);
+            return;
+        }
+        self.desk.cash_in_flight();
+        if !o.commissions_in() && self.now - ended_at < cashplan::COMMISSION_WAIT {
+            if self.morning.read_due(self.now) {
+                self.morning.read_at = Some(self.now);
+                let _ = self.desk.venue_mut().fx_refresh().await;
+            }
+            return;
+        }
+        let cad = o.paid_cad();
+        let (fee, fee_currency, estimated) = cashplan::commission(&o);
+        self.morning.settled = true;
+        match self.desk.book_conversion(execution::ledger::BrokerConversion {
+            usd,
+            cad,
+            fee,
+            fee_currency,
+            at: self.now,
+        }) {
+            Ok(_) => {
+                let rate = (cad / usd).round_dp(5);
+                self.alerts.push(format!(
+                    "Cash plan: bought USD {} for CAD {:.2} ({} CAD for one USD), commission {} {:.2}{}.",
+                    usd.normalize(),
+                    cad.round_dp(2),
+                    rate.normalize(),
+                    fee_currency.as_str(),
+                    fee.round_dp(2),
+                    if estimated {
+                        " (estimated: IBKR hasn't reported it)"
+                    } else {
+                        ""
+                    }
+                ));
+                let e = Event::new(Actor::System, "FX_CONVERTED")
+                    .env(Self::HENV)
+                    .details(&json!({
+                        "reference": reference,
+                        "usd": usd.to_string(),
+                        "cad": cad.to_string(),
+                        "cad_per_usd": rate.to_string(),
+                        "commission": fee.to_string(),
+                        "commission_currency": fee_currency.as_str(),
+                        "commission_estimated": estimated,
+                        "fills": o.fills.len(),
+                    }));
+                self.record(e);
+            }
+            Err(e) => self.alerts.push(format!(
+                "Cash plan: USD {} was bought at IBKR and couldn't be booked ({e}). The account's check will \
+                 show the cash difference; \"take IBKR's figure\" on the Reconciliation page books it.",
+                usd.normalize()
+            )),
+        }
     }
 
     /// Your standing approval of stocks to watch and trade (Doc 5, 5.1). It carries over from day to day.
@@ -946,6 +1349,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 ));
             }
             self.broker_check().await;
+            self.cash_plan_step().await;
         }
         // Every 5 minutes, and at once while a trigger waits for a clean reconciliation after an outage.
         let waiting = [
@@ -2337,6 +2741,9 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let Some(look) = self.desk.venue_look().await else {
             return;
         };
+        if look.seen.cash.is_some() {
+            self.last_cash = look.seen.cash;
+        }
         // An account whose books are empty starts from IBKR's own balance.
         if let Some(cash) = look.seen.cash {
             match self.desk.open_cash(cash.usd) {

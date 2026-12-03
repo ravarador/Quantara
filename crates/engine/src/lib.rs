@@ -4,6 +4,7 @@
 pub mod backtest;
 pub mod bot;
 pub mod cash;
+pub mod cashplan;
 pub mod claude;
 pub mod desk;
 pub mod driver;

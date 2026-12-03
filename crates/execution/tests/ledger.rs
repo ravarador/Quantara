@@ -3,8 +3,8 @@
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
 use domain::{BotId, Currency, Env, EnvKind, IntentId, Paper, Side, Symbol, Virtual};
 use execution::ledger::{
-    Budget, DEFAULT_FX_FEE_RATE, EntryContext, EntryKind, ExitReason, Fill, FxConversion, FxQuote,
-    FxReason, Ledger, LedgerError, Link, RateSource, Reservation, Why,
+    BrokerConversion, BrokerPast, Budget, DEFAULT_FX_FEE_RATE, EntryContext, EntryKind, ExitReason,
+    Fill, FxConversion, FxQuote, FxReason, Ledger, LedgerError, Link, RateSource, Reservation, Why,
 };
 use rust_decimal::Decimal;
 
@@ -1166,4 +1166,200 @@ fn every_exit_reason_is_one_the_database_takes() {
         assert_eq!(r.db_name(), s);
         assert!(sql.contains(&format!("'{s}'")));
     }
+}
+
+/// A Paper account's books as they stand before a conversion: USD from IBKR's balance, no CAD.
+fn paper_books() -> Ledger<Paper> {
+    let mut l = Ledger::<Paper>::new();
+    l.broker_sync(Currency::Usd, d("1200"), "IBKR's USD balance", t(13, 0))
+        .unwrap();
+    l
+}
+
+fn conversion(fee: &str, fee_currency: Currency) -> BrokerConversion {
+    BrokerConversion {
+        usd: d("25000"),
+        cad: d("35030.50"),
+        fee: d(fee),
+        fee_currency,
+        at: t(13, 31),
+    }
+}
+
+/// The rows a ledger wrote after its first `skip`: (currency, amount, kind, link).
+fn rows_after(l: &Ledger<Paper>, skip: usize) -> Vec<(Currency, Decimal, EntryKind, Link)> {
+    l.entries()[skip..]
+        .iter()
+        .map(|e| (e.currency, e.amount, e.kind, e.link.clone()))
+        .collect()
+}
+
+#[test]
+fn the_cash_plans_conversion_brings_its_cad_in_and_turns_it_into_usd() {
+    let mut l = paper_books();
+    let id = l
+        .record_broker_conversion(conversion("2.80", Currency::Cad))
+        .unwrap();
+    assert_eq!(id, 1);
+    // The CAD it spent, commission included, comes in from IBKR; the conversion takes all of it out again.
+    assert_eq!(
+        rows_after(&l, 1),
+        vec![
+            (
+                Currency::Cad,
+                d("35033.30"),
+                EntryKind::BrokerSync,
+                Link::None
+            ),
+            (
+                Currency::Cad,
+                d("-35030.50"),
+                EntryKind::FxConvert,
+                Link::Fx(1)
+            ),
+            (Currency::Usd, d("25000"), EntryKind::FxConvert, Link::Fx(1)),
+            (Currency::Cad, d("-2.80"), EntryKind::FxFee, Link::Fx(1)),
+        ]
+    );
+    assert_eq!(
+        l.entries()[1].note.as_deref(),
+        Some("CAD the cash plan's conversion spent at IBKR")
+    );
+    assert!(l.entries()[1..].iter().all(|e| e.at == t(13, 31)));
+    assert_eq!(l.cash(Currency::Cad), d("0"));
+    assert_eq!(l.cash(Currency::Usd), d("26200"));
+    let fx = &l.conversions()[0];
+    assert_eq!((fx.from, fx.to), (Currency::Cad, Currency::Usd));
+    assert_eq!((fx.from_amount, fx.to_amount), (d("35030.50"), d("25000")));
+    // `to` for one `from`, as the column says: USD for one CAD, to 8 places.
+    assert_eq!(fx.rate, d("0.71366381"));
+    assert_eq!((fx.fee, fx.fee_currency), (d("2.80"), Currency::Cad));
+    assert_eq!(fx.source, RateSource::BrokerFill);
+    assert_eq!(fx.reason, FxReason::Broker);
+    assert_eq!(fx.intent, None);
+    assert_eq!(fx.at, t(13, 31));
+    l.check().unwrap();
+}
+
+#[test]
+fn a_commission_in_usd_comes_out_of_the_usd_bought() {
+    let mut l = paper_books();
+    l.record_broker_conversion(conversion("2", Currency::Usd))
+        .unwrap();
+    assert_eq!(
+        rows_after(&l, 1),
+        vec![
+            (
+                Currency::Cad,
+                d("35030.50"),
+                EntryKind::BrokerSync,
+                Link::None
+            ),
+            (
+                Currency::Cad,
+                d("-35030.50"),
+                EntryKind::FxConvert,
+                Link::Fx(1)
+            ),
+            (Currency::Usd, d("25000"), EntryKind::FxConvert, Link::Fx(1)),
+            (Currency::Usd, d("-2"), EntryKind::FxFee, Link::Fx(1)),
+        ]
+    );
+    assert_eq!(l.cash(Currency::Cad), d("0"));
+    assert_eq!(l.cash(Currency::Usd), d("26198"));
+    l.check().unwrap();
+
+    // No commission, no fee row.
+    let mut l = paper_books();
+    l.record_broker_conversion(conversion("0", Currency::Usd))
+        .unwrap();
+    assert_eq!(l.entries().len(), 4);
+    assert_eq!(l.cash(Currency::Usd), d("26200"));
+    l.check().unwrap();
+}
+
+#[test]
+fn a_conversion_that_cant_be_booked_writes_no_row_at_all() {
+    let bad = [
+        BrokerConversion {
+            usd: d("0"),
+            ..conversion("2", Currency::Usd)
+        },
+        BrokerConversion {
+            usd: d("-25000"),
+            ..conversion("2", Currency::Usd)
+        },
+        BrokerConversion {
+            cad: d("0"),
+            ..conversion("2", Currency::Usd)
+        },
+        BrokerConversion {
+            cad: d("-1"),
+            ..conversion("2", Currency::Usd)
+        },
+        conversion("-0.01", Currency::Cad),
+        // Amounts that round to nothing at 4 places.
+        BrokerConversion {
+            usd: d("0.00004"),
+            ..conversion("2", Currency::Usd)
+        },
+        // No rate at 8 places: far too little USD for the CAD.
+        BrokerConversion {
+            usd: d("0.0001"),
+            cad: d("100000000"),
+            ..conversion("0", Currency::Usd)
+        },
+    ];
+    for c in bad {
+        let mut l = paper_books();
+        assert!(
+            matches!(
+                l.record_broker_conversion(c.clone()),
+                Err(LedgerError::Rule(_))
+            ),
+            "{c:?}"
+        );
+        assert_eq!(l.entries().len(), 1, "{c:?}");
+        assert!(l.conversions().is_empty());
+        assert_eq!(l.cash(Currency::Cad), d("0"));
+    }
+}
+
+#[test]
+fn a_restart_does_a_broker_conversion_again_from_its_rows() {
+    let mut l = paper_books();
+    l.record_broker_conversion(conversion("2.80", Currency::Cad))
+        .unwrap();
+    // As the day reads the rows back: the CAD row, then the conversion once for its three rows.
+    let sync = |n: usize| {
+        let e = &l.entries()[n];
+        BrokerPast::Sync {
+            currency: e.currency,
+            amount: e.amount,
+            note: e.note.clone().unwrap_or_default(),
+            at: e.at,
+        }
+    };
+    let again = Ledger::<Paper>::replay_broker(vec![
+        sync(0),
+        sync(1),
+        BrokerPast::Conversion(FxConversion {
+            id: 0,
+            ..l.conversions()[0].clone()
+        }),
+    ])
+    .unwrap();
+    assert_eq!(again.entries(), l.entries());
+    assert_eq!(again.conversions(), l.conversions());
+    assert_eq!(again.cash(Currency::Usd), d("26200"));
+    assert_eq!(again.cash(Currency::Cad), d("0"));
+    again.check().unwrap();
+    // Without its CAD row first the conversion has nothing to spend: the rows are done again in their order.
+    assert!(matches!(
+        Ledger::<Paper>::replay_broker(vec![
+            sync(0),
+            BrokerPast::Conversion(l.conversions()[0].clone()),
+        ]),
+        Err(LedgerError::NotEnoughCash { .. })
+    ));
 }

@@ -104,6 +104,9 @@ pub trait Gateway: Send + Sync + 'static {
     /// The account summary's `$LEDGER:USD` and `$LEDGER:CAD` rows, asked for afresh: a subscription's first
     /// reply carries every row (8.8).
     fn ledger(&self) -> impl Future<Output = Result<Vec<LedgerRow>, GatewayError>> + Send;
+
+    /// USD.CAD's price increment, from IBKR's contract details (8.10).
+    fn usd_cad_tick(&self) -> impl Future<Output = Result<f64, GatewayError>> + Send;
 }
 
 /// A shared connection is still the same connection: the order adapter and the market data feed (B51) may share
@@ -156,5 +159,9 @@ impl<G: Gateway> Gateway for std::sync::Arc<G> {
 
     fn ledger(&self) -> impl Future<Output = Result<Vec<LedgerRow>, GatewayError>> + Send {
         (**self).ledger()
+    }
+
+    fn usd_cad_tick(&self) -> impl Future<Output = Result<f64, GatewayError>> + Send {
+        (**self).usd_cad_tick()
     }
 }

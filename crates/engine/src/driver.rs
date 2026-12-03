@@ -59,6 +59,8 @@ pub enum Input {
     },
     /// The limits in effect now (Doc 7, 7.7).
     Limits(Limits),
+    /// The cash plan's Settings amount: the USD the account should hold before the open (Doc 8, 8.10).
+    CashPlan(Decimal),
     /// The reconciliation screen's "Check now" (Doc 8, 8.8).
     AskCheck,
     /// The shares you marked as yours in the account (`trd.ManualHolding`), all of them.
@@ -201,6 +203,7 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                     }
                     Input::Fx { mid, ask } => engine.set_fx(mid, ask),
                     Input::Limits(l) => engine.set_limits(l, now),
+                    Input::CashPlan(usd) => engine.set_cash_plan(usd),
                     Input::AskCheck => engine.ask_for_check(),
                     Input::Yours(y) => engine.set_yours(y),
                     Input::TakeCash(by) => engine.take_broker_cash(&by),

@@ -8,10 +8,13 @@ use crate::reconciler::Seen;
 use crate::shadow::{Row, Shadow};
 use broker_ibkr::adapter::IbkrAdapter;
 use broker_ibkr::env::IbkrEnv;
+use broker_ibkr::fx::FxOrder;
 use broker_ibkr::gateway::Gateway;
 use chrono::{DateTime, Utc};
 use domain::{AccountId, BrokerEnv, Env, EnvKind, IntentId, OrderIntent, Side, Symbol, Virtual};
-use execution::ledger::{Budget, DEFAULT_FX_FEE_RATE, FxQuote, Ledger, LedgerError, Reservation};
+use execution::ledger::{
+    BrokerConversion, Budget, DEFAULT_FX_FEE_RATE, FxQuote, Ledger, LedgerError, Reservation,
+};
 use execution::{AccountActor, PlaceError, SimAdapter};
 use ports::{AdapterError, BracketAdapter, BrokerEvent, ExecutionAdapter};
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -44,6 +47,26 @@ pub struct Look {
 pub trait Broker<E: BrokerEnv>: BracketAdapter<E> {
     fn look(&self) -> impl Future<Output = Look> + Send;
     fn standing(&self) -> Standing;
+    /// The cash plan's conversion order (Doc 8, 8.10): the pair's tick, the order as the broker has it now, and
+    /// what the plan may do with it. Errors are text, for you to be told.
+    fn fx_tick(&self) -> impl Future<Output = Result<Decimal, String>> + Send;
+    fn fx_order(&self, reference: &str) -> Option<FxOrder>;
+    fn fx_submit(
+        &self,
+        reference: &str,
+        usd: Decimal,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    fn fx_reprice(
+        &self,
+        reference: &str,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+    fn fx_cancel(&self, reference: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// Reads the broker's lists for the conversion order again.
+    fn fx_refresh(&self) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 impl<E: IbkrEnv, G: Gateway> Broker<E> for Arc<IbkrAdapter<E, G>> {
@@ -68,7 +91,51 @@ impl<E: IbkrEnv, G: Gateway> Broker<E> for Arc<IbkrAdapter<E, G>> {
             reconcile_requests: h.reconcile_requests,
         }
     }
+
+    async fn fx_tick(&self) -> Result<Decimal, String> {
+        IbkrAdapter::fx_tick(self).await.map_err(|e| e.to_string())
+    }
+
+    fn fx_order(&self, reference: &str) -> Option<FxOrder> {
+        IbkrAdapter::fx_order(self, reference)
+    }
+
+    async fn fx_submit(
+        &self,
+        reference: &str,
+        usd: Decimal,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> Result<(), String> {
+        self.submit_fx(reference, usd, limit, tick)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn fx_reprice(
+        &self,
+        reference: &str,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> Result<(), String> {
+        self.reprice_fx(reference, limit, tick)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn fx_cancel(&self, reference: &str) -> Result<(), String> {
+        self.cancel_fx(reference).await.map_err(|e| e.to_string())
+    }
+
+    async fn fx_refresh(&self) -> Result<(), String> {
+        IbkrAdapter::fx_refresh(self)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
+
+/// What a venue without a broker answers to the cash plan.
+const NO_BROKER: &str = "this venue has no broker, so no conversion order";
 
 pub trait Venue: Send + 'static {
     type Env: EnvKind;
@@ -135,6 +202,51 @@ pub trait Venue: Send + 'static {
         _at: DateTime<Utc>,
     ) -> Result<(), LedgerError> {
         Ok(())
+    }
+
+    /// The cash plan's conversion order at a broker (Doc 8, 8.10; [`Broker`]). A venue without a broker has
+    /// none: Virtual converts at each entry (CAP-3).
+    fn fx_tick(&self) -> impl Future<Output = Result<Decimal, String>> + Send {
+        async { Err(NO_BROKER.to_string()) }
+    }
+
+    fn fx_order(&self, _reference: &str) -> Option<FxOrder> {
+        None
+    }
+
+    fn fx_submit(
+        &self,
+        _reference: &str,
+        _usd: Decimal,
+        _limit: Decimal,
+        _tick: Decimal,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err(NO_BROKER.to_string()) }
+    }
+
+    fn fx_reprice(
+        &self,
+        _reference: &str,
+        _limit: Decimal,
+        _tick: Decimal,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err(NO_BROKER.to_string()) }
+    }
+
+    fn fx_cancel(&self, _reference: &str) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err(NO_BROKER.to_string()) }
+    }
+
+    fn fx_refresh(&self) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err(NO_BROKER.to_string()) }
+    }
+
+    /// Books the cash plan's conversion once its order has ended.
+    fn book_conversion(
+        _ledger: &mut Ledger<Self::Env>,
+        _c: BrokerConversion,
+    ) -> Result<u64, LedgerError> {
+        Err(LedgerError::Rule(NO_BROKER.to_string()))
     }
 
     /// One order, through the account's actor.
@@ -482,6 +594,51 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
             "IBKR's USD balance, taken on the reconciliation screen",
             at,
         )
+    }
+
+    async fn fx_tick(&self) -> Result<Decimal, String> {
+        self.actor.adapter().fx_tick().await
+    }
+
+    fn fx_order(&self, reference: &str) -> Option<FxOrder> {
+        self.actor.adapter().fx_order(reference)
+    }
+
+    async fn fx_submit(
+        &self,
+        reference: &str,
+        usd: Decimal,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> Result<(), String> {
+        self.actor
+            .adapter()
+            .fx_submit(reference, usd, limit, tick)
+            .await
+    }
+
+    async fn fx_reprice(
+        &self,
+        reference: &str,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> Result<(), String> {
+        self.actor
+            .adapter()
+            .fx_reprice(reference, limit, tick)
+            .await
+    }
+
+    async fn fx_cancel(&self, reference: &str) -> Result<(), String> {
+        self.actor.adapter().fx_cancel(reference).await
+    }
+
+    async fn fx_refresh(&self) -> Result<(), String> {
+        self.actor.adapter().fx_refresh().await
+    }
+
+    fn book_conversion(ledger: &mut Ledger<E>, c: BrokerConversion) -> Result<u64, LedgerError> {
+        ledger.record_broker_conversion(c)
     }
 
     async fn market(&mut self, symbol: &Symbol, input: Input) -> Result<(), String> {

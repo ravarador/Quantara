@@ -1389,6 +1389,21 @@ pub enum BrokerPast {
         amount: Decimal,
         at: DateTime<Utc>,
     },
+    /// The cash plan's conversion, as the broker filled it (Doc 8, 8.10).
+    Conversion(FxConversion),
+}
+
+/// What the cash plan's USD.CAD order did, once it has ended (Doc 8, 8.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerConversion {
+    /// USD bought.
+    pub usd: Decimal,
+    /// CAD paid for it, before the commission.
+    pub cad: Decimal,
+    /// IBKR's commission, in `fee_currency`.
+    pub fee: Decimal,
+    pub fee_currency: Currency,
+    pub at: DateTime<Utc>,
 }
 
 /// Paper and Live: the broker is the truth (Doc 2), so reconciliation can write a BROKER_SYNC row.
@@ -1427,9 +1442,58 @@ impl<E: BrokerEnv> Ledger<E> {
                     amount,
                     at,
                 } => l.record_dividend(corporate_action, currency, amount, at)?,
+                BrokerPast::Conversion(fx) => {
+                    l.record_conversion(fx)?;
+                }
             }
         }
         Ok(l)
+    }
+
+    /// Books the cash plan's conversion (Doc 8, 8.10). A broker account's books hold its USD; its CAD stays at
+    /// the broker. So the CAD the conversion spent comes into the books first, as a BROKER_SYNC row, and the
+    /// conversion then takes it out again: the books' CAD ends where it was and their USD rises by what was
+    /// bought, less a commission charged in USD. All of it or none: what the conversion's own rules would refuse
+    /// is refused before the first row.
+    pub fn record_broker_conversion(&mut self, c: BrokerConversion) -> Result<u64, LedgerError> {
+        let (usd, cad, fee) = (round4(c.usd), round4(c.cad), round4(c.fee));
+        if usd <= Decimal::ZERO || cad <= Decimal::ZERO || fee < Decimal::ZERO {
+            return Err(LedgerError::Rule(
+                "a conversion buys some USD with some CAD, and its commission is zero or more (CK_Fx_Amounts)"
+                    .into(),
+            ));
+        }
+        let rate = (usd / cad).round_dp(8);
+        if rate <= Decimal::ZERO {
+            return Err(LedgerError::Rule(format!(
+                "CAD {cad} for USD {usd} is no rate (CK_Fx_Amounts)"
+            )));
+        }
+        let fee_cad = if c.fee_currency == Currency::Cad {
+            fee
+        } else {
+            Decimal::ZERO
+        };
+        self.broker_sync(
+            Currency::Cad,
+            cad + fee_cad,
+            "CAD the cash plan's conversion spent at IBKR",
+            c.at,
+        )?;
+        self.record_conversion(FxConversion {
+            id: 0,
+            from: Currency::Cad,
+            to: Currency::Usd,
+            from_amount: cad,
+            to_amount: usd,
+            rate,
+            fee,
+            fee_currency: c.fee_currency,
+            source: RateSource::BrokerFill,
+            reason: FxReason::Broker,
+            intent: None,
+            at: c.at,
+        })
     }
 
     pub fn broker_sync(

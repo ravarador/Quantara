@@ -5,6 +5,9 @@
 //! child when the other fills, lists a completed order without its order id and with its unfilled part as the
 //! total, sends each fill with a commission report, and never replays an event the adapter wasn't listening for.
 //!
+//! A conversion order (USD.CAD, Doc 8, 8.10) is held like any other and filled with [`Ibkr::fill_fx`]: it moves
+//! USD and CAD, never shares, and IBKR then shows the pair as a currency position.
+//!
 //! One modelling choice is mine, because IBKR's pages don't say: a leg sent with transmit off is not in the open
 //! order list until its bracket is transmitted. Whether Paper lists it is on the PC test list.
 #![allow(dead_code)]
@@ -66,6 +69,14 @@ pub struct Book {
     pub shares: f64,
     /// USD cash, moved by every fill and its commission.
     pub usd: Decimal,
+    /// CAD cash, moved by a conversion.
+    pub cad: Decimal,
+    /// USD bought by conversions: IBKR shows it as a USD.CAD position.
+    pub fx_bought: f64,
+    /// What a conversion's fill is charged, and in which currency. USD 2.00 when the test sets none.
+    pub fx_commission: Option<(f64, String)>,
+    /// How many times USD.CAD's contract details were asked for.
+    pub tick_asked: usize,
     pub next_exec: u32,
     /// Gateway is connected to IBKR's servers. While it isn't, nothing can be sent or listed.
     pub link_up: bool,
@@ -198,6 +209,93 @@ impl Ibkr {
                 }
             }
             Some(exec_id)
+        })
+    }
+
+    /// Fills up to `usd` of a conversion order at `rate` CAD for one USD, or at its limit. CAD pays for the USD;
+    /// the commission comes out of the currency it is charged in. Returns the execution id.
+    pub fn fill_fx(&self, order_id: i32, usd: f64, rate: Option<f64>) -> Option<String> {
+        self.with(|b| {
+            let o = b.orders.get(&order_id)?.clone();
+            if !o.transmitted || !o.live() || o.order.action != Action::Buy {
+                return None;
+            }
+            assert_eq!(
+                o.contract.security_type,
+                ibapi::contracts::SecurityType::ForexPair,
+                "fill_fx is for a conversion order"
+            );
+            let usd = usd.min(o.left());
+            if usd < 1.0 {
+                return None;
+            }
+            b.next_exec += 1;
+            let exec_id = format!("0000f0d5.{:08x}.01.01", b.next_exec);
+            let rate = rate.or(o.order.limit_price).unwrap();
+            let mut e = exec_data(
+                &exec_id,
+                PAPER_ACCOUNT,
+                &o.order.order_ref,
+                "USD",
+                ExecutionSide::Bought,
+                usd,
+                rate,
+            );
+            e.contract = o.contract.clone();
+            b.executions.push(e.clone());
+            let (amount, currency) = b.fx_commission.clone().unwrap_or((2.0, "USD".to_string()));
+            let mut c = commission(&exec_id, amount, None);
+            c.currency = currency.clone();
+            b.commissions.push(c.clone());
+            b.usd += dec(usd);
+            b.cad -= dec(usd) * dec(rate);
+            match currency.as_str() {
+                "USD" => b.usd -= dec(amount),
+                "CAD" => b.cad -= dec(amount),
+                _ => {}
+            }
+            b.fx_bought += usd;
+            let held = b.orders.get_mut(&order_id).unwrap();
+            held.filled += usd;
+            if held.left() < 1.0 {
+                held.status = K::Filled;
+            }
+            let now = held.status.clone();
+            b.push(Update::Fill(e));
+            if b.hold_commissions {
+                b.late.push(c);
+            } else {
+                b.push(Update::Commission(c));
+            }
+            b.push(Update::Status(status(order_id, now)));
+            Some(exec_id)
+        })
+    }
+
+    /// IBKR rejects an order it had accepted: a 201 about it, and the order is no longer live.
+    pub fn reject(&self, order_id: i32, why: &str) {
+        self.with(|b| {
+            if let Some(o) = b.orders.get_mut(&order_id) {
+                o.status = K::Cancelled;
+            }
+            b.push(Update::Code {
+                code: 201,
+                text: format!("Order rejected - reason: {why}"),
+                order_id: Some(order_id),
+            });
+        })
+    }
+
+    /// The conversion orders IBKR holds, live or not: (order id, order).
+    pub fn fx_orders(&self) -> Vec<(i32, Held)> {
+        self.with(|b| {
+            b.orders
+                .iter()
+                .filter(|(_, o)| {
+                    o.contract.security_type == ibapi::contracts::SecurityType::ForexPair
+                })
+                .map(|(id, o)| (*id, o.clone()))
+                .collect()
         })
     }
 
@@ -516,15 +614,30 @@ impl Gateway for Ibkr {
             b.down()?;
             Ok(vec![
                 support::ledger_row(PAPER_ACCOUNT, "CashBalance", "USD", &b.usd.to_string()),
-                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "CAD", "0"),
+                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "CAD", &b.cad.to_string()),
             ])
+        })
+    }
+
+    async fn usd_cad_tick(&self) -> Result<f64, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            b.tick_asked += 1;
+            Ok(0.00005)
         })
     }
 
     async fn positions(&self) -> Result<Vec<Position>, GatewayError> {
         self.with(|b| {
             b.down()?;
-            Ok(vec![position(PAPER_ACCOUNT, "AAPL", b.shares)])
+            let mut all = vec![position(PAPER_ACCOUNT, "AAPL", b.shares)];
+            if b.fx_bought != 0.0 {
+                // IBKR shows what a conversion bought as a position in the pair.
+                let mut p = position(PAPER_ACCOUNT, "USD", b.fx_bought);
+                p.contract = Contract::forex("USD", "CAD").build();
+                all.push(p);
+            }
+            Ok(all)
         })
     }
 }

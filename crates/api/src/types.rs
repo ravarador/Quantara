@@ -2017,6 +2017,31 @@ pub struct ReconciliationView {
     pub checks: Vec<ReconCheck>,
 }
 
+/// The cash plan's Settings amount for Paper or Live (Doc 8, 8.10): the USD the account should hold before the
+/// open. 0 is off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CashPlanView {
+    pub env: Env,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub usd_amount: Decimal,
+}
+
+/// `PUT /api/v1/env/{env}/cash-plan`.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CashPlanRequest {
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub usd_amount: Decimal,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
 /// The body of an action that takes the PIN and nothing else: `.../reconciliation/cash` and `.../resume`.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

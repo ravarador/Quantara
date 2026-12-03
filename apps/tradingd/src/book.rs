@@ -711,35 +711,7 @@ pub fn rebuild(saved: &rows::Saved, bot: u128) -> Result<Rebuilt, String> {
                 let f = conversions
                     .get(&id)
                     .ok_or("a cash row whose conversion isn't there")?;
-                past.push(Past::Conversion(FxConversion {
-                    id: 0,
-                    from: currency(&f.from)?,
-                    to: currency(&f.to)?,
-                    from_amount: f.from_amount,
-                    to_amount: f.to_amount,
-                    rate: f.rate,
-                    fee: f.fee,
-                    fee_currency: currency(&f.fee_currency)?,
-                    source: [
-                        RateSource::IbkrQuote,
-                        RateSource::BocDaily,
-                        RateSource::BrokerFill,
-                    ]
-                    .into_iter()
-                    .find(|s| s.db_name() == f.rate_source)
-                    .ok_or("a conversion's rate source")?,
-                    reason: [
-                        FxReason::AutoForOrder,
-                        FxReason::Manual,
-                        FxReason::Sweep,
-                        FxReason::Broker,
-                    ]
-                    .into_iter()
-                    .find(|r| r.db_name() == f.reason)
-                    .ok_or("a conversion's reason")?,
-                    intent: f.intent.map(IntentId::from_u128),
-                    at: f.at,
-                }));
+                past.push(Past::Conversion(conversion_of(f)?));
             }
             other => {
                 return Err(format!(
@@ -803,6 +775,39 @@ fn fill_of(
     })
 }
 
+/// A saved conversion as the ledger records one.
+fn conversion_of(f: &rows::FxRow) -> Result<FxConversion, String> {
+    Ok(FxConversion {
+        id: 0,
+        from: currency(&f.from)?,
+        to: currency(&f.to)?,
+        from_amount: f.from_amount,
+        to_amount: f.to_amount,
+        rate: f.rate,
+        fee: f.fee,
+        fee_currency: currency(&f.fee_currency)?,
+        source: [
+            RateSource::IbkrQuote,
+            RateSource::BocDaily,
+            RateSource::BrokerFill,
+        ]
+        .into_iter()
+        .find(|s| s.db_name() == f.rate_source)
+        .ok_or("a conversion's rate source")?,
+        reason: [
+            FxReason::AutoForOrder,
+            FxReason::Manual,
+            FxReason::Sweep,
+            FxReason::Broker,
+        ]
+        .into_iter()
+        .find(|r| r.db_name() == f.reason)
+        .ok_or("a conversion's reason")?,
+        intent: f.intent.map(IntentId::from_u128),
+        at: f.at,
+    })
+}
+
 /// A broker account's ledger made again from the database's rows, each cash row in the order it was written: a
 /// balance taken from the broker, a fill, and the commission that came for a fill afterwards. The result is
 /// checked against the same rows as [`rebuild`] checks a Virtual account's. A broker account can't begin again
@@ -815,8 +820,11 @@ pub fn rebuild_broker<E: BrokerEnv>(saved: &rows::Saved, bot: u128) -> Result<Re
     let fills: HashMap<u128, &rows::ExecutionRow> =
         saved.executions.iter().map(|x| (x.id, x)).collect();
     let trades: HashMap<u128, &rows::TradeRow> = saved.trades.iter().map(|t| (t.id, t)).collect();
+    let conversions: HashMap<u128, &rows::FxRow> =
+        saved.conversions.iter().map(|f| (f.id, f)).collect();
     let mut past = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut seen_fx = BTreeSet::new();
     for c in &saved.cash {
         let cur = currency(&c.currency)?;
         match c.entry_type.as_str() {
@@ -851,6 +859,19 @@ pub fn rebuild_broker<E: BrokerEnv>(saved: &rows::Saved, bot: u128) -> Result<Re
                     usd: -c.amount,
                     at: c.at,
                 });
+            }
+            // The cash plan's conversion (Doc 8, 8.10): its rows come one after the other, and the first
+            // of them does all of it again.
+            "FX_CONVERT" | "FX_FEE" => {
+                let id =
+                    c.fx.ok_or("a conversion's cash row that names no conversion")?;
+                if !seen_fx.insert(id) {
+                    continue;
+                }
+                let f = conversions
+                    .get(&id)
+                    .ok_or("a cash row whose conversion isn't there")?;
+                past.push(BrokerPast::Conversion(conversion_of(f)?));
             }
             "DIVIDEND" => past.push(BrokerPast::Dividend {
                 corporate_action: c

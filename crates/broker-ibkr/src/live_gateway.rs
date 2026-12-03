@@ -321,4 +321,22 @@ impl Gateway for IbapiGateway {
             })
             .collect())
     }
+
+    async fn usd_cad_tick(&self) -> Result<f64, GatewayError> {
+        let contract = Contract::forex("USD", "CAD").build();
+        let mut s = self
+            .client
+            .contract_details_stream(&contract)
+            .subscribe()
+            .await
+            .map_err(gw)?;
+        let details = s
+            .collect_to_end_within(self.list_timeout)
+            .await
+            .map_err(gw)?;
+        details
+            .first()
+            .map(|d| d.min_tick)
+            .ok_or_else(|| GatewayError("contract details: IBKR lists no USD.CAD".into()))
+    }
 }

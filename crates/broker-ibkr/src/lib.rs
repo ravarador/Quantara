@@ -18,6 +18,7 @@
 //! - [`bars`] builds 5-second and 1-minute bars from those trades;
 //! - [`pacing`] keeps historical-data requests, real-time bars included, inside IBKR's limits;
 //! - [`orders`] builds the entry bracket, stop changes and the FX order on ibapi 5.8.0 types;
+//! - [`fx`] is the cash plan's conversion order as the adapter keeps it (8.10);
 //! - [`codes`] decides what the adapter does with each IBKR message code;
 //! - [`snapshot`] is IBKR's orders, fills and positions as a reconciliation reads them, with the status map (the
 //!   rules that judge a snapshot, protect a position and bound the cash moved to `engine` in B62);
@@ -30,6 +31,7 @@ pub mod codes;
 pub mod connect;
 pub mod env;
 pub mod feed;
+pub mod fx;
 pub mod gateway;
 pub mod health;
 pub mod live_gateway;

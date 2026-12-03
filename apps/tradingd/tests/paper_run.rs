@@ -181,6 +181,8 @@ struct Rows {
     open_diffs: Vec<OpenDiff>,
     /// The shares you marked as yours.
     yours: BTreeMap<String, Decimal>,
+    /// The cash plan's Settings amount, in USD.
+    cash_plan: Decimal,
 }
 
 struct Memory {
@@ -531,6 +533,10 @@ impl PaperStore for Memory {
             diffs: rows.open_diffs.clone(),
             yours: rows.yours.clone(),
         })
+    }
+
+    async fn cash_plan(&self) -> Result<Decimal, String> {
+        Ok(self.up("cash plan")?.cash_plan)
     }
 
     fn journal(&self, _account: u128, _bot: u128) -> MemJournal {
@@ -1949,4 +1955,71 @@ async fn what_you_do_on_the_reconciliation_screen_reaches_the_paper_engine() {
     assert_eq!(w.desk.state(), quiet);
     let engine = w.stop(run).await.expect("the Paper day ran");
     assert_eq!(engine.yours().get(&aapl()), Some(&d("50")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cash_plans_conversion_goes_before_nine_and_is_saved_with_the_books() {
+    let mut w = World::new();
+    // The account holds USD 100,000 and CAD 100,000 at IBKR; Settings asks for USD 130,000.
+    w.ibkr.with(|b| b.cad = d("100000"));
+    w.rows.lock().unwrap().cash_plan = d("130000");
+    let run = w.start();
+    w.until(et(8, 29) + Span::seconds(50)).await;
+    assert!(w.ibkr.fx_orders().is_empty(), "nothing before 8:30");
+    w.until(et(8, 30) + Span::seconds(20)).await;
+    let fx = w.ibkr.fx_orders();
+    assert_eq!(fx.len(), 1, "{:?}", w.alerts());
+    let (id, o) = &fx[0];
+    assert_eq!(o.order.total_quantity, 30_000.0);
+    // The ask the day passes on is 1.4005, on the pair's tick already.
+    assert_eq!(o.order.limit_price, Some(1.4005));
+    assert_eq!(o.order.order_ref, "FX:2026-12-01");
+    w.ibkr.fill_fx(*id, 30_000.0, Some(1.4004)).unwrap();
+    w.until(et(8, 32)).await;
+    {
+        let r = w.rows.lock().unwrap();
+        let fx: Vec<_> = r.book.iter().flat_map(|s| &s.conversions).collect();
+        assert_eq!(fx.len(), 1);
+        assert_eq!((fx[0].from, fx[0].to), ("CAD", "USD"));
+        assert_eq!(
+            (fx[0].from_amount, fx[0].to_amount),
+            (d("42012"), d("30000"))
+        );
+        assert_eq!((fx[0].rate_source, fx[0].reason), ("BROKER_FILL", "BROKER"));
+        assert_eq!((fx[0].fee, fx[0].fee_currency), (d("2"), "USD"));
+        assert_eq!(fx[0].intent, None);
+        // The CAD it spent came in and went out again; the USD it bought, less the commission, stays.
+        assert_eq!(sum(&r.book, "CAD"), d("0"));
+        assert_eq!(sum(&r.book, "USD"), d("129998"));
+        let sent: Vec<&AuditRow> = r
+            .audit
+            .iter()
+            .filter(|a| a.action == "FX_ORDER_SENT" || a.action == "FX_CONVERTED")
+            .collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+    }
+    assert!(
+        w.alerts()
+            .iter()
+            .any(|(_, _, t)| t.contains("Cash plan: bought USD 30000")),
+        "{:?}",
+        w.alerts()
+    );
+    w.until(et(8, 50)).await;
+    assert_eq!(w.ibkr.fx_orders().len(), 1, "one order a day");
+    let ran = w.stop(run).await.expect("the Paper day ran");
+    let ledger = ran.desk().ledger();
+    assert_eq!(ledger.cash(domain::Currency::Usd), d("129998"));
+    assert_eq!(ledger.conversions().len(), 1);
+    ledger.check().unwrap();
+    // The checks after it agree with IBKR.
+    let r = w.rows.lock().unwrap();
+    assert!(
+        r.runs.iter().all(|r| r.result == "OK"),
+        "{:?}",
+        r.runs
+            .iter()
+            .map(|r| (&r.trigger, &r.result))
+            .collect::<Vec<_>>()
+    );
 }

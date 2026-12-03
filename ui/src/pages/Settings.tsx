@@ -9,6 +9,7 @@ import type { AccountLimits, Env, LimitField, LimitSet, LimitsSaved, LimitsView,
 import { ApiError, isProblem } from '../api/client'
 import { useApi } from '../api/hooks'
 import { describeError, ProblemNote } from '../components/Problem'
+import { CashPlan } from '../components/CashPlan'
 import { Secrets } from '../components/Secrets'
 import { Telegram } from '../components/Telegram'
 import { ENV_NAME } from '../env'
@@ -46,6 +47,7 @@ export function Settings() {
       ) : (
         q.data.accounts.map((a) => <AccountForm key={a.accountId} env={env} view={q.data} account={a} fetchedAt={q.dataUpdatedAt} />)
       )}
+      {env !== 'virtual' && <CashPlan env={env} />}
       <Telegram />
       <Secrets />
     </section>

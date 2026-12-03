@@ -31,6 +31,14 @@
 //!   [`Health::rejections`]; the order is reported cancelled only if IBKR no longer lists it, because the same
 //!   codes also answer a change IBKR refused, which leaves the order working.
 //!
+//! The cash plan's conversion (part 6 of the Paper desk; Doc 8, 8.10):
+//!
+//! * **The conversion order** ([`IbkrAdapter::submit_fx`]) is one BUY on USD.CAD, known by a reference of its
+//!   own ([`crate::fx`]). The adapter keeps its status, fills and commissions and tells the actor nothing of
+//!   it; [`IbkrAdapter::fx_order`] reads them. A reference is sent once, ever.
+//! * **Currency rows stay out of the stock reconciliation**: a USD.CAD order, fill or position, the cash plan's
+//!   or one you placed, is not in the [`Snapshot`]. Cash is compared on its own.
+//!
 //! What to do with a reconciliation (re-create stops, suspend on a mismatch) is the engine's, in B62; the adapter
 //! gives it the [`Snapshot`] and counts in [`Health::reconcile_requests`] each time one is due.
 
@@ -38,12 +46,13 @@ use crate::codes;
 use crate::codes::Response;
 use crate::connect::{self, Refusal};
 use crate::env::IbkrEnv;
+use crate::fx::{self, FxCommission, FxFill, FxOrder};
 use crate::gateway::{Gateway, GatewayError, Update};
 use crate::health::{Health, Rejection, Then};
-use crate::orders::{self, BracketPlan, OrderError, from_wire};
+use crate::orders::{self, BracketPlan, FxPlan, OrderError, from_wire};
 use crate::snapshot::{self as reconcile, List, Snapshot, Status, exec_base};
 use domain::{IntentId, OrderIntent, OrderType, Purpose, TimeInForce};
-use ibapi::contracts::Contract;
+use ibapi::contracts::{Contract, SecurityType};
 use ibapi::orders::{Action, CommissionReport, ExecutionData, ExecutionSide, Order, OrderData};
 use ports::{
     AdapterError, BrokerEvent, BrokerOrder, BrokerStatus, Commission, Execution, ExecutionAdapter,
@@ -160,6 +169,9 @@ struct Book {
     standing: HashMap<i32, (Contract, Order)>,
     /// The last status reported, or learned at the start, for each intent.
     last_status: HashMap<IntentId, BrokerStatus>,
+    /// The conversion orders, by their reference (8.10), and each one's order id.
+    fx: HashMap<String, FxOrder>,
+    fx_by_order: HashMap<i32, String>,
 }
 
 impl Book {
@@ -263,6 +275,12 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
         let executions = self.gw.executions().await?;
         for (intent, status) in self.statuses(&open, &completed) {
             self.book.lock().unwrap().last_status.insert(intent, status);
+        }
+        self.fx_absorb(&open, &completed, &executions);
+        if self.fx_lacks_commissions() {
+            // Without the reports the fills are still known; whoever books them estimates what is missing.
+            let reports = self.gw.commissions().await.unwrap_or_default();
+            self.fx_commissions(&reports);
         }
         let mut book = self.book.lock().unwrap();
         for e in &executions {
@@ -390,6 +408,8 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
         for c in &commissions {
             out.extend(self.take_commission(c, false));
         }
+        self.fx_absorb(&open, &completed, &executions);
+        self.fx_commissions(&commissions);
         let mut listed = HashSet::new();
         for (intent, status) in self.statuses(&open, &completed) {
             listed.insert(intent);
@@ -679,9 +699,13 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
         let completed = self.gw.completed_orders().await?;
         let executions = self.gw.executions().await?;
         let positions = self.gw.positions().await?;
-        let mine = |o: &&OrderData| o.order.account == self.account;
+        // Currency rows are not stocks: a conversion changes cash, which is compared on its own (8.10).
+        let mine = |o: &&OrderData| o.order.account == self.account && !is_currency(&o.contract);
         let mut by_symbol: HashMap<String, Decimal> = HashMap::new();
-        for p in positions.iter().filter(|p| p.account == self.account) {
+        for p in positions
+            .iter()
+            .filter(|p| p.account == self.account && !is_currency(&p.contract))
+        {
             let qty = from_wire(p.position)
                 .ok_or_else(|| GatewayError(format!("unreadable position {}", p.position)))?;
             *by_symbol.entry(p.contract.symbol.to_string()).or_default() += qty;
@@ -699,7 +723,7 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
                 .collect::<Result<_, _>>()?,
             executions: executions
                 .iter()
-                .filter(|e| e.execution.account_number == self.account)
+                .filter(|e| e.execution.account_number == self.account && !is_currency(&e.contract))
                 .map(snapshot_execution)
                 .collect::<Result<_, _>>()?,
             positions: by_symbol,
@@ -732,6 +756,320 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
         })
     }
 
+    // ------------------------------------------------------------------ the conversion order (8.10)
+
+    /// USD.CAD's price increment, from IBKR's contract details.
+    pub async fn fx_tick(&self) -> Result<Decimal, AdapterError> {
+        let tick = self.gw.usd_cad_tick().await.map_err(unavailable)?;
+        from_wire(tick)
+            .filter(|t| *t > Decimal::ZERO)
+            .ok_or_else(|| {
+                AdapterError::Unavailable(format!("IBKR's USD.CAD tick {tick} can't be used"))
+            })
+    }
+
+    /// A conversion order as the adapter knows it now, by its reference.
+    pub fn fx_order(&self, reference: &str) -> Option<FxOrder> {
+        self.book.lock().unwrap().fx.get(reference).cloned()
+    }
+
+    /// Sends the conversion: a Day BUY limit of `usd` on USD.CAD at `limit` CAD for one USD (8.10). The account
+    /// is checked first, as before every order, and nothing goes while entries are suspended. A reference that
+    /// was sent before, in this run or as IBKR lists it, is never sent again.
+    pub async fn submit_fx(
+        &self,
+        reference: &str,
+        usd: Decimal,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> Result<(), AdapterError> {
+        if !fx::is_fx_ref(reference) {
+            return Err(refused(format!(
+                "{reference} is not a conversion's reference"
+            )));
+        }
+        self.check_account().await?;
+        if let Some(why) = self.health.borrow().why_no_entries() {
+            return Err(AdapterError::Unavailable(format!(
+                "entries suspended: {why}"
+            )));
+        }
+        let (id, contract, order) = {
+            let mut book = self.book.lock().unwrap();
+            if book.fx.contains_key(reference) {
+                return Err(refused(format!(
+                    "the conversion {reference} was sent before; it is never sent again"
+                )));
+            }
+            let id = book.next_id;
+            let (contract, order) = orders::buy_usd(&FxPlan {
+                order_id: id,
+                account: &self.account,
+                intent_id: reference,
+                usd,
+                limit_cad_per_usd: limit,
+                tick,
+            })
+            .map_err(|e| refused(format!("{e:?}")))?;
+            book.next_id = id.saturating_add(1);
+            // Known before it goes: whatever happens to the send, this reference is not sent again.
+            let mut o = FxOrder::new(reference);
+            o.order_id = Some(id);
+            o.status = BrokerStatus::Working;
+            o.usd = Some(usd);
+            o.limit = Some(limit);
+            book.fx.insert(reference.to_string(), o);
+            book.fx_by_order.insert(id, reference.to_string());
+            (id, contract, order)
+        };
+        if let Err(e) = self.gw.place(id, &contract, &order).await {
+            // It may have left all the same: a cancel follows it, and the lists say what became of it.
+            let _ = self.gw.cancel(id).await;
+            let mut book = self.book.lock().unwrap();
+            if let Some(o) = book.fx.get_mut(reference) {
+                o.cancel_asked = true;
+                o.rejected = Some(format!("it wasn't sent: {e}"));
+            }
+            return Err(unavailable(e));
+        }
+        self.book
+            .lock()
+            .unwrap()
+            .standing
+            .insert(id, (contract, order));
+        Ok(())
+    }
+
+    /// Sends the conversion again with another limit: the same order id, so IBKR changes the order (8.6).
+    pub async fn reprice_fx(
+        &self,
+        reference: &str,
+        limit: Decimal,
+        tick: Decimal,
+    ) -> Result<(), AdapterError> {
+        self.check_account().await?;
+        if let Some(why) = self.health.borrow().why_no_exits() {
+            return Err(AdapterError::Unavailable(why));
+        }
+        let (id, contract, order) = {
+            let book = self.book.lock().unwrap();
+            let Some(o) = book.fx.get(reference) else {
+                return Err(AdapterError::Rejected {
+                    code: NO_SUCH_ORDER,
+                    message: format!("no conversion {reference}"),
+                });
+            };
+            if o.ended() || o.cancel_asked {
+                return Err(refused(format!(
+                    "the conversion {reference} is over; its price can't change"
+                )));
+            }
+            let standing = o
+                .order_id
+                .and_then(|id| book.standing.get(&id).map(|s| (id, s)));
+            let Some((id, (contract, sent))) = standing else {
+                return Err(AdapterError::Rejected {
+                    code: NO_SUCH_ORDER,
+                    message: format!("no order to change for the conversion {reference}"),
+                });
+            };
+            let wire = orders::fx_limit(limit, tick).map_err(|e| refused(format!("{e:?}")))?;
+            let order = Order {
+                limit_price: Some(wire),
+                transmit: true,
+                ..sent.clone()
+            };
+            (id, contract.clone(), order)
+        };
+        self.gw
+            .place(id, &contract, &order)
+            .await
+            .map_err(unavailable)?;
+        let mut book = self.book.lock().unwrap();
+        book.standing.insert(id, (contract, order));
+        if let Some(o) = book.fx.get_mut(reference) {
+            o.limit = Some(limit);
+        }
+        Ok(())
+    }
+
+    /// Asks IBKR to cancel the conversion. Done only when its status says so.
+    pub async fn cancel_fx(&self, reference: &str) -> Result<(), AdapterError> {
+        self.check_account().await?;
+        if let Some(why) = self.health.borrow().why_no_exits() {
+            return Err(AdapterError::Unavailable(why));
+        }
+        let id = {
+            let book = self.book.lock().unwrap();
+            book.fx.get(reference).and_then(|o| o.order_id)
+        };
+        let Some(id) = id else {
+            return Err(AdapterError::Rejected {
+                code: NO_SUCH_ORDER,
+                message: format!("no IBKR order for the conversion {reference}"),
+            });
+        };
+        self.gw.cancel(id).await.map_err(unavailable)?;
+        if let Some(o) = self.book.lock().unwrap().fx.get_mut(reference) {
+            o.cancel_asked = true;
+        }
+        Ok(())
+    }
+
+    /// Reads IBKR's lists for the conversion orders: their status, fills and commissions. IBKR does not replay
+    /// events, so this is how a conversion that changed while nobody listened is known again. An order that was
+    /// rejected or cancelled and is in neither list any more has ended.
+    pub async fn fx_refresh(&self) -> Result<(), GatewayError> {
+        let open = self.gw.open_orders().await?;
+        let completed = self.gw.completed_orders().await?;
+        let executions = self.gw.executions().await?;
+        self.fx_absorb(&open, &completed, &executions);
+        if self.fx_lacks_commissions() {
+            let reports = self.gw.commissions().await?;
+            self.fx_commissions(&reports);
+        }
+        let listed: HashSet<&str> = open
+            .iter()
+            .chain(&completed)
+            .filter(|o| self.is_our_fx(&o.order.account, &o.order.order_ref))
+            .map(|o| o.order.order_ref.as_str())
+            .collect();
+        let mut book = self.book.lock().unwrap();
+        for o in book.fx.values_mut() {
+            if !o.ended()
+                && (o.cancel_asked || o.rejected.is_some())
+                && !listed.contains(o.reference.as_str())
+            {
+                o.status = BrokerStatus::Cancelled;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_our_fx(&self, account: &str, order_ref: &str) -> bool {
+        account == self.account && fx::is_fx_ref(order_ref)
+    }
+
+    /// One of IBKR's orders, if it is a conversion of this account: its id, status, size and limit. An open
+    /// order wins over a completed one, as for the desk's own orders (8.8).
+    fn fx_listed(&self, o: &OrderData, list: List) {
+        if !self.is_our_fx(&o.order.account, &o.order.order_ref) {
+            return;
+        }
+        let mut book = self.book.lock().unwrap();
+        let id = order_id_of_data(o);
+        if let Some(id) = id {
+            book.next_id = book.next_id.max(id.saturating_add(1));
+            book.fx_by_order.insert(id, o.order.order_ref.clone());
+            if list == List::Open {
+                book.standing
+                    .insert(id, (o.contract.clone(), orders::as_sent(id, &o.order)));
+            }
+        }
+        let entry = book
+            .fx
+            .entry(o.order.order_ref.clone())
+            .or_insert_with(|| FxOrder::new(&o.order.order_ref));
+        entry.order_id = id.or(entry.order_id);
+        entry.status = broker_status(status_of(&o.order_state.status, list));
+        // A completed order lists its unfilled part as the total (8.8), so only an open one says the size.
+        if list == List::Open {
+            entry.usd = from_wire(o.order.total_quantity).or(entry.usd);
+        }
+        entry.limit = o.order.limit_price.and_then(from_wire).or(entry.limit);
+    }
+
+    /// One of IBKR's fills, if it is a conversion's: kept once per execution, a correction in place of the fill
+    /// it corrects (8.7). True when it was a conversion's, read or not.
+    fn fx_fill(&self, e: &ExecutionData) -> bool {
+        let x = &e.execution;
+        if !self.is_our_fx(&x.account_number, &x.order_reference) {
+            return false;
+        }
+        let (Some(usd), Some(rate)) = (from_wire(x.shares), from_wire(x.price)) else {
+            // Unreadable: the next read of the lists brings it again.
+            return true;
+        };
+        let mut book = self.book.lock().unwrap();
+        let early = book.early.remove(&x.execution_id).map(|c| FxCommission {
+            amount: c.amount,
+            currency: c.currency,
+        });
+        let o = book
+            .fx
+            .entry(x.order_reference.clone())
+            .or_insert_with(|| FxOrder::new(&x.order_reference));
+        let base = exec_base(&x.execution_id);
+        match o.fills.iter_mut().find(|f| exec_base(&f.exec_id) == base) {
+            Some(f) if f.exec_id.as_str() >= x.execution_id.as_str() => {}
+            Some(f) => {
+                *f = FxFill {
+                    exec_id: x.execution_id.clone(),
+                    usd,
+                    rate,
+                    commission: early,
+                };
+            }
+            None => o.fills.push(FxFill {
+                exec_id: x.execution_id.clone(),
+                usd,
+                rate,
+                commission: early,
+            }),
+        }
+        true
+    }
+
+    fn fx_absorb(&self, open: &[OrderData], completed: &[OrderData], executions: &[ExecutionData]) {
+        for o in completed {
+            self.fx_listed(o, List::Completed);
+        }
+        for o in open {
+            self.fx_listed(o, List::Open);
+        }
+        for e in executions {
+            self.fx_fill(e);
+        }
+    }
+
+    fn fx_lacks_commissions(&self) -> bool {
+        let book = self.book.lock().unwrap();
+        book.fx.values().any(|o| !o.commissions_in())
+    }
+
+    /// Commission reports, each given to the conversion fill it is for, if there is one.
+    fn fx_commissions(&self, reports: &[CommissionReport]) {
+        let mut book = self.book.lock().unwrap();
+        for c in reports {
+            let Some(amount) = from_wire(c.commission) else {
+                continue;
+            };
+            if let Some(f) = book
+                .fx
+                .values_mut()
+                .flat_map(|o| o.fills.iter_mut())
+                .find(|f| f.exec_id == c.execution_id)
+            {
+                f.commission = Some(FxCommission {
+                    amount,
+                    currency: c.currency.clone(),
+                });
+            }
+        }
+    }
+
+    /// IBKR's words about a conversion it rejected, or a change to one. True when the order is a conversion.
+    fn fx_rejected(&self, order_id: i32, code: i32, text: &str) -> bool {
+        let mut book = self.book.lock().unwrap();
+        let Some(reference) = book.fx_by_order.get(&order_id).cloned() else {
+            return false;
+        };
+        if let Some(o) = book.fx.get_mut(&reference) {
+            o.rejected = Some(format!("{code}: {text}"));
+        }
+        true
+    }
+
     async fn pump(
         self: Arc<Self>,
         mut updates: mpsc::Receiver<Update>,
@@ -741,6 +1079,11 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
             let out = match u {
                 Update::Status(s) => {
                     let mut book = self.book.lock().unwrap();
+                    if let Some(reference) = book.fx_by_order.get(&s.order_id).cloned()
+                        && let Some(o) = book.fx.get_mut(&reference)
+                    {
+                        o.status = broker_status(status_of(&s.status, List::Open));
+                    }
                     let intent = book.by_order.get(&s.order_id).copied();
                     intent
                         .map(|intent| {
@@ -752,6 +1095,7 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
                         .collect()
                 }
                 Update::Open(o) => {
+                    self.fx_listed(&o, List::Open);
                     if let Some(i) = self.intent_of_order(&o) {
                         let id = order_id_of_data(&o);
                         let mut book = self.book.lock().unwrap();
@@ -763,8 +1107,18 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
                     }
                     Vec::new()
                 }
-                Update::Fill(e) => self.take_fill(&e),
-                Update::Commission(c) => self.take_commission(&c, true),
+                Update::Fill(e) => {
+                    if !self.fx_fill(&e) {
+                        self.take_fill(&e)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Update::Commission(c) => {
+                    // A report that comes before its fill is held, a conversion's too.
+                    self.fx_commissions(std::slice::from_ref(&c));
+                    self.take_commission(&c, true)
+                }
                 Update::Code {
                     code,
                     text,
@@ -779,6 +1133,9 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
                             self.catch_up().await.map(|(e, _)| e).unwrap_or_default()
                         }
                         (Then::Nothing, Response::OrderRejected | Response::OrderBug, Some(id)) => {
+                            if self.fx_rejected(id, code, &text) {
+                                let _ = self.fx_refresh().await;
+                            }
                             self.order_code(id, code, &text).await
                         }
                         (Then::Nothing, _, _) => Vec::new(),
@@ -808,6 +1165,11 @@ pub fn broker_status(s: Status) -> BrokerStatus {
         Status::Cancelled | Status::Inactive => BrokerStatus::Cancelled,
         Status::Unknown => BrokerStatus::Unknown,
     }
+}
+
+/// A currency pair, such as USD.CAD: not a stock, so not part of the stock reconciliation.
+pub fn is_currency(c: &Contract) -> bool {
+    c.security_type == SecurityType::ForexPair
 }
 
 fn side_of(a: &Action) -> reconcile::Side {
