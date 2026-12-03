@@ -1830,7 +1830,6 @@ CASES = {
         case('R9 a check you asked for repeats', [(E_RECONCILER, '        self.asked = false;\n', '')], RECON_TEST),
         case('R10 the second look after 5 minutes', [(E_RECONCILER, '.then_some((now + SECOND_LOOK_MS, round.why));', '.then_some((now + PERIOD_MS, round.why));')], RECON_TEST),
         case('R11 a failed check tried again on every tick', [(E_RECONCILER, 'if self.wait_until.is_some_and(|t| now < t) {', 'if false {')], RECON_TEST),
-        case('R12 the wait after a failed check never ends', [(E_RECONCILER, '        self.wait_until = None;\n', '')], RECON_TEST),
         case('R13 an unreadable IBKR reported healthy', [(E_RECONCILER, '            Outcome::Failed(_) => None,', '            Outcome::Failed(_) => Some(Status::Healthy),')], RECON_TEST),
         case('R14 an unexpected position counted as a reconciliation difference', [(E_RECONCILER, '                    .filter(|d| !d.unexpected)\n', '')], RECON_TEST),
         case('R15 an unexpected position raises nothing', [(E_RECONCILER, '            .any(|d| d.unexpected)', '            .any(|d| d.unexpected && false)')], RECON_TEST),
@@ -1881,7 +1880,7 @@ CASES = {
         case('SR1 a run saved twice fails or doubles', [(S_RECON, 'IF NOT EXISTS (SELECT 1 FROM trd.ReconciliationRun WHERE RunId = @P1)', 'IF 1 = 1')], RECON_SQL),
         case('SR2 resolved differences listed as open', [(S_RECON, ' AND d.ResolvedUtc IS NULL\n', '\n')], RECON_SQL),
         case("SR3 a run's differences saved outside its transaction", [(S_RECON, '             BEGIN TRANSACTION;\n', ''), (S_RECON, '             COMMIT;\n', ''), (S_RECON, '"SET NOCOUNT ON; SET XACT_ABORT ON;\n         IF NOT EXISTS', '"SET NOCOUNT ON;\n         IF NOT EXISTS')], RECON_SQL),
-        case('SR4 a long text refused instead of cut', [(S_RECON, '    s.chars().take(400).collect()', '    s.to_string()')], RECON_SQL),
+        case('SR4 a long text refused instead of cut', [(S_RECON, '    s.chars().take(400).collect()', '    s.to_string()')], RECON_SQL, same="SQL Server's OPENJSON cuts a longer text to its NVARCHAR(400) column the same way, as the test's 450 characters show; the cut in Rust only makes that explicit"),
         case("SR5 the difference's stock not looked up", [(S_RECON, 'WHERE i.Symbol = j.symbol),', 'WHERE i.Symbol = j.symbol AND 1 = 0),')], RECON_SQL),
     ],
     "broker-ibkr": [

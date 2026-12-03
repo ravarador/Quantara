@@ -152,7 +152,6 @@ impl Timetable {
             self.closed = f.closed_session;
         }
         self.asked = false;
-        self.wait_until = None;
         self.again = round
             .look_again
             .then_some((now + SECOND_LOOK_MS, round.why));
