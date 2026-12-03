@@ -1937,7 +1937,7 @@ CASES = {
         case("PS45 an order session gone for good isn't noticed", [(TPAP, '        why = deps.orders.ended(&gw) => Some(why),', '        why = std::future::pending::<String>() => Some(why),')], PRUN_TEST),
         case("PS46 a lost order session is told under the summary's key", [(TPAP, '            "trading.paper",\n            "Paper: IB Gateway\'s order session ended', '            "summary.paper",\n            "Paper: IB Gateway\'s order session ended')], PRUN_TEST),
         case("PS47 the day ends with its first order session", [(TPAP, '            End::Lost(back) => inputs = back,', '            End::Lost(_) => return None,')], PRUN_TEST),
-        case("PS44 the order numbers are saved for another account", [(TPSQL, '            account_code: self.account_code.clone(),\n            client_id: self.client_id,', '            account_code: "DU0000009".into(),\n            client_id: self.client_id,')], PSQL_TEST, same="the numbers are saved and read back through the same session, so the test can't tell which code it names"),
+        case("PS44 the order numbers are saved for another account", [(TPSQL, '            account_code: self.account_code.clone(),\n            client_id: self.client_id,', '            account_code: "DU0000009".into(),\n            client_id: self.client_id,')], PSQL_TEST),
     ],
     "paper-restart": [
         case("PR1 a single order is sent without being written down", [(EDESK, '        let placed = match self.commit().await {', '        let placed = match Ok::<(), String>(()) {')], PD_TEST),
