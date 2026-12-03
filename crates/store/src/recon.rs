@@ -148,3 +148,215 @@ pub async fn open_diffs(
         })
         .collect()
 }
+
+// ---- The reconciliation screen (the Paper desk stage, part 5) -------------------------------------------------------
+
+/// The account an environment's reconciliation screen shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenAccount {
+    pub account_id: u128,
+    pub name: String,
+    /// IBKR's code for it.
+    pub broker_code: Option<String>,
+}
+
+/// The environment's account that trades: the one with a bot, else its oldest. `None` when it has none.
+pub async fn screen_account(
+    c: &mut Client,
+    env: &str,
+) -> Result<Option<ScreenAccount>, StoreError> {
+    let row = c
+        .query(
+            "SELECT TOP (1) a.AccountId, a.Name, a.BrokerAccountCode
+             FROM trd.Account AS a
+             WHERE a.Env = @P1
+             ORDER BY CASE WHEN EXISTS (SELECT 1 FROM trd.Bot AS b WHERE b.AccountId = a.AccountId) THEN 0 ELSE 1 END,
+                      a.CreatedUtc, a.AccountId;",
+            &[&env],
+        )
+        .await?
+        .into_row()
+        .await?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    Ok(Some(ScreenAccount {
+        account_id: r
+            .get::<Uuid, _>(0)
+            .map(|u| u.as_u128())
+            .ok_or(StoreError::Shape("AccountId"))?,
+        name: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+        broker_code: r.get::<&str, _>(2).map(str::to_string),
+    }))
+}
+
+/// One check, as the screen lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    pub run_id: u128,
+    pub trigger: String,
+    pub started_utc: DateTime<Utc>,
+    pub finished_utc: Option<DateTime<Utc>>,
+    pub result: Option<String>,
+    pub diff_count: i32,
+}
+
+/// The account's last checks, newest first.
+pub async fn recent_runs(
+    c: &mut Client,
+    account_id: u128,
+    env: &str,
+    limit: i64,
+) -> Result<Vec<RunSummary>, StoreError> {
+    let rows = c
+        .query(
+            "SELECT TOP (@P3) RunId, TriggerType, StartedUtc, FinishedUtc, Result, ISNULL(DiffCount, 0)
+             FROM trd.ReconciliationRun
+             WHERE AccountId = @P1 AND Env = @P2
+             ORDER BY StartedUtc DESC, RunId;",
+            &[&Uuid::from_u128(account_id), &env, &limit],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(RunSummary {
+                run_id: r
+                    .get::<Uuid, _>(0)
+                    .map(|u| u.as_u128())
+                    .ok_or(StoreError::Shape("RunId"))?,
+                trigger: r.get::<&str, _>(1).unwrap_or_default().to_string(),
+                started_utc: r
+                    .get::<chrono::NaiveDateTime, _>(2)
+                    .ok_or(StoreError::Shape("StartedUtc"))?
+                    .and_utc(),
+                finished_utc: r.get::<chrono::NaiveDateTime, _>(3).map(|t| t.and_utc()),
+                result: r.get::<&str, _>(4).map(str::to_string),
+                diff_count: r.get::<i32, _>(5).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// You resolve a difference: its resolution and time are set, with the audit row, in one transaction. False,
+/// writing nothing, when the environment has no open difference with that id: it is resolved already, or it is
+/// another environment's.
+pub async fn resolve(
+    c: &mut Client,
+    env: &str,
+    diff_id: u128,
+    resolution: &str,
+    by: &str,
+) -> Result<bool, StoreError> {
+    let resolution = cut(resolution);
+    let row = c
+        .query(
+            "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
+             UPDATE d SET Resolution = @P3, ResolvedUtc = CAST(SYSUTCDATETIME() AS DATETIME2(3))
+             FROM trd.ReconciliationDiff AS d
+             JOIN trd.ReconciliationRun AS r ON r.RunId = d.RunId
+             WHERE d.DiffId = @P1 AND r.Env = @P2 AND d.ResolvedUtc IS NULL;
+             DECLARE @n INT = @@ROWCOUNT;
+             IF @n = 1
+             BEGIN
+                 DECLARE @d NVARCHAR(MAX) = (SELECT @P4 AS username, @P3 AS resolution
+                     FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+                 EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'RECON_DIFF_RESOLVED', @Env = @P2,
+                     @EntityType = 'ReconciliationDiff', @EntityId = @P1, @DetailsJson = @d;
+             END;
+             COMMIT TRANSACTION;
+             SELECT @n;",
+            &[&Uuid::from_u128(diff_id), &env, &resolution.as_str(), &by],
+        )
+        .await?
+        .into_row()
+        .await?;
+    Ok(row.and_then(|r| r.get::<i32, _>(0)) == Some(1))
+}
+
+/// Shares you hold yourself in a bot's account (`trd.vManualHolding`): the latest row of each stock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holding {
+    pub symbol: String,
+    pub qty: rust_decimal::Decimal,
+    pub marked_by: String,
+    pub note: Option<String>,
+    pub marked_utc: DateTime<Utc>,
+}
+
+/// The shares marked as yours in the account now, by symbol. A stock whose latest row says none is left out.
+pub async fn holdings(c: &mut Client, account_id: u128) -> Result<Vec<Holding>, StoreError> {
+    let rows = c
+        .query(
+            "SELECT i.Symbol, h.Qty, h.MarkedBy, h.Note, h.CreatedUtc
+             FROM trd.vManualHolding AS h
+             JOIN ref.Instrument AS i ON i.InstrumentId = h.InstrumentId
+             WHERE h.AccountId = @P1 AND h.Qty > 0
+             ORDER BY i.Symbol;",
+            &[&Uuid::from_u128(account_id)],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(Holding {
+                symbol: r.get::<&str, _>(0).unwrap_or_default().to_string(),
+                qty: r
+                    .get::<rust_decimal::Decimal, _>(1)
+                    .ok_or(StoreError::Shape("Qty"))?,
+                marked_by: r.get::<&str, _>(2).unwrap_or_default().to_string(),
+                note: r.get::<&str, _>(3).map(str::to_string),
+                marked_utc: r
+                    .get::<chrono::NaiveDateTime, _>(4)
+                    .ok_or(StoreError::Shape("CreatedUtc"))?
+                    .and_utc(),
+            })
+        })
+        .collect()
+}
+
+/// You mark `qty` shares of a stock as yours in the account (zero: none any more): one more row, with the audit
+/// row, in one transaction. False, writing nothing, when no US stock has that symbol.
+pub async fn mark_holding(
+    c: &mut Client,
+    account_id: u128,
+    env: &str,
+    symbol: &str,
+    qty: rust_decimal::Decimal,
+    note: Option<&str>,
+    by: &str,
+) -> Result<bool, StoreError> {
+    let note = note.map(cut);
+    let row = c
+        .query(
+            "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
+             DECLARE @i UNIQUEIDENTIFIER = (SELECT TOP (1) InstrumentId FROM ref.Instrument
+                 WHERE Symbol = @P3 AND Currency = 'USD' ORDER BY InstrumentId);
+             IF @i IS NOT NULL
+             BEGIN
+                 DECLARE @h UNIQUEIDENTIFIER = NEWID();
+                 INSERT trd.ManualHolding (ManualHoldingId, AccountId, Env, InstrumentId, Qty, MarkedBy, Note)
+                     VALUES (@h, @P1, @P2, @i, @P4, @P6, @P5);
+                 DECLARE @d NVARCHAR(MAX) = (SELECT @P6 AS username, @P3 AS symbol,
+                     CAST(@P4 AS VARCHAR(40)) AS qty, @P5 AS note FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+                 EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'SHARES_MARKED_YOURS', @Env = @P2,
+                     @EntityType = 'ManualHolding', @EntityId = @h, @DetailsJson = @d;
+             END;
+             COMMIT TRANSACTION;
+             SELECT CASE WHEN @i IS NULL THEN 0 ELSE 1 END;",
+            &[
+                &Uuid::from_u128(account_id),
+                &env,
+                &symbol,
+                &qty,
+                &note.as_deref(),
+                &by,
+            ],
+        )
+        .await?
+        .into_row()
+        .await?;
+    Ok(row.and_then(|r| r.get::<i32, _>(0)) == Some(1))
+}
