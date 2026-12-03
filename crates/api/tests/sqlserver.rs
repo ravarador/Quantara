@@ -2912,7 +2912,7 @@ async fn the_reconciliation_screen_on_real_rows_as_the_service() {
            '00000000-0000-0000-0001-000000000001', N'10 shares', N'8 shares');",
     )
     .await;
-    let (_st, app) = with_user(&db).await;
+    let (st, app) = with_user(&db).await;
     let c = signed_in(&app).await;
     const BASE: &str = "/api/v1/env/paper/reconciliation";
     let post = |path: &'static str, body: serde_json::Value| {
@@ -3056,6 +3056,50 @@ async fn the_reconciliation_screen_on_real_rows_as_the_service() {
         .get(0)
         .unwrap();
     assert_eq!(n, 22, "two rows, each with its audit row");
+
+    // What the trading day carries out in memory is audited here, as the service, before the day hears of it.
+    let mut day = st.desks.paper.listen();
+    st.desks.paper.publish(api::recon::DeskState {
+        running: true,
+        blocked_by_your_orders: vec!["AAPL".into()],
+        ..Default::default()
+    });
+    for (path, body) in [
+        ("/cash", json!({ "pin": PIN })),
+        (
+            "/order-block/clear",
+            json!({ "pin": PIN, "symbol": "AAPL" }),
+        ),
+        ("/resume", json!({ "pin": PIN })),
+    ] {
+        let a = post(path, body).await;
+        assert_eq!(a.status, StatusCode::OK, "{path}: {}", a.text);
+        assert!(day.try_recv().is_ok(), "{path}");
+    }
+    let rows = admin
+        .query(
+            "SELECT Action + ':' + ISNULL(JSON_VALUE(DetailsJson, '$.symbol'), '-') FROM ops.AuditLog
+             WHERE EntityType = 'Reconciliation' AND Actor = 'USER' AND Env = 'PAPER'
+               AND JSON_VALUE(DetailsJson, '$.username') = @P1 ORDER BY Seq;",
+            &[&USER],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "RECON_CASH_TAKEN:-",
+            "ORDER_BLOCK_CLEARED:AAPL",
+            "RECON_RESUMED:-"
+        ]
+    );
     let (bad, _) = store::tables::verify_audit_chain(&mut admin).await.unwrap();
     assert_eq!(bad, None);
     drop(admin);

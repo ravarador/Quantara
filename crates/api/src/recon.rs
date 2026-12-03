@@ -7,7 +7,8 @@
 //! The database keeps the checks, the differences and your shares; the trading day keeps the rest in memory. A
 //! [`DeskLink`] joins the two: the routes send the day an [`Ask`], as they tell it about a halt, and the day
 //! publishes its [`DeskState`]. Asking for a check needs no PIN, because it only reads IBKR. Everything else takes
-//! the PIN: each lets the bot trade again or changes what it believes it owns.
+//! the PIN: each lets the bot trade again or changes what it believes it owns. Each of those is audited here,
+//! where you did it, before the day hears of it.
 //!
 //! The blueprint names the screen and what is resolved on it; the routes and their shapes are this build's own.
 
@@ -55,6 +56,9 @@ pub struct DeskState {
     pub running: bool,
     /// Sorted.
     pub blocked_by_your_orders: Vec<String>,
+    /// The bot waits for you because a check found a difference.
+    pub mismatch: bool,
+    /// The bot waits for you because a check found a position or a fill no order of its own explains.
     pub unexpected: bool,
 }
 
@@ -201,6 +205,7 @@ fn view_of(env: Env, state: DeskState, snap: Option<ReconSnapshot>) -> Reconcili
         env,
         account,
         running: state.running,
+        mismatch: state.mismatch,
         unexpected: state.unexpected,
         blocked_by_your_orders: state.blocked_by_your_orders,
         differences,
@@ -346,6 +351,12 @@ pub async fn take_cash<B: Backend>(
 ) -> Result<Json<ReconciliationView>, ApiError> {
     let (env, l) = link(&st, &env)?;
     let u = require_pin(&st, &a, req.pin).await?;
+    if !l.state().running {
+        return Err(not_running(env));
+    }
+    st.backend
+        .recon_action(env, "RECON_CASH_TAKEN", &u.username, None)
+        .await?;
     if !l.ask(Ask::TakeCash { by: u.username }) {
         return Err(not_running(env));
     }
@@ -369,6 +380,9 @@ pub async fn clear_order_block<B: Backend>(
             not_running(env)
         });
     }
+    st.backend
+        .recon_action(env, "ORDER_BLOCK_CLEARED", &u.username, Some(&symbol))
+        .await?;
     if !l.ask(Ask::ClearOrderBlock {
         symbol,
         by: u.username,
@@ -378,8 +392,8 @@ pub async fn clear_order_block<B: Backend>(
     answer(&st, env, l).await
 }
 
-/// `POST /api/v1/env/{env}/reconciliation/resume`: the position nobody explained is settled, so the account may
-/// trade again. Open differences still hold its entries back.
+/// `POST /api/v1/env/{env}/reconciliation/resume`: what a check found is settled, so the bot may run again. If
+/// IBKR still shows it, the next check stops the bot again.
 pub async fn resume<B: Backend>(
     State(st): State<Api<B>>,
     a: Authed,
@@ -388,6 +402,12 @@ pub async fn resume<B: Backend>(
 ) -> Result<Json<ReconciliationView>, ApiError> {
     let (env, l) = link(&st, &env)?;
     let u = require_pin(&st, &a, req.pin).await?;
+    if !l.state().running {
+        return Err(not_running(env));
+    }
+    st.backend
+        .recon_action(env, "RECON_RESUMED", &u.username, None)
+        .await?;
     if !l.ask(Ask::Resume { by: u.username }) {
         return Err(not_running(env));
     }
@@ -407,6 +427,7 @@ mod tests {
         let up = DeskState {
             running: true,
             blocked_by_your_orders: vec!["AAPL".into()],
+            mismatch: false,
             unexpected: true,
         };
         l.publish(up.clone());

@@ -2004,7 +2004,9 @@ pub struct ReconciliationView {
     pub account: Option<ReconAccount>,
     /// Whether the environment's trading day is running: without it nothing can be checked against IBKR.
     pub running: bool,
-    /// Whether the account is suspended for a position or a fill no order of the bot explains.
+    /// Whether the bot waits for you because a check found a difference.
+    pub mismatch: bool,
+    /// Whether the bot waits for you because a check found a position or a fill no order of its own explains.
     pub unexpected: bool,
     /// The stocks whose entries wait because IBKR holds an order of yours for them.
     pub blocked_by_your_orders: Vec<String>,

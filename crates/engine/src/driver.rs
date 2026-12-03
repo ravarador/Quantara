@@ -67,8 +67,9 @@ pub enum Input {
     TakeCash(String),
     /// You cleared the block an order of yours put on this stock's entries, and who did.
     ClearOrderBlock(domain::Symbol, String),
-    /// You dealt with the position the bot didn't open, so its entries may go again.
-    ResolveUnexpected,
+    /// You dealt with what a reconciliation found, a difference or a position the bot didn't open, so the bot
+    /// may run again: the reconciliation screen's "Resume".
+    ResumeReconciled,
 }
 
 /// The time, as the engine takes it: the wall clock and a monotonic one.
@@ -206,12 +207,15 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                     Input::ClearOrderBlock(s, by) => {
                         engine.clear_order_block(&s, &by);
                     }
-                    Input::ResolveUnexpected => {
+                    Input::ResumeReconciled => {
                         // Paused to Running; with another trigger still raised it stays where it is. If IBKR
-                        // still shows the position, the next check raises the trigger again.
-                        if engine.resolve(Trigger::Unexpected, now, mono).await.is_ok() {
-                            let _ = engine.resume(now);
+                        // still shows what raised one, the next check raises it again.
+                        for t in [Trigger::ReconMismatch, Trigger::Unexpected] {
+                            if engine.bot().triggers().contains(&t) {
+                                let _ = engine.resolve(t, now, mono).await;
+                            }
                         }
+                        let _ = engine.resume(now);
                         engine.ask_for_check();
                     }
                 }

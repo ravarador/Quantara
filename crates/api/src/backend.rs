@@ -321,6 +321,15 @@ pub trait Backend: Send + Sync + 'static {
         note: Option<&str>,
         username: &str,
     ) -> impl Future<Output = Res<HoldingMarked>> + Send;
+    /// What you did on the reconciliation screen that the trading day carries out in memory: its audit row.
+    /// `symbol` for a cleared order block.
+    fn recon_action(
+        &self,
+        env: Env,
+        action: &'static str,
+        username: &str,
+        symbol: Option<&str>,
+    ) -> impl Future<Output = Res<()>> + Send;
     /// The Telegram chat you connected, if any.
     fn telegram_chat(&self) -> impl Future<Output = Res<Option<TelegramChat>>> + Send;
     /// Connects a chat, or forgets it with `None`, with its audit row.
@@ -340,6 +349,14 @@ pub struct ReconSnapshot {
     /// Oldest first.
     pub open: Vec<store::recon::OpenDiff>,
     pub holdings: Vec<store::recon::Holding>,
+}
+
+/// The details of a reconciliation screen action's audit row.
+pub fn recon_details(username: &str, symbol: Option<&str>) -> serde_json::Value {
+    match symbol {
+        Some(s) => serde_json::json!({ "username": username, "via": "dashboard", "symbol": s }),
+        None => serde_json::json!({ "username": username, "via": "dashboard" }),
+    }
 }
 
 /// What marking shares as yours came to.
@@ -2499,6 +2516,23 @@ impl Backend for MemoryBackend {
             event.entity_type = Some("ManualHolding".into());
             push_event(m, event, Some(username));
             Ok(HoldingMarked::Done)
+        })
+    }
+
+    async fn recon_action(
+        &self,
+        env: Env,
+        action: &'static str,
+        username: &str,
+        symbol: Option<&str>,
+    ) -> Res<()> {
+        self.with(|m| {
+            let mut event = ops::audit::Event::new(ops::audit::Actor::User, action)
+                .details(&recon_details(username, symbol))
+                .env(audit_env(env));
+            event.entity_type = Some("Reconciliation".into());
+            push_event(m, event, Some(username));
+            Ok(())
         })
     }
 

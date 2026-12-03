@@ -89,6 +89,7 @@ fn running(blocked: &[&str], unexpected: bool) -> DeskState {
     DeskState {
         running: true,
         blocked_by_your_orders: blocked.iter().map(|s| s.to_string()).collect(),
+        mismatch: !unexpected,
         unexpected,
     }
 }
@@ -168,7 +169,7 @@ async fn paper_and_live_have_a_screen_and_virtual_has_none() {
     assert_eq!(
         a.json,
         json!({
-            "env": "paper", "account": null, "running": false, "unexpected": false,
+            "env": "paper", "account": null, "running": false, "mismatch": false, "unexpected": false,
             "blockedByYourOrders": [], "differences": [], "holdings": [], "checks": []
         })
     );
@@ -228,6 +229,7 @@ async fn paper_and_live_have_a_screen_and_virtual_has_none() {
     let a = get("paper").await;
     assert_eq!(a.json["running"], true);
     assert_eq!(a.json["unexpected"], true);
+    assert_eq!(a.json["mismatch"], false);
     assert_eq!(a.json["blockedByYourOrders"], json!(["AAPL", "NVDA"]));
     let a = get("live").await;
     assert_eq!(a.json["running"], false);
@@ -645,14 +647,56 @@ async fn cash_an_order_block_and_resuming_take_the_pin_and_a_day_that_runs() {
     );
     assert!(day.try_recv().is_err());
 
-    // None of these writes an audit row here: the day's engine writes its own when it acts.
-    let rows = b.0.lock().unwrap().audit.clone();
+    // Each is audited here, where you did it, once; a refused one isn't.
+    {
+        let m = b.0.lock().unwrap();
+        let ours: Vec<(&str, Value)> = m
+            .chain
+            .iter()
+            .filter(|r| r.event.entity_type.as_deref() == Some("Reconciliation"))
+            .map(|r| {
+                (
+                    r.event.action.as_str(),
+                    serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ours,
+            vec![
+                (
+                    "RECON_CASH_TAKEN",
+                    json!({ "username": USER, "via": "dashboard" })
+                ),
+                (
+                    "RECON_RESUMED",
+                    json!({ "username": USER, "via": "dashboard" })
+                ),
+                (
+                    "ORDER_BLOCK_CLEARED",
+                    json!({ "username": USER, "via": "dashboard", "symbol": "AAPL" })
+                ),
+            ]
+        );
+        assert!(
+            m.chain
+                .iter()
+                .filter(|r| r.event.entity_type.as_deref() == Some("Reconciliation"))
+                .all(|r| r.event.actor == ops::audit::Actor::User
+                    && r.event.env == Some(ops::health::Env::Paper))
+        );
+    }
 
+    // With the database away it is refused whole: nothing is asked of the day.
+    b.0.lock().unwrap().down = Some(BackendError::Unavailable("gone".into()));
+    let a = post(&app, &cookie, "/cash", json!({ "pin": PIN })).await;
     assert!(
-        rows.iter()
-            .all(|(a, _)| !a.contains("RECON") && !a.contains("CASH") && !a.contains("BLOCK")),
-        "{rows:?}"
+        a.is(StatusCode::SERVICE_UNAVAILABLE, "DB_UNAVAILABLE"),
+        "{}",
+        a.text
     );
+    assert!(day.try_recv().is_err());
+    b.0.lock().unwrap().down = None;
 
     // Five wrong PINs lock these like every PIN action.
     for _ in 0..5 {

@@ -275,6 +275,25 @@ pub async fn resolve(
     Ok(row.and_then(|r| r.get::<i32, _>(0)) == Some(1))
 }
 
+/// Something you did on the reconciliation screen that the trading day carries out in memory: taking IBKR's cash
+/// figure (`RECON_CASH_TAKEN`), clearing the block an order of yours put on a stock (`ORDER_BLOCK_CLEARED`), or
+/// letting the bot run again (`RECON_RESUMED`). One audit row, by `USER`.
+pub async fn audit_action(
+    c: &mut Client,
+    env: &str,
+    action: &str,
+    details_json: &str,
+) -> Result<(), StoreError> {
+    c.execute(
+        "SET NOCOUNT ON; SET XACT_ABORT ON;
+         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = @P2, @Env = @P1, @EntityType = 'Reconciliation',
+             @DetailsJson = @P3;",
+        &[&env, &action, &details_json],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Shares you hold yourself in a bot's account (`trd.vManualHolding`): the latest row of each stock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holding {
