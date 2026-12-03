@@ -210,6 +210,11 @@ TBOOK = "apps/tradingd/src/book.rs"
 SBOOK = "crates/store/src/book.rs"
 SBORD = "crates/store/src/broker_order.rs"
 TLOG = "apps/tradingd/src/broker_log.rs"
+TPAP = "apps/tradingd/src/paper.rs"
+TPSQL = "apps/tradingd/src/paper_sql.rs"
+PRUN_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--lib", "--test", "paper_run"]
+PSQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "paper_books", "--", "--include-ignored", "the_paper_day_reads"]
+PSHARE_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "day", "a_paper_day_beside"]
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
@@ -1267,7 +1272,7 @@ CASES = {
         case("S17 a taken port not refused", [(TD, "                return Err(Refusal::Listen(m));", "                return Err(Refusal::Install(m));")], TRADINGD_TEST),
         case("S18 the API left running after a stop", [(TD, "    if let Some(server) = server {\n        server.stop().await;\n    }\n", "    std::mem::forget(server);\n")], TRADINGD_TEST),
         case("S19 the API without the Host allowlist", [(TD, "api::router(state.clone(), true)", "api::router(state.clone(), false)")], TRADINGD_TEST),
-        case("S20 a good heartbeat reported as degraded", [(TD, "                _ => ops::health::Status::Healthy,\n", "                _ => ops::health::Status::Degraded(\"planted\".into()),\n")], TRADINGD_TEST),
+        case("S20 a good heartbeat reported as degraded", [(TD, "            _ => ops::health::Status::Healthy,\n", "            _ => ops::health::Status::Degraded(\"planted\".into()),\n")], TRADINGD_TEST),
         # The Disk check in the service, and the heartbeat's environments (B43 part 3).
         case('TDK1 an unreadable disk stops the check', [(TD, '            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {', '            Ok(Err(e)) if e.kind() != std::io::ErrorKind::Unsupported => {')], DISK_TEST, expect='the_disk_check_follows'),
         case('TDK2 a disk nothing measures checked forever', [(TD, '"the Disk check isn\'t measured here");\n                return;\n', '"the Disk check isn\'t measured here");\n')], DISK_TEST, expect='where_nothing_measures'),
@@ -1884,6 +1889,52 @@ CASES = {
         case("PL19 the simulator's row names another simulator version", [(TLOG, '            version: rows::SIM_MODEL.into(),', '            version: "other".into(),')], PB_TEST),
         case("PL20 the simulator's prediction is left out of its row", [(TLOG, '                .map(|(p, b)| (filled(p), basis_name(b).to_string())),', '                .map(|(p, b)| (filled(p), basis_name(b).to_string()))\n                .filter(|_| false),')], PB_TEST),
         case("PL21 a check is reported a second late", [(EENG, '        self.rounds.push(Checked {\n            at: self.now,', '        self.rounds.push(Checked {\n            at: self.now + chrono::TimeDelta::seconds(1),')], PY_TEST),
+    ],
+    "paper-service": [
+        case("PS1 Paper runs on delayed prices", [(TPAP, '    if deps.settings.hub.allow_delayed {', '    if false {')], PRUN_TEST),
+        case("PS2 a Gateway away before the hours is reported down", [(TPAP, '                    Status::Degraded(format!("{text} (outside market hours)"))', '                    Status::Down(text)')], PRUN_TEST),
+        case("PS3 the order session is tried again without backing off", [(TPAP, '        backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);', '        backoff = backoff.min(CONNECT_BACKOFF_MAX);')], PRUN_TEST),
+        case("PS4 an account with books starts from empty ones", [(TPAP, '    let made = if loaded.saved.cash.is_empty() {', '    let made = if true {')], PRUN_TEST),
+        case("PS5 a refusal leaves the account's check healthy", [(TPAP, '            Status::Down(format!("{what}: {detail}")),', '            Status::Healthy,')], PRUN_TEST),
+        case("PS6 orders aren't written down before they leave", [(TPAP, '    let venue = BrokerVenue::new(settings.account, adapter.clone())\n        .with_journal(deps.store.journal(setup.account_id, setup.bot_id));', '    let venue = BrokerVenue::new(settings.account, adapter.clone());')], PRUN_TEST),
+        case("PS7 a restart's books begin as new", [(TPAP, '                    let books = Books::resumed(setup.bot_id, started, ENGINE_VERSION, &e, &rebuilt);', '                    let books = Books::new(setup.bot_id, started, ENGINE_VERSION);')], PRUN_TEST),
+        case("PS8 the checks are saved as Virtual's", [(TPAP, '        runs: RunLog::new(setup.account_id, rows::Env::Paper, started, &loaded.diffs),', '        runs: RunLog::new(setup.account_id, rows::Env::Virtual, started, &loaded.diffs),')], PRUN_TEST),
+        case("PS9 the engine's own audit rows are left out", [(TPAP, '            .filter(|r| engines_own(r))', '            .filter(|r| !engines_own(r))')], PRUN_TEST),
+        case("PS10 the reconciliation is reported under Virtual", [(TPAP, '            notify.health(Check::Reconciled(HealthEnv::Paper), status);', '            notify.health(Check::Reconciled(HealthEnv::Virtual), status);')], PRUN_TEST),
+        case("PS11 the reconciliation is reported at every step", [(TPAP, '            && self.reconciled_at != Some(at)', '            && at != Millis::MAX')], PRUN_TEST),
+        case("PS12 the AI's calls aren't saved", [(TPAP, '            let _ = out.send(Output::Call(c.clone()));', '            let _ = c;')], PRUN_TEST),
+        case("PS13 the checks aren't saved", [(TPAP, '            let _ = out.send(Output::Run(Box::new(run)));', '            let _ = run;')], PRUN_TEST),
+        case("PS14 the simulator's rows are saved as Live's", [(TPAP, '        for row in shadow_rows(rows::Env::Paper, epoch, &e.take_shadow(last)) {', '        for row in shadow_rows(rows::Env::Live, epoch, &e.take_shadow(last)) {')], PRUN_TEST),
+        case("PS15 the bot's state is always saved as running", [(TPAP, '                    .bot_status(bot, s.db_name())', '                    .bot_status(bot, "RUNNING")')], PRUN_TEST),
+        case("PS16 the stop saves the bot as running", [(TPAP, '            .bot_status(setup.bot_id, engine.bot().state().db_name()),', '            .bot_status(setup.bot_id, "RUNNING"),')], PRUN_TEST),
+        case("PS17 Paper's alerts are raised under Virtual", [(TPAP, '    notify.event_for(HealthEnv::Paper, key, text);', '    notify.event_for(HealthEnv::Virtual, key, text);')], PRUN_TEST),
+        case("PS18 the summary goes out under Virtual's key", [(TPAP, '            tell(notify, "summary.paper", &r.summary);', '            tell(notify, "summary.virtual", &r.summary);')], PRUN_TEST),
+        case("PS19 every refused row raises an alert", [(TPAP, '                if !*refusal_told {', '                if true {')], PRUN_TEST),
+        case("PS20 a row is dropped while the database is away", [(TPAP, '                        "the Paper day\'s rows wait for the database"\n                    );\n                }\n                return;', '                        "the Paper day\'s rows wait for the database"\n                    );\n                }\n                pending.pop_front();')], PRUN_TEST),
+        case("PS21 a Gateway that can only exit is reported down", [(TPAP, '        Status::Degraded(why)', '        Status::Down(why)')], PRUN_TEST),
+        case("PS22 the engine isn't told its Gateway's health", [(TPAP, '            .send(Input::Report(Check::Gateway(HealthEnv::Paper), status))', '            .send(Input::Report(Check::Gateway(HealthEnv::Virtual), status))')], PRUN_TEST),
+        case("PS23 the account's check is never reported", [(TPAP, '            && at.elapsed() <= ACCOUNT_QUIET', '            && at.elapsed() > ACCOUNT_QUIET')], PRUN_TEST),
+        case("PS24 the engine isn't shut down at the stop", [(TPAP, '    engine.shutdown(now());', '    let _ = now();')], PRUN_TEST),
+        case("PS25 a delayed price is copied to Paper", [(TDD, '            if !delayed && let Err(mpsc::error::TrySendError::Full(_)) = also.try_send(i.clone()) {', '            if let Err(mpsc::error::TrySendError::Full(_)) = also.try_send(i.clone()) {')], PRUN_TEST),
+        case("PS26 the inputs Paper didn't take aren't counted", [(TDD, '                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);', '                    .fetch_add(0, std::sync::atomic::Ordering::Relaxed);')], PRUN_TEST),
+        case("PS27 Paper's stocks get no line", [(TDD, '        all.extend(b.borrow_and_update().iter().cloned());', '        let _ = b.borrow_and_update();')], PSHARE_TEST),
+        case("PS28 the stop doesn't wait for the Paper day", [(TDD, '        && tokio::time::timeout(STOP_GRACE * 3, p).await.is_err()', '        && tokio::time::timeout(Duration::ZERO, p).await.is_err()')], PSHARE_TEST),
+        case("PS29 the market data session isn't shared", [(TDD, '                feed: feed_rx.clone(),', '                feed: watch::channel(None).1,')], PSHARE_TEST),
+        case("PS30 Paper's orders go to the data session", [(TD, '            client_id: config.ibkr.paper.order_client_id,', '            client_id: config.ibkr.paper.data_client_id.unwrap_or(0),')], PRUN_TEST),
+        case("PS31 the Paper day is wired with its Gateway off", [(TD, '        paper: config.ibkr.paper.enabled.then(|| PaperWiring {', '        paper: true.then(|| PaperWiring {')], PRUN_TEST),
+        case("PS32 the Paper store reads Virtual's limits", [(TPSQL, '        let snapshot = store::limits::snapshot(&mut c, ENV).await.map_err(text)?;', '        let snapshot = store::limits::snapshot(&mut c, "VIRTUAL").await.map_err(text)?;')], PSQL_TEST),
+        case("PS33 a Paper account is given capital of its own", [(TPSQL, '            starting_cad: Decimal::ZERO,', '            starting_cad: Decimal::ONE,')], PSQL_TEST),
+        case("PS34 a start reads Virtual's books", [(TPSQL, '        let saved = rows::load_in(&mut c, rows::Env::Paper, account)', '        let saved = rows::load_in(&mut c, rows::Env::Virtual, account)')], PSQL_TEST),
+        case("PS35 a start reads Virtual's open orders", [(TPSQL, '        let open = rows::open_orders(&mut c, rows::Env::Paper, account)', '        let open = rows::open_orders(&mut c, rows::Env::Virtual, account)')], PSQL_TEST),
+        case("PS36 a start reads Virtual's differences", [(TPSQL, '        let diffs = store::recon::open_diffs(&mut c, account, ENV)', '        let diffs = store::recon::open_diffs(&mut c, account, "VIRTUAL")')], PSQL_TEST),
+        case("PS37 the books are saved as Virtual's", [(TPSQL, '        rows::save_in(&mut c, rows::Env::Paper, account, bot, step)', '        rows::save_in(&mut c, rows::Env::Virtual, account, bot, step)')], PSQL_TEST),
+        case("PS38 the journal writes in Virtual's rows", [(TPSQL, '            env: rows::Env::Paper,\n            account,', '            env: rows::Env::Virtual,\n            account,')], PSQL_TEST),
+        case("PS39 an AI call saved twice is an error", [(TPSQL, '            Err(e) if e.code().is_some_and(|n| DUPLICATE.contains(&n)) => Ok(()),', '            Err(e) if e.code().is_some_and(|n| DUPLICATE.contains(&n)) && false => Ok(()),')], PSQL_TEST),
+        case("PS40 Paper's events are saved without their environment", [(TPSQL, '        store::tables::record_event(&mut c, event, Some(ENV), Some(details))', '        store::tables::record_event(&mut c, event, None, Some(details))')], PSQL_TEST),
+        case("PS41 a refused row is retried for ever", [(TPSQL, '        Some(_) => BookError::Refused(text(e)),', '        Some(_) => BookError::Away(text(e)),')], PSQL_TEST),
+        case("PS42 the Paper store reads Virtual's approvals", [(TDS, '            env: crate::paper::ENV,', '            env: ENV,')], PSQL_TEST),
+        case("PS43 any Paper account is taken for the one named", [(SACC, "             WHERE a.Env = 'PAPER' AND a.BrokerAccountCode = @P1", "             WHERE a.Env = 'PAPER' AND @P1 = @P1")], PSQL_TEST),
+        case("PS44 the order numbers are saved for another account", [(TPSQL, '            account_code: self.account_code.clone(),\n            client_id: self.client_id,', '            account_code: "DU0000009".into(),\n            client_id: self.client_id,')], PSQL_TEST, same="the numbers are saved and read back through the same session, so the test can't tell which code it names"),
     ],
     "paper-restart": [
         case("PR1 a single order is sent without being written down", [(EDESK, '        let placed = match self.commit().await {', '        let placed = match Ok::<(), String>(()) {')], PD_TEST),
