@@ -123,6 +123,7 @@ XOUT = "crates/execution/src/outbox.rs"
 XFLT = "crates/execution/src/fault.rs"
 PORTS = "crates/ports/src/lib.rs"
 XLED = "crates/execution/src/ledger.rs"
+LC_TEST = ["cargo", "test", "-q", "-p", "execution", "--lib", "ledger"]
 # The ledger's own tests: its unit tests, worked examples, the ledger property and the five synthetic days.
 XLED_TEST = EXEC_TEST + ["--lib", "--test", "ledger", "--test", "ledger_props", "--test", "ledger_days"]
 
@@ -1828,6 +1829,22 @@ CASES = {
         case('EA11 the performance window one trade longer', [(EPR, '        if v.len() < PERFORMANCE_WINDOW {', '        if v.len() <= PERFORMANCE_WINDOW {')], ENGINE_TEST),
         case('EA12 NO_TRADE shown as NO_TRADE_V1', [(EENG, '            if code == ai::catalogue::NO_TRADE {\n                return code.to_string();', '            if false {\n                return code.to_string();')], ENGINE_TEST),
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
+    ],
+    # A commission that arrives after its fill (the Paper desk stage, part 1).
+    "late-commission": [
+        case('LC1 a late commission counted twice', [(XLED, '        if self.executions[i].commission > Decimal::ZERO || commission.is_zero() {', '        if commission.is_zero() {')], LC_TEST),
+        case('LC2 a zero commission writes a row', [(XLED, '        if self.executions[i].commission > Decimal::ZERO || commission.is_zero() {', '        if self.executions[i].commission > Decimal::ZERO {')], LC_TEST),
+        case('LC3 a late commission pays money in', [(XLED, '            -commission,\n            EntryKind::Commission,\n            Link::Execution(exec_id.to_string()),', '            commission,\n            EntryKind::Commission,\n            Link::Execution(exec_id.to_string()),')], LC_TEST),
+        case('LC4 the execution keeps no commission', [(XLED, '        self.executions[i].commission = commission;\n', '')], LC_TEST),
+        case("LC5 the trade's fees left as they were", [(XLED, '            t.fees_usd += commission;\n            if let Some(c) = &mut t.closed {', '            if let Some(c) = &mut t.closed {')], LC_TEST),
+        case("LC6 a closed trade's result left as it was", [(XLED, '                c.net_usd -= commission;\n', '')], LC_TEST),
+        case("LC7 a closed trade's CAD result left as it was", [(XLED, '                c.trading_pnl_cad = round4(c.net_usd * c.fx_at_close);\n            }\n        }\n        // The shares still held', '            }\n        }\n        // The shares still held')], LC_TEST),
+        case('LC8 the shares held keep their old cost', [(XLED, '            p.avg_cost = avg;\n            p.acb_cad = acb;', '            p.acb_cad = acb;')], LC_TEST),
+        case('LC9 the shares held keep their old cost base', [(XLED, '            p.avg_cost = avg;\n            p.acb_cad = acb;', '            p.avg_cost = avg;')], LC_TEST),
+        case('LC10 a commission before its fill accepted', [(XLED, "            return Err(LedgerError::Rule(format!(\n                \"execution {exec_id} isn't recorded, so its commission can't be\"\n            )));", "            return Ok(false);")], LC_TEST),
+        case('LC11 a negative commission accepted', [(XLED, '        if usd < Decimal::ZERO {\n            return Err(LedgerError::Rule(format!(\n                "execution {exec_id}: a commission is zero or more (CK_Commission_Amount)"', '        if usd < Decimal::MIN {\n            return Err(LedgerError::Rule(format!(\n                "execution {exec_id}: a commission is zero or more (CK_Commission_Amount)"')], LC_TEST),
+        case('LC12 a late commission kept unrounded', [(XLED, '        let commission = round4(usd);\n        if self.executions[i].commission', '        let commission = usd;\n        if self.executions[i].commission')], LC_TEST),
+        case("LC13 a closed trade's commission changes the next position", [(XLED, '        if self.positions.get(&symbol).map(|p| p.trade) == trade\n', '        if true\n')], LC_TEST, same="the position's numbers are read from the rows, and a closed trade's rows never count towards the next position"),
     ],
     # The shadow simulator and the calibration report (B64).
     "calibration": [

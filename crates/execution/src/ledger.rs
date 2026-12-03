@@ -1380,6 +1380,64 @@ impl<E: BrokerEnv> Ledger<E> {
             Some(note.to_string()),
         )
     }
+
+    /// IBKR's commission for an execution recorded earlier (Doc 8, 8.7): the report comes after its fill, so the
+    /// fill is recorded with no commission and this adds it. The books end as if the commission had come with
+    /// the fill: a COMMISSION row, the trade's fees, a closed trade's net result, and for a buy the cost of the
+    /// shares still held. False when the execution has its commission already, so a report sent twice counts
+    /// once. An execution the ledger doesn't have is refused: the fill is recorded first.
+    pub fn record_commission(
+        &mut self,
+        exec_id: &str,
+        usd: Decimal,
+        at: DateTime<Utc>,
+    ) -> Result<bool, LedgerError> {
+        if usd < Decimal::ZERO {
+            return Err(LedgerError::Rule(format!(
+                "execution {exec_id}: a commission is zero or more (CK_Commission_Amount)"
+            )));
+        }
+        let Some(i) = self.executions.iter().position(|f| f.exec_id == exec_id) else {
+            return Err(LedgerError::Rule(format!(
+                "execution {exec_id} isn't recorded, so its commission can't be"
+            )));
+        };
+        let commission = round4(usd);
+        if self.executions[i].commission > Decimal::ZERO || commission.is_zero() {
+            return Ok(false);
+        }
+        self.push(
+            Currency::Usd,
+            -commission,
+            EntryKind::Commission,
+            Link::Execution(exec_id.to_string()),
+            at,
+            None,
+        )?;
+        self.executions[i].commission = commission;
+        let symbol = self.executions[i].symbol.clone();
+        let trade = self
+            .trades
+            .iter()
+            .position(|t| t.executions.iter().any(|e| e == exec_id));
+        if let Some(t) = trade.and_then(|n| self.trades.get_mut(n)) {
+            t.fees_usd += commission;
+            if let Some(c) = &mut t.closed {
+                c.net_usd -= commission;
+                c.trading_pnl_cad = round4(c.net_usd * c.fx_at_close);
+            }
+        }
+        // The shares still held from that trade cost more now. Their numbers come from the rows, as the check
+        // computes them, so the two can't differ by a rounding.
+        if self.positions.get(&symbol).map(|p| p.trade) == trade
+            && let Some((_, avg, acb)) = self.recompute().positions.get(&symbol).copied()
+            && let Some(p) = self.positions.get_mut(&symbol)
+        {
+            p.avg_cost = avg;
+            p.acb_cad = acb;
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -1431,6 +1489,174 @@ mod tests {
     fn found(l: &Ledger<Virtual>, what: &str) {
         let wrong = l.check().unwrap_err();
         assert!(wrong.iter().any(|w| w.contains(what)), "{wrong:?}");
+    }
+
+    /// A Paper account with USD 5,000 that IBKR reported, and fills that come without their commission.
+    fn paper() -> Ledger<domain::Paper> {
+        let mut l = Ledger::<domain::Paper>::new();
+        l.broker_sync(Currency::Usd, d("5000"), "IBKR's balance", at(0))
+            .unwrap();
+        l
+    }
+
+    fn bare(id: &str, side: Side, qty: &str, price: &str, commission: &str) -> Fill {
+        let why = match side {
+            Side::Buy => Why::Entry(EntryContext::default()),
+            Side::Sell => Why::Exit(ExitReason::Signal),
+        };
+        Fill {
+            price: d(price),
+            commission: d(commission),
+            ..fill(id, side, qty, why)
+        }
+    }
+
+    /// The books that matter: cash, positions and the journal.
+    fn books<E: EnvKind>(
+        l: &Ledger<E>,
+    ) -> (Decimal, Decimal, Vec<Position>, Vec<Trade>, Vec<Fill>) {
+        (
+            l.cash(Currency::Cad),
+            l.cash(Currency::Usd),
+            l.positions().values().cloned().collect(),
+            l.trades().to_vec(),
+            l.executions().to_vec(),
+        )
+    }
+
+    #[test]
+    fn a_commission_after_its_fill_costs_what_one_with_the_fill_does() {
+        let aapl = Symbol::new("AAPL").unwrap();
+        let mut l = paper();
+        l.record_fill(bare("E-1", Side::Buy, "10", "100", "0"))
+            .unwrap();
+        assert_eq!(l.cash(Currency::Usd), d("4000"));
+        assert_eq!(l.position(&aapl).unwrap().avg_cost, d("100"));
+        assert!(l.record_commission("E-1", d("1"), at(1)).unwrap());
+        // 5,000 - 1,000 - 1 = 3,999. The 10 shares cost 1,001: 100.10 each, and 1,001 x 1.30 = 1,301.30 CAD.
+        assert_eq!(l.cash(Currency::Usd), d("3999"));
+        let p = l.position(&aapl).unwrap();
+        assert_eq!(
+            (p.qty, p.avg_cost, p.acb_cad),
+            (d("10"), d("100.1"), d("1301.3"))
+        );
+        assert_eq!(l.trades()[0].fees_usd, d("1"));
+        assert_eq!(l.executions()[0].commission, d("1"));
+        l.check().unwrap();
+
+        // The same books as when the commission comes with the fill.
+        let mut with = paper();
+        with.record_fill(bare("E-1", Side::Buy, "10", "100", "1"))
+            .unwrap();
+        assert_eq!(books(&l), books(&with));
+
+        // The report again, or another figure for the same execution: counted once.
+        assert!(!l.record_commission("E-1", d("1"), at(2)).unwrap());
+        assert!(!l.record_commission("E-1", d("7"), at(2)).unwrap());
+        assert_eq!(books(&l), books(&with));
+        assert_eq!(
+            l.entries()
+                .iter()
+                .filter(|e| e.kind == EntryKind::Commission)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_late_commission_after_part_was_sold_and_after_all_was() {
+        let aapl = Symbol::new("AAPL").unwrap();
+        // Buy 10 at 100, sell 4 at 110 with its 0.50 commission, and only then the buy's 1.00.
+        let mut l = paper();
+        l.record_fill(bare("E-1", Side::Buy, "10", "100", "0"))
+            .unwrap();
+        l.record_fill(bare("E-2", Side::Sell, "4", "110", "0.5"))
+            .unwrap();
+        assert!(l.record_commission("E-1", d("1"), at(1)).unwrap());
+        let p = l.position(&aapl).unwrap();
+        // The 6 left still cost 100.10 each; their cost base is 60% of 1,301.30 CAD = 780.78.
+        assert_eq!(
+            (p.qty, p.avg_cost, p.acb_cad),
+            (d("6"), d("100.1"), d("780.78"))
+        );
+        assert_eq!(l.trades()[0].fees_usd, d("1.5"));
+        l.check().unwrap();
+        let mut with = paper();
+        with.record_fill(bare("E-1", Side::Buy, "10", "100", "1"))
+            .unwrap();
+        with.record_fill(bare("E-2", Side::Sell, "4", "110", "0.5"))
+            .unwrap();
+        assert_eq!(books(&l), books(&with));
+
+        // The rest sold at 110 with no commission yet: the trade closes with 100 gross and 1.50 of fees.
+        l.record_fill(bare("E-3", Side::Sell, "6", "110", "0"))
+            .unwrap();
+        let c = l.trades()[0].closed.clone().unwrap();
+        assert_eq!(
+            (c.gross_usd, c.net_usd, c.trading_pnl_cad),
+            (d("100"), d("98.5"), d("128.05"))
+        );
+        // Its commission of 0.60 comes after the close: net 97.90, and 97.90 x 1.30 = 127.27 CAD.
+        assert!(l.record_commission("E-3", d("0.6"), at(3)).unwrap());
+        let c = l.trades()[0].closed.clone().unwrap();
+        assert_eq!(
+            (c.gross_usd, c.net_usd, c.trading_pnl_cad),
+            (d("100"), d("97.9"), d("127.27"))
+        );
+        assert_eq!(l.trades()[0].fees_usd, d("2.1"));
+        assert!(l.position(&aapl).is_none());
+        // 5,000 - 1,000 + 440 + 660 - 1 - 0.5 - 0.6 = 5,097.90.
+        assert_eq!(l.cash(Currency::Usd), d("5097.9"));
+        l.check().unwrap();
+        with.record_fill(bare("E-3", Side::Sell, "6", "110", "0.6"))
+            .unwrap();
+        assert_eq!(books(&l), books(&with));
+    }
+
+    #[test]
+    fn a_late_commission_for_a_closed_trade_leaves_the_next_position_alone() {
+        let aapl = Symbol::new("AAPL").unwrap();
+        let mut l = paper();
+        l.record_fill(bare("E-1", Side::Buy, "10", "100", "0"))
+            .unwrap();
+        l.record_fill(bare("E-2", Side::Sell, "10", "101", "0"))
+            .unwrap();
+        l.record_fill(bare("E-3", Side::Buy, "3", "102", "0.3"))
+            .unwrap();
+        let before = l.position(&aapl).unwrap().clone();
+        assert!(l.record_commission("E-1", d("1"), at(5)).unwrap());
+        assert!(l.record_commission("E-2", d("1"), at(5)).unwrap());
+        assert_eq!(l.position(&aapl).unwrap(), &before);
+        assert_eq!(l.trades()[0].closed.as_ref().unwrap().net_usd, d("8"));
+        assert_eq!(l.trades()[1].fees_usd, d("0.3"));
+        l.check().unwrap();
+    }
+
+    #[test]
+    fn a_commission_the_ledger_cant_take() {
+        let mut l = paper();
+        l.record_fill(bare("E-1", Side::Buy, "10", "100", "0"))
+            .unwrap();
+        let before = books(&l);
+        // Before its fill.
+        let e = l.record_commission("E-9", d("1"), at(1)).unwrap_err();
+        assert!(e.to_string().contains("E-9 isn't recorded"), "{e}");
+        // Money in.
+        let e = l.record_commission("E-1", d("-1"), at(1)).unwrap_err();
+        assert!(e.to_string().contains("zero or more"), "{e}");
+        // Nothing to pay: no row, and a later report with the real figure still counts.
+        assert!(!l.record_commission("E-1", d("0"), at(1)).unwrap());
+        assert_eq!(books(&l), before);
+        assert_eq!(l.entries().len(), 2);
+        assert!(l.record_commission("E-1", d("0.35"), at(2)).unwrap());
+        assert_eq!(l.cash(Currency::Usd), d("3999.65"));
+        // Kept to four decimal places, as the table keeps it.
+        let mut l = paper();
+        l.record_fill(bare("E-1", Side::Buy, "10", "100", "0"))
+            .unwrap();
+        assert!(l.record_commission("E-1", d("0.123449"), at(1)).unwrap());
+        assert_eq!(l.executions()[0].commission, d("0.1234"));
+        l.check().unwrap();
     }
 
     #[test]
