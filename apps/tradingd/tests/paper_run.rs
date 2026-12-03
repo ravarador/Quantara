@@ -8,6 +8,7 @@
 #[path = "../../../crates/engine/tests/standin/mod.rs"]
 mod standin;
 
+use api::recon::{Ask, DeskLink, DeskState};
 use broker_ibkr::adapter::SaveOrderId;
 use broker_ibkr::gateway::Update;
 use calendar::earnings::Release;
@@ -33,12 +34,12 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use store::book::{self as rows, Step};
 use store::broker_order::Before;
-use store::recon::RunRow;
+use store::recon::{OpenDiff, RunRow};
 use store::shadow::ShadowRow;
 use tokio::sync::{mpsc, watch};
 use tradingd::book::before_sending;
 use tradingd::day::{self, AuditRow, BookError, History, Notifier, Reads, Setup, Shared, Watched};
-use tradingd::paper::{self, Deps, Loaded, OrderGateway, PaperEngine, PaperStore};
+use tradingd::paper::{self, Deps, Loaded, Marked, OrderGateway, PaperEngine, PaperStore};
 
 const ACCOUNT: u128 = 0xA2;
 const BOT: u128 = 0xB2;
@@ -176,6 +177,10 @@ struct Rows {
     wrong_positions: bool,
     /// What was tried while the database was away.
     failed: Vec<&'static str>,
+    /// The differences nobody has resolved, as the reconciliation screen leaves them.
+    open_diffs: Vec<OpenDiff>,
+    /// The shares you marked as yours.
+    yours: BTreeMap<String, Decimal>,
 }
 
 struct Memory {
@@ -389,7 +394,8 @@ fn loaded_of(r: &Rows) -> Loaded {
         saved,
         open,
         numbers,
-        diffs: Vec::new(),
+        diffs: r.open_diffs.clone(),
+        yours: r.yours.clone(),
     }
 }
 
@@ -519,6 +525,14 @@ impl PaperStore for Memory {
         Ok(loaded_of(&rows))
     }
 
+    async fn marked(&self, _account: u128) -> Result<Marked, String> {
+        let rows = self.up("marked")?;
+        Ok(Marked {
+            diffs: rows.open_diffs.clone(),
+            yours: rows.yours.clone(),
+        })
+    }
+
     fn journal(&self, _account: u128, _bot: u128) -> MemJournal {
         MemJournal {
             now: self.now.clone(),
@@ -554,6 +568,19 @@ impl PaperStore for Memory {
             ));
         }
         rows.runs.push(run.clone());
+        // Each difference stays open until the reconciliation screen resolves it.
+        for d in &run.diffs {
+            rows.open_diffs.push(OpenDiff {
+                diff_id: d.diff_id,
+                run_id: run.run_id,
+                trigger: run.trigger.clone(),
+                found_utc: run.started_utc,
+                kind: d.kind.clone(),
+                symbol: d.symbol.clone(),
+                expected: d.expected.clone(),
+                actual: d.actual.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -728,6 +755,8 @@ struct World {
     fills: Arc<Mutex<usize>>,
     /// The Virtual day's tasks.
     shared: Vec<tokio::task::JoinHandle<()>>,
+    /// The reconciliation screen's link.
+    desk: DeskLink,
 }
 
 /// One run of the Paper day.
@@ -765,6 +794,7 @@ impl World {
             settings: day::DaySettings::default(),
             fills: Arc::default(),
             shared: Vec::new(),
+            desk: DeskLink::default(),
             now,
             ibkr,
             rows,
@@ -856,6 +886,7 @@ impl World {
             now: self.now.clone(),
             settings: self.settings.clone(),
             account_code: PAPER_ACCOUNT.to_string(),
+            desk: self.desk.clone(),
         };
         let shared = Shared {
             inputs: in_rx,
@@ -1377,6 +1408,7 @@ async fn a_login_that_isnt_the_paper_account_is_refused_and_nothing_trades() {
             now: w.now.clone(),
             settings: w.settings.clone(),
             account_code: "DU9999999".to_string(),
+            desk: w.desk.clone(),
         };
         let shared = Shared {
             inputs: in_rx,
@@ -1737,4 +1769,184 @@ async fn the_shared_inputs_are_copied_to_paper_without_ever_holding_virtual_up()
     fan.send(Input::Skew(2)).await.unwrap();
     assert!(matches!(first.recv().await, Some(Input::Skew(2))));
     assert_eq!(fan.dropped(), 3);
+}
+
+/// What you do on the reconciliation screen reaches the engine that trades the account: a check when you ask,
+/// your shares and the open differences read again, IBKR's cash figure, a cleared order block, and the bot
+/// running again. The screen sees how the day stands, and that none runs once it stopped.
+#[tokio::test(start_paused = true)]
+async fn what_you_do_on_the_reconciliation_screen_reaches_the_paper_engine() {
+    let mut w = World::new();
+    assert_eq!(w.desk.state(), DeskState::default());
+    assert!(!w.desk.ask(Ask::Check), "no day runs yet");
+    let run = w.start();
+    w.until(et(8, 1)).await;
+    let quiet = DeskState {
+        running: true,
+        ..DeskState::default()
+    };
+    assert_eq!(w.desk.state(), quiet);
+    let checks = |w: &World| -> Vec<(String, String, usize)> {
+        w.rows
+            .lock()
+            .unwrap()
+            .runs
+            .iter()
+            .map(|r| (r.trigger.clone(), r.result.clone(), r.diffs.len()))
+            .collect()
+    };
+    let check = |t: &str, r: &str, n: usize| (t.to_string(), r.to_string(), n);
+    assert_eq!(
+        checks(&w),
+        [check("STARTUP", "OK", 0), check("PERIODIC", "OK", 0)]
+    );
+
+    // 50 shares that no order of the bot explains. "Check now" finds them without waiting for the next five
+    // minutes, and the screen shows that the bot waits for you.
+    w.ibkr.with(|b| b.shares = 50.0);
+    assert!(w.desk.ask(Ask::Check));
+    w.until(et(8, 2)).await;
+    assert_eq!(
+        checks(&w)[2..],
+        [check("MANUAL", "OK", 0), check("MANUAL", "MISMATCH", 1)]
+    );
+    let unexpected = DeskState {
+        unexpected: true,
+        ..quiet.clone()
+    };
+    assert_eq!(w.desk.state(), unexpected);
+    let first = {
+        let r = w.rows.lock().unwrap();
+        assert_eq!(r.open_diffs.len(), 1);
+        let d = &r.open_diffs[0];
+        assert_eq!(
+            (d.kind.as_str(), d.symbol.as_deref(), d.actual.as_str()),
+            ("POSITION", Some("AAPL"), "50 shares")
+        );
+        d.diff_id
+    };
+
+    // You resolve the difference without dealing with the shares: the day reads the open ones again, so the
+    // next check writes it down as a new difference instead of taking it for the one it knows.
+    w.rows.lock().unwrap().open_diffs.clear();
+    assert!(w.desk.ask(Ask::Reload));
+    w.until(et(8, 3)).await;
+    assert_eq!(
+        checks(&w)[4..],
+        [check("MANUAL", "OK", 0), check("MANUAL", "MISMATCH", 1)]
+    );
+    {
+        let r = w.rows.lock().unwrap();
+        assert_eq!(r.open_diffs.len(), 1);
+        assert_ne!(r.open_diffs[0].diff_id, first);
+    }
+
+    // You mark the 50 shares as yours and resolve it: the check is clean, and the bot still waits for you.
+    {
+        let mut r = w.rows.lock().unwrap();
+        r.open_diffs.clear();
+        r.yours.insert("AAPL".into(), d("50"));
+    }
+    assert!(w.desk.ask(Ask::Reload));
+    w.until(et(8, 4)).await;
+    assert_eq!(checks(&w)[6..], [check("MANUAL", "OK", 0)]);
+    assert!(w.rows.lock().unwrap().open_diffs.is_empty());
+    assert_eq!(w.desk.state(), unexpected);
+    // "Resume": it runs again, and the check that follows agrees.
+    assert!(w.desk.ask(Ask::Resume { by: "ravni".into() }));
+    w.until(et(8, 5)).await;
+    assert_eq!(w.desk.state(), quiet);
+    assert_eq!(checks(&w)[7..], [check("MANUAL", "OK", 0)]);
+
+    // An order of yours, placed by hand: its stock shows as blocked until the order is gone and you clear it.
+    w.ibkr.with(|b| b.by_hand(900, "AAPL", 10.0, 500.0));
+    assert!(w.desk.ask(Ask::Check));
+    w.until(et(8, 6)).await;
+    assert_eq!(
+        w.desk.state(),
+        DeskState {
+            blocked_by_your_orders: vec!["AAPL".into()],
+            ..quiet.clone()
+        }
+    );
+    w.ibkr.with(|b| b.end(900));
+    assert!(w.desk.ask(Ask::ClearOrderBlock {
+        symbol: "AAPL".into(),
+        by: "ravni".into()
+    }));
+    w.until(et(8, 7)).await;
+    assert_eq!(w.desk.state(), quiet);
+
+    // IBKR's cash is USD 100 above the books in two checks running: a difference, and the bot waits for you.
+    w.ibkr.with(|b| b.usd += d("100"));
+    w.until(et(8, 20)).await;
+    let mismatch = DeskState {
+        mismatch: true,
+        ..quiet.clone()
+    };
+    assert_eq!(w.desk.state(), mismatch);
+    {
+        let r = w.rows.lock().unwrap();
+        assert_eq!(r.open_diffs.len(), 1);
+        assert_eq!(r.open_diffs[0].kind, "CASH");
+    }
+    // "Take IBKR's figure": the books take it and the check is clean. Then "Resume".
+    let before = checks(&w).len();
+    assert!(w.desk.ask(Ask::TakeCash { by: "ravni".into() }));
+    w.until(et(8, 21)).await;
+    assert_eq!(checks(&w)[before..], [check("MANUAL", "OK", 0)]);
+    assert_eq!(w.desk.state(), mismatch, "it waits for you");
+    assert!(w.desk.ask(Ask::Resume { by: "ravni".into() }));
+    w.until(et(8, 22)).await;
+    assert_eq!(w.desk.state(), quiet);
+
+    // The database is away when the screen says something changed: the check still runs, on what the day knows.
+    let before = checks(&w).len();
+    w.rows.lock().unwrap().away_until = Some(et(8, 24));
+    assert!(w.desk.ask(Ask::Reload));
+    w.until(et(8, 26)).await;
+    {
+        let r = w.rows.lock().unwrap();
+        assert!(r.failed.contains(&"marked"), "{:?}", r.failed);
+    }
+    assert_eq!(checks(&w)[before..], [check("MANUAL", "OK", 0)]);
+
+    let engine = w.stop(run).await.expect("the Paper day ran");
+    assert!(engine.bot().triggers().is_empty());
+    assert_eq!(engine.yours().get(&aapl()), Some(&d("50")));
+    assert_eq!(
+        engine.desk().ledger().cash(domain::Currency::Usd),
+        w.ibkr.with(|b| b.usd)
+    );
+    let did = |action: &str| -> Vec<String> {
+        engine
+            .audit()
+            .rows()
+            .iter()
+            .filter(|r| r.event.action == action)
+            .map(|r| r.event.details_json.clone().unwrap_or_default())
+            .collect()
+    };
+    assert_eq!(did("YOUR_SHARES").len(), 1);
+    assert_eq!(did("ORDER_BLOCK_CLEARED").len(), 1);
+    assert!(
+        did("BROKER_SYNC")
+            .iter()
+            .any(|d| d.contains("\"by\":\"ravni\"")),
+        "{:?}",
+        did("BROKER_SYNC")
+    );
+    assert_eq!(did("RESUME").len(), 2);
+    // Once the day has stopped the screen is told that none runs, and nothing can be asked of it.
+    assert_eq!(w.desk.state(), DeskState::default());
+    assert!(!w.desk.ask(Ask::Check));
+
+    // The next start reads your shares with the books, so its first check agrees and nothing waits for you.
+    let before = checks(&w).len();
+    let run = w.start();
+    w.until(et(8, 28)).await;
+    assert_eq!(checks(&w)[before..], [check("STARTUP", "OK", 0)]);
+    assert_eq!(w.desk.state(), quiet);
+    let engine = w.stop(run).await.expect("the Paper day ran");
+    assert_eq!(engine.yours().get(&aapl()), Some(&d("50")));
 }

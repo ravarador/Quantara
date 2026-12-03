@@ -3040,6 +3040,182 @@ async fn reconciliation_runs_and_their_differences_as_the_service() {
     );
     // The connection is still usable, with no transaction left open.
     assert_eq!(count(&mut c, "SELECT @@TRANCOUNT").await, 0);
+
+    // ---- The reconciliation screen ----
+    let acct = recon::screen_account(&mut c, "PAPER")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acct.account_id, ap);
+    assert_eq!(acct.broker_code.as_deref(), Some("DU1234567"));
+    assert!(!acct.name.is_empty());
+    assert!(
+        recon::screen_account(&mut c, "LIVE")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The last checks, newest first, and no more than asked for.
+    let runs = recon::recent_runs(&mut c, ap, "PAPER", 20).await.unwrap();
+    let ours: Vec<_> = runs
+        .iter()
+        .filter(|r| r.run_id == 0xA1 || r.run_id == 0xA2)
+        .collect();
+    assert_eq!(
+        ours.iter()
+            .map(|r| (
+                r.run_id,
+                r.trigger.as_str(),
+                r.result.as_deref(),
+                r.diff_count
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (0xA2, "PERIODIC", Some("MISMATCH"), 3),
+            (0xA1, "STARTUP", Some("OK"), 0)
+        ]
+    );
+    assert_eq!(ours[0].started_utc, at(10));
+    assert_eq!(ours[0].finished_utc, Some(at(16)));
+    assert!(
+        runs.windows(2)
+            .all(|w| w[0].started_utc >= w[1].started_utc)
+    );
+    assert!(runs.iter().all(|r| r.run_id != 0xA3), "the Virtual run");
+    let newest = recon::recent_runs(&mut c, ap, "PAPER", 1).await.unwrap();
+    assert_eq!(newest, runs[..1].to_vec());
+
+    // You resolve a difference: once, in its own environment, with an audit row.
+    let audits = "SELECT COUNT(*) FROM ops.AuditLog WHERE Action = 'RECON_DIFF_RESOLVED'";
+    assert!(
+        !recon::resolve(&mut c, "LIVE", 0xD2, "seen", "ravni")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !recon::resolve(&mut c, "PAPER", 0xDD, "seen", "ravni")
+            .await
+            .unwrap()
+    );
+    assert_eq!(count(&mut admin, audits).await, 0);
+    assert!(
+        recon::resolve(&mut c, "PAPER", 0xD2, &long, "ravni")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !recon::resolve(&mut c, "PAPER", 0xD2, "again", "ravni")
+            .await
+            .unwrap(),
+        "resolved already"
+    );
+    assert_eq!(count(&mut admin, audits).await, 1);
+    assert_eq!(
+        count(
+            &mut admin,
+            "SELECT COUNT(*) FROM trd.ReconciliationDiff AS d JOIN ops.AuditLog AS a ON a.EntityId = d.DiffId WHERE d.DiffId = '00000000-0000-0000-0000-0000000000D2' AND LEN(d.Resolution) = 400 AND d.ResolvedUtc IS NOT NULL AND a.Actor = 'USER' AND a.Env = 'PAPER' AND JSON_VALUE(a.DetailsJson, '$.username') = 'ravni'"
+        )
+        .await,
+        1
+    );
+    let open = recon::open_diffs(&mut c, ap, "PAPER").await.unwrap();
+    assert_eq!(open.len(), before.len() + 1);
+    assert!(open.iter().all(|d| d.diff_id != 0xD2));
+
+    // Shares you hold yourself: the latest row of each stock counts, and none is left out.
+    use rust_decimal::Decimal;
+    assert_eq!(recon::holdings(&mut c, ap).await.unwrap(), vec![]);
+    assert!(
+        !recon::mark_holding(&mut c, ap, "PAPER", "ZZZZ", Decimal::from(5), None, "ravni")
+            .await
+            .unwrap(),
+        "no such stock"
+    );
+    assert!(
+        recon::mark_holding(
+            &mut c,
+            ap,
+            "PAPER",
+            "AAPL",
+            Decimal::from(5),
+            Some("bought by hand"),
+            "ravni"
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        recon::mark_holding(&mut c, ap, "PAPER", "AAPL", Decimal::from(7), None, "ravni")
+            .await
+            .unwrap()
+    );
+    assert!(
+        recon::mark_holding(
+            &mut c,
+            ap,
+            "PAPER",
+            "MSFT",
+            Decimal::from(2),
+            Some(&long),
+            "ravni"
+        )
+        .await
+        .unwrap()
+    );
+    let held = recon::holdings(&mut c, ap).await.unwrap();
+    assert_eq!(
+        held.iter()
+            .map(|h| (h.symbol.as_str(), h.qty, h.marked_by.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("AAPL", Decimal::from(7), "ravni"),
+            ("MSFT", Decimal::from(2), "ravni")
+        ]
+    );
+    assert_eq!(held[0].note, None);
+    assert_eq!(held[1].note.as_deref(), Some("x".repeat(400).as_str()));
+    assert_eq!(recon::holdings(&mut c, av).await.unwrap(), vec![]);
+    assert!(
+        recon::mark_holding(&mut c, ap, "PAPER", "MSFT", Decimal::ZERO, None, "ravni")
+            .await
+            .unwrap()
+    );
+    let held = recon::holdings(&mut c, ap).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].symbol, "AAPL");
+    assert_eq!(
+        count(
+            &mut admin,
+            "SELECT COUNT(*) FROM ops.AuditLog AS a JOIN trd.ManualHolding AS h ON h.ManualHoldingId = a.EntityId WHERE a.Action = 'SHARES_MARKED_YOURS' AND a.Actor = 'USER' AND a.Env = 'PAPER' AND JSON_VALUE(a.DetailsJson, '$.symbol') IN ('AAPL', 'MSFT') AND CAST(JSON_VALUE(a.DetailsJson, '$.qty') AS DECIMAL(19,4)) = h.Qty"
+        )
+        .await,
+        4
+    );
+    // A Virtual account has no shares at IBKR: refused whole, the audit row included.
+    assert!(
+        recon::mark_holding(
+            &mut c,
+            av,
+            "VIRTUAL",
+            "AAPL",
+            Decimal::from(1),
+            None,
+            "ravni"
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        count(
+            &mut admin,
+            "SELECT COUNT(*) FROM ops.AuditLog WHERE Action = 'SHARES_MARKED_YOURS'"
+        )
+        .await,
+        4
+    );
+    assert_eq!(count(&mut c, "SELECT @@TRANCOUNT").await, 0);
+    let (broken, _) = store::tables::verify_audit_chain(&mut c).await.unwrap();
+    assert_eq!(broken, None);
     db.drop_db().await;
 }
 

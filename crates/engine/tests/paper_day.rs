@@ -1215,3 +1215,140 @@ async fn a_paper_accounts_first_day_measures_its_loss_against_the_balance_it_was
         day.w.engine.journal()
     );
 }
+
+// ---- What you do on the reconciliation screen (the Paper desk stage, part 5) -----------------------------------------
+
+#[tokio::test]
+async fn taking_ibkrs_cash_figure_books_the_gap_and_the_next_check_is_clean() {
+    let mut w = World::new().await;
+    assert_eq!(whys(&w.turn(1_000).await), vec![Why::Startup]);
+    // Asked for before there is anything to take: nothing is booked.
+    w.engine.take_broker_cash("ravni");
+    let rounds = w.turn(1_000).await;
+    assert_eq!(whys(&rounds), vec![Why::Manual]);
+    assert_eq!(w.actions("BROKER_SYNC").len(), 1);
+    assert_eq!(w.engine.desk().ledger().entries().len(), 1);
+    // IBKR's cash is 1,000 dollars short of the books at two checks in a row: a difference.
+    w.ibkr.with(|b| b.usd -= Decimal::from(1_000));
+    w.turn(PERIOD_MS).await;
+    let rounds = w.turn(PERIOD_MS).await;
+    assert_eq!(rounds[0].outcome, Outcome::Mismatch, "{:?}", rounds[0]);
+    assert!(matches!(w.reconciled(), Some(Status::Down(_))));
+    assert_eq!(w.engine.desk().ledger().cash(Currency::Usd), START_USD);
+    // You take IBKR's figure: the check that follows at once books the gap first, and finds no difference.
+    w.engine.take_broker_cash("ravni");
+    let rounds = w.turn(1_000).await;
+    assert_eq!(whys(&rounds), vec![Why::Manual]);
+    assert_eq!(rounds[0].outcome, Outcome::Ok, "{:?}", rounds[0]);
+    assert_eq!(
+        w.engine.desk().ledger().cash(Currency::Usd),
+        START_USD - Decimal::from(1_000)
+    );
+    assert_eq!(
+        w.engine.desk().ledger().cash(Currency::Usd),
+        w.ibkr.with(|b| b.usd)
+    );
+    w.engine.desk().ledger().check().unwrap();
+    let synced = w.actions("BROKER_SYNC");
+    assert_eq!(synced.len(), 2, "{synced:?}");
+    assert!(
+        synced[1].contains("\"change_usd\":\"-1000\"") && synced[1].contains("\"by\":\"ravni\""),
+        "{}",
+        synced[1]
+    );
+    assert_eq!(w.reconciled(), Some(Status::Healthy));
+    // It is taken once: the next check books nothing more.
+    w.turn(PERIOD_MS).await;
+    assert_eq!(w.actions("BROKER_SYNC").len(), 2);
+    assert_eq!(w.engine.desk().ledger().entries().len(), 2);
+    // The one alert is the difference's own, from before.
+    assert_eq!(w.engine.alerts().len(), 1, "{:?}", w.engine.alerts());
+}
+
+#[tokio::test]
+async fn shares_marked_as_yours_let_the_bot_run_again_and_unmarked_ones_stop_it_again() {
+    let mut w = World::new().await;
+    assert_eq!(whys(&w.turn(1_000).await), vec![Why::Startup]);
+    w.ibkr.with(|b| b.shares = 50.0);
+    w.turn(PERIOD_MS).await;
+    w.turn(SECOND_LOOK_MS).await;
+    assert!(w.engine.bot().triggers().contains(&Trigger::Unexpected));
+    assert_eq!(w.engine.bot().state(), State::Suspended);
+
+    // Resumed without dealing with the shares: the check that follows finds them and stops the bot again.
+    let (now, mono) = (w.now(), w.mono);
+    w.engine
+        .resolve(Trigger::Unexpected, now, mono)
+        .await
+        .unwrap();
+    w.engine.resume(now).unwrap();
+    assert_eq!(w.engine.bot().state(), State::Running);
+    w.turn(PERIOD_MS).await;
+    w.turn(SECOND_LOOK_MS).await;
+    assert!(w.engine.bot().triggers().contains(&Trigger::Unexpected));
+    assert_eq!(w.actions("TRIGGER_RAISED").len(), 2);
+
+    // Marked as yours: a check runs at once without being asked for, and it is clean. The trigger waits for you.
+    w.engine
+        .set_yours(BTreeMap::from([(aapl(), Decimal::from(50))]));
+    let rounds = w.turn(1_000).await;
+    assert_eq!(whys(&rounds), vec![Why::Manual]);
+    assert_eq!(rounds[0].outcome, Outcome::Ok, "{:?}", rounds[0]);
+    assert_eq!(w.engine.yours().get(&aapl()), Some(&Decimal::from(50)));
+    let marked = w.actions("YOUR_SHARES");
+    assert_eq!(marked.len(), 1);
+    assert!(marked[0].contains("\"AAPL\":\"50\""), "{}", marked[0]);
+    assert!(w.engine.bot().triggers().contains(&Trigger::Unexpected));
+    // The same holdings read again change nothing and ask for no check.
+    w.engine
+        .set_yours(BTreeMap::from([(aapl(), Decimal::from(50))]));
+    assert_eq!(whys(&w.turn(1_000).await), vec![]);
+    assert_eq!(w.actions("YOUR_SHARES").len(), 1);
+
+    let (now, mono) = (w.now(), w.mono);
+    w.engine
+        .resolve(Trigger::Unexpected, now, mono)
+        .await
+        .unwrap();
+    w.engine.resume(now).unwrap();
+    w.turn(PERIOD_MS).await;
+    w.turn(SECOND_LOOK_MS).await;
+    assert!(!w.engine.bot().triggers().contains(&Trigger::Unexpected));
+    assert_eq!(w.engine.bot().state(), State::Running);
+    assert_eq!(w.reconciled(), Some(Status::Healthy));
+}
+
+#[tokio::test]
+async fn a_cleared_order_block_stays_cleared_only_once_your_order_is_gone() {
+    let mut w = World::new().await;
+    assert_eq!(whys(&w.turn(1_000).await), vec![Why::Startup]);
+    assert!(w.engine.blocked_by_your_orders().is_empty());
+    assert!(
+        !w.engine.clear_order_block(&aapl(), "ravni"),
+        "nothing to clear"
+    );
+    w.ibkr.with(|b| b.by_hand(900, "AAPL", 5.0, 150.0));
+    w.turn(PERIOD_MS).await;
+    assert_eq!(w.engine.blocked_by_your_orders(), vec![aapl()]);
+
+    // Cleared while your order is still at IBKR: the check that follows at once blocks the stock again.
+    assert!(w.engine.clear_order_block(&aapl(), "ravni"));
+    assert!(w.engine.blocked_by_your_orders().is_empty());
+    let rounds = w.turn(1_000).await;
+    assert_eq!(whys(&rounds), vec![Why::Manual]);
+    assert_eq!(w.engine.blocked_by_your_orders(), vec![aapl()]);
+
+    // You cancel the order in TWS, then clear the block: it stays cleared.
+    w.ibkr.with(|b| b.end(900));
+    assert!(w.engine.clear_order_block(&aapl(), "ravni"));
+    w.turn(1_000).await;
+    w.turn(PERIOD_MS).await;
+    assert!(w.engine.blocked_by_your_orders().is_empty());
+    let cleared = w.actions("ORDER_BLOCK_CLEARED");
+    assert_eq!(cleared.len(), 2);
+    assert!(
+        cleared[0].contains("\"symbol\":\"AAPL\"") && cleared[0].contains("\"by\":\"ravni\""),
+        "{}",
+        cleared[0]
+    );
+}

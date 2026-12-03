@@ -9,6 +9,7 @@ import { Health } from './pages/Health'
 import { Journal } from './pages/Journal'
 import { Overview } from './pages/Overview'
 import { Promote } from './pages/Promote'
+import { Reconciliation } from './pages/Reconciliation'
 import { Review } from './pages/Review'
 import { Scanner } from './pages/Scanner'
 import { Settings } from './pages/Settings'
@@ -32,6 +33,7 @@ export const routes: RouteObject[] = [
       { path: 'promote', element: <Promote /> },
       { path: 'backtest', element: <Backtest /> },
       { path: 'calibration', element: <Calibration /> },
+      { path: 'reconciliation', element: <Reconciliation /> },
       { path: 'health', element: <Health /> },
       { path: 'audit', element: <Audit /> },
       { path: 'settings', element: <Settings /> },

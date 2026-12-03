@@ -26,13 +26,16 @@ use crate::day::{
     audit_row, call_id, database_poll, engines_own, missed_before, pause, started_late, stopped,
     uuid, watched_hours,
 };
+use api::recon::{Ask, DeskLink, DeskState};
 use broker_ibkr::adapter::{ConnectError, IbkrAdapter, Options, SaveOrderId};
 use broker_ibkr::gateway::{Gateway, Update};
 use broker_ibkr::health::Health;
 use calendar::Calendar;
 use chrono::{DateTime, Utc};
+use domain::Symbol;
 use domain::{AccountId, BotId, IntentId, Paper};
 use engine::bot::State;
+use engine::bot::Trigger;
 use engine::desk::Desk;
 use engine::driver::{self, Input, Shown};
 use engine::engine::{Advisor, CallRecord, DayReport, Engine};
@@ -42,8 +45,9 @@ use ops::Millis;
 use ops::halts::HaltSet;
 use ops::health::{Check, Env as HealthEnv, Status};
 use ports::DailyHistory;
+use rust_decimal::Decimal;
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -51,7 +55,7 @@ use store::book as rows;
 use store::broker_order::Before;
 use store::recon::{OpenDiff, RunRow};
 use store::shadow::ShadowRow;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -81,6 +85,15 @@ pub struct Loaded {
     pub numbers: Before,
     /// Its differences nobody has resolved ([`store::recon::open_diffs`]).
     pub diffs: Vec<OpenDiff>,
+    /// The shares you marked as yours in it ([`store::recon::holdings`]), by symbol.
+    pub yours: BTreeMap<String, Decimal>,
+}
+
+/// What the reconciliation screen can change in the database while the day runs.
+#[derive(Debug, Clone, Default)]
+pub struct Marked {
+    pub diffs: Vec<OpenDiff>,
+    pub yours: BTreeMap<String, Decimal>,
 }
 
 /// The Paper day's side of the database: SQL Server in the service ([`crate::paper_sql::SqlPaperStore`]), memory
@@ -94,6 +107,8 @@ pub trait PaperStore: Reads {
         now: DateTime<Utc>,
     ) -> impl Future<Output = Result<Option<Setup>, String>> + Send;
     fn load(&self, account: u128) -> impl Future<Output = Result<Loaded, String>> + Send;
+    /// The open differences and your shares again, after the reconciliation screen changed one.
+    fn marked(&self, account: u128) -> impl Future<Output = Result<Marked, String>> + Send;
     /// Writes an order down before it is sent ([`crate::book::SqlJournal`]).
     fn journal(&self, account: u128, bot: u128) -> Self::Journal;
     /// Saves an order's number before the order is sent ([`crate::broker_log::order_id_saver`]).
@@ -135,6 +150,8 @@ pub struct Deps<P, O, N> {
     pub settings: DaySettings,
     /// IBKR's code for the Paper account, as tradingd.toml names it.
     pub account_code: String,
+    /// The reconciliation screen's link to this day ([`api::recon`]).
+    pub desk: DeskLink,
 }
 
 type Adapter<G> = IbkrAdapter<Paper, G>;
@@ -550,6 +567,7 @@ where
         )
         .await;
     engine.report(Check::Database, Status::Healthy, mono_now);
+    engine.set_yours(symbols(&loaded.yours));
 
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Output>();
     let (shown_tx, _shown_rx) = watch::channel(Shown {
@@ -575,19 +593,32 @@ where
             beat.clone(),
             deps.notify.clone(),
         );
+        let desk = deps.desk.clone();
         move |e: &mut PaperEngine<A, O::Gw>| {
             beat();
             if let Some((status, _)) = e.health_of(Check::Account(HealthEnv::Paper)) {
                 let _ = account_tx.send(Some((status, Instant::now())));
             }
             seen.lock().unwrap().look(e, &out, notify.as_ref(), false);
+            desk.publish(desk_state(e));
         }
     };
+    // The reconciliation screen: what it asks from now on, and, once this session is over, that nothing runs.
+    let asks = deps.desk.listen();
+    let _running = Running(deps.desk.clone());
     // The session's own end: the service stopping, or the order session gone for good.
     let (over_tx, over) = watch::channel(false);
     // The loop's inputs: the shared ones and the day's own, until the session is over. The shared queue comes
     // back for the next session.
     let (in_tx, in_rx) = mpsc::channel::<Input>(crate::day::INPUT_QUEUE);
+    let screen = tokio::spawn(screen(
+        deps.store.clone(),
+        setup.account_id,
+        asks,
+        in_tx.clone(),
+        seen.clone(),
+        over.clone(),
+    ));
     let forward = {
         let mut over = over.clone();
         tokio::spawn(async move {
@@ -659,10 +690,10 @@ where
         ),
     }
     drop(supervisor.lock().unwrap().take());
-    for t in [&poll, &gateway, &account] {
+    for t in [&poll, &gateway, &account, &screen] {
         t.abort();
     }
-    let _ = (poll.await, gateway.await, account.await);
+    let _ = (poll.await, gateway.await, account.await, screen.await);
     let inputs = forward.await.ok();
     let mut engine = match driver.await {
         Ok(e) => e,
@@ -716,6 +747,88 @@ where
     .await;
     info!(event = "PAPER_DAY_STOPPED", "the Paper day stopped");
     End::Stopped(Some(Box::new(engine)))
+}
+
+fn symbols(yours: &BTreeMap<String, Decimal>) -> BTreeMap<Symbol, Decimal> {
+    yours
+        .iter()
+        .filter_map(|(s, q)| Symbol::new(s).ok().map(|s| (s, *q)))
+        .collect()
+}
+
+/// What the reconciliation screen shows of the engine.
+fn desk_state<A: Advisor + 'static, G: Gateway>(e: &PaperEngine<A, G>) -> DeskState {
+    let triggers = e.bot().triggers();
+    DeskState {
+        running: true,
+        blocked_by_your_orders: e
+            .blocked_by_your_orders()
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        mismatch: triggers.contains(&Trigger::ReconMismatch),
+        unexpected: triggers.contains(&Trigger::Unexpected),
+    }
+}
+
+/// Says that no Paper day runs once the session that holds it is over, however it ends.
+struct Running(DeskLink);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.publish(DeskState::default());
+    }
+}
+
+/// Passes on to the engine what you do on the reconciliation screen, until the session is over.
+async fn screen<P: PaperStore>(
+    store: Arc<P>,
+    account: u128,
+    mut asks: broadcast::Receiver<Ask>,
+    inputs: mpsc::Sender<Input>,
+    seen: Arc<Mutex<Seen>>,
+    mut over: watch::Receiver<bool>,
+) {
+    loop {
+        let ask = tokio::select! {
+            biased;
+            () = stopped(&mut over) => return,
+            a = asks.recv() => match a {
+                Ok(a) => a,
+                // Too many at once to keep: read everything again, which covers what was missed.
+                Err(broadcast::error::RecvError::Lagged(_)) => Ask::Reload,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        };
+        let pass: Vec<Input> = match ask {
+            Ask::Check => vec![Input::AskCheck],
+            Ask::Reload => match store.marked(account).await {
+                Ok(m) => {
+                    // A difference you resolved that IBKR still shows is a new one, with a row of its own.
+                    seen.lock().unwrap().runs.seed(&m.diffs);
+                    vec![Input::Yours(symbols(&m.yours)), Input::AskCheck]
+                }
+                Err(e) => {
+                    warn!(event = "PAPER_SCREEN_UNREADABLE", detail = %e, "can't read what the reconciliation screen changed; the next change or restart reads it");
+                    vec![Input::AskCheck]
+                }
+            },
+            Ask::TakeCash { by } => vec![Input::TakeCash(by)],
+            Ask::ClearOrderBlock { symbol, by } => match Symbol::new(&symbol) {
+                Ok(s) => vec![Input::ClearOrderBlock(s, by)],
+                Err(_) => vec![],
+            },
+            Ask::Resume { by } => {
+                info!(event = "PAPER_RESUME_ASKED", by = %by, "the reconciliation screen asked Paper to run again");
+                vec![Input::ResumeReconciled]
+            }
+        };
+        for i in pass {
+            if inputs.send(i).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 /// What the day has already passed on of the engine, so each thing goes to the writer once.

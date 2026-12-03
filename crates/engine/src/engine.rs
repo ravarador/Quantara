@@ -259,6 +259,8 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     reconciler: Reconciler,
     rounds: Vec<Checked>,
     yours: BTreeMap<Symbol, Decimal>,
+    /// You chose "take IBKR's figure" for the account's cash: who, until the next check does it.
+    take_cash: Option<String>,
     halted: bool,
     /// The service's halts, read at every entry, so a halt closes entries even while a step is still running.
     halt_line: Option<tokio::sync::watch::Receiver<ops::halts::HaltSet>>,
@@ -569,6 +571,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             reconciler: Reconciler::new(),
             rounds: Vec::new(),
             yours: BTreeMap::new(),
+            take_cash: None,
             halted: false,
             halt_line: None,
             ready_once: false,
@@ -2253,9 +2256,54 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         self.timetable.ask();
     }
 
-    /// The shares you hold yourself in the account, which IBKR reports together with the bot's.
+    /// The shares you hold yourself in the account, which IBKR reports together with the bot's. A change is
+    /// checked against IBKR at the next tick.
     pub fn set_yours(&mut self, yours: BTreeMap<Symbol, Decimal>) {
-        self.yours = yours;
+        if self.yours != yours {
+            let e = Event::new(Actor::User, "YOUR_SHARES")
+                .env(Self::HENV)
+                .details(&json!({
+                    "shares": yours
+                        .iter()
+                        .map(|(s, q)| (s.to_string(), q.normalize().to_string()))
+                        .collect::<BTreeMap<_, _>>(),
+                }));
+            self.record(e);
+            self.yours = yours;
+            self.timetable.ask();
+        }
+    }
+
+    /// The shares you marked as yours.
+    pub fn yours(&self) -> &BTreeMap<Symbol, Decimal> {
+        &self.yours
+    }
+
+    /// You chose "take IBKR's figure" on the reconciliation screen: the next check, which runs at the next
+    /// tick, books the gap between IBKR's USD balance and the books' as a BROKER_SYNC row (Doc 2: the broker is
+    /// the truth).
+    pub fn take_broker_cash(&mut self, by: &str) {
+        self.take_cash = Some(by.to_string());
+        self.timetable.ask();
+    }
+
+    /// You cleared the block an order of yours at IBKR put on a stock's entries (Doc 8, 8.8). If the order is
+    /// still there, the next check blocks the stock again. False when the stock wasn't blocked.
+    pub fn clear_order_block(&mut self, s: &Symbol, by: &str) -> bool {
+        let cleared = self.desk.clear_block(s, crate::desk::Block::ForeignOrder);
+        if cleared {
+            let e = Event::new(Actor::User, "ORDER_BLOCK_CLEARED")
+                .env(Self::HENV)
+                .details(&json!({ "symbol": s.to_string(), "by": by }));
+            self.record(e);
+            self.timetable.ask();
+        }
+        cleared
+    }
+
+    /// The stocks whose entries wait because IBKR holds an order for them that the bot didn't place.
+    pub fn blocked_by_your_orders(&self) -> Vec<Symbol> {
+        self.desk.blocked_by(crate::desk::Block::ForeignOrder)
     }
 
     /// The reconciliation with IBKR, when its timetable says one is due (Doc 8, 8.8; PORT-2): at startup, after
@@ -2302,6 +2350,36 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 Err(e) => self
                     .alerts
                     .push(format!("IBKR's balance couldn't be booked: {e}")),
+            }
+        }
+        // "Take IBKR's figure": the books' USD is made IBKR's before the two are compared.
+        if let Some(by) = self.take_cash.take() {
+            match look.seen.cash {
+                Some(cash) => {
+                    let books = self.desk.ledger().cash(domain::Currency::Usd);
+                    let change = cash.usd - books;
+                    if change.is_zero() {
+                        // Nothing to book.
+                    } else if let Err(e) = self.desk.sync_cash(change) {
+                        self.alerts
+                            .push(format!("IBKR's balance couldn't be booked: {e}"));
+                    } else {
+                        let e = Event::new(Actor::User, "BROKER_SYNC")
+                            .env(Self::HENV)
+                            .details(&json!({
+                                "usd": cash.usd.to_string(),
+                                "books_usd": books.to_string(),
+                                "change_usd": change.to_string(),
+                                "by": by,
+                            }));
+                        self.record(e);
+                    }
+                }
+                None => self.alerts.push(
+                    "IBKR's balance isn't known yet, so it wasn't taken as the books' own. Ask again \
+                     once the account's check has read it."
+                        .into(),
+                ),
             }
         }
         let trading = plan

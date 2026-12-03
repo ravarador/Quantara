@@ -4,7 +4,7 @@ use crate::book::SqlJournal;
 use crate::broker_log::order_id_saver;
 use crate::day::{AuditRow, BookError, ENGINE_VERSION, History, Reads, Setup, Watched};
 use crate::day_sql::{DUPLICATE, SqlDayStore, effective, text};
-use crate::paper::{ENV, Loaded, PaperStore};
+use crate::paper::{ENV, Loaded, Marked, PaperStore};
 use ai::budget::{BudgetPolicy, month_bounds};
 use broker_ibkr::adapter::SaveOrderId;
 use calendar::earnings::Release;
@@ -101,6 +101,16 @@ impl Reads for SqlPaperStore {
     }
 }
 
+/// The shares marked as yours in the account, by symbol.
+async fn yours(c: &mut store::Client, account: u128) -> Result<BTreeMap<String, Decimal>, String> {
+    Ok(store::recon::holdings(c, account)
+        .await
+        .map_err(text)?
+        .into_iter()
+        .map(|h| (h.symbol, h.qty))
+        .collect())
+}
+
 impl PaperStore for SqlPaperStore {
     type Journal = SqlJournal;
 
@@ -153,12 +163,23 @@ impl PaperStore for SqlPaperStore {
         let diffs = store::recon::open_diffs(&mut c, account, ENV)
             .await
             .map_err(text)?;
+        let yours = yours(&mut c, account).await?;
         Ok(Loaded {
             saved,
             open,
             numbers,
             diffs,
+            yours,
         })
+    }
+
+    async fn marked(&self, account: u128) -> Result<Marked, String> {
+        let mut c = self.conn().await?;
+        let diffs = store::recon::open_diffs(&mut c, account, ENV)
+            .await
+            .map_err(text)?;
+        let yours = yours(&mut c, account).await?;
+        Ok(Marked { diffs, yours })
     }
 
     fn journal(&self, account: u128, bot: u128) -> SqlJournal {

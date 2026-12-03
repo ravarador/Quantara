@@ -2890,3 +2890,218 @@ INSERT trd.OrderEvent (IntentId, Env, EventType, Source, EventUtc) VALUES
     assert_eq!(a.json["to"], a.json["today"]);
     db.drop_db().await;
 }
+
+/// The reconciliation screen on real rows, through the service's own login: it reads the account, its checks,
+/// its open differences and your shares, and resolving a difference and marking shares each write their row with
+/// its audit row.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_reconciliation_screen_on_real_rows_as_the_service() {
+    use serde_json::json;
+    let db = TestDb::create("reconscreen").await;
+    let mut admin = db.admin().await;
+    batch(&mut admin, PROMOTION_WORLD).await;
+    batch(
+        &mut admin,
+        "DECLARE @ap UNIQUEIDENTIFIER = '00000000-0000-0000-0002-000000000002';
+         INSERT trd.ReconciliationRun (RunId, AccountId, Env, TriggerType, StartedUtc, FinishedUtc, Result, DiffCount) VALUES
+          ('00000000-0000-0000-0008-000000000001', @ap, 'PAPER', 'STARTUP', '2026-12-03T14:00:00', '2026-12-03T14:00:01', 'OK', 0),
+          ('00000000-0000-0000-0008-000000000002', @ap, 'PAPER', 'PERIODIC', '2026-12-03T14:05:00', '2026-12-03T14:05:02', 'MISMATCH', 1);
+         INSERT trd.ReconciliationDiff (DiffId, RunId, Kind, InstrumentId, Expected, Actual) VALUES
+          ('00000000-0000-0000-0009-0000000000aa', '00000000-0000-0000-0008-000000000002', 'POSITION',
+           '00000000-0000-0000-0001-000000000001', N'10 shares', N'8 shares');",
+    )
+    .await;
+    let (st, app) = with_user(&db).await;
+    let c = signed_in(&app).await;
+    const BASE: &str = "/api/v1/env/paper/reconciliation";
+    let post = |path: &'static str, body: serde_json::Value| {
+        let (app, c) = (app.clone(), c.clone());
+        async move {
+            send(
+                &app,
+                browser(
+                    "POST",
+                    &format!("{BASE}{path}"),
+                    Some(&c),
+                    &body.to_string(),
+                ),
+            )
+            .await
+        }
+    };
+
+    let a = send(&app, browser("GET", BASE, Some(&c), "")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["account"]["name"], "Paper");
+    assert_eq!(
+        a.json["account"]["accountId"],
+        "00000000-0000-0000-0002-000000000002"
+    );
+    assert_eq!(a.json["running"], false);
+    let open: Vec<_> = a.json["differences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["diffId"] == "00000000-0000-0000-0009-0000000000aa")
+        .collect();
+    assert_eq!(open.len(), 1, "{}", a.text);
+    assert_eq!(open[0]["kind"], "POSITION");
+    assert_eq!(open[0]["symbol"], "AAPL");
+    assert_eq!(open[0]["expected"], "10 shares");
+    assert_eq!(open[0]["foundUtc"], "2026-12-03T14:05:00Z");
+    let before = a.json["differences"].as_array().unwrap().len();
+    let checks = a.json["checks"].as_array().unwrap();
+    assert_eq!(
+        checks[0],
+        json!({
+            "runId": "00000000-0000-0000-0008-000000000002", "trigger": "PERIODIC",
+            "startedUtc": "2026-12-03T14:05:00Z", "finishedUtc": "2026-12-03T14:05:02Z",
+            "result": "MISMATCH", "diffCount": 1
+        })
+    );
+    assert_eq!(checks[1]["trigger"], "STARTUP");
+    assert_eq!(a.json["holdings"], json!([]));
+
+    // Live has no account in this database.
+    let a = send(
+        &app,
+        browser("GET", "/api/v1/env/live/reconciliation", Some(&c), ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["account"], serde_json::Value::Null);
+
+    // Resolve the difference: gone from the open ones, kept with what you wrote, audited once.
+    let path = "/differences/00000000-0000-0000-0009-0000000000aa/resolve";
+    let a = post(path, json!({ "pin": "000000", "note": "sold by hand" })).await;
+    assert!(a.is(StatusCode::FORBIDDEN, "PIN_INVALID"), "{}", a.text);
+    let a = post(path, json!({ "pin": PIN, "note": "sold by hand" })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["differences"].as_array().unwrap().len(), before - 1);
+    let a = post(path, json!({ "pin": PIN, "note": "again" })).await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+    let n: i32 = admin
+        .query(
+            "SELECT COUNT(*) FROM trd.ReconciliationDiff AS d JOIN ops.AuditLog AS a ON a.EntityId = d.DiffId
+             WHERE d.Resolution = N'sold by hand' AND d.ResolvedUtc IS NOT NULL AND a.Action = 'RECON_DIFF_RESOLVED'
+               AND a.Actor = 'USER' AND a.Env = 'PAPER' AND JSON_VALUE(a.DetailsJson, '$.username') = @P1;",
+            &[&USER],
+        )
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(n, 1);
+
+    // Mark shares as yours, then none.
+    let a = post(
+        "/holdings",
+        json!({ "pin": PIN, "symbol": "zzzz", "qty": "3" }),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    let a = post(
+        "/holdings",
+        json!({ "pin": PIN, "symbol": "aapl", "qty": "3.5", "note": "mine" }),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let held = a.json["holdings"].as_array().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["symbol"], "AAPL");
+    assert_eq!(
+        held[0]["qty"].as_str().unwrap().parse::<f64>().unwrap(),
+        3.5
+    );
+    assert_eq!(held[0]["markedBy"], USER);
+    assert_eq!(held[0]["note"], "mine");
+    let a = send(
+        &app,
+        browser(
+            "POST",
+            "/api/v1/env/live/reconciliation/holdings",
+            Some(&c),
+            &json!({ "pin": PIN, "symbol": "AAPL", "qty": "1" }).to_string(),
+        ),
+    )
+    .await;
+    assert!(a.is(StatusCode::NOT_FOUND, "NOT_FOUND"), "{}", a.text);
+    let a = post(
+        "/holdings",
+        json!({ "pin": PIN, "symbol": "AAPL", "qty": "0" }),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["holdings"], json!([]));
+    let n: i32 = admin
+        .query(
+            "SELECT (SELECT COUNT(*) FROM trd.ManualHolding) * 10 + (SELECT COUNT(*) FROM ops.AuditLog WHERE Action = 'SHARES_MARKED_YOURS');",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(n, 22, "two rows, each with its audit row");
+
+    // What the trading day carries out in memory is audited here, as the service, before the day hears of it.
+    let mut day = st.desks.paper.listen();
+    st.desks.paper.publish(api::recon::DeskState {
+        running: true,
+        blocked_by_your_orders: vec!["AAPL".into()],
+        ..Default::default()
+    });
+    for (path, body) in [
+        ("/cash", json!({ "pin": PIN })),
+        (
+            "/order-block/clear",
+            json!({ "pin": PIN, "symbol": "AAPL" }),
+        ),
+        ("/resume", json!({ "pin": PIN })),
+    ] {
+        let a = post(path, body).await;
+        assert_eq!(a.status, StatusCode::OK, "{path}: {}", a.text);
+        assert!(day.try_recv().is_ok(), "{path}");
+    }
+    let rows = admin
+        .query(
+            "SELECT Action + ':' + ISNULL(JSON_VALUE(DetailsJson, '$.symbol'), '-') FROM ops.AuditLog
+             WHERE EntityType = 'Reconciliation' AND Actor = 'USER' AND Env = 'PAPER'
+               AND JSON_VALUE(DetailsJson, '$.username') = @P1 ORDER BY Seq;",
+            &[&USER],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "RECON_CASH_TAKEN:-",
+            "ORDER_BLOCK_CLEARED:AAPL",
+            "RECON_RESUMED:-"
+        ]
+    );
+    let (bad, _) = store::tables::verify_audit_chain(&mut admin).await.unwrap();
+    assert_eq!(bad, None);
+    drop(admin);
+    db.drop_db().await;
+}

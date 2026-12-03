@@ -297,6 +297,39 @@ pub trait Backend: Send + Sync + 'static {
         w: &PromotionWrite,
         judge: Judge<'_>,
     ) -> impl Future<Output = Res<Promoted>> + Send;
+    /// What the environment's reconciliation screen shows from the database: its account, the last `checks`
+    /// checks, the open differences and the shares marked as yours. `None` while it has no account.
+    fn reconciliation(
+        &self,
+        env: Env,
+        checks: i64,
+    ) -> impl Future<Output = Res<Option<ReconSnapshot>>> + Send;
+    /// You resolve an open difference of `env`, with its audit row. False when it has none with that id.
+    fn resolve_difference(
+        &self,
+        env: Env,
+        diff: Uuid,
+        resolution: &str,
+        username: &str,
+    ) -> impl Future<Output = Res<bool>> + Send;
+    /// You mark `qty` shares of a stock as yours in the environment's account, with its audit row.
+    fn mark_holding(
+        &self,
+        env: Env,
+        symbol: &str,
+        qty: Decimal,
+        note: Option<&str>,
+        username: &str,
+    ) -> impl Future<Output = Res<HoldingMarked>> + Send;
+    /// What you did on the reconciliation screen that the trading day carries out in memory: its audit row.
+    /// `symbol` for a cleared order block.
+    fn recon_action(
+        &self,
+        env: Env,
+        action: &'static str,
+        username: &str,
+        symbol: Option<&str>,
+    ) -> impl Future<Output = Res<()>> + Send;
     /// The Telegram chat you connected, if any.
     fn telegram_chat(&self) -> impl Future<Output = Res<Option<TelegramChat>>> + Send;
     /// Connects a chat, or forgets it with `None`, with its audit row.
@@ -305,6 +338,35 @@ pub trait Backend: Send + Sync + 'static {
         username: &str,
         chat: Option<&TelegramChat>,
     ) -> impl Future<Output = Res<()>> + Send;
+}
+
+/// What a reconciliation screen reads from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconSnapshot {
+    pub account: store::recon::ScreenAccount,
+    /// Newest first.
+    pub runs: Vec<store::recon::RunSummary>,
+    /// Oldest first.
+    pub open: Vec<store::recon::OpenDiff>,
+    pub holdings: Vec<store::recon::Holding>,
+}
+
+/// The details of a reconciliation screen action's audit row.
+pub fn recon_details(username: &str, symbol: Option<&str>) -> serde_json::Value {
+    match symbol {
+        Some(s) => serde_json::json!({ "username": username, "via": "dashboard", "symbol": s }),
+        None => serde_json::json!({ "username": username, "via": "dashboard" }),
+    }
+}
+
+/// What marking shares as yours came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldingMarked {
+    Done,
+    /// The environment has no account.
+    NoAccount,
+    /// No US stock has that symbol.
+    NoStock,
 }
 
 /// `ops.AlertLog.TelegramStatus`.
@@ -904,6 +966,8 @@ pub struct Memory {
     /// When set, the trades, the days and the approvals come from every environment, as a query that lost its `Env =`
     /// would give them, so a test can see the routes refuse rows that aren't theirs.
     pub ignore_env: bool,
+    /// What each environment's reconciliation screen reads.
+    pub recon: Vec<(Env, ReconSnapshot)>,
     /// `trd.SimShadow`, in the order the rows were written.
     pub shadow: Vec<StoredShadow>,
     /// The times to IBKR's acknowledgement, in the order the orders were sent.
@@ -2373,6 +2437,100 @@ impl Backend for MemoryBackend {
                 ops::audit::Event::new(ops::audit::Actor::User, action).details(&details);
             event.entity_type = Some("SettingsVersion".into());
             m.telegram_chat = chat.cloned();
+            push_event(m, event, Some(username));
+            Ok(())
+        })
+    }
+
+    async fn reconciliation(&self, env: Env, checks: i64) -> Res<Option<ReconSnapshot>> {
+        self.with(|m| {
+            Ok(m.recon.iter().find(|(e, _)| *e == env).map(|(_, s)| {
+                let mut s = s.clone();
+                s.runs.truncate(usize::try_from(checks).unwrap_or(0));
+                s
+            }))
+        })
+    }
+
+    async fn resolve_difference(
+        &self,
+        env: Env,
+        diff: Uuid,
+        resolution: &str,
+        username: &str,
+    ) -> Res<bool> {
+        self.with(|m| {
+            let Some((_, s)) = m.recon.iter_mut().find(|(e, _)| *e == env) else {
+                return Ok(false);
+            };
+            let before = s.open.len();
+            s.open.retain(|d| d.diff_id != diff.as_u128());
+            if s.open.len() == before {
+                return Ok(false);
+            }
+            let mut event = ops::audit::Event::new(ops::audit::Actor::User, "RECON_DIFF_RESOLVED")
+                .details(&serde_json::json!({ "username": username, "resolution": resolution }))
+                .env(audit_env(env));
+            event.entity_type = Some("ReconciliationDiff".into());
+            event.entity_id = Some(diff.as_u128());
+            push_event(m, event, Some(username));
+            Ok(true)
+        })
+    }
+
+    async fn mark_holding(
+        &self,
+        env: Env,
+        symbol: &str,
+        qty: Decimal,
+        note: Option<&str>,
+        username: &str,
+    ) -> Res<HoldingMarked> {
+        self.with(|m| {
+            if !m.recon.iter().any(|(e, _)| *e == env) {
+                return Ok(HoldingMarked::NoAccount);
+            }
+            if !m.stocks.iter().any(|s| {
+                s.stock.symbol == symbol && s.stock.currency == "USD" && s.sec_type == "STK"
+            }) {
+                return Ok(HoldingMarked::NoStock);
+            }
+            let at = millis(now(m));
+            let s = &mut m.recon.iter_mut().find(|(e, _)| *e == env).unwrap().1;
+            s.holdings.retain(|h| h.symbol != symbol);
+            if qty > Decimal::ZERO {
+                s.holdings.push(store::recon::Holding {
+                    symbol: symbol.to_string(),
+                    qty,
+                    marked_by: username.to_string(),
+                    note: note.map(str::to_string),
+                    marked_utc: at,
+                });
+                s.holdings.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+            }
+            let mut event = ops::audit::Event::new(ops::audit::Actor::User, "SHARES_MARKED_YOURS")
+                .details(&serde_json::json!({
+                    "username": username, "symbol": symbol, "qty": qty.to_string(), "note": note
+                }))
+                .env(audit_env(env));
+            event.entity_type = Some("ManualHolding".into());
+            push_event(m, event, Some(username));
+            Ok(HoldingMarked::Done)
+        })
+    }
+
+    async fn recon_action(
+        &self,
+        env: Env,
+        action: &'static str,
+        username: &str,
+        symbol: Option<&str>,
+    ) -> Res<()> {
+        self.with(|m| {
+            let mut event = ops::audit::Event::new(ops::audit::Actor::User, action)
+                .details(&recon_details(username, symbol))
+                .env(audit_env(env));
+            event.entity_type = Some("Reconciliation".into());
             push_event(m, event, Some(username));
             Ok(())
         })

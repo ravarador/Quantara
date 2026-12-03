@@ -1440,9 +1440,51 @@ async fn the_paper_day_reads_and_writes_sql_server_as_the_service() {
         (loaded.diffs[0].diff_id, loaded.diffs[0].kind.as_str()),
         (0x52, "CASH")
     );
+    assert!(loaded.yours.is_empty());
+    // What the reconciliation screen changes is read again without the books: shares marked as yours, as the
+    // service marks them, and the differences still open once one is resolved.
+    assert!(
+        store::recon::mark_holding(
+            &mut db.c,
+            account,
+            "PAPER",
+            "AAPL",
+            dec(12.0),
+            None,
+            "ravni"
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        store::recon::mark_holding(&mut db.c, account, "PAPER", "MSFT", dec(3.0), None, "ravni")
+            .await
+            .unwrap()
+    );
+    assert!(
+        store::recon::mark_holding(&mut db.c, account, "PAPER", "MSFT", dec(0.0), None, "ravni")
+            .await
+            .unwrap()
+    );
+    let marked = store.marked(account).await.unwrap();
+    assert_eq!(
+        marked.yours,
+        std::collections::BTreeMap::from([("AAPL".to_string(), dec(12.0))])
+    );
+    assert_eq!(marked.diffs, loaded.diffs);
+    assert_eq!(store.load(account).await.unwrap().yours, marked.yours);
+    assert!(
+        store::recon::resolve(&mut db.c, "PAPER", 0x52, "seen", "ravni")
+            .await
+            .unwrap()
+    );
+    let marked = store.marked(account).await.unwrap();
+    assert!(marked.diffs.is_empty());
+    assert_eq!(marked.yours.len(), 1);
     // The other account's start reads none of it.
     let other = store_for("DU7654321").load(account + 1).await.unwrap();
     assert!(other.saved.cash.is_empty() && other.open.is_empty() && other.numbers.last.is_none());
+    assert!(other.yours.is_empty() && other.diffs.is_empty());
 
     // The journal writes an order down in Paper's rows before it is sent.
     let mut journal = store.journal(account, bot);

@@ -11,6 +11,7 @@ use crate::calibration;
 use crate::halts;
 use crate::problem::ApiError;
 use crate::promotions;
+use crate::recon;
 use crate::routes;
 use crate::scanner;
 use crate::status::Monitor;
@@ -70,6 +71,8 @@ pub struct Api<B> {
     pub halts: crate::halts::Halts,
     /// Live's arming (ENV-5): disarmed at every start, armed with the PIN and `ARM LIVE` until 5:00 PM.
     pub arming: crate::arming::LiveArming,
+    /// The reconciliation screens' links to the Paper and Live trading days.
+    pub desks: crate::recon::Desks,
     /// Telegram: the chat, a connection waiting for its code, and what to send (Doc 10, 10.9).
     pub telegram: crate::telegram::Telegram,
     /// The heartbeat to healthchecks.io (NOT-2) and what it last did.
@@ -95,6 +98,7 @@ impl<B> Clone for Api<B> {
             vault: self.vault.clone(),
             halts: self.halts.clone(),
             arming: self.arming.clone(),
+            desks: self.desks.clone(),
             telegram: self.telegram.clone(),
             heartbeat: self.heartbeat.clone(),
             backups: self.backups.clone(),
@@ -119,6 +123,7 @@ impl<B: Backend> Api<B> {
             vault: None,
             halts: crate::halts::Halts::new(),
             arming: crate::arming::LiveArming::new(),
+            desks: crate::recon::Desks::default(),
             telegram: crate::telegram::Telegram::new(),
             heartbeat: crate::heartbeat::Heartbeat::default(),
             backups: crate::backups::Backups::default(),
@@ -331,6 +336,31 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         .route("/v1/promotions", post(promotions::promote::<B>))
         .route("/v1/backtests", post(backtests::run::<B>))
         .route("/v1/backtests/strategies", get(backtests::choices))
+        .route("/v1/env/{env}/reconciliation", get(recon::get::<B>))
+        .route(
+            "/v1/env/{env}/reconciliation/check",
+            post(recon::check::<B>),
+        )
+        .route(
+            "/v1/env/{env}/reconciliation/differences/{id}/resolve",
+            post(recon::resolve::<B>),
+        )
+        .route(
+            "/v1/env/{env}/reconciliation/holdings",
+            post(recon::mark_holding::<B>),
+        )
+        .route(
+            "/v1/env/{env}/reconciliation/cash",
+            post(recon::take_cash::<B>),
+        )
+        .route(
+            "/v1/env/{env}/reconciliation/order-block/clear",
+            post(recon::clear_order_block::<B>),
+        )
+        .route(
+            "/v1/env/{env}/reconciliation/resume",
+            post(recon::resume::<B>),
+        )
         .route("/v1/env/live/arming", get(arming::get::<B>))
         .route("/v1/env/live/arm", post(arming::arm::<B>))
         .route("/v1/env/live/disarm", post(arming::disarm_route::<B>))

@@ -369,6 +369,7 @@ fn start_day(
             halts: api.halts.subscribe(),
             now: std::sync::Arc::new(chrono::Utc::now) as day::Now,
             settings: d.settings.clone(),
+            desk: api.desks.paper.clone(),
             account_code: p.account,
         };
         let advisor = day_ibkr::VaultClaude {

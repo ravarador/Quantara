@@ -59,6 +59,17 @@ pub enum Input {
     },
     /// The limits in effect now (Doc 7, 7.7).
     Limits(Limits),
+    /// The reconciliation screen's "Check now" (Doc 8, 8.8).
+    AskCheck,
+    /// The shares you marked as yours in the account (`trd.ManualHolding`), all of them.
+    Yours(std::collections::BTreeMap<domain::Symbol, Decimal>),
+    /// "Take IBKR's figure" for the account's cash, and who chose it.
+    TakeCash(String),
+    /// You cleared the block an order of yours put on this stock's entries, and who did.
+    ClearOrderBlock(domain::Symbol, String),
+    /// You dealt with what a reconciliation found, a difference or a position the bot didn't open, so the bot
+    /// may run again: the reconciliation screen's "Resume".
+    ResumeReconciled,
 }
 
 /// The time, as the engine takes it: the wall clock and a monotonic one.
@@ -190,6 +201,23 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                     }
                     Input::Fx { mid, ask } => engine.set_fx(mid, ask),
                     Input::Limits(l) => engine.set_limits(l, now),
+                    Input::AskCheck => engine.ask_for_check(),
+                    Input::Yours(y) => engine.set_yours(y),
+                    Input::TakeCash(by) => engine.take_broker_cash(&by),
+                    Input::ClearOrderBlock(s, by) => {
+                        engine.clear_order_block(&s, &by);
+                    }
+                    Input::ResumeReconciled => {
+                        // Paused to Running; with another trigger still raised it stays where it is. If IBKR
+                        // still shows what raised one, the next check raises it again.
+                        for t in [Trigger::ReconMismatch, Trigger::Unexpected] {
+                            if engine.bot().triggers().contains(&t) {
+                                let _ = engine.resolve(t, now, mono).await;
+                            }
+                        }
+                        let _ = engine.resume(now);
+                        engine.ask_for_check();
+                    }
                 }
             }
             _ = tick.tick() => engine.tick(clock.now(), clock.mono()).await,
