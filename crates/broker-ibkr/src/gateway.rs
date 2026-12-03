@@ -81,6 +81,12 @@ pub trait Gateway: Send + Sync + 'static {
     /// The day's executions (8.7).
     fn executions(&self) -> impl Future<Output = Result<Vec<ExecutionData>, GatewayError>> + Send;
 
+    /// The commission reports IBKR sends with the day's executions (8.7): what the update stream would have
+    /// carried had the adapter been listening when each fill happened.
+    fn commissions(
+        &self,
+    ) -> impl Future<Output = Result<Vec<CommissionReport>, GatewayError>> + Send;
+
     /// Every position the login holds.
     fn positions(&self) -> impl Future<Output = Result<Vec<Position>, GatewayError>> + Send;
 }
@@ -121,6 +127,12 @@ impl<G: Gateway> Gateway for std::sync::Arc<G> {
 
     fn executions(&self) -> impl Future<Output = Result<Vec<ExecutionData>, GatewayError>> + Send {
         (**self).executions()
+    }
+
+    fn commissions(
+        &self,
+    ) -> impl Future<Output = Result<Vec<CommissionReport>, GatewayError>> + Send {
+        (**self).commissions()
     }
 
     fn positions(&self) -> impl Future<Output = Result<Vec<Position>, GatewayError>> + Send {

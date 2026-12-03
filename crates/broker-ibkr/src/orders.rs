@@ -25,6 +25,7 @@ pub enum OrderError {
     Builder(String),
     NotAStop,
     StopDown { old: Decimal, new: Decimal },
+    NotASellLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +134,41 @@ pub fn raise_stop(current: &Order, new_stop: Decimal) -> Result<Order, OrderErro
     o.aux_price = Some(wire);
     o.transmit = true;
     Ok(o)
+}
+
+/// The same sell limit order at another limit price, for the exit that re-prices a take-profit towards the bid
+/// (8.6). The order's type never changes, because IBKR advises against it.
+pub fn reprice_limit(current: &Order, new_limit: Decimal) -> Result<Order, OrderError> {
+    if current.order_type != "LMT" || current.action != Action::Sell {
+        return Err(OrderError::NotASellLimit);
+    }
+    let wire = on_tick("limit", new_limit, STOCK_TICK)?;
+    let mut o = current.clone();
+    o.limit_price = Some(wire);
+    o.transmit = true;
+    Ok(o)
+}
+
+/// An order IBKR lists, reduced to what the adapter itself sets when it sends one, so a change sends the same
+/// order with one price different and nothing IBKR filled in on its side (8.6: change nothing "aside from order
+/// price, size, and tif"). A stop keeps no limit price and a limit no stop price.
+pub fn as_sent(order_id: i32, listed: &Order) -> Order {
+    let ty = listed.order_type.as_str();
+    Order {
+        order_id,
+        action: listed.action,
+        order_type: listed.order_type.clone(),
+        total_quantity: listed.total_quantity,
+        limit_price: listed.limit_price.filter(|_| ty != "STP" && ty != "MKT"),
+        aux_price: listed.aux_price.filter(|_| ty != "LMT" && ty != "MKT"),
+        tif: listed.tif.clone(),
+        order_ref: listed.order_ref.clone(),
+        account: listed.account.clone(),
+        parent_id: listed.parent_id,
+        outside_rth: false,
+        transmit: true,
+        ..Order::default()
+    }
 }
 
 /// Buying USD with CAD: IBKR lists only USD.CAD, the action is for the first currency, and the
@@ -585,5 +621,72 @@ mod tests {
             buy_usd(&FxPlan { usd: d("0.5"), ..p }).unwrap_err(),
             OrderError::Quantity(d("0.5"))
         );
+    }
+
+    #[test]
+    fn a_sell_limit_is_repriced_and_nothing_else_is() {
+        let legs = entry_bracket(&plan()).unwrap();
+        let o = reprice_limit(&legs[1], d("101.30")).unwrap();
+        assert_eq!(o.limit_price, Some(101.3));
+        assert!(o.transmit, "a change goes at once");
+        let mut same = o.clone();
+        same.limit_price = legs[1].limit_price;
+        same.transmit = legs[1].transmit;
+        assert_eq!(same, legs[1]);
+        assert_eq!(
+            reprice_limit(&legs[0], d("101.30")),
+            Err(OrderError::NotASellLimit),
+            "the entry is a buy"
+        );
+        assert_eq!(
+            reprice_limit(&legs[2], d("101.30")),
+            Err(OrderError::NotASellLimit),
+            "the stop is not a limit order"
+        );
+        assert_eq!(
+            reprice_limit(&legs[1], d("101.305")),
+            Err(OrderError::NotOnTick("limit", d("101.305")))
+        );
+        assert_eq!(
+            reprice_limit(&legs[1], d("-1")),
+            Err(OrderError::NotPositive("limit"))
+        );
+    }
+
+    #[test]
+    fn an_order_as_listed_is_cut_back_to_what_the_adapter_sends() {
+        let legs = entry_bracket(&plan()).unwrap();
+        for (k, leg) in legs.iter().enumerate() {
+            // IBKR lists it with its own fields filled in, and with prices an order of that type doesn't have.
+            let mut listed = leg.clone();
+            listed.perm_id = 77;
+            listed.client_id = 11;
+            listed.filled_quantity = 3.0;
+            listed.outside_rth = true;
+            listed.transmit = false;
+            if leg.order_type == "STP" {
+                listed.limit_price = Some(0.0);
+            } else {
+                listed.aux_price = Some(0.0);
+            }
+            let mut want = leg.clone();
+            want.transmit = true;
+            assert_eq!(as_sent(leg.order_id, &listed), want, "leg {k}");
+        }
+        // A completed order is listed without its id: the caller gives it.
+        let mut listed = legs[2].clone();
+        listed.order_id = 0;
+        assert_eq!(as_sent(1_003, &listed).order_id, 1_003);
+        // A stop limit keeps both prices; a market order has neither.
+        let mut stop_limit = legs[2].clone();
+        stop_limit.order_type = "STP LMT".into();
+        stop_limit.limit_price = Some(99.5);
+        let o = as_sent(1, &stop_limit);
+        assert_eq!((o.limit_price, o.aux_price), (Some(99.5), Some(99.75)));
+        let mut market = legs[1].clone();
+        market.order_type = "MKT".into();
+        market.aux_price = Some(0.0);
+        let o = as_sent(1, &market);
+        assert_eq!((o.limit_price, o.aux_price), (None, None));
     }
 }

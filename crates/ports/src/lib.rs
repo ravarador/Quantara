@@ -67,10 +67,23 @@ pub struct BrokerOrder {
     pub status: BrokerStatus,
 }
 
+/// What the broker charged for one fill, which it reports a moment after the fill itself, by execution id
+/// (Doc 8, 8.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commission {
+    pub exec_id: String,
+    pub amount: Decimal,
+    pub currency: String,
+    /// The broker's own realized profit or loss for the fill, kept for comparison with ours.
+    pub realized_pnl: Option<Decimal>,
+}
+
 /// What an adapter reports to its account actor after sending, on the actor's broker-event inbox (Doc 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrokerEvent {
     Fill(Execution),
+    /// The commission for a fill already reported: never before its fill, and once per execution id.
+    Commission(Commission),
     Status {
         intent: IntentId,
         status: BrokerStatus,

@@ -18,7 +18,7 @@ use domain::{
     AccountId, IntentId, OrderIntent, OrderSpec, OrderType, Paper, Purpose, RiskDecisionId, Symbol,
     TimeInForce,
 };
-use ports::{BrokerEvent, BrokerStatus, Execution, ExecutionAdapter};
+use ports::{BrokerEvent, BrokerStatus, Commission, Execution, ExecutionAdapter};
 use prost::Message;
 use rust_decimal::Decimal;
 use std::sync::{Arc, Mutex};
@@ -131,6 +131,28 @@ struct PExecution {
     price: Option<f64>,
     #[prost(string, optional, tag = "14")]
     order_ref: Option<String>,
+}
+
+/// IBKR's commission report (ibapi's `CommissionAndFeesReport`).
+#[derive(Clone, PartialEq, Message)]
+struct PCommission {
+    #[prost(string, optional, tag = "1")]
+    exec_id: Option<String>,
+    #[prost(double, optional, tag = "2")]
+    commission_and_fees: Option<f64>,
+    #[prost(string, optional, tag = "3")]
+    currency: Option<String>,
+    #[prost(double, optional, tag = "4")]
+    realized_pnl: Option<f64>,
+}
+
+fn pcommission(exec_id: &str, amount: f64, realized: Option<f64>) -> PCommission {
+    PCommission {
+        exec_id: Some(exec_id.into()),
+        commission_and_fees: Some(amount),
+        currency: Some("USD".into()),
+        realized_pnl: realized,
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -254,6 +276,7 @@ const IN_EXECUTION: i32 = 11;
 const IN_MANAGED_ACCOUNTS: i32 = 15;
 const IN_OPEN_ORDER_END: i32 = 53;
 const IN_EXECUTION_END: i32 = 55;
+const IN_COMMISSION: i32 = 59;
 const IN_POSITION: i32 = 61;
 const IN_POSITION_END: i32 = 62;
 const IN_COMPLETED_ORDER: i32 = 101;
@@ -291,6 +314,8 @@ struct Book {
     open: Vec<POpenOrder>,
     completed: Vec<PCompletedOrder>,
     executions: Vec<PExecution>,
+    /// Sent with the executions, each after its own, as IBKR does.
+    commissions: Vec<PCommission>,
     positions: Vec<PPosition>,
     /// Every request, by message id, in order.
     requests: Vec<i32>,
@@ -320,6 +345,7 @@ fn paper_book() -> Book {
         open: vec![],
         completed: vec![],
         executions: vec![],
+        commissions: vec![],
         positions: vec![],
         requests: vec![],
         placed: vec![],
@@ -521,6 +547,9 @@ async fn stand_in(book: Book) -> StandIn {
                                 execution: Some(e.clone()),
                             },
                         ));
+                        for c in b.commissions.iter().filter(|c| c.exec_id == e.exec_id) {
+                            send(frame(IN_COMMISSION, c));
+                        }
                     }
                     send(frame(IN_EXECUTION_END, &PReqId { req_id: req.req_id }));
                 }
@@ -861,6 +890,63 @@ async fn a_pushed_fill_reaches_the_actor_once() {
             .is_err(),
         "the second copy is not reported"
     );
+    // Its commission report follows, by execution id (8.7), and is passed on once.
+    let report = frame(
+        IN_COMMISSION,
+        &pcommission("0001f4e8.57427bc1.01.01", 1.0, Some(f64::MAX)),
+    );
+    s.push.send(report.clone()).unwrap();
+    s.push.send(report).unwrap();
+    assert_eq!(
+        next_event(&mut events).await,
+        BrokerEvent::Commission(Commission {
+            exec_id: "0001f4e8.57427bc1.01.01".into(),
+            amount: d("1"),
+            currency: "USD".into(),
+            // IBKR sends the largest double for "no figure".
+            realized_pnl: None,
+        })
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), events.recv())
+            .await
+            .is_err(),
+        "the second copy is not reported"
+    );
+}
+
+#[tokio::test]
+async fn the_days_commissions_come_with_the_days_executions() {
+    let (e, x) = (id(1).to_string(), id(2).to_string());
+    let mut b = paper_book();
+    b.executions = vec![
+        pexec("0001.01", 90, &e, "4", 187.43),
+        pexec("0002.01", 90, &e, "6", 187.5),
+        pexec("0003.01", 91, &x, "10", 190.0),
+    ];
+    b.commissions = vec![
+        pcommission("0001.01", 1.0, None),
+        pcommission("0002.01", 0.35, None),
+        pcommission("0003.01", 1.0, Some(25.65)),
+    ];
+    let s = stand_in(b).await;
+    let (a, _events) = adapter(&s).await.unwrap();
+    let c = |id: &str, amount: &str, realized: Option<&str>| Commission {
+        exec_id: id.into(),
+        amount: d(amount),
+        currency: "USD".into(),
+        realized_pnl: realized.map(d),
+    };
+    assert_eq!(
+        a.commissions().await.unwrap(),
+        [
+            c("0001.01", "1", None),
+            c("0002.01", "0.35", None),
+            c("0003.01", "1", Some("25.65"))
+        ]
+    );
+    // The executions themselves still arrive whole with the reports in between.
+    assert_eq!(a.executions().await.unwrap().len(), 3);
 }
 
 #[tokio::test]

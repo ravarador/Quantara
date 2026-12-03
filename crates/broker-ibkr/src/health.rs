@@ -8,6 +8,7 @@
 use crate::codes::Response;
 use crate::connect::Refusal;
 use crate::settings::Problem;
+use domain::IntentId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Health {
@@ -27,6 +28,21 @@ pub struct Health {
     /// Set when the hello check after a reconnect failed: a different login, or an older Gateway. Nothing goes
     /// until a later check passes.
     pub refused: Option<Refusal>,
+    /// What IBKR said about our own orders that it rejected or called malformed, oldest first (8.9: "Record the
+    /// rejection, alert"). The last [`REJECTIONS_KEPT`] are kept.
+    pub rejections: Vec<Rejection>,
+}
+
+/// How many rejections [`Health`] keeps.
+pub const REJECTIONS_KEPT: usize = 50;
+
+/// One message code about one of our orders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub intent: IntentId,
+    pub order_id: i32,
+    pub code: i32,
+    pub text: String,
 }
 
 /// What the adapter does after a code, beyond updating [`Health`].
@@ -53,6 +69,7 @@ impl Health {
             order_bugs: Vec::new(),
             reconcile_requests: 0,
             refused: None,
+            rejections: Vec::new(),
         }
     }
 
@@ -92,6 +109,14 @@ impl Health {
         } else {
             None
         }
+    }
+
+    /// Records what IBKR said about one of our orders.
+    pub fn reject(&mut self, r: Rejection) {
+        if self.rejections.len() >= REJECTIONS_KEPT {
+            self.rejections.remove(0);
+        }
+        self.rejections.push(r);
     }
 
     /// Applies one code's response (from [`crate::codes::classify`]).
@@ -243,6 +268,27 @@ mod tests {
         });
         assert!(!h.entries_allowed() && !h.exits_allowed());
         assert!(h.why_no_exits().unwrap().contains("server version 200"));
+    }
+
+    #[test]
+    fn only_the_latest_rejections_are_kept() {
+        let mut h = Health::connected(vec![]);
+        for n in 0..=REJECTIONS_KEPT {
+            h.reject(Rejection {
+                intent: IntentId::from_u128(1),
+                order_id: n as i32,
+                code: 201,
+                text: String::new(),
+            });
+        }
+        assert_eq!(h.rejections.len(), REJECTIONS_KEPT);
+        assert_eq!(h.rejections[0].order_id, 1);
+        assert_eq!(
+            h.rejections.last().unwrap().order_id,
+            REJECTIONS_KEPT as i32
+        );
+        // Entries and exits don't depend on it: the order bug codes stop entries on their own.
+        assert!(h.entries_allowed() && h.exits_allowed());
     }
 
     #[test]

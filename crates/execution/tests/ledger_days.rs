@@ -137,6 +137,7 @@ impl Bot {
                         .unwrap();
                     assert!(recorded, "{} recorded twice", x.exec_id);
                 }
+                BrokerEvent::Commission(_) => unreachable!("the simulator sends none"),
                 BrokerEvent::Status { intent, status } => {
                     if matches!(status, BrokerStatus::Filled | BrokerStatus::Cancelled) {
                         self.ledger.release(intent);
