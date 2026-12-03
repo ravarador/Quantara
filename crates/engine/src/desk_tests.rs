@@ -209,6 +209,7 @@ impl World {
     /// What was sent, in order: purpose and price.
     fn sent(&self) -> Vec<(Purpose, Decimal)> {
         self.desk
+            .venue
             .actor
             .adapter()
             .sent()
@@ -247,7 +248,7 @@ impl World {
             .collect();
         assert_eq!(actor, ledger, "the actor's positions");
         let mut sim: BTreeMap<Symbol, Decimal> = BTreeMap::new();
-        let sent = self.desk.actor.adapter().sent();
+        let sent = self.desk.venue.actor.adapter().sent();
         for x in self.desk.sim_executions().await {
             let i = sent.iter().find(|i| i.id == x.intent).unwrap();
             let signed = if i.spec.side() == Side::Buy {
@@ -518,7 +519,7 @@ async fn an_entry_not_filled_in_60_seconds_is_cancelled_and_its_money_released()
     assert!(w.qty("AAPL").is_zero());
     assert!(w.desk.ledger().reserved_usd().is_zero());
     assert!(w.desk.stocks[&sym("AAPL")].entry.is_none());
-    let statuses = ports::ExecutionAdapter::orders(w.desk.actor.adapter())
+    let statuses = ports::ExecutionAdapter::orders(w.desk.venue.actor.adapter())
         .await
         .unwrap();
     assert_eq!(statuses.len(), 1);

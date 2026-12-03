@@ -14,20 +14,20 @@
 
 use crate::entry::Outcome;
 use crate::runner::Step;
+use crate::venue::{SimVenue, Venue};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use domain::{
-    AccountId, Bar, BotId, Env, Horizon, IntentId, OrderIntent, OrderSpec, OrderType, PositionView,
-    Purpose, Quote, RiskDecisionId, Side, Signal, Symbol, TimeInForce, Virtual,
+    AccountId, Bar, BotId, EnvKind, Horizon, IntentId, OrderIntent, OrderSpec, OrderType,
+    PositionView, Purpose, Quote, RiskDecisionId, Side, Signal, Symbol, TimeInForce, Virtual,
 };
+use execution::BROKER_INBOX;
 use execution::ledger::{
     Budget, DEFAULT_FX_FEE_RATE, EntryContext, ExitReason, Fill, FxQuote, Ledger, LedgerError,
     Reservation, Why,
 };
-use execution::{AccountActor, BROKER_INBOX, SimAdapter};
 use ports::{BrokerEvent, BrokerStatus};
 use risk::Limits;
 use rust_decimal::{Decimal, RoundingStrategy};
-use sim::costs::{Fixed, RegFees, Segment, reg_fees};
 use sim::engine::{Input, Ms};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -176,8 +176,8 @@ pub struct RiskRow {
 
 /// One `trd.OrderIntent` row, as it was when the desk sent it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IntentRow {
-    pub intent: OrderIntent<Virtual>,
+pub struct IntentRow<E: EnvKind = Virtual> {
+    pub intent: OrderIntent<E>,
     /// The stock's strategy and its version then.
     pub strategy: Option<(&'static str, u32)>,
     pub at: DateTime<Utc>,
@@ -236,9 +236,9 @@ pub struct OrderEventRow {
 /// What the desk decided and sent, and what became of each order, in order, for the database: a risk decision
 /// always comes before its intent, and an intent before its events.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Booked {
+pub enum Booked<E: EnvKind = Virtual> {
     Risk(RiskRow),
-    Intent(IntentRow),
+    Intent(IntentRow<E>),
     Event(OrderEventRow),
 }
 
@@ -360,21 +360,20 @@ impl Stock {
     }
 }
 
-pub struct Desk {
-    account: AccountId<Virtual>,
+pub struct Desk<V: Venue = SimVenue> {
+    account: AccountId<V::Env>,
     bot: BotId,
-    actor: AccountActor<Virtual, SimAdapter>,
+    venue: V,
     events: mpsc::Receiver<BrokerEvent>,
-    ledger: Ledger<Virtual>,
+    ledger: Ledger<V::Env>,
     limits: Limits,
     settings: risk::Settings,
     stocks: BTreeMap<Symbol, Stock>,
     orders: HashMap<IntentId, Order>,
-    segments: HashMap<IntentId, Segment>,
     next_id: u128,
     /// The time of the last market input the simulator took.
     fed_ms: Ms,
-    booked: Vec<Booked>,
+    booked: Vec<Booked<V::Env>>,
     epoch: DateTime<Utc>,
     now: DateTime<Utc>,
     session: NaiveDate,
@@ -382,8 +381,6 @@ pub struct Desk {
     fx_ask: Decimal,
     sent: VecDeque<DateTime<Utc>>,
     entries_today: u32,
-    fixed: Fixed,
-    reg: RegFees,
     notes: Vec<Note>,
     /// What each working entry's position will be, until the entry ends.
     pending_held: HashMap<IntentId, Held>,
@@ -395,7 +392,7 @@ pub struct Desk {
     resumed: Option<(NaiveDate, u32, BTreeSet<Symbol>)>,
 }
 
-impl Desk {
+impl Desk<SimVenue> {
     pub fn new(
         account: AccountId<Virtual>,
         bot: BotId,
@@ -405,29 +402,82 @@ impl Desk {
     ) -> Result<Desk, LedgerError> {
         let mut ledger = Ledger::new();
         ledger.deposit(domain::Currency::Cad, starting_cad, epoch)?;
-        Desk::with_ledger(account, bot, limits, ledger, epoch)
+        let (tx, rx) = mpsc::channel(BROKER_INBOX);
+        Desk::on(
+            SimVenue::new(account, tx),
+            rx,
+            account,
+            bot,
+            limits,
+            ledger,
+            epoch,
+        )
     }
 
-    fn with_ledger(
+    /// The desk of a Virtual account taken back at a start, on a simulator of its own ([`Desk::restore_on`]).
+    pub async fn restore(
         account: AccountId<Virtual>,
         bot: BotId,
         limits: Limits,
-        mut ledger: Ledger<Virtual>,
+        ledger: Ledger<Virtual>,
         epoch: DateTime<Utc>,
-    ) -> Result<Desk, LedgerError> {
+        kept: &serde_json::Value,
+    ) -> Result<Desk, String> {
         let (tx, rx) = mpsc::channel(BROKER_INBOX);
+        let desk = Desk::on(
+            SimVenue::new(account, tx),
+            rx,
+            account,
+            bot,
+            limits,
+            ledger,
+            epoch,
+        )
+        .map_err(|e| e.to_string())?;
+        desk.restore_on(kept).await
+    }
+
+    /// The simulator's own record of what filled, for the after-close reconciliation.
+    pub async fn sim_executions(&self) -> Vec<ports::Execution> {
+        ports::ExecutionAdapter::executions(self.venue.actor.adapter())
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Each order sent: its stock and side, for the reconciliation.
+    pub fn sent_symbols(&self) -> HashMap<IntentId, (Symbol, Side)> {
+        self.venue
+            .actor
+            .adapter()
+            .sent()
+            .iter()
+            .map(|i| (i.id, (i.symbol.clone(), i.spec.side())))
+            .collect()
+    }
+}
+
+impl<V: Venue> Desk<V> {
+    /// A desk for `account` at `venue`, whose fills and statuses arrive on `events`.
+    pub fn on(
+        venue: V,
+        events: mpsc::Receiver<BrokerEvent>,
+        account: AccountId<V::Env>,
+        bot: BotId,
+        limits: Limits,
+        mut ledger: Ledger<V::Env>,
+        epoch: DateTime<Utc>,
+    ) -> Result<Desk<V>, LedgerError> {
         ledger.set_allocation(bot, Decimal::ONE_HUNDRED)?;
         Ok(Desk {
             account,
             bot,
-            actor: AccountActor::new(account, SimAdapter::with_events(tx)),
-            events: rx,
+            venue,
+            events,
             ledger,
             limits,
             settings: risk::Settings::default(),
             stocks: BTreeMap::new(),
             orders: HashMap::new(),
-            segments: HashMap::new(),
             next_id: 0,
             // Never before the desk's own start: an order placed first reaches the simulator at 0, and the
             // simulator takes nothing dated before what it has had.
@@ -440,8 +490,6 @@ impl Desk {
             fx_ask: Decimal::ONE,
             sent: VecDeque::new(),
             entries_today: 0,
-            fixed: Fixed::default(),
-            reg: RegFees::default(),
             notes: Vec::new(),
             pending_held: HashMap::new(),
             baseline: BTreeMap::new(),
@@ -497,19 +545,11 @@ impl Desk {
         })
     }
 
-    /// The desk of an account taken back at a start: `ledger` is the account's books as they were saved, and
-    /// `kept` what [`Desk::kept`] gave when they were. Every position gets its target and stop placed again, the
+    /// A new desk made the desk of an account taken back at a start: its ledger is the account's books as they
+    /// were saved, and `kept` what [`Desk::kept`] gave when they were. Every position gets its target and stop placed again, the
     /// stop last. A working entry isn't taken back: it ended with the run that sent it.
-    pub async fn restore(
-        account: AccountId<Virtual>,
-        bot: BotId,
-        limits: Limits,
-        ledger: Ledger<Virtual>,
-        epoch: DateTime<Utc>,
-        kept: &serde_json::Value,
-    ) -> Result<Desk, String> {
-        let mut desk =
-            Desk::with_ledger(account, bot, limits, ledger, epoch).map_err(|e| e.to_string())?;
+    pub async fn restore_on(self, kept: &serde_json::Value) -> Result<Desk<V>, String> {
+        let mut desk = self;
         let text = |v: &serde_json::Value, k: &str| -> Result<String, String> {
             v.get(k)
                 .and_then(|x| x.as_str())
@@ -615,11 +655,11 @@ impl Desk {
         &self.baseline
     }
 
-    pub fn account(&self) -> AccountId<Virtual> {
+    pub fn account(&self) -> AccountId<V::Env> {
         self.account
     }
 
-    pub fn ledger(&self) -> &Ledger<Virtual> {
+    pub fn ledger(&self) -> &Ledger<V::Env> {
         &self.ledger
     }
 
@@ -633,29 +673,11 @@ impl Desk {
     }
 
     pub fn actor_positions(&self) -> &BTreeMap<Symbol, Decimal> {
-        self.actor.positions()
-    }
-
-    /// The simulator's own record of what filled, for the after-close reconciliation.
-    pub async fn sim_executions(&self) -> Vec<ports::Execution> {
-        ports::ExecutionAdapter::executions(self.actor.adapter())
-            .await
-            .unwrap_or_default()
-    }
-
-    /// What happened since the last call.
-    /// Each order sent: its stock and side, for the reconciliation.
-    pub fn sent_symbols(&self) -> HashMap<IntentId, (Symbol, Side)> {
-        self.actor
-            .adapter()
-            .sent()
-            .iter()
-            .map(|i| (i.id, (i.symbol.clone(), i.spec.side())))
-            .collect()
+        self.venue.actor().positions()
     }
 
     /// Every risk decision and order intent since the desk was made, oldest first. It only grows.
-    pub fn booked(&self) -> &[Booked] {
+    pub fn booked(&self) -> &[Booked<V::Env>] {
         &self.booked
     }
 
@@ -866,10 +888,8 @@ impl Desk {
     }
 
     async fn market(&mut self, s: &Symbol, input: Input) {
-        if let Err(e) = self.actor.adapter().market(s, input).await {
-            self.notes.push(Note::Fault(format!(
-                "the simulator refused market data: {e}"
-            )));
+        if let Err(e) = self.venue.market(s, input).await {
+            self.notes.push(Note::Fault(e));
         }
         self.settle().await;
     }
@@ -1067,7 +1087,7 @@ impl Desk {
     fn account_view(&self, cx: &Context) -> risk::Account {
         let budget = self.budget();
         risk::Account {
-            env: Env::Virtual,
+            env: V::ENV,
             live_armed: true,
             halted: cx.halted,
             bot_status: cx.bot_status,
@@ -1146,7 +1166,7 @@ impl Desk {
         };
         let account = self.account_view(cx);
         let outcome = crate::entry::decide(&crate::entry::Ask {
-            env: Env::Virtual,
+            env: V::ENV,
             quote: &q,
             bar_close: bar.close,
             stop,
@@ -1222,12 +1242,13 @@ impl Desk {
             at: self.now,
         }));
         let costs = commission + Decimal::new(5, 2);
-        if let Err(e) = self.ledger.reserve_entry(
+        let (budget, fx) = (self.budget(), self.fx_quote());
+        if let Err(e) = V::reserve(
+            &mut self.ledger,
             id,
             Reservation::new(Some(self.bot), qty, limit, costs),
-            self.budget(),
-            self.fx_quote(),
-            DEFAULT_FX_FEE_RATE,
+            budget,
+            fx,
             self.now,
         ) {
             self.ignore(s, format!("no money for the entry: {e}"));
@@ -1351,7 +1372,7 @@ impl Desk {
             self.sent.pop_front();
         }
         self.sent.push_back(self.now);
-        match self.actor.place(&intent).await {
+        match self.venue.actor_mut().place(&intent).await {
             Ok(_) => {
                 self.order_event(id, OrderEventKind::Acknowledged, None);
                 true
@@ -1400,7 +1421,7 @@ impl Desk {
 
     async fn cancel(&mut self, id: IntentId) {
         self.order_event(id, OrderEventKind::CancelRequested, None);
-        if let Err(e) = ports::ExecutionAdapter::cancel(self.actor.adapter(), id).await {
+        if let Err(e) = ports::ExecutionAdapter::cancel(self.venue.actor().adapter(), id).await {
             self.notes.push(Note::Fault(format!("cancel {id}: {e}")));
         }
     }
@@ -1411,7 +1432,7 @@ impl Desk {
             let mut any = false;
             while let Ok(e) = self.events.try_recv() {
                 any = true;
-                self.actor.on_event(e.clone()).await;
+                self.venue.actor_mut().on_event(e.clone()).await;
                 match e {
                     BrokerEvent::Fill(x) => self.on_fill(x).await,
                     BrokerEvent::Status { intent, status } => self.on_status(intent, status).await,
@@ -1434,14 +1455,7 @@ impl Desk {
             return;
         };
         let side = o.purpose.side();
-        let seg = self.segments.entry(x.intent).or_default();
-        let sim_side = match side {
-            Side::Buy => sim::engine::Side::Buy,
-            Side::Sell => sim::engine::Side::Sell,
-        };
-        let commission = (seg.execution(&self.fixed, x.qty, x.price)
-            + reg_fees(&self.reg, sim_side, x.qty, x.price))
-        .round_dp_with_strategy(4, RoundingStrategy::ToPositiveInfinity);
+        let commission = self.venue.cost(x.intent, side, x.qty, x.price);
         let why = match o.purpose {
             Purpose::Entry => {
                 let h = self.pending_held.get(&x.intent);
@@ -1729,7 +1743,7 @@ impl Desk {
     pub async fn drop_stop(&mut self, s: &Symbol) {
         if let Some(l) = self.stocks.get_mut(s).and_then(|st| st.stop.take()) {
             self.orders.remove(&l.intent);
-            ports::ExecutionAdapter::cancel(self.actor.adapter(), l.intent)
+            ports::ExecutionAdapter::cancel(self.venue.actor().adapter(), l.intent)
                 .await
                 .ok();
             self.settle().await;
@@ -1954,13 +1968,13 @@ impl Desk {
 
     /// The emergency stop's part here: working entries are cancelled; exits and stops carry on (RISK-4).
     pub async fn halt(&mut self) -> Vec<IntentId> {
-        let ids = self.actor.halt().await;
+        let ids = self.venue.actor_mut().halt().await;
         self.settle().await;
         ids
     }
 
     pub fn resume(&mut self) {
-        self.actor.resume();
+        self.venue.actor_mut().resume();
     }
 }
 
