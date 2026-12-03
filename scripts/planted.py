@@ -425,6 +425,28 @@ LD_CTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--test", "account"]
 LD_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "paper_books", "live", "--", "--include-ignored"]
 
 
+SIM_MODEL = "crates/sim/src/model.rs"
+SIM_STORE = "crates/store/src/simulator.rs"
+SIM_BOOK = "crates/store/src/book.rs"
+SIM_ENGINE = "crates/engine/src/engine.rs"
+SIM_SHADOW = "crates/engine/src/shadow.rs"
+SIM_VENUE = "crates/engine/src/venue.rs"
+SIM_DRIVER = "crates/engine/src/driver.rs"
+SIM_DAY = "apps/tradingd/src/day.rs"
+SIM_DAY_SQL = "apps/tradingd/src/day_sql.rs"
+SIM_PAPER_SQL = "apps/tradingd/src/paper_sql.rs"
+SIM_BOOKS = "apps/tradingd/src/book.rs"
+SIM_LOG = "apps/tradingd/src/broker_log.rs"
+SIM_API = "crates/api/src/simulator.rs"
+SIM_CAL = "crates/api/src/calibration.rs"
+SIM_UNIT_TEST = ["cargo", "test", "-q", "-p", "sim", "--lib", "model"]
+SIM_STORE_TEST = ["cargo", "test", "-q", "-p", "store", "--lib", "simulator"]
+SIM_ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "five_days"]
+SIM_DAY_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "day"]
+SIM_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "day_sql", "--test", "paper_books", "--", "--include-ignored"]
+SIM_API_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "simulator", "--test", "calibration"]
+
+
 CASES = {
     "archcheck": [
         # The checker itself (the spike's 11).
@@ -2663,6 +2685,33 @@ CASES = {
         case("SC14 the account keeps trading", [(SC_ENGINE, "                        self.bot.raise(Trigger::StopUnconfirmed);", "                        let _ = Trigger::StopUnconfirmed;")], SC_TEST),
         case("SC15 no audit row", [(SC_ENGINE, "                    let e = Event::new(Actor::System, \"STOP_UNCONFIRMED\")", "                    let e = Event::new(Actor::System, \"STOP_CHECKED\")")], SC_TEST),
     ],
+    "sim-settings": [
+        case("SM1 every set of values is sim-1", [(SIM_MODEL, "        if *self == Model::default() {\n            return DEFAULT_VERSION.to_string();", "        if true {\n            return DEFAULT_VERSION.to_string();")], SIM_UNIT_TEST),
+        case("SM2 the TAF left out of the version", [(SIM_MODEL, "            r.taf_per_share.normalize(),\n            r.taf_max", "            Decimal::ZERO,\n            r.taf_max")], SIM_UNIT_TEST),
+        case("SM3 the queue's range never checked", [(SIM_MODEL, "        if p.queue_fraction < Decimal::ZERO || p.queue_fraction > Decimal::ONE {", "        if p.queue_fraction < Decimal::ZERO {")], SIM_API_TEST),
+        case("SS1 no TAF cap read back as the default", [(SIM_STORE, "    if part.contains_key(\"tafMax\") {", "    if false {")], SIM_API_TEST),
+        case("SS2 a value out of range used anyway", [(SIM_STORE, "    match m.problems().first() {\n        Some((name, why))", "    match m.problems().first().filter(|_| false) {\n        Some((name, why))")], SIM_STORE_TEST),
+        case("SE1 a change mid-session used at once", [(SIM_ENGINE, "        if !in_session || self.desk.booked().is_empty() {", "        if true {")], SIM_ENGINE_TEST),
+        case("SE2 a change outside a session waits anyway", [(SIM_ENGINE, "        if !in_session || self.desk.booked().is_empty() {", "        if self.desk.booked().is_empty() {")], SIM_ENGINE_TEST),
+        case("SE3 the waiting settings never used at the open", [(SIM_ENGINE, "        if let Some(m) = self.next_sim.take() {\n            self.use_sim_model(m, \"the session opened\");", "        if let Some(m) = self.next_sim.clone().filter(|_| false) {\n            self.use_sim_model(m, \"the session opened\");")], SIM_ENGINE_TEST),
+        case("SE4 the simulator itself never told", [(SIM_ENGINE, "        self.desk.venue_mut().set_model(&m);", "        let _ = self.desk.venue_mut();")], SIM_ENGINE_TEST),
+        case("SE5 Virtual's fee rates never changed", [(SIM_VENUE, "        self.reg = model.reg.clone();", "        let _ = &model.reg;")], SIM_ENGINE_TEST),
+        case("SE6 dropping the waiting settings not audited", [(SIM_ENGINE, "                    .details(&json!({ \"version\": w.version(), \"in_force\": self.sim.version() }));\n                self.record(e);", "                    .details(&json!({ \"version\": w.version(), \"in_force\": self.sim.version() }));\n                let _ = e;")], SIM_ENGINE_TEST),
+        case("SE7 the shadow's rows always sim-1", [(SIM_SHADOW, "                version: self.version.clone(),", "                version: sim::model::DEFAULT_VERSION.to_string(),")], ["cargo", "test", "-q", "-p", "engine", "--lib", "shadow"]),
+        case("SE8 the shadow keeps its old version", [(SIM_SHADOW, "        self.version = version;", "        let _ = version;")], ["cargo", "test", "-q", "-p", "engine", "--lib", "shadow"]),
+        case("SE9 a broker's shadow never told", [(SIM_VENUE, "        self.shadow\n            .set_params(model.params.clone(), model.version());", "        let _ = (&self.shadow, model);")], SIM_SQL_TEST),
+        case("SD1 the loop drops the settings", [(SIM_DRIVER, "                    Input::SimModel(m) => engine.set_sim_model(m),", "                    Input::SimModel(_) => {}")], SIM_DAY_TEST),
+        case("SD2 the day never sends them", [(SIM_DAY, "            Ok(m) if sim.as_ref() != Some(&m) => {", "            Ok(m) if false && sim.as_ref() != Some(&m) => {")], SIM_DAY_TEST),
+        case("SD3 Virtual's fills written as sim-1", [(SIM_BOOKS, "            step.sim_model = Some(e.sim_version());", "            let _ = e.sim_version();")], SIM_DAY_TEST),
+        case("SD4 the service's store reads the defaults", [(SIM_DAY_SQL, "        store::simulator::model(&mut c).await.map_err(text)", "        let _ = &mut c;\n        Ok(sim::model::Model::default())")], SIM_SQL_TEST),
+        case("SD5 the Paper store reads the defaults", [(SIM_PAPER_SQL, "        Reads::sim_model(&self.reads)", "        async { Ok(sim::model::Model::default()) }")], SIM_SQL_TEST),
+        case("SD6 a broker's shadow rows written as sim-1", [(SIM_LOG, "            version: r.version.clone(),", "            version: rows::SIM_MODEL.into(),")], SIM_SQL_TEST),
+        case("SB1 the execution's version ignored", [(SIM_BOOK, "Some(model.unwrap_or(SIM_MODEL))", "Some(model.map_or(SIM_MODEL, |_| SIM_MODEL))")], SIM_SQL_TEST),
+        case("SA1 the same values saved again", [(SIM_API, "    if was != new {", "    if true {")], SIM_API_TEST),
+        case("SA2 a setting out of range sent on", [(SIM_API, "    if let Some((name, why)) = problems.first() {", "    if let Some((name, why)) = problems.first().filter(|_| false) {")], SIM_API_TEST),
+        case("SA3 the report starts from the defaults", [(SIM_CAL, "calibration::report(&s.samples, &s.acks_ms, &current, &model.params)", "calibration::report(&s.samples, &s.acks_ms, &current, &sim::engine::Params::default())")], SIM_API_TEST),
+        case("SA4 the report's version always sim-1", [(SIM_CAL, "    let current = model.version();", "    let current = sim::model::DEFAULT_VERSION.to_string();")], SIM_API_TEST),
+    ],
     "holds": [
         case("HE1 the panel owns the halt too", [(HOLD_BOT, "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault", "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault | Trigger::Halt")], HOLD_ENGINE_TEST),
         case("HE2 a code read in any case", [(HOLD_BOT, "        Trigger::ALL.into_iter().find(|t| t.code() == code)", "        Trigger::ALL.into_iter().find(|t| t.code().eq_ignore_ascii_case(code))")], HOLD_ENGINE_TEST),
@@ -2736,7 +2785,7 @@ CASES = {
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"holds": "TRADING_TEST_SQL_LOGIN", "live-day": "TRADING_TEST_SQL_LOGIN", "recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"sim-settings": "TRADING_TEST_SQL_LOGIN", "holds": "TRADING_TEST_SQL_LOGIN", "live-day": "TRADING_TEST_SQL_LOGIN", "recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.

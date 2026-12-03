@@ -284,6 +284,11 @@ impl Sim {
         }
     }
 
+    /// New settings from now on, for the orders working too (Doc 9, 9.10).
+    pub fn set_params(&mut self, p: Params) {
+        self.p = p;
+    }
+
     /// Shares filled so far for an order, if the simulator knows it.
     pub fn filled(&self, id: OrderId) -> Option<Decimal> {
         self.orders.get(&id).map(|w| w.filled)

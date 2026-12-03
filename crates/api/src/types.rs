@@ -2042,6 +2042,67 @@ pub struct CashPlanRequest {
     pub pin: Option<String>,
 }
 
+/// `GET /api/v1/simulator`, and the answer of its `PUT`: the simulator's settings in force (Doc 9, 9.10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct SimulatorView {
+    /// `sim-1` for the built-in defaults, else `sim-` and eight hex digits.
+    pub version: String,
+    pub is_default: bool,
+    #[ts(type = "number")]
+    pub arrival_ms: i64,
+    #[ts(type = "number")]
+    pub stop_ms: i64,
+    pub impact_ticks: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub queue_fraction: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub sec_rate: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub taf_per_share: Decimal,
+    /// `null`: no cap a trade.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub taf_max: Option<Decimal>,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cat_per_share: Decimal,
+}
+
+/// `PUT /api/v1/simulator`.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct SimulatorRequest {
+    #[ts(type = "number")]
+    pub arrival_ms: i64,
+    #[ts(type = "number")]
+    pub stop_ms: i64,
+    pub impact_ticks: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub queue_fraction: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub sec_rate: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub taf_per_share: Decimal,
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub taf_max: Option<Decimal>,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cat_per_share: Decimal,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
 /// `GET /api/v1/env/{env}/holds`, and the answer of `.../holds/clear`: the holds raised now that only you can clear
 /// and that have no screen of their own (Doc 5, 5.3). A reconciliation's are on its screen, a halt is on the halt
 /// bar, and a disarmed Live is armed on the Live page.

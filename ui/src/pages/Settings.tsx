@@ -11,6 +11,7 @@ import { useApi } from '../api/hooks'
 import { describeError, ProblemNote } from '../components/Problem'
 import { CashPlan } from '../components/CashPlan'
 import { Secrets } from '../components/Secrets'
+import { Simulator } from '../components/Simulator'
 import { Telegram } from '../components/Telegram'
 import { ENV_NAME } from '../env'
 import { duration, when } from '../format'
@@ -48,6 +49,7 @@ export function Settings() {
         q.data.accounts.map((a) => <AccountForm key={a.accountId} env={env} view={q.data} account={a} fetchedAt={q.dataUpdatedAt} />)
       )}
       {env !== 'virtual' && <CashPlan env={env} />}
+      {env === 'virtual' && <Simulator />}
       <Telegram />
       <Secrets />
     </section>

@@ -34,10 +34,11 @@ impl Env {
         }
     }
 
-    /// A fill's source: the simulator's in Virtual, the broker's otherwise (CK_Execution_Source).
-    fn fills_from(self) -> (&'static str, Option<&'static str>) {
+    /// A fill's source, and the simulator's version for a Virtual fill (CK_Execution_Source): `model`, or
+    /// [`SIM_MODEL`] when none is given. A broker's fills have none.
+    fn fills_from(self, model: Option<&str>) -> (&'static str, Option<&str>) {
         match self {
-            Env::Virtual => ("SIMULATED", Some(SIM_MODEL)),
+            Env::Virtual => ("SIMULATED", Some(model.unwrap_or(SIM_MODEL))),
             Env::Paper | Env::Live => ("BROKER", None),
         }
     }
@@ -47,8 +48,9 @@ impl Env {
         statement.replace("'VIRTUAL'", &format!("'{}'", self.name()))
     }
 }
-/// `trd.Execution.SimModelVersion` for the fills of the built-in simulator.
-pub const SIM_MODEL: &str = "sim-1";
+/// `trd.Execution.SimModelVersion` for the fills of the built-in simulator, on its default settings
+/// ([`sim::model::DEFAULT_VERSION`]).
+pub const SIM_MODEL: &str = sim::model::DEFAULT_VERSION;
 
 /// `trd.RiskDecision`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +241,9 @@ pub struct Step {
     pub snapshots: Vec<Snapshot>,
     /// The engine's own notes for its next start (`trd.EngineState`), when they changed.
     pub state: Option<String>,
+    /// The simulator's version its Virtual fills are of (`trd.Execution.SimModelVersion`); [`SIM_MODEL`] when not
+    /// given. A broker's fills have none.
+    pub sim_model: Option<String>,
 }
 
 impl Step {
@@ -358,7 +363,7 @@ pub async fn save_in(
             order_event(c, env, e).await?;
         }
         for x in &step.executions {
-            execution(c, env, a, x).await?;
+            execution(c, env, a, x, step.sim_model.as_deref()).await?;
         }
         for k in &step.commissions {
             commission(c, env, k).await?;
@@ -563,7 +568,13 @@ pub async fn end_orders(
     .await
 }
 
-async fn execution(c: &mut Client, env: Env, a: Uuid, x: &Execution) -> Result<(), StoreError> {
+async fn execution(
+    c: &mut Client,
+    env: Env,
+    a: Uuid,
+    x: &Execution,
+    model: Option<&str>,
+) -> Result<(), StoreError> {
     // The simulator's commission comes with its fill, zero included. A broker's comes later, so a fill saved
     // before it has no commission row yet, and gets one from the step that brings it.
     let sql = format!(
@@ -577,7 +588,7 @@ async fn execution(c: &mut Client, env: Env, a: Uuid, x: &Execution) -> Result<(
          END;",
         instrument = instrument("@P4")
     );
-    let (source, model) = env.fills_from();
+    let (source, model) = env.fills_from(model);
     c.execute(
         env.sql(&sql),
         &[

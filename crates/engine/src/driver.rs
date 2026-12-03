@@ -74,6 +74,8 @@ pub enum Input {
     ResumeReconciled,
     /// You cleared a hold on the dashboard's panel, and who did: the trigger, then Running (Doc 5, 5.3).
     ClearHold(Trigger, String),
+    /// Virtual's simulator settings as saved now: a change waits for the next open once an order is booked.
+    SimModel(sim::model::Model),
 }
 
 /// The time, as the engine takes it: the wall clock and a monotonic one.
@@ -226,6 +228,7 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                     Input::ClearHold(t, by) => {
                         let _ = engine.clear_hold(t, &by, now, mono).await;
                     }
+                    Input::SimModel(m) => engine.set_sim_model(m),
                 }
             }
             _ = tick.tick() => engine.tick(clock.now(), clock.mono()).await,

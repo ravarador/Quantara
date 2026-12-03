@@ -184,6 +184,21 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
     // 1. Before `tradingctl account add-virtual`, there is nothing to run.
     assert!(s.setup(now).await.unwrap().is_none());
 
+    // The simulator's settings, as the service's login reads them: the defaults until saved, then the saved ones.
+    assert_eq!(s.sim_model().await.unwrap(), sim::model::Model::default());
+    let saved = sim::model::Model {
+        params: sim::engine::Params::top_of_book(),
+        ..Default::default()
+    };
+    store::simulator::save(&mut admin, "ravni", &saved)
+        .await
+        .unwrap();
+    assert_eq!(s.sim_model().await.unwrap(), saved);
+    store::simulator::save(&mut admin, "ravni", &sim::model::Model::default())
+        .await
+        .unwrap();
+    assert_eq!(s.sim_model().await.unwrap().version(), "sim-1");
+
     // The account as add-virtual makes it: CAD 25,000, its bot CREATED, the defaults in effect.
     let limits = risk::Limits::virtual_defaults(Decimal::from(25_000));
     let made = store::accounts::create_virtual(
@@ -714,6 +729,8 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
             )],
             positions: Some(Vec::new()),
             state: Some(r#"{"v":1,"held":"nothing"}"#.into()),
+            // The exit is of simulator settings you saved; the other fills give none, so they are sim-1's.
+            sim_model: Some("sim-0a1b2c3d".into()),
             ..Step::default()
         },
         Step {
@@ -817,6 +834,18 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         (SELECT COUNT(*) FROM trd.Trade), ' ', (SELECT COUNT(*) FROM trd.TradeExecution), ' ',
         (SELECT COUNT(*) FROM trd.Position), ' ', (SELECT COUNT(*) FROM trd.DailyAccountSnapshot))";
     assert_eq!(text(&mut admin, counts).await, ["4 3 3 3 1 10 1 3 0 1"]);
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(Source, ' ', SimModelVersion) FROM trd.Execution ORDER BY Seq"
+        )
+        .await,
+        [
+            "SIMULATED sim-1",
+            "SIMULATED sim-1",
+            "SIMULATED sim-0a1b2c3d"
+        ]
+    );
     assert_eq!(
         text(
             &mut admin,

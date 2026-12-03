@@ -72,6 +72,20 @@ impl SimAdapter {
         SimAdapter::with_params(Params::default(), Some(events))
     }
 
+    /// The settings in use.
+    pub fn params(&self) -> Params {
+        self.state.lock().unwrap().params.clone()
+    }
+
+    /// New settings for every stock's simulator from now on (Doc 9, 9.10).
+    pub fn set_params(&self, params: Params) {
+        let mut st = self.state.lock().unwrap();
+        for s in st.books.values_mut() {
+            s.set_params(params.clone());
+        }
+        st.params = params;
+    }
+
     pub fn with_params(params: Params, events: Option<mpsc::Sender<BrokerEvent>>) -> Self {
         SimAdapter {
             state: Mutex::new(State {

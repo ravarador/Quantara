@@ -13,6 +13,7 @@ risk = { workspace = true }
 rust_decimal = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+sim = { workspace = true }
 thiserror = { workspace = true }
 tiberius = { workspace = true }
 tokio = { workspace = true }

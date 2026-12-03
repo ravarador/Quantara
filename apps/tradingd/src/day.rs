@@ -150,6 +150,10 @@ pub trait DayStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send;
     /// The account's limits in effect now; `None` when it has none.
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send;
+    /// Virtual's simulator settings saved now: the defaults ("sim-1") while none are saved.
+    fn sim_model(&self) -> impl Future<Output = Result<sim::model::Model, String>> + Send {
+        async { Ok(sim::model::Model::default()) }
+    }
     /// The earnings dates in force from `from` on, by instrument.
     fn earnings(
         &self,
@@ -234,6 +238,10 @@ pub trait Reads: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send;
     /// The account's limits in effect now; `None` when it has none.
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send;
+    /// Virtual's simulator settings saved now: Virtual's fills and a broker account's shadow both use them.
+    fn sim_model(&self) -> impl Future<Output = Result<sim::model::Model, String>> + Send {
+        async { Ok(sim::model::Model::default()) }
+    }
     fn earnings(
         &self,
         instruments: &[u128],
@@ -266,6 +274,9 @@ impl<T: DayStore> Reads for T {
     }
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send {
         DayStore::limits(self, account)
+    }
+    fn sim_model(&self) -> impl Future<Output = Result<sim::model::Model, String>> + Send {
+        DayStore::sim_model(self)
     }
     fn earnings(
         &self,
@@ -1843,6 +1854,7 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
     let cal = Calendar::nyse();
     let mut approvals: Option<Vec<Watched>> = None;
     let mut limits: Option<Limits> = Some(setup.limits.clone());
+    let mut sim: Option<sim::model::Model> = None;
     let mut loaded: BTreeMap<Symbol, Loaded> = BTreeMap::new();
     let mut slow_at: Option<Instant> = None;
     let mut failing = Quiet::default();
@@ -1893,6 +1905,22 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
             }
             Ok(_) => {}
             Err(e) => problems.push(format!("limits: {e}")),
+        }
+        match store.sim_model().await {
+            Ok(m) if sim.as_ref() != Some(&m) => {
+                info!(
+                    event = "SIM_SETTINGS_READ",
+                    env = who,
+                    version = %m.version(),
+                    "the simulator's settings saved now"
+                );
+                sim = Some(m.clone());
+                if inputs.send(Input::SimModel(m)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => problems.push(format!("simulator settings: {e}")),
         }
         let w = approvals
             .as_ref()

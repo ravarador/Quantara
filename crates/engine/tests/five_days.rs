@@ -1723,3 +1723,173 @@ async fn every_order_has_a_whole_history_that_agrees_with_the_ledger() {
         "{filled} filled, {cancelled} cancelled"
     );
 }
+
+/// The simulator's settings (Doc 9, 9.10): outside a session they are used at once; once a session has booked
+/// orders, new ones wait for the next open, so one session's fills are all of one version. Saving the settings
+/// in force again while new ones wait drops the waiting ones.
+#[tokio::test]
+async fn new_simulator_settings_wait_for_the_next_open_once_a_session_has_booked_orders() {
+    use sim::model::Model;
+    let dates = sessions();
+    let t0 = et(dates[0], 7, 0);
+    let mut e = started(Limits::virtual_defaults(Decimal::from(100_000)), dates[0]);
+    let (mid, ask) = rate(0);
+    e.set_fx(mid, ask);
+    assert_eq!(e.sim_version(), "sim-1");
+    let rows = |e: &Engine<Ai>| -> Vec<(String, Value)> {
+        e.audit()
+            .rows()
+            .iter()
+            .filter(|r| r.event.action.starts_with("SIM_MODEL_"))
+            .map(|r| {
+                (
+                    r.event.action.clone(),
+                    serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    // 7:00, before the session: at once.
+    let a = Model {
+        params: sim::engine::Params::top_of_book(),
+        ..Default::default()
+    };
+    e.set_sim_model(a.clone());
+    assert_eq!(e.sim_version(), a.version());
+    assert_eq!(e.sim_model(), &a);
+    assert_eq!(
+        e.desk().venue().model(),
+        a,
+        "the simulator itself uses them"
+    );
+    e.set_sim_model(a.clone());
+    assert_eq!(rows(&e).len(), 1, "the same settings again write nothing");
+
+    let first = [14_940_i64, 39_840, 11_950];
+    drive_day(
+        &mut e,
+        t0,
+        dates[0],
+        day_spec(dates[0], &first, 7),
+        (8, 0),
+        (11, 0),
+    )
+    .await;
+    assert!(!e.desk().booked().is_empty(), "the session booked orders");
+
+    // 11:00, in the session: they wait, once.
+    let mut b = a.clone();
+    b.reg.taf_per_share = d("0.000195");
+    b.reg.taf_max = Some(d("9.79"));
+    e.set_sim_model(b.clone());
+    e.set_sim_model(b.clone());
+    assert_eq!(e.sim_version(), a.version());
+    drive_day(
+        &mut e,
+        t0,
+        dates[0],
+        day_spec(dates[0], &first, 7),
+        (11, 1),
+        (17, 10),
+    )
+    .await;
+    assert_eq!(
+        e.sim_version(),
+        a.version(),
+        "still waiting after the close"
+    );
+
+    // The next open uses them.
+    let (mid, ask) = rate(1);
+    e.set_fx(mid, ask);
+    drive_day(
+        &mut e,
+        t0,
+        dates[1],
+        day_spec(dates[1], &first, 8),
+        (8, 0),
+        (10, 0),
+    )
+    .await;
+    assert_eq!(e.sim_version(), b.version());
+    assert_eq!(e.desk().venue().model(), b);
+
+    // New ones wait during this session too, and saving b again drops them.
+    let mut c = b.clone();
+    c.params.arrival_ms = 120;
+    e.set_sim_model(c.clone());
+    e.set_sim_model(b.clone());
+    drive_day(
+        &mut e,
+        t0,
+        dates[1],
+        day_spec(dates[1], &first, 8),
+        (10, 1),
+        (17, 10),
+    )
+    .await;
+    let (mid, ask) = rate(2);
+    e.set_fx(mid, ask);
+    drive_day(
+        &mut e,
+        t0,
+        dates[2],
+        day_spec(dates[2], &first, 9),
+        (8, 0),
+        (10, 0),
+    )
+    .await;
+    assert_eq!(e.sim_version(), b.version(), "c was dropped");
+
+    // After the close, with the day's orders booked, new settings are used at once.
+    drive_day(
+        &mut e,
+        t0,
+        dates[2],
+        day_spec(dates[2], &first, 9),
+        (10, 1),
+        (17, 10),
+    )
+    .await;
+    let mut late = b.clone();
+    late.params.stop_ms = 400;
+    e.set_sim_model(late.clone());
+    assert_eq!(e.sim_version(), late.version());
+
+    let r = rows(&e);
+    let actions: Vec<&str> = r.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(
+        actions,
+        [
+            "SIM_MODEL_IN_FORCE",
+            "SIM_MODEL_WAITING",
+            "SIM_MODEL_IN_FORCE",
+            "SIM_MODEL_WAITING",
+            "SIM_MODEL_WAIT_DROPPED",
+            "SIM_MODEL_IN_FORCE"
+        ]
+    );
+    assert_eq!(
+        r[0].1,
+        json!({ "version": a.version(), "was": "sim-1", "when": "outside a session" })
+    );
+    assert_eq!(
+        r[1].1,
+        json!({ "version": b.version(), "in_force": a.version() })
+    );
+    assert_eq!(
+        r[2].1,
+        json!({ "version": b.version(), "was": a.version(), "when": "the session opened" })
+    );
+    assert_eq!(
+        r[3].1,
+        json!({ "version": c.version(), "in_force": b.version() })
+    );
+    assert_eq!(r[4].1, r[3].1);
+    assert_eq!(
+        r[5].1,
+        json!({ "version": late.version(), "was": b.version(), "when": "outside a session" })
+    );
+    assert!(e.audit().verify().is_whole());
+}
