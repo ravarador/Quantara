@@ -395,6 +395,20 @@ CP_STORE_TEST = ["cargo", "test", "-q", "-p", "store", "--lib", "cash_plan"]
 CP_API_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "cash_plan"]
 CP_UI_TEST = [NPM, "--prefix", "ui", "test", "--silent", "--", "src/components/CashPlan.test.tsx"]
 
+# The Live day (built ahead of B80).
+LD_DESK = "crates/engine/src/desk.rs"
+LD_ENGINE = "crates/engine/src/engine.rs"
+LD_PAPER = "apps/tradingd/src/paper.rs"
+LD_LIB = "apps/tradingd/src/lib.rs"
+LD_DAY = "apps/tradingd/src/day.rs"
+LD_CTL = "apps/tradingctl/src/account.rs"
+LD_ACCOUNTS = "crates/store/src/accounts.rs"
+LD_TABLES = "crates/store/src/tables.rs"
+LD_ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "live_day"]
+LD_DAY_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--lib", "--test", "paper_run", "--test", "day"]
+LD_CTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--test", "account"]
+LD_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "paper_books", "live", "--", "--include-ignored"]
+
 
 CASES = {
     "archcheck": [
@@ -2617,6 +2631,30 @@ CASES = {
         case("CU1 cents accepted on the page", [(CP_UI, "  if (!/^\\d+$/.test(t))", "  if (!/^\\d+(\\.\\d+)?$/.test(t))")], CP_UI_TEST),
         case("CU2 more than ten million accepted on the page", [(CP_UI, "  if (Number(t) > MAX_USD)", "  if (Number(t) > MAX_USD * 10)")], CP_UI_TEST),
     ],
+    "live-day": [
+        case("LD1 Live always taken as armed", [(LD_DESK, "            live_armed: self.live_armed(),", "            live_armed: true,")], LD_ENGINE_TEST),
+        case("LD2 a Live desk without an arming taken as armed", [(LD_DESK, "                .is_some_and(|a| a.borrow().is_armed(self.now))", "                .is_none_or(|a| a.borrow().is_armed(self.now))")], LD_ENGINE_TEST),
+        case("LD3 an arming past its 5 PM still arms", [(LD_DESK, "                .is_some_and(|a| a.borrow().is_armed(self.now))", "                .is_some_and(|a| a.borrow().is_armed(self.now) || a.borrow().expired(self.now).is_some())")], LD_ENGINE_TEST),
+        case("LD4 every order needs the arming, exits too", [(LD_DESK, "        let placed = if purpose == Purpose::Entry && !self.live_armed() {", "        let placed = if !self.live_armed() {")], LD_ENGINE_TEST),
+        case("LD5 no second read of the arming as the entry goes", [(LD_DESK, "        let placed = if purpose == Purpose::Entry && !self.live_armed() {", "        let placed = if false && !self.live_armed() {")], LD_ENGINE_TEST, same="the desk's clock and the arming are read in one step, so the risk check's read and this one always agree in a test; it guards a change between them"),
+        case("LD6 the cap overrides a lower limit in Settings", [(LD_DESK, "            l.max_open_positions = l.max_open_positions.min(FIRST_SESSIONS_POSITIONS);", "            l.max_open_positions = FIRST_SESSIONS_POSITIONS;")], LD_ENGINE_TEST),
+        case("LD7 the cap lifted after nine sessions", [(LD_DESK, "        self.first_sessions = V::ENV == Env::Live && sessions_behind < FIRST_SESSIONS;", "        self.first_sessions = V::ENV == Env::Live && sessions_behind + 1 < FIRST_SESSIONS;")], LD_ENGINE_TEST),
+        case("LD8 the risk check ignores the cap", [(LD_DESK, "            limits: &limits,\n            settings: &self.settings,", "            limits: &self.limits,\n            settings: &self.settings,")], LD_ENGINE_TEST),
+        case("LD9 the AI told Virtual", [(LD_ENGINE, "            environment: V::ENV.as_str(),", "            environment: \"VIRTUAL\",")], LD_ENGINE_TEST),
+        case("LD10 the cap never said in the audit", [(LD_ENGINE, "        if self.desk.first_sessions() && !was {", "        if false && !was {")], LD_ENGINE_TEST),
+        case("LT1 the Live day never given the arming", [(LD_PAPER, "    if let Some(a) = &deps.arming {\n        engine.set_arming(a.clone());\n    }", "    let _ = &deps.arming;")], LD_DAY_TEST),
+        case("LT2 today counted as a session behind", [(LD_PAPER, "        .filter(|d| *d < today && cal.day(*d)", "        .filter(|d| *d <= today && cal.day(*d)")], LD_DAY_TEST),
+        case("LT3 a weekend start counted as a session", [(LD_PAPER, "        .filter(|d| *d < today && cal.day(*d).is_ok_and(|x| x.session().is_some()))", "        .filter(|d| *d < today)")], LD_DAY_TEST),
+        case("LT4 the sessions behind never read", [(LD_PAPER, "            Ok(starts) => sessions_behind(&cal, &starts, started),", "            Ok(_) => 0,")], LD_DAY_TEST),
+        case("LT5 Live's rows saved as Paper's", [(LD_PAPER, "    const ROWS: rows::Env = rows::Env::Live;", "    const ROWS: rows::Env = rows::Env::Paper;")], LD_DAY_TEST),
+        case("LT6 Live's alerts filed under Paper", [(LD_PAPER, "    const HEALTH: HealthEnv = HealthEnv::Live;", "    const HEALTH: HealthEnv = HealthEnv::Paper;")], LD_DAY_TEST),
+        case("LT7 the Live day on Paper's order client id", [(LD_LIB, "            client_id: config.ibkr.live.order_client_id,", "            client_id: config.ibkr.paper.order_client_id,")], LD_DAY_TEST),
+        case("LT8 the shared inputs reach only the first broker day", [(LD_DAY, "        for also in &self.also {", "        for also in self.also.iter().take(1) {")], LD_DAY_TEST),
+        case("LT9 a delayed price reaches a broker day", [(LD_DAY, "            if !delayed && let Err(mpsc::error::TrySendError::Full(_)) = also.try_send(i.clone()) {", "            if let Err(mpsc::error::TrySendError::Full(_)) = also.try_send(i.clone()) {")], LD_DAY_TEST),
+        case("LC1 add-live takes a paper code", [(LD_CTL, "    let digits = code.strip_prefix('U').unwrap_or(\"\");", "    let digits = code.trim_start_matches(['D', 'U']);")], LD_CTL_TEST),
+        case("LS1 the Live store finds a Paper account", [(LD_ACCOUNTS, "             WHERE a.Env = @P2 AND a.BrokerAccountCode = @P1", "             WHERE @P2 = @P2 AND a.BrokerAccountCode = @P1")], LD_SQL_TEST),
+        case("LS2 another account's starts counted", [(LD_TABLES, "             WHERE EventType = @P1 AND Env = @P2 AND JSON_VALUE(DetailsJson, '$.account') = @P3", "             WHERE EventType = @P1 AND Env = @P2 AND @P3 = @P3")], LD_SQL_TEST),
+    ],
     "marketdata": [
         case('H1 the line budget at 100', [(MD_HUB, 'pub const MAX_LINES: usize = 90;', 'pub const MAX_LINES: usize = 100;')], MD_TEST, expect='91st_instrument'),
         case('H2 staleness out of regular hours', [(MD_HUB, '        if in_session {', '        if in_session || true {')], MD_TEST),
@@ -2645,7 +2683,7 @@ CASES = {
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"live-day": "TRADING_TEST_SQL_LOGIN", "recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.
