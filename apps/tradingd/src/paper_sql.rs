@@ -1,10 +1,10 @@
-//! The Paper day's side of SQL Server ([`crate::paper::PaperStore`]), through `store` as `app_engine`.
+//! The Paper and Live days' side of SQL Server ([`crate::paper::PaperStore`]), through `store` as `app_engine`.
 
 use crate::book::SqlJournal;
 use crate::broker_log::order_id_saver;
 use crate::day::{AuditRow, BookError, ENGINE_VERSION, History, Reads, Setup, Watched};
 use crate::day_sql::{DUPLICATE, SqlDayStore, effective, text};
-use crate::paper::{ENV, Loaded, Marked, PaperStore};
+use crate::paper::{DayEnv, Loaded, Marked, PaperStore};
 use ai::budget::{BudgetPolicy, month_bounds};
 use broker_ibkr::adapter::SaveOrderId;
 use calendar::earnings::Release;
@@ -19,30 +19,55 @@ use std::future::Future;
 use store::book as rows;
 use store::broker_order::Session;
 
-pub struct SqlPaperStore {
+pub struct SqlPaperStore<E: DayEnv = domain::Paper> {
     pool: store::Pool,
-    /// The reads both days make, on Paper's rows.
+    /// The reads both days make, on this environment's rows.
     reads: SqlDayStore,
     /// For the order numbers' own connection ([`order_id_saver`]).
     database: store::Settings,
     /// IBKR's code for the Paper account and the order session's client id, from tradingd.toml.
     account_code: String,
     client_id: i32,
+    env: std::marker::PhantomData<E>,
 }
 
-impl SqlPaperStore {
+impl SqlPaperStore<domain::Paper> {
     pub fn new(
         pool: store::Pool,
         database: store::Settings,
         account_code: String,
         client_id: i32,
-    ) -> SqlPaperStore {
+    ) -> SqlPaperStore<domain::Paper> {
+        SqlPaperStore::on(pool, database, account_code, client_id)
+    }
+}
+
+impl SqlPaperStore<domain::Live> {
+    /// The Live day's (Stage 5, B80).
+    pub fn live(
+        pool: store::Pool,
+        database: store::Settings,
+        account_code: String,
+        client_id: i32,
+    ) -> SqlPaperStore<domain::Live> {
+        SqlPaperStore::on(pool, database, account_code, client_id)
+    }
+}
+
+impl<E: DayEnv> SqlPaperStore<E> {
+    fn on(
+        pool: store::Pool,
+        database: store::Settings,
+        account_code: String,
+        client_id: i32,
+    ) -> SqlPaperStore<E> {
         SqlPaperStore {
-            reads: SqlDayStore::paper(pool.clone()),
+            reads: SqlDayStore::broker(pool.clone(), E::DB),
             pool,
             database,
             account_code,
             client_id,
+            env: std::marker::PhantomData,
         }
     }
 
@@ -60,7 +85,7 @@ fn book_error(e: store::StoreError) -> BookError {
     }
 }
 
-impl Reads for SqlPaperStore {
+impl<E: DayEnv> Reads for SqlPaperStore<E> {
     fn universe(
         &self,
         bot: u128,
@@ -111,22 +136,23 @@ async fn yours(c: &mut store::Client, account: u128) -> Result<BTreeMap<String, 
         .collect())
 }
 
-impl PaperStore for SqlPaperStore {
+impl<E: DayEnv> PaperStore<E> for SqlPaperStore<E> {
     type Journal = SqlJournal;
 
     async fn setup(&self, now: DateTime<Utc>) -> Result<Option<Setup>, String> {
         let mut c = self.conn().await?;
-        let Some(a) = store::accounts::paper_account(&mut c, &self.account_code)
+        let Some(a) = store::accounts::broker_account(&mut c, E::ACCOUNTS, &self.account_code)
             .await
             .map_err(text)?
         else {
             return Ok(None);
         };
-        let snapshot = store::limits::snapshot(&mut c, ENV).await.map_err(text)?;
-        // A Paper account is made with its limits. Without any in effect it doesn't trade on a guess.
+        let snapshot = store::limits::snapshot(&mut c, E::DB).await.map_err(text)?;
+        // A broker account is made with its limits. Without any in effect it doesn't trade on a guess.
         let limits = effective(&snapshot, a.account_id).ok_or_else(|| {
             format!(
-                "the Paper account {} has no limits in effect",
+                "the {} account {} has no limits in effect",
+                E::NAME,
                 self.account_code
             )
         })?;
@@ -151,16 +177,16 @@ impl PaperStore for SqlPaperStore {
 
     async fn load(&self, account: u128) -> Result<Loaded, String> {
         let mut c = self.conn().await?;
-        let saved = rows::load_in(&mut c, rows::Env::Paper, account)
+        let saved = rows::load_in(&mut c, E::ROWS, account)
             .await
             .map_err(text)?;
-        let open = rows::open_orders(&mut c, rows::Env::Paper, account)
+        let open = rows::open_orders(&mut c, E::ROWS, account)
             .await
             .map_err(text)?;
         let numbers = store::broker_order::before(&mut c, &self.session())
             .await
             .map_err(text)?;
-        let diffs = store::recon::open_diffs(&mut c, account, ENV)
+        let diffs = store::recon::open_diffs(&mut c, account, E::DB)
             .await
             .map_err(text)?;
         let yours = yours(&mut c, account).await?;
@@ -175,7 +201,7 @@ impl PaperStore for SqlPaperStore {
 
     async fn marked(&self, account: u128) -> Result<Marked, String> {
         let mut c = self.conn().await?;
-        let diffs = store::recon::open_diffs(&mut c, account, ENV)
+        let diffs = store::recon::open_diffs(&mut c, account, E::DB)
             .await
             .map_err(text)?;
         let yours = yours(&mut c, account).await?;
@@ -184,7 +210,7 @@ impl PaperStore for SqlPaperStore {
 
     async fn cash_plan(&self) -> Result<Decimal, String> {
         let mut c = self.conn().await?;
-        store::cash_plan::usd_amount(&mut c, ENV)
+        store::cash_plan::usd_amount(&mut c, E::DB)
             .await
             .map_err(text)
     }
@@ -192,7 +218,7 @@ impl PaperStore for SqlPaperStore {
     fn journal(&self, account: u128, bot: u128) -> SqlJournal {
         SqlJournal {
             pool: self.pool.clone(),
-            env: rows::Env::Paper,
+            env: E::ROWS,
             account,
             bot,
             engine_version: ENGINE_VERSION.to_string(),
@@ -210,7 +236,7 @@ impl PaperStore for SqlPaperStore {
         step: &rows::Step,
     ) -> Result<(), BookError> {
         let mut c = self.conn().await.map_err(BookError::Away)?;
-        rows::save_in(&mut c, rows::Env::Paper, account, bot, step)
+        rows::save_in(&mut c, E::ROWS, account, bot, step)
             .await
             .map_err(book_error)
     }
@@ -254,7 +280,7 @@ impl PaperStore for SqlPaperStore {
 
     async fn record_event(&self, event: &str, details: &str) -> Result<(), String> {
         let mut c = self.conn().await?;
-        store::tables::record_event(&mut c, event, Some(ENV), Some(details))
+        store::tables::record_event(&mut c, event, Some(E::DB), Some(details))
             .await
             .map_err(text)
     }
@@ -266,12 +292,20 @@ impl PaperStore for SqlPaperStore {
             .map(|_| ())
             .map_err(text)
     }
+
+    async fn day_starts(&self, account: u128) -> Result<Vec<DateTime<Utc>>, String> {
+        let mut c = self.conn().await?;
+        let id = crate::day::uuid(account);
+        store::tables::event_times(&mut c, &E::ev("DAY_STARTED"), E::DB, &id)
+            .await
+            .map_err(text)
+    }
 }
 
-impl SqlPaperStore {
+impl<E: DayEnv> SqlPaperStore<E> {
     fn session(&self) -> Session {
         Session {
-            env: rows::Env::Paper,
+            env: E::ROWS,
             account_code: self.account_code.clone(),
             client_id: self.client_id,
         }

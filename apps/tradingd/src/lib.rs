@@ -93,15 +93,18 @@ pub struct DayWiring {
     /// The Paper day beside it, from `[ibkr.paper] enabled`. It starts trading only once the Paper account has
     /// a bot, and never while `[virtual] delayed_prices` is on.
     pub paper: Option<PaperWiring>,
+    /// The Live day beside it, from `[ibkr.live] enabled` (Stage 5, B80). It starts trading only once the Live
+    /// account has a bot, and enters only while Live is armed (ENV-5).
+    pub live: Option<PaperWiring>,
 }
 
-/// The Paper Gateway's order session (Doc 8, 8.2).
+/// A broker Gateway's order session (Doc 8, 8.2): the paper Gateway's or the live one's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaperWiring {
     pub address: String,
-    /// `[ibkr.paper] order_client_id`.
+    /// `[ibkr.paper] order_client_id`, or `[ibkr.live]`'s.
     pub client_id: i32,
-    /// `[ibkr.paper] expected_account`: the adapter refuses any other login.
+    /// `expected_account`: the adapter refuses any other login.
     pub account: String,
 }
 
@@ -131,7 +134,7 @@ impl paper::OrderGateway for PaperWiring {
     }
 }
 
-/// The Paper day's connections to the database.
+/// The Paper day's connections to the database, and the Live day's.
 const PAPER_POOL_SIZE: u32 = 4;
 
 /// The Virtual day's connections to the database.
@@ -348,8 +351,9 @@ fn start_day(
              delayed ones, about 15 minutes old. Its results then aren't the real market's"
         );
     }
-    // The Paper day beside it: its own engine, Claude calls, books and order session.
-    let paper: Option<day::PaperStart<broker_ibkr::feed::IbkrFeed>> = d.paper.clone().map(|p| {
+    // The Paper and Live days beside it: each with its own engine, Claude calls, books and order session.
+    let mut brokers: Vec<day::PaperStart<broker_ibkr::feed::IbkrFeed>> = Vec::new();
+    if let Some(p) = d.paper.clone() {
         info!(
             event = "PAPER_DAY_WIRED",
             gateway = %p.address,
@@ -365,27 +369,62 @@ fn start_day(
                 p.client_id,
             )),
             orders: std::sync::Arc::new(p.clone()),
-            notify,
+            notify: notify.clone(),
             halts: api.halts.subscribe(),
             now: std::sync::Arc::new(chrono::Utc::now) as day::Now,
             settings: d.settings.clone(),
             desk: api.desks.paper.clone(),
             account_code: p.account,
+            arming: None,
         };
         let advisor = day_ibkr::VaultClaude {
             vault: api.vault.clone(),
             settings: d.settings.call.clone(),
             base: None,
         };
-        let start: day::PaperStart<broker_ibkr::feed::IbkrFeed> = Box::new(move |shared| {
+        brokers.push(Box::new(move |shared| {
             tokio::spawn(async move {
-                paper::run(deps, advisor, shared).await;
+                paper::run::<domain::Paper, _, _, _, _, _>(deps, advisor, shared).await;
             })
-        });
-        start
-    });
+        }));
+    }
+    if let Some(p) = d.live.clone() {
+        info!(
+            event = "LIVE_DAY_WIRED",
+            gateway = %p.address,
+            client_id = p.client_id,
+            account = %p.account,
+            "the Live day starts once the Live account has a bot, and enters only while Live is armed"
+        );
+        let deps = paper::Deps {
+            store: std::sync::Arc::new(paper_sql::SqlPaperStore::live(
+                store::pool(database.clone(), PAPER_POOL_SIZE),
+                database.clone(),
+                p.account.clone(),
+                p.client_id,
+            )),
+            orders: std::sync::Arc::new(p.clone()),
+            notify: notify.clone(),
+            halts: api.halts.subscribe(),
+            now: std::sync::Arc::new(chrono::Utc::now) as day::Now,
+            settings: d.settings.clone(),
+            desk: api.desks.live.clone(),
+            account_code: p.account,
+            arming: Some(api.arming.subscribe()),
+        };
+        let advisor = day_ibkr::VaultClaude {
+            vault: api.vault.clone(),
+            settings: d.settings.call.clone(),
+            base: None,
+        };
+        brokers.push(Box::new(move |shared| {
+            tokio::spawn(async move {
+                paper::run::<domain::Live, _, _, _, _, _>(deps, advisor, shared).await;
+            })
+        }));
+    }
     tokio::spawn(async move {
-        day::run_with(deps, advisor, paper, stop).await;
+        day::run_with(deps, advisor, brokers, stop).await;
     })
 }
 
@@ -865,6 +904,11 @@ pub fn day_wiring(config: &ops::config::Config) -> Option<DayWiring> {
             client_id: config.ibkr.paper.order_client_id,
             account: config.ibkr.paper.expected_account.clone(),
         }),
+        live: config.ibkr.live.enabled.then(|| PaperWiring {
+            address: format!("{}:{}", config.ibkr.live.host, config.ibkr.live.port),
+            client_id: config.ibkr.live.order_client_id,
+            account: config.ibkr.live.expected_account.clone(),
+        }),
     })
 }
 
@@ -981,6 +1025,27 @@ mod tests {
         assert_eq!(day_wiring(&c).unwrap().paper, Some(p));
         c.ibkr.paper.enabled = false;
         assert!(day_wiring(&c).unwrap().paper.is_none());
+    }
+
+    #[test]
+    fn the_live_day_is_wired_to_the_live_gateways_order_session_only_when_it_is_enabled() {
+        let example = include_str!("../../../config/tradingd.example.toml");
+        let mut c = ops::config::parse(example, Path::new("tradingd.toml")).unwrap();
+        c.virtual_day.enabled = true;
+        assert!(!c.ibkr.live.enabled, "the example leaves Live off");
+        assert!(day_wiring(&c).unwrap().live.is_none());
+        c.ibkr.live.enabled = true;
+        let l = day_wiring(&c)
+            .unwrap()
+            .live
+            .expect("the live Gateway is enabled");
+        let g = &c.ibkr.live;
+        assert_eq!(l.address, format!("{}:{}", g.host, g.port));
+        assert_eq!(g.port, 4001);
+        assert_eq!(l.client_id, g.order_client_id);
+        assert_eq!(l.account, g.expected_account);
+        // Paper's is its own.
+        assert_ne!(day_wiring(&c).unwrap().paper, Some(l));
     }
 
     #[test]

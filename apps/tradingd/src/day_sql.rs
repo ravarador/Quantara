@@ -46,8 +46,13 @@ impl SqlDayStore {
 
     /// The same reads for the Paper day.
     pub fn paper(pool: store::Pool) -> SqlDayStore {
+        SqlDayStore::broker(pool, crate::paper::ENV)
+    }
+
+    /// The reads of a broker environment's day: `PAPER` or `LIVE`.
+    pub fn broker(pool: store::Pool, env: &'static str) -> SqlDayStore {
         SqlDayStore {
-            env: crate::paper::ENV,
+            env,
             ..SqlDayStore::new(pool)
         }
     }

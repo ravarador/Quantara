@@ -541,12 +541,17 @@ pub(crate) fn audit_row(r: &ops::audit::Row, started: DateTime<Utc>) -> AuditRow
 #[derive(Clone)]
 pub struct Fan {
     first: mpsc::Sender<Input>,
-    also: Option<mpsc::Sender<Input>>,
+    also: Vec<mpsc::Sender<Input>>,
     dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Fan {
     pub fn new(first: mpsc::Sender<Input>, also: Option<mpsc::Sender<Input>>) -> Fan {
+        Fan::to_all(first, also.into_iter().collect())
+    }
+
+    /// The first engine and every broker day beside it.
+    pub fn to_all(first: mpsc::Sender<Input>, also: Vec<mpsc::Sender<Input>>) -> Fan {
         Fan {
             first,
             also,
@@ -554,19 +559,19 @@ impl Fan {
         }
     }
 
-    /// How many inputs the second engine's full queue didn't take.
+    /// How many inputs the other engines' full queues didn't take.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// An error when the first engine's loop has ended: nobody takes inputs any more.
     pub async fn send(&self, i: Input) -> Result<(), Closed> {
-        if let Some(also) = &self.also {
-            let delayed = match &i {
-                Input::Bar(b) => b.label == domain::PriceLabel::Delayed,
-                Input::Quote(q) => q.label == domain::PriceLabel::Delayed,
-                _ => false,
-            };
+        let delayed = match &i {
+            Input::Bar(b) => b.label == domain::PriceLabel::Delayed,
+            Input::Quote(q) => q.label == domain::PriceLabel::Delayed,
+            _ => false,
+        };
+        for also in &self.also {
             if !delayed && let Err(mpsc::error::TrySendError::Full(_)) = also.try_send(i.clone()) {
                 let n = self
                     .dropped
@@ -575,7 +580,7 @@ impl Fan {
                     error!(
                         event = "PAPER_INPUTS_DROPPED",
                         dropped = n + 1,
-                        "the Paper engine isn't taking its inputs: prices and health reports are being dropped"
+                        "a broker day's engine isn't taking its inputs: prices and health reports are being dropped"
                     );
                 }
             }
@@ -735,16 +740,16 @@ where
     N: Notifier,
     A: Advisor + 'static,
 {
-    run_with(deps, advisor, None, stop).await
+    run_with(deps, advisor, Vec::new(), stop).await
 }
 
-/// [`run`], with a Paper day beside the Virtual one when `paper` starts one ([`crate::paper`]). The two share the
-/// market data session, its prices and the service's own health checks; each has its own engine, account, books
-/// and approvals.
+/// [`run`], with a broker day beside the Virtual one for each of `brokers` ([`crate::paper`]): Paper's, Live's or
+/// both. They share the market data session, its prices and the service's own health checks; each has its own
+/// engine, account, books and approvals.
 pub async fn run_with<S, G, E, N, A>(
     deps: Deps<S, G, E, N>,
     advisor: A,
-    paper: Option<PaperStart<G::Feed>>,
+    brokers: Vec<PaperStart<G::Feed>>,
     mut stop: watch::Receiver<bool>,
 ) -> Option<Engine<Beating<A>>>
 where
@@ -922,24 +927,27 @@ where
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Output>();
     let (lines_tx, lines_rx) = watch::channel::<Vec<Symbol>>(fx_only());
     let (feed_tx, feed_rx) = watch::channel::<Option<Arc<G::Feed>>>(None);
-    // A Paper day beside this one gets a copy of the shared inputs, and its lines are followed with Virtual's.
-    let (fan, lines_rx, paper) = match paper {
-        Some(start) => {
-            let (p_tx, p_rx) = mpsc::channel::<Input>(INPUT_QUEUE);
-            let (p_lines_tx, p_lines_rx) = watch::channel::<Vec<Symbol>>(Vec::new());
-            let (all_tx, all_rx) = watch::channel::<Vec<Symbol>>(fx_only());
-            tokio::spawn(both_lines(lines_rx, p_lines_rx, all_tx));
-            let task = start(Shared {
-                inputs: p_rx,
-                own: p_tx.clone(),
-                lines: p_lines_tx,
-                feed: feed_rx.clone(),
-                stop: stop.clone(),
-            });
-            (Fan::new(in_tx.clone(), Some(p_tx)), all_rx, Some(task))
-        }
-        None => (Fan::new(in_tx.clone(), None), lines_rx, None),
-    };
+    // Each broker day beside this one gets a copy of the shared inputs, and its lines are followed with
+    // Virtual's.
+    let mut lines_rx = lines_rx;
+    let mut senders = Vec::new();
+    let mut paper = Vec::new();
+    for start in brokers {
+        let (p_tx, p_rx) = mpsc::channel::<Input>(INPUT_QUEUE);
+        let (p_lines_tx, p_lines_rx) = watch::channel::<Vec<Symbol>>(Vec::new());
+        let (all_tx, all_rx) = watch::channel::<Vec<Symbol>>(fx_only());
+        tokio::spawn(both_lines(lines_rx, p_lines_rx, all_tx));
+        lines_rx = all_rx;
+        paper.push(start(Shared {
+            inputs: p_rx,
+            own: p_tx.clone(),
+            lines: p_lines_tx,
+            feed: feed_rx.clone(),
+            stop: stop.clone(),
+        }));
+        senders.push(p_tx);
+    }
+    let fan = Fan::to_all(in_tx.clone(), senders);
 
     let observer = {
         let out = out_tx.clone();
@@ -1112,13 +1120,13 @@ where
             .bot_status(setup.bot_id, engine.bot().state().db_name()),
     )
     .await;
-    if let Some(p) = paper
-        && tokio::time::timeout(STOP_GRACE * 3, p).await.is_err()
-    {
-        warn!(
-            event = "PAPER_DAY_STOP_SLOW",
-            "the Paper day didn't stop in time"
-        );
+    for p in paper {
+        if tokio::time::timeout(STOP_GRACE * 3, p).await.is_err() {
+            warn!(
+                event = "PAPER_DAY_STOP_SLOW",
+                "a broker day didn't stop in time"
+            );
+        }
     }
     info!(event = "VIRTUAL_DAY_STOPPED", "the Virtual day stopped");
     Some(engine)

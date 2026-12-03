@@ -1669,3 +1669,117 @@ async fn the_cash_plans_conversion_is_saved_to_sql_server_and_made_again_from_it
     r.ledger.check().unwrap();
     db.drop_it().await;
 }
+
+// ---- The Live day's rows (Stage 5, B80) -------------------------------------------------------------------------
+
+/// A Live account's books go to SQL Server as Paper's do, in Live's rows, and the Live day's store reads its own
+/// account, its starts and nothing of Paper's.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn a_live_accounts_books_and_starts_are_saved_in_lives_rows() {
+    use tradingd::paper::PaperStore;
+    use tradingd::paper_sql::SqlPaperStore;
+
+    let mut db = Db::new().await;
+    let limits = risk::Limits::broker_defaults(Decimal::from(25_000));
+    let live = store::accounts::create_live(
+        &mut db.admin,
+        &store::accounts::NewPaper {
+            name: "Live",
+            broker_code: "U7654321",
+            equity_cad: Decimal::from(25_000),
+            limits: &limits,
+            created_by: "test",
+        },
+    )
+    .await
+    .unwrap();
+    let live_bot: u128 = 0x1B07;
+    let store = SqlPaperStore::live(db.pool.clone(), db.engine.clone(), "U7654321".into(), 21);
+    let now = Utc.with_ymd_and_hms(2026, 3, 2, 14, 0, 0).unwrap();
+    // No bot yet: a Live bot comes from a promotion.
+    assert!(store.setup(now).await.unwrap().is_none());
+    batch(
+        &mut db.admin,
+        format!(
+            // A Live bot is always promoted from Paper's.
+            "INSERT trd.Bot (BotId, AccountId, Env, Name, Status, PromotedFromBotId, PromotedFromEnv)
+             VALUES ('{}', '{}', 'LIVE', N'Live momentum', 'CREATED', '{}', 'PAPER');",
+            guid(live_bot),
+            guid(live),
+            guid(db.bot)
+        ),
+    )
+    .await;
+    let setup = store.setup(now).await.unwrap().expect("the Live bot");
+    assert_eq!((setup.account_id, setup.bot_id), (live, live_bot));
+    assert_eq!(setup.limits, limits);
+    // The Paper account's code isn't Live's, and Paper's store doesn't see the Live account.
+    let wrong = SqlPaperStore::live(db.pool.clone(), db.engine.clone(), "DU1234567".into(), 21);
+    assert!(wrong.setup(now).await.unwrap().is_none());
+    let paper = SqlPaperStore::new(db.pool.clone(), db.engine.clone(), "U7654321".into(), 11);
+    assert!(paper.setup(now).await.unwrap().is_none());
+
+    // A traded session's steps, saved in Live's rows, make the same books again.
+    let (w, _, steps) = session(live_bot).await;
+    for (i, step) in steps.iter().enumerate() {
+        store
+            .save_book(live, live_bot, step)
+            .await
+            .unwrap_or_else(|e| panic!("step {i}: {e:?}"));
+    }
+    let loaded = store.load(live).await.unwrap();
+    let rebuilt = rebuild_broker::<domain::Live>(&loaded.saved, live_bot).unwrap();
+    assert_eq!(
+        rebuilt.ledger.cash(Currency::Usd),
+        w.desk.ledger().cash(Currency::Usd)
+    );
+    assert_eq!(
+        rebuilt.ledger.trades().len(),
+        w.desk.ledger().trades().len()
+    );
+    rebuilt.ledger.check().unwrap();
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT DISTINCT CONCAT(Env, ' ', Source) FROM trd.Execution"
+        )
+        .await,
+        ["LIVE BROKER"]
+    );
+    assert!(
+        store::book::load_in(&mut db.c, Env::Paper, db.account)
+            .await
+            .unwrap()
+            .cash
+            .is_empty(),
+        "nothing in Paper's rows"
+    );
+
+    // The day's starts, for the sessions behind the account: its own only.
+    assert!(store.day_starts(live).await.unwrap().is_empty());
+    let details =
+        serde_json::json!({ "account": tradingd_uuid(live), "bot": tradingd_uuid(live_bot) })
+            .to_string();
+    store
+        .record_event("LIVE_DAY_STARTED", &details)
+        .await
+        .unwrap();
+    paper
+        .record_event("PAPER_DAY_STARTED", &details)
+        .await
+        .unwrap();
+    let starts = store.day_starts(live).await.unwrap();
+    assert_eq!(starts.len(), 1);
+    assert!(
+        (Utc::now() - starts[0]).num_minutes().abs() < 5,
+        "{starts:?}"
+    );
+    assert!(store.day_starts(db.account).await.unwrap().is_empty());
+    db.drop_it().await;
+}
+
+/// As tradingd writes an id into an event's details.
+fn tradingd_uuid(id: u128) -> String {
+    uuid::Uuid::from_u128(id).to_string()
+}

@@ -1733,7 +1733,7 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
     };
 
     let (stop_tx, stop) = watch::channel(false);
-    let day = tokio::spawn(day::run_with(deps, advisor, Some(paper), stop));
+    let day = tokio::spawn(day::run_with(deps, advisor, vec![paper], stop));
     tokio::time::sleep((et(9, 45) - now()).to_std().unwrap()).await;
     stop_tx.send(true).unwrap();
     let engine = day.await.unwrap().expect("the Virtual day ran");
