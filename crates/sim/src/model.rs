@@ -158,6 +158,8 @@ mod tests {
             let mut m = base.clone();
             change(&mut m);
             assert!(seen.insert(m.version()), "{m:?} has a version already seen");
+            // And the values the version is made of differ from the defaults' too.
+            assert_ne!(m.canonical(), base.canonical(), "{m:?}");
         }
     }
 

@@ -1842,6 +1842,21 @@ async fn new_simulator_settings_wait_for_the_next_open_once_a_session_has_booked
     .await;
     assert_eq!(e.sim_version(), b.version(), "c was dropped");
 
+    // After the close, with the day's orders booked, new settings are used at once.
+    drive_day(
+        &mut e,
+        t0,
+        dates[2],
+        day_spec(dates[2], &first, 9),
+        (10, 1),
+        (17, 10),
+    )
+    .await;
+    let mut late = b.clone();
+    late.params.stop_ms = 400;
+    e.set_sim_model(late.clone());
+    assert_eq!(e.sim_version(), late.version());
+
     let r = rows(&e);
     let actions: Vec<&str> = r.iter().map(|(a, _)| a.as_str()).collect();
     assert_eq!(
@@ -1851,7 +1866,8 @@ async fn new_simulator_settings_wait_for_the_next_open_once_a_session_has_booked
             "SIM_MODEL_WAITING",
             "SIM_MODEL_IN_FORCE",
             "SIM_MODEL_WAITING",
-            "SIM_MODEL_WAIT_DROPPED"
+            "SIM_MODEL_WAIT_DROPPED",
+            "SIM_MODEL_IN_FORCE"
         ]
     );
     assert_eq!(
@@ -1871,5 +1887,9 @@ async fn new_simulator_settings_wait_for_the_next_open_once_a_session_has_booked
         json!({ "version": c.version(), "in_force": b.version() })
     );
     assert_eq!(r[4].1, r[3].1);
+    assert_eq!(
+        r[5].1,
+        json!({ "version": late.version(), "was": b.version(), "when": "outside a session" })
+    );
     assert!(e.audit().verify().is_whole());
 }
