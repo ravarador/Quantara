@@ -198,6 +198,49 @@ pub async fn virtual_account(c: &mut Client) -> Result<Option<VirtualAccount>, S
     }))
 }
 
+/// A Paper account with its bot, as tradingd's Paper day reads them at its start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaperAccount {
+    pub account_id: u128,
+    pub bot_id: u128,
+    pub bot_status: String,
+}
+
+/// The Paper account with this IBKR code and its bot. `None` until both exist: the account is added with
+/// `tradingctl`, and its bot comes from promoting the Virtual one (Doc 4).
+pub async fn paper_account(
+    c: &mut Client,
+    broker_code: &str,
+) -> Result<Option<PaperAccount>, StoreError> {
+    let row = c
+        .query(
+            "SELECT TOP (1) a.AccountId, b.BotId, b.Status
+             FROM trd.Account a JOIN trd.Bot b ON b.AccountId = a.AccountId AND b.Env = a.Env
+             WHERE a.Env = 'PAPER' AND a.BrokerAccountCode = @P1
+             ORDER BY b.CreatedUtc, b.BotId;",
+            &[&broker_code],
+        )
+        .await?
+        .into_row()
+        .await?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let id = |i: usize, what: &'static str| {
+        r.get::<Uuid, _>(i)
+            .map(|u| u.as_u128())
+            .ok_or(StoreError::Shape(what))
+    };
+    Ok(Some(PaperAccount {
+        account_id: id(0, "AccountId")?,
+        bot_id: id(1, "BotId")?,
+        bot_status: r
+            .get::<&str, _>(2)
+            .map(str::to_string)
+            .ok_or(StoreError::Shape("Bot.Status"))?,
+    }))
+}
+
 /// Writes the bot's state as the engine has it (`trd.Bot.Status`), so the dashboard shows it. Returns whether the
 /// bot was there.
 pub async fn set_bot_status(

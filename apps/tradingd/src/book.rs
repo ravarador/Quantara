@@ -852,6 +852,14 @@ pub fn rebuild_broker<E: BrokerEnv>(saved: &rows::Saved, bot: u128) -> Result<Re
                     at: c.at,
                 });
             }
+            "DIVIDEND" => past.push(BrokerPast::Dividend {
+                corporate_action: c
+                    .corporate_action
+                    .ok_or("a dividend that names no corporate action")?,
+                currency: cur,
+                amount: c.amount,
+                at: c.at,
+            }),
             other => {
                 return Err(format!(
                     "the books hold a {other} row, which a start can't do again"
