@@ -45,9 +45,17 @@ export function setScreen(env: Brokered, change: (v: ReconciliationView) => void
   change(state.views[env])
 }
 
+/** The cash plan's amount for each environment (Settings → Cash plan), and every change the page sent. */
+export const cashPlan: { amounts: Record<Brokered, string>; puts: { env: string; body: Record<string, unknown> }[] } = {
+  amounts: { paper: '0', live: '0' },
+  puts: [],
+}
+
 export function resetReconciliation() {
   state.views = { paper: paperScreen(), live: emptyScreen('live') }
   reconPosts.length = 0
+  cashPlan.amounts = { paper: '0', live: '0' }
+  cashPlan.puts.length = 0
 }
 
 const notRunning = (env: string) =>
@@ -71,7 +79,28 @@ async function act(env: string, what: string, request: Request, needsPin: boolea
 
 const root = `${BASE}/api/v1/env/:env/reconciliation`
 
+const noCashPlan = () => problem(400, 'VALIDATION', 'Bad request', 'Virtual has no cash plan: its simulator converts CAD at each entry. Use paper or live')
+
 export const reconciliationHandlers: HttpHandler[] = [
+  http.get(`${BASE}/api/v1/env/:env/cash-plan`, ({ params }) => {
+    const refused = needsSession()
+    if (refused) return refused
+    const env = String(params.env)
+    if (env !== 'paper' && env !== 'live') return noCashPlan()
+    return HttpResponse.json({ env, usdAmount: cashPlan.amounts[env] })
+  }),
+  http.put(`${BASE}/api/v1/env/:env/cash-plan`, async ({ params, request }) => {
+    const refused = needsSession()
+    if (refused) return refused
+    const env = String(params.env)
+    if (env !== 'paper' && env !== 'live') return noCashPlan()
+    const body = (await request.json()) as Record<string, unknown>
+    cashPlan.puts.push({ env, body })
+    if (body.pin === undefined) return problem(403, 'PIN_REQUIRED', 'This action needs your PIN')
+    if (body.pin !== PIN) return problem(403, 'PIN_INVALID', 'Wrong PIN')
+    cashPlan.amounts[env] = String(Number(body.usdAmount))
+    return HttpResponse.json({ env, usdAmount: cashPlan.amounts[env] })
+  }),
   http.get(root, ({ params }) => {
     const refused = needsSession()
     if (refused) return refused

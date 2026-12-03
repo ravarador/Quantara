@@ -2090,6 +2090,60 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
     );
     assert_eq!(scanner::universe_cap(&mut e).await.unwrap(), 40);
 
+    // The cash plan's amount (Doc 8, 8.10): none until set, then Paper's own, read as the trading day reads it.
+    use store::cash_plan;
+    assert_eq!(
+        cash_plan::usd_amount(&mut e, "PAPER").await.unwrap(),
+        Decimal::ZERO
+    );
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "PAPER",
+        cash_plan::PATH,
+        &cash_plan::to_json(Decimal::from(30_000)),
+        cash_plan::CHANGED,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cash_plan::usd_amount(&mut e, "PAPER").await.unwrap(),
+        Decimal::from(30_000)
+    );
+    assert_eq!(
+        cash_plan::usd_amount(&mut e, "LIVE").await.unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        db.admin()
+            .await
+            .simple_query(
+                "SELECT CONCAT(Actor, ' ', Env, ' ', EntityType, ' ', JSON_VALUE(DetailsJson, '$.to.usdAmount'))
+                 FROM ops.AuditLog WHERE Action = 'CASH_PLAN_CHANGED';"
+            )
+            .await
+            .unwrap()
+            .into_first_result()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["USER PAPER SettingsVersion 30000"]
+    );
+    // A part a person wrote by hand that can't be used is an error, not a guess.
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "LIVE",
+        cash_plan::PATH,
+        r#"{"usdAmount":"-5"}"#,
+        cash_plan::CHANGED,
+    )
+    .await
+    .unwrap();
+    assert!(cash_plan::usd_amount(&mut e, "LIVE").await.is_err());
+
     // The scanner's own settings, per environment.
     assert_eq!(
         scanner::settings_part(&mut e, "VIRTUAL", "$.scanner")

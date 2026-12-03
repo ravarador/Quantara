@@ -1601,3 +1601,71 @@ async fn the_paper_day_reads_and_writes_sql_server_as_the_service() {
     drop(store);
     db.drop_it().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_cash_plans_conversion_is_saved_to_sql_server_and_made_again_from_it() {
+    let mut db = Db::new().await;
+    let (account, bot) = (db.account, db.bot);
+    let a = guid(account);
+    let mut w = World::new(vec![]).await;
+    let mut books = Books::new(bot, at(-600), VERSION);
+    let first = books.step_of(&w.desk, &[], w.desk.kept().to_string());
+    w.minute("100").await;
+    // The morning's conversion, its commission charged in CAD.
+    w.desk
+        .book_conversion(execution::ledger::BrokerConversion {
+            usd: d("25000"),
+            cad: d("35003.75"),
+            fee: d("2.80"),
+            fee_currency: Currency::Cad,
+            at: w.now,
+        })
+        .unwrap();
+    let second = books.step_of(&w.desk, &[], w.desk.kept().to_string());
+    assert_eq!(second.conversions.len(), 1);
+    for step in [&first, &second, &second] {
+        store::book::save_in(&mut db.c, Env::Paper, account, bot, step)
+            .await
+            .unwrap();
+    }
+    let one = |sql: &str| sql.replace("{a}", &a);
+    assert_eq!(
+        text(
+            &mut db.admin,
+            &one("SELECT CONCAT(Env, ' ', FromCurrency, ' ', ToCurrency, ' ', CAST(FromAmount AS VARCHAR(20)), ' ',
+                     CAST(ToAmount AS VARCHAR(20)), ' ', CAST(Rate AS VARCHAR(20)), ' ', RateSource, ' ',
+                     CAST(FeeAmount AS VARCHAR(20)), ' ', FeeCurrency, ' ', Reason, ' ', ISNULL(LOWER(CAST(IntentId AS VARCHAR(36))), '-'))
+                  FROM trd.FxConversion WHERE AccountId = '{a}'")
+        )
+        .await,
+        ["PAPER CAD USD 35003.7500 25000.0000 0.71420919 BROKER_FILL 2.8000 CAD BROKER -"]
+    );
+    assert_eq!(
+        text(
+            &mut db.admin,
+            &one(
+                "SELECT CONCAT(EntryType, ' ', Currency, ' ', CAST(Amount AS VARCHAR(20)))
+                  FROM trd.CashLedger WHERE AccountId = '{a}' AND Env = 'PAPER' ORDER BY Seq"
+            )
+        )
+        .await,
+        [
+            "BROKER_SYNC USD 100000.0000",
+            "BROKER_SYNC CAD 35006.5500",
+            "FX_CONVERT CAD -35003.7500",
+            "FX_CONVERT USD 25000.0000",
+            "FX_FEE CAD -2.8000",
+        ]
+    );
+    // A start makes the same books from the rows.
+    let saved = store::book::load_in(&mut db.c, Env::Paper, account)
+        .await
+        .unwrap();
+    let r = rebuild_broker::<Paper>(&saved, bot).unwrap();
+    same_books(&r.ledger, w.desk.ledger(), "after the conversion");
+    assert_eq!(r.ledger.conversions(), w.desk.ledger().conversions());
+    assert_eq!(r.ledger.cash(Currency::Cad), d("0"));
+    r.ledger.check().unwrap();
+    db.drop_it().await;
+}

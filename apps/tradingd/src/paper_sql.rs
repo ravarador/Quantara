@@ -182,6 +182,13 @@ impl PaperStore for SqlPaperStore {
         Ok(Marked { diffs, yours })
     }
 
+    async fn cash_plan(&self) -> Result<Decimal, String> {
+        let mut c = self.conn().await?;
+        store::cash_plan::usd_amount(&mut c, ENV)
+            .await
+            .map_err(text)
+    }
+
     fn journal(&self, account: u128, bot: u128) -> SqlJournal {
         SqlJournal {
             pool: self.pool.clone(),
