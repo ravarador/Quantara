@@ -1500,6 +1500,9 @@ CASES = {
         case('BR37 no halt banner', [('ui/src/components/Shell.tsx', '      {user !== null && <HaltBanner env={env} />}\n', '')], BROWSER_TEST, expect='applies within a second, shows on every page'),
         case('BR38 the link to the bot without the code', [('ui/src/components/Telegram.tsx', '              <a href={t.pairing.link} target="_blank" rel="noopener noreferrer">', '              <a href={`https://t.me/${(t.bot ?? \'\').slice(1)}`} target="_blank" rel="noopener noreferrer">')], BROWSER_TEST, expect='connecting your chat takes the PIN'),
         case('BR39 the Halt panel over the page on a phone', [(CSS, '  .halt-panel {\n    position: static;\n    width: auto;', '  .halt-panel {\n    position: absolute;\n    left: 40px;\n    width: 26rem;')], BROWSER_TEST, expect='fits a phone'),
+        # The Reconciliation page (the Paper desk stage, part 5).
+        case('BR40 the menu without the Reconciliation page', [('ui/src/components/Shell.tsx', "            <NavLink to={`/${env}/reconciliation`}>Reconciliation</NavLink>\n", "")], BROWSER_TEST, expect='settled on the page, step by step'),
+        case('BR41 a resolved difference is only hidden, not saved', [('crates/api/src/backend.rs', "            s.open.retain(|d| d.diff_id != diff.as_u128());\n            if s.open.len() == before {\n                return Ok(false);\n            }", "            if !s.open.iter().any(|d| d.diff_id == diff.as_u128()) {\n                return Ok(false);\n            }\n            let _ = before;")], BROWSER_TEST, expect='settled on the page, step by step'),
     ],
     "gates": [
         # The spike's 47 (Doc 12, 12.9), with its ids.

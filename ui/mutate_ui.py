@@ -233,6 +233,8 @@ MUTANTS = [
     ("P208 Resume sends the cash action", 'src/pages/Reconciliation.tsx', "          return api.post<ReconciliationView>(`${base}/resume`, { pin } satisfies ReconPinRequest)", "          return api.post<ReconciliationView>(`${base}/cash`, { pin } satisfies ReconPinRequest)"),
     ("P209 a difference's two sides swapped", 'src/pages/Reconciliation.tsx', "      <td>{d.expected}</td>\n      <td>{d.actual}</td>", "      <td>{d.actual}</td>\n      <td>{d.expected}</td>"),
     ("P210 the open differences under another heading", 'src/pages/Reconciliation.tsx', "      <h2>Open differences</h2>", "      <h2>Differences</h2>"),
+    ("P211 the page waits 5 seconds to show what an action did", 'src/pages/Reconciliation.tsx', "      void qc.invalidateQueries({ queryKey: key })\n", ""),
+    ("P212 the page never asks faster after an action", 'src/pages/Reconciliation.tsx', "      fastUntil.current = Date.now() + RECON_FAST_MS\n", ""),
 ]
 def run():
     out = ""

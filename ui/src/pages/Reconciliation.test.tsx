@@ -80,6 +80,10 @@ test('Check now asks without the PIN', async () => {
   fireEvent.click(button('Check now'))
   expect((await screen.findByTestId('done')).textContent).toBe('Asked for a check. Its result shows in the list of checks within a few seconds.')
   expect(reconPosts).toEqual([{ env: 'paper', what: 'check', body: null }])
+  // The day carries it out a moment later, so the page asks again at once and then every second, not in 5 seconds.
+  const reads = () => asked.filter((a) => a === 'reconciliation paper').length
+  await waitFor(() => expect(reads()).toBe(2))
+  await waitFor(() => expect(reads()).toBeGreaterThanOrEqual(4), { timeout: 3_500, interval: 100 })
 })
 
 test('resolving a difference takes a note and the PIN, and a wrong PIN says so and resolves nothing', async () => {

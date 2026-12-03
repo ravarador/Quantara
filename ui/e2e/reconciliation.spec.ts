@@ -75,7 +75,8 @@ test('Paper’s open difference is settled on the page, step by step, and the bo
   await expect(page.getByTestId('standing')).toHaveText('Paper’s trading day is running, and nothing here waits for you.')
   await expect(page.getByTestId('no-differences')).toBeVisible()
   await expect(page.getByTestId('holding-AAPL')).toBeVisible()
-  expect(errors).toEqual([])
+  // The browser logs the wrong PIN's 403 itself; nothing else went wrong.
+  expect(errors).toEqual(['Failed to load resource: the server responded with a status of 403 (Forbidden)'])
 })
 
 test('Live has no account or day yet, and Virtual has no reconciliation page', async ({ page }) => {

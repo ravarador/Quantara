@@ -22,6 +22,9 @@ import { useEnv, usePageTitle } from '../page'
 import { pinRefusal } from '../pin'
 
 export const RECON_POLL_MS = 5_000
+/** After an action the day carries it out a moment later, so for this long the page asks every second. */
+export const RECON_FAST_MS = 10_000
+export const RECON_FAST_POLL_MS = 1_000
 
 const KIND: Record<string, string> = {
   POSITION: 'Shares',
@@ -109,10 +112,11 @@ function Screen({ env }: { env: Env }) {
   const [error, setError] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
   const pinBox = useRef<HTMLInputElement>(null)
+  const fastUntil = useRef(0)
   const view = useQuery({
     queryKey: key,
     queryFn: () => api.get<ReconciliationView>(base),
-    refetchInterval: RECON_POLL_MS,
+    refetchInterval: () => (Date.now() < fastUntil.current ? RECON_FAST_POLL_MS : RECON_POLL_MS),
   })
   const act = useMutation({
     mutationFn: (a: Act) => {
@@ -136,6 +140,9 @@ function Screen({ env }: { env: Env }) {
     },
     onSuccess: (v, a) => {
       qc.setQueryData(key, v)
+      // The answer is how things stood when the day was asked; what it did about it shows a moment later.
+      fastUntil.current = Date.now() + RECON_FAST_MS
+      void qc.invalidateQueries({ queryKey: key })
       setError(null)
       setDone(DONE[a.kind])
       if (a.kind !== 'check') setPin('')
