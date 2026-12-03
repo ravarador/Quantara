@@ -1683,7 +1683,7 @@ CASES = {
         case("BT6 a stock nobody named is traded", [(EBT, '"symbol": s, "strategy": "NO_TRADE", "params": [], "confidence": 1.0,', '"symbol": s, "strategy": "ORB_V1", "params": [], "confidence": 1.0,')], BT_TEST),
         case("BT7 the stock's own spread ignored", [(EBT, "            .unwrap_or(default_half_spread)\n", "            .map_or(default_half_spread, |_| default_half_spread)\n")], BT_TEST),
         case("BT8 a made-up quote at its bar's start", [(EBT, "            at: b.end(),", "            at: b.start,")], BT_TEST),
-        case("BT9 the earlier sessions not given to the strategies", [(EBT, "        engine.seed_history(symbol, h.daily.clone(), h.volumes.clone());\n", "        let _ = (symbol, h);\n")], BT_TEST),
+        case("BT9 the earlier sessions not given to the strategies", [(EBT, "    for (symbol, h) in history {\n        engine.seed_history(symbol, h.daily.clone(), h.volumes.clone());\n", "    for (symbol, h) in history {\n        let _ = (symbol, h);\n")], BT_TEST),
         case("BT10 sessions in any order", [(EBT, "        if pair[1].date <= pair[0].date {", "        if pair[1].date < pair[0].date - Duration::days(400) {")], BT_TEST),
         case("BT11 a made-up quote one cent wide whatever the spread", [(EBT, "            ask: (b.close + half).max(bid),", "            ask: bid + cent,")], BT_TEST),
         case("BT12 a made-up quote shows the whole bar's volume", [(EBT, "let size = (b.volume * QUOTE_SIZE_SHARE).floor().max(ROUND_LOT);", "let size = b.volume.floor().max(ROUND_LOT);")], BT_TEST),
