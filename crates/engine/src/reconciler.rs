@@ -94,6 +94,8 @@ pub struct Timetable {
     closed: Option<NaiveDate>,
     asked: bool,
     again: Option<(Millis, Why)>,
+    /// After a check that couldn't read IBKR: nothing is due before this.
+    wait_until: Option<Millis>,
 }
 
 impl Timetable {
@@ -113,6 +115,9 @@ impl Timetable {
             self.database_was_down = true;
         }
         if !f.link_up || !f.database_ok {
+            return None;
+        }
+        if self.wait_until.is_some_and(|t| now < t) {
             return None;
         }
         let Some(last) = self.last else {
@@ -147,17 +152,16 @@ impl Timetable {
             self.closed = f.closed_session;
         }
         self.asked = false;
+        self.wait_until = None;
         self.again = round
             .look_again
             .then_some((now + SECOND_LOOK_MS, round.why));
     }
 
-    /// A check couldn't read IBKR: the same check is due again after [`SECOND_LOOK_MS`], and whatever asked for
-    /// it stays asked.
-    pub fn failed(&mut self, now: Millis, why: Why) {
-        if self.last.is_some() {
-            self.again = Some((now + SECOND_LOOK_MS, why));
-        }
+    /// A check couldn't read IBKR: nothing is marked done, so whatever made it due still does, and it is tried
+    /// again after [`SECOND_LOOK_MS`], not on every tick.
+    pub fn failed(&mut self, now: Millis) {
+        self.wait_until = Some(now + SECOND_LOOK_MS);
     }
 }
 
@@ -468,19 +472,8 @@ impl Reconciler {
                 | Verdict::PartFilledThenCancelled { .. }
                 | Verdict::Cancelled
                 | Verdict::Rejected => {
-                    if i.protective_stop
-                        && matches!(verdict, Verdict::Cancelled | Verdict::Rejected)
-                    {
-                        round.alerts.push(format!(
-                            "IBKR reports the stop for {} as {}.",
-                            i.symbol,
-                            if *verdict == Verdict::Rejected {
-                                "rejected"
-                            } else {
-                                "cancelled"
-                            }
-                        ));
-                    }
+                    // A stop that is cancelled is no news by itself: IBKR cancels it whenever its take-profit
+                    // fills. Shares left without one are found by the stop rule below, which alerts.
                     round.actions.push(Action::Settle {
                         intent,
                         verdict: verdict.clone(),
@@ -867,21 +860,28 @@ mod tests {
     fn a_check_that_couldnt_read_ibkr_is_tried_again_and_stays_what_it_was() {
         let mut t = Timetable::new();
         let mut f = facts();
-        // At startup: still the startup check.
-        t.failed(0, Why::Startup);
-        assert_eq!(t.due(1, &f), Some(Why::Startup));
-        t.done(1, &f, &ok_round(Why::Startup));
+        // At startup: still the startup check, after the short wait and not on every tick.
+        t.failed(0);
+        assert_eq!(t.due(SECOND_LOOK_MS - 1, &f), None);
+        assert_eq!(t.due(SECOND_LOOK_MS, &f), Some(Why::Startup));
+        t.done(SECOND_LOOK_MS, &f, &ok_round(Why::Startup));
         // Later: after a reconnect whose check fails, the reconnect stays asked for.
         f.reconcile_requests = 1;
-        assert_eq!(t.due(10, &f), Some(Why::Reconnect));
-        t.failed(10, Why::Reconnect);
-        assert_eq!(t.due(11, &f), Some(Why::Reconnect));
+        assert_eq!(t.due(10_000, &f), Some(Why::Reconnect));
+        t.failed(10_000);
+        assert_eq!(t.due(10_001, &f), None);
+        assert_eq!(t.due(10_000 + SECOND_LOOK_MS, &f), Some(Why::Reconnect));
         // A periodic one that fails comes back after the short wait, not after 5 more minutes.
-        t.done(20, &f, &ok_round(Why::Reconnect));
-        let at = 20 + PERIOD_MS;
+        t.done(20_000, &f, &ok_round(Why::Reconnect));
+        let at = 20_000 + PERIOD_MS;
         assert_eq!(t.due(at, &f), Some(Why::Periodic));
-        t.failed(at, Why::Periodic);
+        t.failed(at);
+        assert_eq!(t.due(at + 1, &f), None);
         assert_eq!(t.due(at + SECOND_LOOK_MS, &f), Some(Why::Periodic));
+        // Once a check succeeds, the wait is over.
+        t.done(at + SECOND_LOOK_MS, &f, &ok_round(Why::Periodic));
+        t.ask();
+        assert_eq!(t.due(at + SECOND_LOOK_MS + 1, &f), Some(Why::Manual));
     }
 
     // ---- What ----
@@ -1242,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_stop_is_alerted_settled_and_replaced() {
+    fn a_cancelled_stop_is_settled_and_replaced_with_an_alert() {
         let c = holding("10");
         let snap = Snapshot {
             positions: [("AAPL".to_string(), d("10"))].into(),
@@ -1259,7 +1259,7 @@ mod tests {
         assert!(
             r.alerts
                 .iter()
-                .any(|a| a.contains("stop for AAPL as cancelled"))
+                .any(|a| a.contains("AAPL has shares without a working stop"))
         );
         assert_eq!(
             r.actions,
@@ -1398,6 +1398,14 @@ mod tests {
         assert!(has(&mut m, Env::Paper));
         assert!(!has(&mut m, Env::Live));
         assert!(!has(&mut m, Env::Virtual));
+    }
+
+    #[test]
+    fn the_blueprints_numbers() {
+        assert_eq!(GRACE_MS, 60_000);
+        assert_eq!(CASH_TOLERANCE_USD, d("25"));
+        assert_eq!(CASH_MAX_AGE_MS, 10 * 60 * 1_000);
+        assert_eq!(SECOND_LOOK_MS, 5_000);
     }
 
     #[test]

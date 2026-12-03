@@ -315,15 +315,23 @@ BI_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "adapt
            "--test", "bars_props", "--test", "pacing_props", "--test", "ticks_props", "--test", "wire_feed",
            "--test", "paper_connect", "--test", "wire_scanner"]
 # Paper orders (B61): the adapter's tests and the whole broker sessions.
-BI_ORDERS_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "adapter", "--test", "wire_gateway",
-                  "--test", "sessions"]
+# The sessions moved to engine in B62, with the reconciliation rules they check.
+BI_ORDERS_TEST = ["sh", "-c", "cargo test -q -p broker-ibkr --lib --test adapter --test wire_gateway"
+                  " && cargo test -q -p engine --test broker_sessions"]
+# Reconciliation, stops and cash in the engine (B62).
+RECON_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "broker_sessions"]
+RECON_SQL = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "reconciliation_runs", "--",
+             "--include-ignored"]
+E_RECONCILER = "crates/engine/src/reconciler.rs"
+S_RECON = "crates/store/src/recon.rs"
+BI_SNAPSHOT = "crates/broker-ibkr/src/snapshot.rs"
 # The market data feed and the Paper checks (B51).
 BI_STREAM = "crates/broker-ibkr/src/stream.rs"
 BI_FEED = "crates/broker-ibkr/src/feed.rs"
 BI_PAPER = "crates/broker-ibkr/src/paper.rs"
 BI_ADAPTER = "crates/broker-ibkr/src/adapter.rs"
 BI_BARS = "crates/broker-ibkr/src/bars.rs"
-BI_CASH = "crates/broker-ibkr/src/cash.rs"
+BI_CASH = "crates/engine/src/cash.rs"
 BI_CODES = "crates/broker-ibkr/src/codes.rs"
 BI_CONNECT = "crates/broker-ibkr/src/connect.rs"
 BI_ENV = "crates/broker-ibkr/src/env.rs"
@@ -331,8 +339,8 @@ BI_HEALTH = "crates/broker-ibkr/src/health.rs"
 BI_LIVE_GATEWAY = "crates/broker-ibkr/src/live_gateway.rs"
 BI_ORDERS = "crates/broker-ibkr/src/orders.rs"
 BI_PACING = "crates/broker-ibkr/src/pacing.rs"
-BI_PROTECT = "crates/broker-ibkr/src/protect.rs"
-BI_RECONCILE = "crates/broker-ibkr/src/reconcile.rs"
+BI_PROTECT = "crates/engine/src/protect.rs"
+BI_RECONCILE = "crates/engine/src/reconcile.rs"
 BI_SETTINGS = "crates/broker-ibkr/src/settings.rs"
 BI_TICKS = "crates/broker-ibkr/src/ticks.rs"
 
@@ -1809,41 +1817,108 @@ CASES = {
         case('EA12 NO_TRADE shown as NO_TRADE_V1', [(EENG, '            if code == ai::catalogue::NO_TRADE {\n                return code.to_string();', '            if false {\n                return code.to_string();')], ENGINE_TEST),
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
     ],
+    # Reconciliation, stops and cash in the engine (B62). The Stage 4 rules' own 33 are M1 to M33 under broker-ibkr.
+    "reconcile": [
+        case('R1 a check every 6 minutes', [(E_RECONCILER, 'pub const PERIOD_MS: Millis = 300_000;', 'pub const PERIOD_MS: Millis = 360_000;')], RECON_TEST),
+        case('R2 no check at startup', [(E_RECONCILER, '            return Some(Why::Startup);', '            return None;')], RECON_TEST),
+        case('R3 a check due while the link is down', [(E_RECONCILER, '        if !f.link_up || !f.database_ok {', '        if !f.database_ok {')], RECON_TEST),
+        case('R4 a check due while the database is down', [(E_RECONCILER, '        if !f.link_up || !f.database_ok {', '        if !f.link_up {')], RECON_TEST),
+        case('R5 a database outage between two ticks forgotten', [(E_RECONCILER, '            self.database_was_down = true;', '            self.database_was_down = false;')], RECON_TEST),
+        case('R6 a reconnect asks for no check', [(E_RECONCILER, 'f.reconcile_requests > self.requests_seen', 'f.reconcile_requests > u64::MAX - 1')], RECON_TEST),
+        case('R7 a reconnect during the check lost', [(E_RECONCILER, 'self.requests_seen = self.requests_seen.max(f.reconcile_requests);', 'self.requests_seen = u64::MAX;')], RECON_TEST),
+        case('R8 the close checked on every tick', [(E_RECONCILER, 'f.closed_session.is_some() && f.closed_session != self.closed', 'f.closed_session.is_some()')], RECON_TEST),
+        case('R9 a check you asked for repeats', [(E_RECONCILER, '        self.asked = false;\n', '')], RECON_TEST),
+        case('R10 the second look after 5 minutes', [(E_RECONCILER, '.then_some((now + SECOND_LOOK_MS, round.why));', '.then_some((now + PERIOD_MS, round.why));')], RECON_TEST),
+        case('R11 a failed check tried again on every tick', [(E_RECONCILER, 'if self.wait_until.is_some_and(|t| now < t) {', 'if false {')], RECON_TEST),
+        case('R12 the wait after a failed check never ends', [(E_RECONCILER, '        self.wait_until = None;\n', '')], RECON_TEST),
+        case('R13 an unreadable IBKR reported healthy', [(E_RECONCILER, '            Outcome::Failed(_) => None,', '            Outcome::Failed(_) => Some(Status::Healthy),')], RECON_TEST),
+        case('R14 an unexpected position counted as a reconciliation difference', [(E_RECONCILER, '                    .filter(|d| !d.unexpected)\n', '')], RECON_TEST),
+        case('R15 an unexpected position raises nothing', [(E_RECONCILER, '            .any(|d| d.unexpected)', '            .any(|d| d.unexpected && false)')], RECON_TEST),
+        case('R16 the grace period used at startup', [(E_RECONCILER, 'if trading && why != Why::Startup {', 'if trading {')], RECON_TEST),
+        case('R17 the grace period used outside the session', [(E_RECONCILER, 'if trading && why != Why::Startup {', 'if why != Why::Startup {')], RECON_TEST),
+        case('R18 a working order IBKR lost is no difference', [(E_RECONCILER, 'Verdict::Missing => round.differences.push(open_order(', 'Verdict::Missing => drop(open_order(')], RECON_TEST),
+        case('R19 an unreadable status is no difference', [(E_RECONCILER, 'Verdict::Unknown => round.differences.push(open_order(', 'Verdict::Unknown => drop(open_order(')], RECON_TEST),
+        case('R20 a late entry not cancelled', [(E_RECONCILER, 'round.actions.push(Action::CancelLate { intent });', 'drop(intent);')], RECON_TEST),
+        case('R21 a confirmed order confirmed again at every check', [(E_RECONCILER, '                Verdict::Working => {\n                    if i.state == Saved::Unconfirmed {', '                Verdict::Working => {\n                    if true {')], RECON_TEST),
+        case('R22 an order placed by hand blocks nothing', [(E_RECONCILER, '            round.actions.push(Action::BlockStock {', '            drop(Action::BlockStock {')], RECON_TEST),
+        case('R23 the second look not compared with the first', [(E_RECONCILER, 'confirmed_mismatches(&first, report, books.filled_since)', 'confirmed_mismatches(report, report, books.filled_since)')], RECON_TEST),
+        case('R24 a fill between the two looks ignored', [(E_RECONCILER, 'confirmed_mismatches(&first, report, books.filled_since)', 'confirmed_mismatches(&first, report, &HashSet::new())')], RECON_TEST),
+        case("R25 a first look kept after the position agreed", [(E_RECONCILER, '        if report.position_mismatches.is_empty() {\n            self.first = None;', '        if report.position_mismatches.is_empty() {')], RECON_TEST),
+        case('R26 any larger position at IBKR called unexpected', [(E_RECONCILER, 'let unexpected = *ours == yours && *theirs > *ours;', 'let unexpected = *theirs > *ours;')], RECON_TEST),
+        case("R27 a stop placed on shares the bot didn't open", [(E_RECONCILER, '                if missing && not_the_bots(s) {', '                if false {')], RECON_TEST),
+        case('R28 a missing stop is a difference at once', [(E_RECONCILER, '                if self.asked_for.contains(&key) {', '                if true {')], RECON_TEST),
+        case('R29 a stop that stays missing never suspends', [(E_RECONCILER, '                if self.asked_for.contains(&key) {', '                if false {')], RECON_TEST),
+        case('R30 a stop asked for once is remembered for ever', [(E_RECONCILER, '        self.asked_for = asked;', '        self.asked_for.extend(asked);')], RECON_TEST),
+        case('R31 the cash count survives a check without a figure', [(E_RECONCILER, '            self.last_cash = None;\n            return;', '            return;')], RECON_TEST),
+        case('R32 a fill between the cash checks ignored', [(E_RECONCILER, 'cash_difference(before, now, books.cash_moved_since, CASH_TOLERANCE_USD)', 'cash_difference(before, now, false, CASH_TOLERANCE_USD)')], RECON_TEST),
+        case('R33 a cash tolerance of USD 30', [(E_RECONCILER, 'Decimal::from_parts(25, 0, 0, false, 0)', 'Decimal::from_parts(30, 0, 0, false, 0)')], RECON_TEST),
+        case('R34 IBKR cash trusted for 15 minutes', [(E_RECONCILER, 'pub const CASH_MAX_AGE_MS: i64 = 600_000;', 'pub const CASH_MAX_AGE_MS: i64 = 900_000;')], RECON_TEST),
+        case('R35 a grace period of 2 minutes', [(E_RECONCILER, 'pub const GRACE_MS: i64 = 60_000;', 'pub const GRACE_MS: i64 = 120_000;')], RECON_TEST),
+        case('R36 the close saved under a name the table refuses', [(E_RECONCILER, '            Why::Close => "EOD",', '            Why::Close => "CLOSE",')], RECON_TEST),
+        case('R37 an order difference saved under a name the table refuses', [(E_RECONCILER, '            Kind::OpenOrder => "OPEN_ORDER",', '            Kind::OpenOrder => "ORDER",')], RECON_TEST),
+        case('R38 a difference told to nobody', [(E_RECONCILER, '            round.outcome = Outcome::Mismatch;\n            for d in &round.differences {', '            round.outcome = Outcome::Mismatch;\n            for d in round.differences.iter().take(0) {')], RECON_TEST),
+        case('R39 differences found but the run called OK', [(E_RECONCILER, '            round.outcome = Outcome::Mismatch;\n', '')], RECON_TEST),
+        case('R40 a corrected fill recorded as a second fill', [(E_RECONCILER, '            round.actions.push(Action::ReplaceFill {\n                old: old.clone(),\n                new: new.clone(),\n            });', '            round.actions.push(Action::RecordFill {\n                exec_id: new.clone(),\n            });\n            let _ = old;')], RECON_TEST),
+        # ORD-5: the stop watch.
+        case('W1 a stop may take 11 seconds', [(BI_PROTECT, 'pub const STOP_CONFIRM_MS: Millis = 10_000;', 'pub const STOP_CONFIRM_MS: Millis = 11_000;')], RECON_TEST),
+        case('W2 a confirmed stop is watched again at the next fill', [(BI_PROTECT, '        if !self.confirmed.contains(stop) {', '        if true {')], RECON_TEST),
+        case('W3 a cancelled stop counts as confirmed', [(BI_PROTECT, 'if matches!(status, Status::Working | Status::Filled) {', 'if matches!(status, Status::Working | Status::Filled | Status::Cancelled) {')], RECON_TEST),
+        case('W4 a stop that filled is still waited for', [(BI_PROTECT, 'if matches!(status, Status::Working | Status::Filled) {', 'if matches!(status, Status::Working) {')], RECON_TEST),
+        case('W5 a stop that stopped working stays confirmed', [(BI_PROTECT, '            // A stop that was working and no longer is must be confirmed again.\n            self.confirmed.remove(stop);', '')], RECON_TEST),
+        case('W6 an overdue stop reported on every tick', [(BI_PROTECT, '        for o in &late {\n            self.waiting.remove(&o.stop);\n        }\n', '')], RECON_TEST),
+        case('W7 exactly 10 seconds is not yet overdue', [(BI_PROTECT, 'now.saturating_sub(*since) >= STOP_CONFIRM_MS', 'now.saturating_sub(*since) > STOP_CONFIRM_MS')], RECON_TEST),
+        case('W8 a closed position is still waited for', [(BI_PROTECT, '        self.waiting.remove(stop);\n        self.confirmed.remove(stop);', '        self.confirmed.remove(stop);')], RECON_TEST),
+        case('W9 the newest wait reported first', [(BI_PROTECT, 'b.waited_ms.cmp(&a.waited_ms)', 'a.waited_ms.cmp(&b.waited_ms)')], RECON_TEST),
+        # CAP-4: IBKR's cash.
+        case("CA1 another account's cash read", [(BI_ADAPTER, 'r.account == self.account && r.tag == CASH_TAG && r.currency == currency', 'r.tag == CASH_TAG && r.currency == currency')], BI_TEST),
+        case('CA2 no USD row read as zero', [(BI_ADAPTER, '            .ok_or_else(|| GatewayError("IBKR sent no USD cash row for this account".into()))?;', '            .unwrap_or_default();')], BI_TEST),
+        case('CA3 the total across currencies read as USD cash', [(BI_ADAPTER, 'pub const CASH_TAG: &str = "CashBalance";', 'pub const CASH_TAG: &str = "TotalCashBalance";')], BI_TEST),
+        case('CA4 cash not asked for by currency', [(BI_LIVE_GATEWAY, 'const LEDGER_TAGS: &[&str] = &["$LEDGER:USD", "$LEDGER:CAD"];', 'const LEDGER_TAGS: &[&str] = &["$LEDGER"];')], BI_TEST),
+        case('CA5 a cash reply cut short accepted', [(BI_LIVE_GATEWAY, '        if !matches!(items.last(), Some(AccountSummaryResult::End)) {', '        if false {')], BI_TEST),
+        case('CA6 an unreadable figure read as zero', [(BI_ADAPTER, '                    r.value.trim().parse::<Decimal>().map_err(|_| {\n                        GatewayError(format!("unreadable {currency} cash {:?}", r.value))\n                    })', '                    Ok::<Decimal, GatewayError>(r.value.trim().parse::<Decimal>().unwrap_or_default())')], BI_TEST),
+        case('CA7 the stand-in session sees cash of a wrong currency', [(BI_ADAPTER, 'r.account == self.account && r.tag == CASH_TAG && r.currency == currency', 'r.account == self.account && r.tag == CASH_TAG')], BI_TEST),
+        # trd.ReconciliationRun and trd.ReconciliationDiff.
+        case('SR1 a run saved twice fails or doubles', [(S_RECON, 'IF NOT EXISTS (SELECT 1 FROM trd.ReconciliationRun WHERE RunId = @P1)', 'IF 1 = 1')], RECON_SQL),
+        case('SR2 resolved differences listed as open', [(S_RECON, ' AND d.ResolvedUtc IS NULL\n', '\n')], RECON_SQL),
+        case("SR3 a run's differences saved outside its transaction", [(S_RECON, '             BEGIN TRANSACTION;\n', ''), (S_RECON, '             COMMIT;\n', ''), (S_RECON, '"SET NOCOUNT ON; SET XACT_ABORT ON;\n         IF NOT EXISTS', '"SET NOCOUNT ON;\n         IF NOT EXISTS')], RECON_SQL),
+        case('SR4 a long text refused instead of cut', [(S_RECON, '    s.chars().take(400).collect()', '    s.to_string()')], RECON_SQL),
+        case("SR5 the difference's stock not looked up", [(S_RECON, 'WHERE i.Symbol = j.symbol),', 'WHERE i.Symbol = j.symbol AND 1 = 0),')], RECON_SQL),
+    ],
     "broker-ibkr": [
         # The Stage 4 review's planted bugs, as the spike ran them (reconciliation, stops, cash).
-        case('M1 PreSubmitted read as unknown', [(BI_RECONCILE, 'K::PreSubmitted | K::PendingSubmit | K::Submitted => Status::Working,', 'K::PendingSubmit | K::Submitted => Status::Working,\n        K::PreSubmitted => Status::Unknown,')], BI_TEST),
-        case('M2 PendingCancel read as cancelled', [(BI_RECONCILE, 'K::PendingCancel => Status::Working,', 'K::PendingCancel => Status::Cancelled,')], BI_TEST),
-        case('M3 ApiCancelled in the open list read as cancelled', [(BI_RECONCILE, 'List::Open => Status::Working,', 'List::Open => Status::Cancelled,')], BI_TEST),
-        case('M4 an unreadable status read as working', [(BI_RECONCILE, 'K::ApiPending | K::Unknown(_) => Status::Unknown,', 'K::ApiPending | K::Unknown(_) => Status::Working,')], BI_TEST),
-        case('M5 grace boundary off by one', [(BI_RECONCILE, 'snap.started_ms - i.saved_ms < grace_ms', 'snap.started_ms - i.saved_ms <= grace_ms')], BI_TEST),
-        case('M6 no grace in periodic checks', [(BI_RECONCILE, 'snap.started_ms - i.saved_ms < grace_ms', 'snap.started_ms - i.saved_ms < 0 * grace_ms')], BI_TEST),
-        case('M7 a late take-profit or stop is cancelled', [(BI_RECONCILE, 'let entry_unfilled = i.parent.is_none() && !has_fills(&i.intent_id);', 'let entry_unfilled = !has_fills(&i.intent_id);')], BI_TEST),
-        case('M8 a late entry with fills is cancelled', [(BI_RECONCILE, 'let entry_unfilled = i.parent.is_none() && !has_fills(&i.intent_id);', 'let entry_unfilled = i.parent.is_none();')], BI_TEST),
-        case('M9 fills seen only in executions are missed', [(BI_RECONCILE, '|| snap.executions.iter().any(|e| e.order_ref == id)', '|| false')], BI_TEST),
-        case('M10 a fill between snapshots is ignored', [(BI_RECONCILE, ' && !filled_between.contains(&m.0)', '')], BI_TEST),
-        case('M11 one snapshot is enough', [(BI_RECONCILE, 'first.position_mismatches.contains(m) && ', '')], BI_TEST),
-        case('M12 your shares not expected at IBKR', [(BI_RECONCILE, 'copied().unwrap_or_default() + yours;', 'copied().unwrap_or_default();')], BI_TEST),
-        case('M13 the bot stops may cover your shares', [(BI_RECONCILE, 'let bots = theirs - yours;', 'let bots = theirs;')], BI_TEST),
-        case('M14 no answer from IBKR is ignored', [(BI_PROTECT, 'if !f.snapshot_ok {', 'if false && !f.snapshot_ok {')], BI_TEST),
-        case('M15 an unreadable stop is replaced', [(BI_PROTECT, 'Some(Status::Unknown) => StopAction::CancelThenWait,', 'Some(Status::Unknown) => StopAction::PlaceNewStop,')], BI_TEST),
-        case('M16 exit at once outside regular hours', [(BI_PROTECT, 'if f.regular_hours && f.bid <= f.stop_price {', 'if f.bid <= f.stop_price {')], BI_TEST),
-        case('M17 bid exactly at the stop gets a new stop', [(BI_PROTECT, 'f.bid <= f.stop_price', 'f.bid < f.stop_price')], BI_TEST),
-        case('M18 unreadable sells not counted as live', [(BI_PROTECT, 'matches!(o.status, Status::Working | Status::Unknown)', 'matches!(o.status, Status::Working)')], BI_TEST),
-        case('M19 a bracket counted twice', [(BI_PROTECT, '*e = (*e).max(left);', '*e += left;')], BI_TEST),
-        case('M20 the last share may not be covered', [(BI_PROTECT, '+ new_shares <= bot_shares', '+ new_shares < bot_shares')], BI_TEST),
-        case('M21 an empty sell allowed', [(BI_PROTECT, 'new_shares > Decimal::ZERO\n        && ', '')], BI_TEST),
-        case('M22 the higher cash figure used', [(BI_CASH, 'ledger_usd.min(b.usd)', 'ledger_usd.max(b.usd)')], BI_TEST),
-        case('M23 stale boundary off by one', [(BI_CASH, '(0..=max_age_ms)', '(0..max_age_ms)')], BI_TEST),
-        case('M24 a figure from the future accepted', [(BI_CASH, '(0..=max_age_ms)', '(i64::MIN..=max_age_ms)')], BI_TEST),
-        case('M25 negative cash allowed', [(BI_CASH, '(ledger_usd.min(b.usd) - reserved_usd).max(Decimal::ZERO)', '(ledger_usd.min(b.usd) - reserved_usd)')], BI_TEST),
-        case('M26 tolerance boundary off by one', [(BI_CASH, 'a.abs() > tolerance && b.abs() > tolerance', 'a.abs() >= tolerance && b.abs() >= tolerance')], BI_TEST),
-        case('M27 one check is enough', [(BI_CASH, 'a.abs() > tolerance && b.abs() > tolerance', 'b.abs() > tolerance')], BI_TEST),
-        case('M28 cash movement between checks ignored', [(BI_CASH, '!cash_moved_between && ', '')], BI_TEST),
-        case('M29 a waiting bracket stop counted as excess', [(BI_RECONCILE, '} else if firm > bots {', '} else if firm + waiting > bots {')], BI_TEST),
-        case('M30 every stop treated as firm', [(BI_RECONCILE, 'if o.parent_id.is_some_and(|p| entry_live.contains(&p)) {', 'if false {')], BI_TEST),
-        case('M31 a waiting bracket stop not counted as cover', [(BI_RECONCILE, 'if firm + waiting < bots {', 'if firm < bots {')], BI_TEST),
-        case('M32 an unreadable entry treated as finished', [(BI_RECONCILE, 'matches!(o.status, Status::Working | Status::Unknown)', 'matches!(o.status, Status::Working)')], BI_TEST),
-        case('M33 a dead stop counted as cover', [(BI_RECONCILE, 'o.order_type == "STP" && live(o);', 'o.order_type == "STP";')], BI_TEST),
+        case('M1 PreSubmitted read as unknown', [(BI_SNAPSHOT, 'K::PreSubmitted | K::PendingSubmit | K::Submitted => Status::Working,', 'K::PendingSubmit | K::Submitted => Status::Working,\n        K::PreSubmitted => Status::Unknown,')], BI_TEST),
+        case('M2 PendingCancel read as cancelled', [(BI_SNAPSHOT, 'K::PendingCancel => Status::Working,', 'K::PendingCancel => Status::Cancelled,')], BI_TEST),
+        case('M3 ApiCancelled in the open list read as cancelled', [(BI_SNAPSHOT, 'List::Open => Status::Working,', 'List::Open => Status::Cancelled,')], BI_TEST),
+        case('M4 an unreadable status read as working', [(BI_SNAPSHOT, 'K::ApiPending | K::Unknown(_) => Status::Unknown,', 'K::ApiPending | K::Unknown(_) => Status::Working,')], BI_TEST),
+        case('M5 grace boundary off by one', [(BI_RECONCILE, 'snap.started_ms - i.saved_ms < grace_ms', 'snap.started_ms - i.saved_ms <= grace_ms')], RECON_TEST),
+        case('M6 no grace in periodic checks', [(BI_RECONCILE, 'snap.started_ms - i.saved_ms < grace_ms', 'snap.started_ms - i.saved_ms < 0 * grace_ms')], RECON_TEST),
+        case('M7 a late take-profit or stop is cancelled', [(BI_RECONCILE, 'let entry_unfilled = i.parent.is_none() && !has_fills(&i.intent_id);', 'let entry_unfilled = !has_fills(&i.intent_id);')], RECON_TEST),
+        case('M8 a late entry with fills is cancelled', [(BI_RECONCILE, 'let entry_unfilled = i.parent.is_none() && !has_fills(&i.intent_id);', 'let entry_unfilled = i.parent.is_none();')], RECON_TEST),
+        case('M9 fills seen only in executions are missed', [(BI_RECONCILE, '|| snap.executions.iter().any(|e| e.order_ref == id)', '|| false')], RECON_TEST),
+        case('M10 a fill between snapshots is ignored', [(BI_RECONCILE, ' && !filled_between.contains(&m.0)', '')], RECON_TEST),
+        case('M11 one snapshot is enough', [(BI_RECONCILE, 'first.position_mismatches.contains(m) && ', '')], RECON_TEST),
+        case('M12 your shares not expected at IBKR', [(BI_RECONCILE, 'copied().unwrap_or_default() + yours;', 'copied().unwrap_or_default();')], RECON_TEST),
+        case('M13 the bot stops may cover your shares', [(BI_RECONCILE, 'let bots = theirs - yours;', 'let bots = theirs;')], RECON_TEST),
+        case('M14 no answer from IBKR is ignored', [(BI_PROTECT, 'if !f.snapshot_ok {', 'if false && !f.snapshot_ok {')], RECON_TEST),
+        case('M15 an unreadable stop is replaced', [(BI_PROTECT, 'Some(Status::Unknown) => StopAction::CancelThenWait,', 'Some(Status::Unknown) => StopAction::PlaceNewStop,')], RECON_TEST),
+        case('M16 exit at once outside regular hours', [(BI_PROTECT, 'if f.regular_hours && f.bid <= f.stop_price {', 'if f.bid <= f.stop_price {')], RECON_TEST),
+        case('M17 bid exactly at the stop gets a new stop', [(BI_PROTECT, 'f.bid <= f.stop_price', 'f.bid < f.stop_price')], RECON_TEST),
+        case('M18 unreadable sells not counted as live', [(BI_PROTECT, 'matches!(o.status, Status::Working | Status::Unknown)', 'matches!(o.status, Status::Working)')], RECON_TEST),
+        case('M19 a bracket counted twice', [(BI_PROTECT, '*e = (*e).max(left);', '*e += left;')], RECON_TEST),
+        case('M20 the last share may not be covered', [(BI_PROTECT, '+ new_shares <= bot_shares', '+ new_shares < bot_shares')], RECON_TEST),
+        case('M21 an empty sell allowed', [(BI_PROTECT, 'new_shares > Decimal::ZERO\n        && ', '')], RECON_TEST),
+        case('M22 the higher cash figure used', [(BI_CASH, 'ledger_usd.min(b.usd)', 'ledger_usd.max(b.usd)')], RECON_TEST),
+        case('M23 stale boundary off by one', [(BI_CASH, '(0..=max_age_ms)', '(0..max_age_ms)')], RECON_TEST),
+        case('M24 a figure from the future accepted', [(BI_CASH, '(0..=max_age_ms)', '(i64::MIN..=max_age_ms)')], RECON_TEST),
+        case('M25 negative cash allowed', [(BI_CASH, '(ledger_usd.min(b.usd) - reserved_usd).max(Decimal::ZERO)', '(ledger_usd.min(b.usd) - reserved_usd)')], RECON_TEST),
+        case('M26 tolerance boundary off by one', [(BI_CASH, 'a.abs() > tolerance && b.abs() > tolerance', 'a.abs() >= tolerance && b.abs() >= tolerance')], RECON_TEST),
+        case('M27 one check is enough', [(BI_CASH, 'a.abs() > tolerance && b.abs() > tolerance', 'b.abs() > tolerance')], RECON_TEST),
+        case('M28 cash movement between checks ignored', [(BI_CASH, '!cash_moved_between && ', '')], RECON_TEST),
+        case('M29 a waiting bracket stop counted as excess', [(BI_RECONCILE, '} else if firm > bots {', '} else if firm + waiting > bots {')], RECON_TEST),
+        case('M30 every stop treated as firm', [(BI_RECONCILE, 'if o.parent_id.is_some_and(|p| entry_live.contains(&p)) {', 'if false {')], RECON_TEST),
+        case('M31 a waiting bracket stop not counted as cover', [(BI_RECONCILE, 'if firm + waiting < bots {', 'if firm < bots {')], RECON_TEST),
+        case('M32 an unreadable entry treated as finished', [(BI_RECONCILE, 'matches!(o.status, Status::Working | Status::Unknown)', 'matches!(o.status, Status::Working)')], RECON_TEST),
+        case('M33 a dead stop counted as cover', [(BI_RECONCILE, 'o.order_type == "STP" && live(o);', 'o.order_type == "STP";')], RECON_TEST),
         # The tick parser (8.4).
         case('T1 a line with extra fields accepted', [(BI_TICKS, 'if f.len() != 6 {', 'if f.len() < 6 {')], BI_TEST),
         case('T2 a zero price accepted', [(BI_TICKS, 'if price.is_some_and(|p| p.is_zero()) {', 'if false {')], BI_TEST),

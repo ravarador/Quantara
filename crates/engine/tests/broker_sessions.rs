@@ -24,7 +24,9 @@ use domain::{
     AccountId, IntentId, OrderIntent, OrderSpec, OrderType, Paper, Purpose, RiskDecisionId, Symbol,
     TimeInForce,
 };
+use engine::bot::Trigger;
 use engine::reconcile::{self, Ledger, Saved, Verdict};
+use engine::reconciler::{self, Action as Todo, Books, Kind, Outcome, Reconciler, Round, Why};
 use ibapi::accounts::Position;
 use ibapi::config::Config;
 use ibapi::contracts::Contract;
@@ -32,6 +34,7 @@ use ibapi::orders::{
     Action, CommissionReport, ExecutionData, ExecutionSide, Order, OrderData, OrderState,
     OrderStatusKind as K,
 };
+use ops::health::Status as Health;
 use ports::{AdapterError, BrokerEvent, BrokerStatus, ExecutionAdapter};
 use proptest::prelude::*;
 use rust_decimal::Decimal;
@@ -498,6 +501,8 @@ struct Db {
     /// Executions applied, once each by id: id to (intent, shares).
     applied: BTreeMap<String, (IntentId, Decimal)>,
     commissions: BTreeMap<String, Decimal>,
+    /// What each applied execution paid or got a share.
+    prices: BTreeMap<String, Decimal>,
     last_status: HashMap<IntentId, BrokerStatus>,
 }
 
@@ -533,6 +538,13 @@ fn leg_intent(bracket: usize, leg: Leg) -> OrderIntent<Paper> {
         spec: OrderSpec::new(purpose, d("10"), ty, tif).unwrap(),
         risk_decision: RiskDecisionId::from_u128(2),
     }
+}
+
+struct View {
+    intents: Vec<reconcile::Intent>,
+    ledger: Ledger,
+    ours: Decimal,
+    usd: Decimal,
 }
 
 struct World {
@@ -640,6 +652,7 @@ impl World {
                     self.wrong
                         .push(format!("fill {} was reported twice", x.exec_id));
                 }
+                db.prices.entry(x.exec_id.clone()).or_insert(x.price);
                 db.applied.entry(x.exec_id).or_insert((x.intent, x.qty));
             }
             BrokerEvent::Commission(c) => {
@@ -770,12 +783,9 @@ impl World {
                 .insert(o.intent, o.status);
         }
         for x in self.adapter.executions().await.unwrap() {
-            self.db
-                .lock()
-                .unwrap()
-                .applied
-                .entry(x.exec_id)
-                .or_insert((x.intent, x.qty));
+            let mut db = self.db.lock().unwrap();
+            db.prices.entry(x.exec_id.clone()).or_insert(x.price);
+            db.applied.entry(x.exec_id).or_insert((x.intent, x.qty));
         }
         for c in self.adapter.commissions().await.unwrap() {
             self.db
@@ -786,6 +796,79 @@ impl World {
                 .or_insert(c.amount);
         }
         self.settle().await;
+    }
+
+    /// The platform's own books, from the actor's database alone: the intents, the ledger with the bot's shares,
+    /// and its USD cash after every applied fill and commission.
+    fn view(&self) -> View {
+        let db = self.db.lock().unwrap();
+        let entry_of = |n: usize| intent_id(n, Leg::Entry).to_string();
+        let intents: Vec<reconcile::Intent> = db
+            .intents
+            .iter()
+            .map(|(id, leg, n, acked)| reconcile::Intent {
+                intent_id: id.to_string(),
+                symbol: "AAPL".into(),
+                side: if *leg == Leg::Entry {
+                    reconcile::Side::Buy
+                } else {
+                    reconcile::Side::Sell
+                },
+                qty: d("10"),
+                state: if *acked {
+                    Saved::Working
+                } else {
+                    Saved::Unconfirmed
+                },
+                protective_stop: *leg == Leg::Stop,
+                parent: (*leg != Leg::Entry).then(|| entry_of(*n)),
+                saved_ms: 0,
+            })
+            .collect();
+        let mut ledger = Ledger::default();
+        let mut ours = Decimal::ZERO;
+        let mut usd = START_USD;
+        for (exec, (intent, qty)) in &db.applied {
+            let buy = db
+                .intents
+                .iter()
+                .any(|i| i.0 == *intent && i.1 == Leg::Entry);
+            let signed = if buy { *qty } else { -*qty };
+            ours += signed;
+            usd -= signed * db.prices[exec];
+            ledger
+                .executions
+                .insert(exec.clone(), ("AAPL".to_string(), signed));
+        }
+        usd -= db.commissions.values().copied().sum::<Decimal>();
+        ledger.positions.insert("AAPL".into(), ours);
+        View {
+            intents,
+            ledger,
+            ours,
+            usd,
+        }
+    }
+
+    /// One reconciliation: the reconciler reads IBKR through the adapter and judges it against the books.
+    async fn check(&self, r: &mut Reconciler, why: Why) -> Round {
+        let seen = reconciler::look(&self.adapter).await;
+        let v = self.view();
+        let now = seen.cash.map_or(0, |c| c.at_ms);
+        r.judge(
+            why,
+            true,
+            &Books {
+                intents: &v.intents,
+                ledger: &v.ledger,
+                ledger_usd: v.usd,
+                reserved_usd: Decimal::ZERO,
+                filled_since: &HashSet::new(),
+                cash_moved_since: false,
+            },
+            &seen,
+            now,
+        )
     }
 
     /// The verdict IBKR's own book says each intent should get.
@@ -846,6 +929,14 @@ impl World {
             }
         }
         let snap = self.adapter.snapshot().await.map_err(|e| e.to_string())?;
+        // 6, read here because it asks IBKR: the reconciler's own two checks in a row.
+        let mut rec = Reconciler::new();
+        let rounds = [
+            self.check(&mut rec, Why::Reconnect).await,
+            self.check(&mut rec, Why::Periodic).await,
+        ];
+        let view = self.view();
+        let ledger_usd = view.usd;
         let db = self.db.lock().unwrap();
         for (id, r, _) in &arrived {
             if !db.saved.iter().any(|s| s.0.to_string() == *r && s.1 == *id) {
@@ -856,43 +947,12 @@ impl World {
         }
 
         // 2.
-        let entry_of = |n: usize| intent_id(n, Leg::Entry).to_string();
-        let intents: Vec<reconcile::Intent> = db
-            .intents
-            .iter()
-            .map(|(id, leg, n, acked)| reconcile::Intent {
-                intent_id: id.to_string(),
-                symbol: "AAPL".into(),
-                side: if *leg == Leg::Entry {
-                    reconcile::Side::Buy
-                } else {
-                    reconcile::Side::Sell
-                },
-                qty: d("10"),
-                state: if *acked {
-                    Saved::Working
-                } else {
-                    Saved::Unconfirmed
-                },
-                protective_stop: *leg == Leg::Stop,
-                parent: (*leg != Leg::Entry).then(|| entry_of(*n)),
-                saved_ms: 0,
-            })
-            .collect();
-        let mut ledger = Ledger::default();
-        let mut ours = Decimal::ZERO;
-        for (exec, (intent, qty)) in &db.applied {
-            let buy = db
-                .intents
-                .iter()
-                .any(|i| i.0 == *intent && i.1 == Leg::Entry);
-            let signed = if buy { *qty } else { -*qty };
-            ours += signed;
-            ledger
-                .executions
-                .insert(exec.clone(), ("AAPL".to_string(), signed));
-        }
-        ledger.positions.insert("AAPL".into(), ours);
+        let View {
+            intents,
+            ledger,
+            ours,
+            usd: _,
+        } = view;
         let report = reconcile::reconcile(&intents, &ledger, &snap);
         for (id, verdict) in &report.verdicts {
             let intent = IntentId::parse(id).unwrap();
@@ -948,6 +1008,43 @@ impl World {
                 report.position_mismatches, report.unknown_orders
             ));
         }
+        // 6.
+        for (n, round) in rounds.iter().enumerate() {
+            if round.outcome != Outcome::Ok
+                && !round.differences.iter().all(|d| d.kind == Kind::Protection)
+            {
+                wrong.push(format!(
+                    "check {n}: {:?} with {:?}",
+                    round.outcome, round.differences
+                ));
+            }
+            if round.look_again || round.unexpected().is_some() {
+                wrong.push(format!("check {n} doubts the position"));
+            }
+            for a in &round.actions {
+                if matches!(
+                    a,
+                    Todo::RecordFill { .. }
+                        | Todo::BlockStock { .. }
+                        | Todo::CancelLate { .. }
+                        | Todo::Adopt { .. }
+                ) {
+                    wrong.push(format!("check {n} asks for {a:?}"));
+                }
+            }
+            match round.cash.ibkr {
+                Some(c) if c.usd == ledger_usd => {}
+                other => wrong.push(format!(
+                    "check {n}: the ledger has USD {ledger_usd}, IBKR {other:?}"
+                )),
+            }
+            if round.cash.for_entries != Ok(ledger_usd.max(Decimal::ZERO)) {
+                wrong.push(format!(
+                    "check {n}: entries may spend {:?}",
+                    round.cash.for_entries
+                ));
+            }
+        }
         if wrong.is_empty() {
             Ok(())
         } else {
@@ -996,6 +1093,18 @@ async fn an_ordinary_day_is_matched_after_a_restart() {
                 BrokerStatus::Working
             );
         }
+        // With the take-profit filled and a fresh bracket working, the reconciler has nothing to say at all.
+        let mut rec = Reconciler::new();
+        let round = w.check(&mut rec, Why::Periodic).await;
+        assert_eq!(round.outcome, Outcome::Ok);
+        assert!(
+            round.differences.is_empty() && round.alerts.is_empty(),
+            "{round:?}"
+        );
+        assert_eq!(round.status(), Some(Health::Healthy));
+        // 10 bought at 100 and sold at 105, less three commissions of USD 1.
+        assert_eq!(round.cash.ledger_usd, START_USD + d("47"));
+        assert_eq!(round.cash.for_entries, Ok(START_USD + d("47")));
         w.finish(restart).await.unwrap();
     }
 }
@@ -1376,4 +1485,193 @@ proptest! {
             return Err(TestCaseError::fail(format!("{e}\nsteps: {shown}")));
         }
     }
+}
+
+// ---- What the reconciler finds when IBKR and the books part ways (B62) ------------------------------------------
+
+/// A bracket whose entry filled in full: 10 shares held, the take-profit and the stop working.
+async fn holding() -> (World, usize) {
+    let mut w = World::new().await;
+    let (n, r) = w.bracket().await;
+    r.unwrap();
+    assert!(w.fill(n, Leg::Entry, 10.0).await.is_some());
+    (w, n)
+}
+
+#[tokio::test]
+async fn an_order_placed_by_hand_blocks_its_stock_and_the_account_keeps_trading() {
+    let (w, _) = holding().await;
+    w.ibkr.with(|b| {
+        let mut by_hand = b.orders.values().next().unwrap().clone();
+        by_hand.order.order_ref = String::new();
+        by_hand.order.order_id = 9_001;
+        by_hand.order.parent_id = 0;
+        by_hand.status = K::Submitted;
+        by_hand.filled = 0.0;
+        by_hand.transmitted = true;
+        b.orders.insert(9_001, by_hand);
+    });
+    let round = w.check(&mut Reconciler::new(), Why::Periodic).await;
+    assert!(
+        round.actions.contains(&Todo::BlockStock {
+            symbol: "AAPL".into(),
+            order_id: 9_001
+        }),
+        "{:?}",
+        round.actions
+    );
+    assert!(round.alerts.iter().any(|a| a.contains("9001")));
+    assert_eq!(round.outcome, Outcome::Ok);
+    assert_eq!(round.status(), Some(Health::Healthy));
+}
+
+#[tokio::test]
+async fn shares_that_appear_at_ibkr_suspend_the_account_at_the_second_look() {
+    // The bot holds 10 and IBKR 15: a reconciliation difference.
+    let (w, _) = holding().await;
+    w.ibkr.with(|b| b.shares += 5.0);
+    let mut rec = Reconciler::new();
+    let first = w.check(&mut rec, Why::Periodic).await;
+    assert!(first.look_again);
+    assert_eq!(first.status(), Some(Health::Healthy));
+    let second = w.check(&mut rec, Why::Periodic).await;
+    assert_eq!(second.outcome, Outcome::Mismatch);
+    assert!(matches!(second.status(), Some(Health::Down(why)) if why.contains("15 shares")));
+    assert_eq!(second.unexpected(), None);
+    // The stop for 10 is short of IBKR's 15, but whose the extra 5 are is not known: the first look asks for a
+    // new stop, and the bot's own shares stay covered by the stop that is there.
+    assert!(w.ibkr.with(|b| b.broken.is_empty()));
+
+    // The bot holds none and IBKR 5: a position nobody here opened.
+    let w = World::new().await;
+    w.ibkr.with(|b| b.shares = 5.0);
+    let mut rec = Reconciler::new();
+    assert!(w.check(&mut rec, Why::Periodic).await.look_again);
+    let second = w.check(&mut rec, Why::Periodic).await;
+    assert_eq!(second.unexpected(), Some(Trigger::Unexpected));
+    assert_eq!(second.status(), Some(Health::Healthy));
+    assert!(second.actions.is_empty(), "{:?}", second.actions);
+}
+
+#[tokio::test]
+async fn a_stop_cancelled_at_ibkr_is_replaced_and_a_difference_if_it_stays_missing() {
+    let (mut w, n) = holding().await;
+    let stop = w.order_id(n, Leg::Stop).unwrap();
+    w.ibkr.with(|b| b.end(stop));
+    w.settle().await;
+    let mut rec = Reconciler::new();
+    let first = w.check(&mut rec, Why::Periodic).await;
+    assert!(
+        first
+            .alerts
+            .iter()
+            .any(|a| a.contains("AAPL has shares without a working stop"))
+    );
+    assert!(first.actions.contains(&Todo::PlaceStop {
+        symbol: "AAPL".into()
+    }));
+    assert!(first.actions.iter().any(|a| matches!(
+        a,
+        Todo::Settle {
+            verdict: Verdict::Cancelled,
+            ..
+        }
+    )));
+    assert_eq!(first.outcome, Outcome::Ok);
+    // Nobody placed the new stop: the next check suspends the account.
+    let second = w.check(&mut rec, Why::Periodic).await;
+    assert_eq!(second.outcome, Outcome::Mismatch);
+    assert!(
+        second
+            .differences
+            .iter()
+            .any(|d| d.kind == Kind::Protection)
+    );
+    assert!(matches!(second.status(), Some(Health::Down(why)) if why.starts_with("stop AAPL")));
+}
+
+#[tokio::test]
+async fn cash_ibkr_took_that_the_ledger_doesnt_know_limits_spending_at_once_and_differs_at_the_second_check()
+ {
+    let (w, _) = holding().await;
+    let ledger = START_USD - d("1001");
+    // A market data fee of USD 30.
+    w.ibkr.with(|b| b.usd -= d("30"));
+    let mut rec = Reconciler::new();
+    let first = w.check(&mut rec, Why::Periodic).await;
+    assert_eq!(first.cash.ledger_usd, ledger);
+    assert_eq!(first.cash.for_entries, Ok(ledger - d("30")));
+    assert_eq!(first.outcome, Outcome::Ok);
+    let second = w.check(&mut rec, Why::Periodic).await;
+    assert_eq!(second.outcome, Outcome::Mismatch);
+    assert_eq!(
+        second
+            .differences
+            .iter()
+            .map(|d| d.kind)
+            .collect::<Vec<_>>(),
+        [Kind::Cash]
+    );
+    assert!(matches!(second.status(), Some(Health::Down(_))));
+    // A fee of USD 20 is within the tolerance: never a difference, and still never spent.
+    let (w, _) = holding().await;
+    w.ibkr.with(|b| b.usd -= d("20"));
+    let mut rec = Reconciler::new();
+    w.check(&mut rec, Why::Periodic).await;
+    let second = w.check(&mut rec, Why::Periodic).await;
+    assert_eq!(second.outcome, Outcome::Ok);
+    assert_eq!(second.cash.for_entries, Ok(ledger - d("20")));
+}
+
+#[tokio::test]
+async fn while_the_link_is_down_a_check_fails_and_the_timetable_asks_again_after_the_reconnect() {
+    use engine::reconciler::{Facts, Timetable};
+    let (mut w, _) = holding().await;
+    let facts = |w: &World| {
+        let h = w.adapter.health().borrow().clone();
+        Facts {
+            link_up: h.link_up,
+            reconcile_requests: h.reconcile_requests,
+            database_ok: true,
+            closed_session: None,
+        }
+    };
+    let mut t = Timetable::new();
+    let mut rec = Reconciler::new();
+    let f = facts(&w);
+    assert_eq!(t.due(0, &f), Some(Why::Startup));
+    let round = w.check(&mut rec, Why::Startup).await;
+    assert_eq!(round.outcome, Outcome::Ok);
+    t.done(0, &f, &round);
+    assert_eq!(t.due(1_000, &facts(&w)), None);
+
+    w.code(1100).await;
+    // Nothing is due while the link is down, and a check made anyway knows nothing.
+    assert_eq!(t.due(2_000, &facts(&w)), None);
+    let round = w.check(&mut rec, Why::Periodic).await;
+    assert!(
+        matches!(round.outcome, Outcome::Failed(_)),
+        "{:?}",
+        round.outcome
+    );
+    assert_eq!(round.status(), None);
+    assert_eq!(
+        round.cash.for_entries,
+        Err(engine::cash::CashBlock::Unknown),
+        "without IBKR's figure nothing may be spent"
+    );
+
+    // A fill while the link was down, then 1101: the check after the reconnect finds it.
+    let target = w.order_id(0, Leg::Target).unwrap();
+    w.ibkr.with(|b| b.link_up = true);
+    w.deaf();
+    assert!(w.ibkr.fill(target, 10.0).is_some());
+    w.ibkr.with(|b| b.link_up = false);
+    w.code(1101).await;
+    let f = facts(&w);
+    assert_eq!(t.due(3_000, &f), Some(Why::Reconnect));
+    let round = w.check(&mut rec, Why::Reconnect).await;
+    t.done(3_000, &f, &round);
+    assert_eq!(round.outcome, Outcome::Ok, "{:?}", round.differences);
+    assert_eq!(t.due(3_001, &facts(&w)), None);
 }
