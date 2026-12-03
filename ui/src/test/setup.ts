@@ -5,6 +5,7 @@ import { cleanup } from '@testing-library/react'
 import { resetAlerts } from './alerts'
 import { resetArming } from './arming'
 import { resetBacktests } from './backtests'
+import { resetCalibration } from './calibration'
 import { resetFixtures } from './fixtures'
 import { resetHalts } from './halts'
 import { resetPromotions } from './promotions'
@@ -22,5 +23,6 @@ afterEach(() => {
   resetArming()
   resetPromotions()
   resetBacktests()
+  resetCalibration()
 })
 afterAll(() => server.close())

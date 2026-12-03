@@ -18,6 +18,7 @@ pub mod migrate;
 pub mod promotion;
 pub mod recon;
 pub mod scanner;
+pub mod shadow;
 pub mod stocks;
 pub mod tables;
 pub mod views;

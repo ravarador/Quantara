@@ -4,6 +4,7 @@ import { NoSuchPage, Shell } from './components/Shell'
 import { Alerts } from './pages/Alerts'
 import { Audit } from './pages/Audit'
 import { Backtest } from './pages/Backtest'
+import { Calibration } from './pages/Calibration'
 import { Health } from './pages/Health'
 import { Journal } from './pages/Journal'
 import { Overview } from './pages/Overview'
@@ -30,6 +31,7 @@ export const routes: RouteObject[] = [
       { path: 'review', element: <Review /> },
       { path: 'promote', element: <Promote /> },
       { path: 'backtest', element: <Backtest /> },
+      { path: 'calibration', element: <Calibration /> },
       { path: 'health', element: <Health /> },
       { path: 'audit', element: <Audit /> },
       { path: 'settings', element: <Settings /> },

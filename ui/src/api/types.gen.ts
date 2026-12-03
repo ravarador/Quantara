@@ -285,6 +285,72 @@ more: boolean, };
 export type BotRef = { botId: string, name: string, status: string, };
 
 /**
+ * The orders the shadow simulator predicted a fill for by one rule (Doc 9, 9.4).
+ */
+export type CalibrationBasis = { 
+/**
+ * `Marketable`, `PriceCame`, `TradeThrough`, `Queue` or `Stop`.
+ */
+basis: string, predicted: number, 
+/**
+ * Of those, the ones IBKR filled too.
+ */
+both: number, lateMs: SpreadView | null, worsePerShare: SpreadView | null, };
+
+/**
+ * What the week's measurements say about one simulator setting. Nothing here changes the setting.
+ */
+export type CalibrationTuning = { 
+/**
+ * `arrival_ms` or `stop_ms`.
+ */
+setting: string, nowMs: number, 
+/**
+ * For `arrival_ms`, the times from sending an order to IBKR's acknowledgement; for `stop_ms`, what the stops'
+ * fills were late by.
+ */
+measured: SpreadView | null, 
+/**
+ * `null` with fewer than `needed` measurements.
+ */
+suggestedMs: number | null, needed: number, };
+
+/**
+ * The week's orders predicted by one simulator version.
+ */
+export type CalibrationVersion = { version: string, 
+/**
+ * The version in force now.
+ */
+current: boolean, orders: number, both: number, simOnly: number, brokerOnly: number, neither: number, 
+/**
+ * Over the orders both filled: IBKR's first fill minus the predicted one, in milliseconds.
+ */
+lateMs: SpreadView | null, 
+/**
+ * Over the orders both filled: how much worse a share IBKR's price was; negative is better.
+ */
+worsePerShare: SpreadView | null, 
+/**
+ * That, times the shares IBKR filled, added up.
+ */
+worseUsd: string, predictedShares: string, actualShares: string, byBasis: Array<CalibrationBasis>, };
+
+/**
+ * `GET /api/v1/env/{env}/calibration?to=`: the shadow simulator's predictions next to IBKR's fills for the seven
+ * New York days from `from` to `to` (Doc 9, 9.10).
+ */
+export type CalibrationView = { env: Env, from: string, to: string, today: string, 
+/**
+ * The simulator version in force now.
+ */
+simModelVersion: string, 
+/**
+ * The version in force first.
+ */
+versions: Array<CalibrationVersion>, arrival: CalibrationTuning, stop: CalibrationTuning, };
+
+/**
  * A new password; the current PIN goes with it (Doc 4, 4.3).
  */
 export type ChangePassword = { newPassword: string, pin?: string, };
@@ -783,6 +849,15 @@ export type SecretsView = { secrets: Array<SecretView>,
  * False when the service has no secrets file to keep them in, so nothing can be stored.
  */
 available: boolean, };
+
+/**
+ * A set of measurements in short: how many, the middle one, the smallest and the largest.
+ */
+export type SpreadView = { count: number, 
+/**
+ * The middle value; for an even count, the mean of the two middle values.
+ */
+median: string, min: string, max: string, };
 
 /**
  * The review's figures for a set of trades (JRN-3). Amounts in CAD to the cent; losses are negative. A figure that

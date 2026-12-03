@@ -325,6 +325,18 @@ RECON_SQL = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "recon
 E_RECONCILER = "crates/engine/src/reconciler.rs"
 S_RECON = "crates/store/src/recon.rs"
 BI_SNAPSHOT = "crates/broker-ibkr/src/snapshot.rs"
+# The shadow simulator and the calibration report (B64).
+E_SHADOW = "crates/engine/src/shadow.rs"
+SIM_CAL = "crates/sim/src/calibration.rs"
+API_CAL = "crates/api/src/calibration.rs"
+API_BACKEND = "crates/api/src/backend.rs"
+API_SQL = "crates/api/src/sql.rs"
+S_SHADOW = "crates/store/src/shadow.rs"
+SHADOW_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "shadow"]
+CAL_TEST = ["cargo", "test", "-q", "-p", "sim", "--lib", "calibration"]
+API_CAL_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "calibration"]
+SHADOW_SQL = ["sh", "-c", "cargo test -q -p store --test sqlserver shadow_rows -- --include-ignored"
+              " && cargo test -q -p api --test sqlserver the_calibration -- --include-ignored"]
 # The market data feed and the Paper checks (B51).
 BI_STREAM = "crates/broker-ibkr/src/stream.rs"
 BI_FEED = "crates/broker-ibkr/src/feed.rs"
@@ -1816,6 +1828,92 @@ CASES = {
         case('EA11 the performance window one trade longer', [(EPR, '        if v.len() < PERFORMANCE_WINDOW {', '        if v.len() <= PERFORMANCE_WINDOW {')], ENGINE_TEST),
         case('EA12 NO_TRADE shown as NO_TRADE_V1', [(EENG, '            if code == ai::catalogue::NO_TRADE {\n                return code.to_string();', '            if false {\n                return code.to_string();')], ENGINE_TEST),
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
+    ],
+    # The shadow simulator and the calibration report (B64).
+    "calibration": [
+        case('SH1 a row taken after 6 seconds', [(E_SHADOW, 'pub const SETTLE_MS: Ms = 5_000;', 'pub const SETTLE_MS: Ms = 6_000;')], SHADOW_TEST),
+        case('SH2 the average price not rounded to the column', [(E_SHADOW, 'avg_price: (self.value / self.qty).round_dp(6),', 'avg_price: self.value / self.qty,')], SHADOW_TEST),
+        case('SH3 the last fill called the first', [(E_SHADOW, 'self.first_ms.map_or(t, |f| f.min(t))', 'self.first_ms.map_or(t, |f| f.max(t))')], SHADOW_TEST),
+        case('SH4 a market sell priced as a buy', [(E_SHADOW, '                engine::Side::Sell => FAR_SELL,', '                engine::Side::Sell => FAR_BUY,')], SHADOW_TEST),
+        case('SH5 market data out of order accepted', [(E_SHADOW, '        if t < self.now {', '        if false {')], SHADOW_TEST),
+        case('SH6 an intent shadowed twice', [(E_SHADOW, '        if self.tracked.contains_key(&intent.id) {', '        if false {')], SHADOW_TEST),
+        case("SH7 a bracket across two stocks", [(E_SHADOW, 'if take_profit.symbol != entry.symbol || stop.symbol != entry.symbol {', 'if false {')], SHADOW_TEST),
+        case("SH8 the basis is the last fill's", [(E_SHADOW, 'tr.basis.get_or_insert(basis);', 'tr.basis = Some(basis);')], SHADOW_TEST),
+        case('SH9 an end told twice moves the end', [(E_SHADOW, 't.ended_ms.get_or_insert(now);', 't.ended_ms = Some(now);')], SHADOW_TEST),
+        case('SH10 a row taken the moment the order ends', [(E_SHADOW, 'now.saturating_sub(ended) >= SETTLE_MS', 'now.saturating_sub(ended) >= 0')], SHADOW_TEST),
+        case('SH11 a row taken only after the settle time has passed', [(E_SHADOW, 'now.saturating_sub(ended) >= SETTLE_MS', 'now.saturating_sub(ended) > SETTLE_MS')], SHADOW_TEST),
+        case('SH12 a stock met after the open is closed', [(E_SHADOW, '            if open {\n                s.step(Input::Open { t: now.max(0) });', '            if false {\n                s.step(Input::Open { t: now.max(0) });')], SHADOW_TEST),
+        case("SH13 IBKR's fills not counted", [(E_SHADOW, '            t.actual.add(at_ms, qty, price);', '            drop((at_ms, qty, price));')], SHADOW_TEST),
+        case('SH14 rows in no order', [(E_SHADOW, '        intents.sort();\n', '')], SHADOW_TEST),
+        case('SH15 a refused single order followed', [(E_SHADOW, '        if refused.is_none() {\n            self.track(intent, id);', '        if true {\n            self.track(intent, id);')], SHADOW_TEST, same="the simulator refuses only a change or a cancel of an order it doesn't have, never a new order, so the check is a guard no input reaches"),
+        case('SH16 a refused bracket followed', [(E_SHADOW, '        if refused.is_none() {\n            self.track(entry, ids[0]);', '        if true {\n            self.track(entry, ids[0]);')], SHADOW_TEST, same="the simulator refuses only a change or a cancel of an order it doesn't have, never a new bracket, so the check is a guard no input reaches"),
+        case('SH17 a basis with no predicted fill', [(E_SHADOW, 'basis: t.predicted.seen().and(t.basis),', 'basis: t.basis.or(Some(Basis::Marketable)),')], SHADOW_TEST),
+        case('SH18 the simulated order keeps working after its row is taken', [(E_SHADOW, '            if !t.sim_done && !whole {', '            if false {')], SHADOW_TEST),
+        case('SH19 the open not passed to the other stocks', [(E_SHADOW, 'for sim in self.books.values_mut() {', 'for sim in self.books.values_mut().take(1) {')], SHADOW_TEST),
+        case('SH20 a taken row handed back again', [(E_SHADOW, '            let Some(t) = self.tracked.remove(&intent) else {', '            let Some(t) = self.tracked.get(&intent).cloned() else {')], SHADOW_TEST),
+
+        case('C1 a suggestion from 19 measurements', [(SIM_CAL, 'pub const MIN_SAMPLES: usize = 20;', 'pub const MIN_SAMPLES: usize = 19;')], CAL_TEST),
+        case('C2 the upper of two middle values', [(SIM_CAL, '(v[mid - 1] + v[mid]) / Decimal::TWO', 'v[mid]')], CAL_TEST),
+        case('C3 the middle of unsorted values', [(SIM_CAL, '    v.sort();\n', '')], CAL_TEST),
+        case('C4 late and early swapped', [(SIM_CAL, 'Decimal::from(actual.first_fill_ms) - Decimal::from(predicted.first_fill_ms)', 'Decimal::from(predicted.first_fill_ms) - Decimal::from(actual.first_fill_ms)')], CAL_TEST),
+        case('C5 a sell that got less called better', [(SIM_CAL, '        predicted.avg_price - actual.avg_price\n', '        actual.avg_price - predicted.avg_price\n')], CAL_TEST),
+        case('C6 a buy that paid more called better', [(SIM_CAL, '    if buy {\n        actual.avg_price - predicted.avg_price', '    if buy {\n        predicted.avg_price - actual.avg_price')], CAL_TEST),
+        case('C7 the cost over the predicted shares', [(SIM_CAL, 'v.worse_usd += worse(s.buy, p, a) * a.qty;', 'v.worse_usd += worse(s.buy, p, a) * p.qty;')], CAL_TEST),
+        case('C8 an order only the simulator filled counted for IBKR', [(SIM_CAL, '(Some(_), None) => v.sim_only += 1,', '(Some(_), None) => v.broker_only += 1,')], CAL_TEST),
+        case('C9 an order only IBKR filled counted for the simulator', [(SIM_CAL, '(None, Some(_)) => v.broker_only += 1,', '(None, Some(_)) => v.sim_only += 1,')], CAL_TEST),
+        case('C10 an order neither filled counted nowhere', [(SIM_CAL, '(None, None) => v.neither += 1,', '(None, None) => {}')], CAL_TEST),
+        case('C11 predicted shares only where IBKR filled', [(SIM_CAL, 'v.predicted_shares += s.predicted.map_or(', 'v.predicted_shares += s.predicted.filter(|_| s.actual.is_some()).map_or(')], CAL_TEST),
+        case("C12 IBKR's shares only where a fill was predicted", [(SIM_CAL, 'v.actual_shares += s.actual.map_or(', 'v.actual_shares += s.actual.filter(|_| s.predicted.is_some()).map_or(')], CAL_TEST),
+        case('C13 a rule that predicted nothing listed', [(SIM_CAL, '        if of.is_empty() {\n            continue;\n        }\n', '')], CAL_TEST),
+        case('C14 every rule given every order', [(SIM_CAL, 'Some((p, b)) if *b == basis => Some((*s, p)),', 'Some((p, _)) => Some((*s, p)),')], CAL_TEST),
+        case('C15 a suggestion rounded down', [(SIM_CAL, 'rust_decimal::RoundingStrategy::MidpointAwayFromZero', 'rust_decimal::RoundingStrategy::ToZero')], CAL_TEST),
+        case('C16 a setting suggested below zero', [(SIM_CAL, '    Some(ms.max(0))', '    Some(ms)')], CAL_TEST),
+        case('C17 an acknowledgement before the send counted', [(SIM_CAL, '.filter(|ms| **ms >= 0)', '.filter(|_| true)')], CAL_TEST),
+        case('C18 an acknowledgement after 0 ms left out', [(SIM_CAL, '.filter(|ms| **ms >= 0)', '.filter(|ms| **ms > 0)')], CAL_TEST),
+        case("C19 an older version's stops tune stop_ms", [(SIM_CAL, '        .filter(|v| v.version == current)\n', '')], CAL_TEST),
+        case('C20 stop_ms suggested without the setting', [(SIM_CAL, 'suggested: suggest(stops, params.stop_ms),', 'suggested: suggest(stops, 0),')], CAL_TEST),
+        case('C21 arrival_ms suggested on top of the setting', [(SIM_CAL, 'suggested: suggest(acks, 0),', 'suggested: suggest(acks, params.arrival_ms),')], CAL_TEST),
+        case('C22 the version in force not first', [(SIM_CAL, 'by_version.remove(current)', 'by_version.remove("")')], CAL_TEST),
+        case('C23 stop_ms tuned from marketable fills', [(SIM_CAL, 'l.basis == Basis::Stop', 'l.basis == Basis::Marketable')], CAL_TEST),
+        case("C24 arrival_ms shows stop_ms's value", [(SIM_CAL, '            now: params.arrival_ms,', '            now: params.stop_ms,')], CAL_TEST),
+        case('C25 a rule under another name', [(SIM_CAL, 'Basis::PriceCame => "PriceCame",', 'Basis::PriceCame => "Price",')], CAL_TEST),
+        case('C26 the smallest and largest swapped', [(SIM_CAL, 'let (min, max) = (*v.first()?, *v.last()?);', 'let (max, min) = (*v.first()?, *v.last()?);')], CAL_TEST),
+
+        case('A1 a week of eight days', [(API_CAL, 'to.checked_sub_days(Days::new(DAYS - 1))', 'to.checked_sub_days(Days::new(DAYS))')], API_CAL_TEST),
+        case('A2 the last day left out', [(API_CAL, '(from, day_start(from), day_start(after))', '(from, day_start(from), day_start(to))')], API_CAL_TEST),
+        case('A3 a report for Virtual', [(API_CAL, '    if env == Env::Virtual {', '    if false {')], API_CAL_TEST),
+        case('A4 every version called the one in force', [(API_CAL, 'current: v.version == current,', 'current: true,')], API_CAL_TEST),
+        case('A5 the cost without its cents', [(API_CAL, 'worse_usd: v.worse_usd.round_dp(2),', 'worse_usd: v.worse_usd.round_dp(0),')], API_CAL_TEST),
+        case('A6 the two one-sided counts swapped', [(API_CAL, 'sim_only: count(v.sim_only),', 'sim_only: count(v.broker_only),'), (API_CAL, 'broker_only: count(v.broker_only),', 'broker_only: count(v.sim_only),')], API_CAL_TEST),
+        case('A7 no number of measurements needed', [(API_CAL, 'needed: count(MIN_SAMPLES),', 'needed: 0,')], API_CAL_TEST),
+        case('A8 the day asked for ignored', [(API_CAL, 'let s = st.backend.shadow(env, to).await?;', 'let s = st.backend.shadow(env, None).await?;')], API_CAL_TEST),
+        case("A9 the week's first day from today", [(API_CAL, 'let (from, _, _) = week(s.to);', 'let (from, _, _) = week(s.today);')], API_CAL_TEST),
+        case('A10 neither counted as both', [(API_CAL, 'neither: count(v.neither),', 'neither: count(v.both),')], API_CAL_TEST),
+        case('A11 the predicted shares shown for IBKR', [(API_CAL, 'actual_shares: v.actual_shares.normalize(),', 'actual_shares: v.predicted_shares.normalize(),')], API_CAL_TEST),
+        case("A12 the in-memory backend gives every environment's rows", [(API_BACKEND, '.filter(|r| r.env == env && r.ended_utc >= start && r.ended_utc < end)', '.filter(|r| r.ended_utc >= start && r.ended_utc < end)')], API_CAL_TEST),
+        case("A13 the in-memory backend takes the week's end in", [(API_BACKEND, '.filter(|r| r.env == env && r.ended_utc >= start && r.ended_utc < end)', '.filter(|r| r.env == env && r.ended_utc >= start && r.ended_utc <= end)')], API_CAL_TEST),
+        case("A14 the in-memory backend gives every environment's acknowledgements", [(API_BACKEND, '.filter(|a| a.env == env && a.sent_utc >= start && a.sent_utc < end)', '.filter(|a| a.sent_utc >= start && a.sent_utc < end)')], API_CAL_TEST),
+        case("A15 the in-memory backend leaves the week's first moment out", [(API_BACKEND, '.filter(|r| r.env == env && r.ended_utc >= start && r.ended_utc < end)', '.filter(|r| r.env == env && r.ended_utc > start && r.ended_utc < end)')], API_CAL_TEST),
+
+        case('SS1 a row saved twice is an error', [(S_SHADOW, '\n         WHERE NOT EXISTS (SELECT 1 FROM trd.SimShadow WHERE IntentId = @P1);', ';')], SHADOW_SQL),
+        case("SS2 IBKR's shares saved as the predicted ones", [(S_SHADOW, '            &r.actual.map_or(Decimal::ZERO, |f| f.qty),', '            &p.map_or(Decimal::ZERO, |(f, _)| f.qty),')], SHADOW_SQL),
+        case('SS3 a row dated when it was saved', [(S_SHADOW, '            &r.ended_utc.naive_utc(),', '            &Utc::now().naive_utc(),')], SHADOW_SQL),
+        case("SS4 every environment's rows read", [(S_SHADOW, 'WHERE s.Env = @P1 AND s.CreatedUtc >= @P2', 'WHERE @P1 = @P1 AND s.CreatedUtc >= @P2')], SHADOW_SQL),
+        case("SS5 the period's end taken in", [(S_SHADOW, 's.CreatedUtc < @P3', 's.CreatedUtc <= @P3')], SHADOW_SQL),
+        case("SS6 the period's start left out", [(S_SHADOW, 's.CreatedUtc >= @P2', 's.CreatedUtc > @P2')], SHADOW_SQL),
+        case('SS7 rows in the order they were saved', [(S_SHADOW, 'ORDER BY s.CreatedUtc, s.Seq;', 'ORDER BY s.Seq;')], SHADOW_SQL),
+        case('SS8 a sell read as a buy', [(S_SHADOW, 'buy: r.get::<&str, _>(2) == Some("BUY"),', 'buy: r.get::<&str, _>(2) == Some("SELL"),')], SHADOW_SQL),
+        case('SS9 the time taken from the later SUBMITTED row', [(S_SHADOW, "COALESCE(MIN(CASE WHEN e.EventType = 'SUBMIT_REQUESTED' THEN e.EventUtc END),", "COALESCE(MIN(CASE WHEN e.EventType = 'SUBMITTED' THEN e.EventUtc END),")], SHADOW_SQL),
+        case("SS10 the system's own ACKNOWLEDGED row counted", [(S_SHADOW, " AND e.Source = 'BROKER' THEN", " THEN")], SHADOW_SQL),
+        case("SS11 IBKR's last acknowledgement used", [(S_SHADOW, "MIN(CASE WHEN e.EventType = 'ACKNOWLEDGED'", "MAX(CASE WHEN e.EventType = 'ACKNOWLEDGED'")], SHADOW_SQL),
+        case("SS12 every environment's acknowledgements read", [(S_SHADOW, '                 WHERE e.Env = @P1\n', '                 WHERE @P1 = @P1\n')], SHADOW_SQL),
+        case('SS13 an order never acknowledged read', [(S_SHADOW, ' AND o.Acked IS NOT NULL', '')], SHADOW_SQL),
+        case('SS14 the period by the acknowledgement', [(S_SHADOW, 'WHERE o.Sent >= @P2 AND o.Sent < @P3', 'WHERE o.Acked >= @P2 AND o.Acked < @P3')], SHADOW_SQL),
+        case('SS15 no predicted fill read as one', [(S_SHADOW, '    if q <= Decimal::ZERO {', '    if q < Decimal::ZERO {')], SHADOW_SQL),
+        case('SS16 a predicted price saved for no predicted fill', [(S_SHADOW, '            &p.map(|(f, _)| f.avg_price),', '            &Some(p.map_or(Decimal::ONE, |(f, _)| f.avg_price)),')], SHADOW_SQL),
+        case('SS17 the SQL backend drops the milliseconds', [(API_SQL, 'first_fill_ms: f.first_fill_utc.timestamp_millis(),', 'first_fill_ms: f.first_fill_utc.timestamp() * 1000,')], SHADOW_SQL),
+        case("SS18 the SQL backend reads Paper's rows for every environment", [(API_SQL, '        let rows = with_conn!(self, c => shadow::compared(c, scope, start, end))?;', '        let rows = with_conn!(self, c => shadow::compared(c, "PAPER", start, end))?;')], SHADOW_SQL),
+        case("SS19 the acknowledgement period ends a day early", [(API_SQL, 'shadow::ack_ms(c, scope, start, end)', 'shadow::ack_ms(c, scope, start, end - chrono::Duration::days(3))')], SHADOW_SQL),
     ],
     # Reconciliation, stops and cash in the engine (B62). The Stage 4 rules' own 33 are M1 to M33 under broker-ibkr.
     "reconcile": [

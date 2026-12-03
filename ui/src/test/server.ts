@@ -3,10 +3,11 @@ import { setupServer } from 'msw/node'
 import { alertHandlers } from './alerts'
 import { armingHandlers } from './arming'
 import { backtestHandlers } from './backtests'
+import { calibrationHandlers } from './calibration'
 import { handlers } from './fixtures'
 import { haltHandlers } from './halts'
 import { journalHandlers } from './journal'
 import { promotionHandlers } from './promotions'
 import { stockHandlers } from './stocks'
 
-export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers, ...alertHandlers, ...haltHandlers, ...armingHandlers, ...promotionHandlers, ...backtestHandlers)
+export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers, ...alertHandlers, ...haltHandlers, ...armingHandlers, ...promotionHandlers, ...backtestHandlers, ...calibrationHandlers)

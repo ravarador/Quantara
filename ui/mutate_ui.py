@@ -188,6 +188,23 @@ MUTANTS = [
     ('P165 a range without its off value', 'src/pages/Backtest.tsx', "${p.zeroMeansOff ? ', or 0 for off' : ''}", ''),
     ("P166 the refusal's reason not shown", 'src/pages/Backtest.tsx', '          {describeError(run.error)}\n', '          The backtest could not run.\n'),
     ('P167 the first session may come after the last', 'src/pages/Backtest.tsx', "  else if (d.from > d.to) problems.push('The first session is after the last.')\n", ''),
+    # The Calibration page (B64).
+    ("P168 earlier and later swapped", 'src/pages/Calibration.tsx', "ms.startsWith('-') ? `${groupDigits(ms.slice(1))} ms earlier`", "!ms.startsWith('-') ? `${groupDigits(ms)} ms earlier`"),
+    ("P169 better and worse swapped", 'src/pages/Calibration.tsx', "usd.startsWith('-') ? `${groupDigits(usd.slice(1))} USD better`", "!usd.startsWith('-') ? `${groupDigits(usd)} USD better`"),
+    ("P170 Virtual asks for a report", 'src/pages/Calibration.tsx', "    enabled: env !== 'virtual',\n", ""),
+    ("P171 the week picked not asked for", 'src/pages/Calibration.tsx', "${day === '' ? '' : `?to=${day}`}", "${day === '' ? '' : ''}"),
+    ("P172 the Paper note on Live", 'src/pages/Calibration.tsx', "{env === 'paper' && 'Paper can’t tune", "{env !== 'virtual' && 'Paper can’t tune"),
+    ("P173 a suggestion equal to the setting not said", 'src/pages/Calibration.tsx', "t.suggestedMs === t.nowMs ?", "t.suggestedMs === -1 ?"),
+    ("P174 a range shown for one measurement", 'src/pages/Calibration.tsx', "      {s.count > 1 && (", "      {s.count > 0 && ("),
+    ("P175 an earlier version called the one in force", 'src/pages/Calibration.tsx', "{v.current ? ' (in force now)' : ' (an earlier version)'}", "{!v.current ? ' (in force now)' : ' (an earlier version)'}"),
+    ("P176 the two one-sided counts swapped", 'src/pages/Calibration.tsx', "['Only the simulator filled', v.simOnly],", "['Only the simulator filled', v.brokerOnly],"),
+    ("P177 an empty week shows nothing", 'src/pages/Calibration.tsx', "{r.versions.length === 0 ? (", "{r.versions.length < 0 ? ("),
+    ("P178 how many measurements there are not said", 'src/pages/Calibration.tsx', "const has = t.measured?.count ?? 0", "const has = 0"),
+    ("P179 the shares IBKR filled shown as predicted", 'src/pages/Calibration.tsx', "{groupDigits(v.predictedShares)} predicted, {groupDigits(v.actualShares)} at IBKR", "{groupDigits(v.actualShares)} predicted, {groupDigits(v.predictedShares)} at IBKR"),
+    ("P180 a database outage shown as loading", 'src/pages/Calibration.tsx', "report.isError ? <ProblemNote error={report.error} />", "report.isError ? <p className=\"quiet\">Loading…</p>"),
+    ("P181 the menu without the page", 'src/components/Shell.tsx', "            <NavLink to={`/${env}/calibration`}>Calibration</NavLink>\n", ""),
+    ("P182 the stop's measurement shown as a plain time", 'src/pages/Calibration.tsx', "  if (t.setting === 'stop_ms') {", "  if (t.setting === 'stop') {"),
+    ("P183 neither shown as both", 'src/pages/Calibration.tsx', "['Neither filled', v.neither],", "['Neither filled', v.both],"),
 ]
 def run():
     out = ""

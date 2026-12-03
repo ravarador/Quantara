@@ -196,6 +196,13 @@ pub trait Backend: Send + Sync + 'static {
         env: Env,
         date: Option<NaiveDate>,
     ) -> impl Future<Output = Res<SuggestionSnapshot>> + Send;
+    /// The environment's shadow rows of orders that ended in the seven New York days ending on `to` (today when
+    /// `None`), and the times IBKR took to acknowledge the orders sent in them (Doc 9, 9.10).
+    fn shadow(
+        &self,
+        env: Env,
+        to: Option<NaiveDate>,
+    ) -> impl Future<Output = Res<ShadowSnapshot>> + Send;
     /// Approves (`approve` is `Some`) or rejects a pending suggestion, with its audit row.
     fn decide(&self, d: &Decision) -> impl Future<Output = Res<Decided>> + Send;
     /// Earnings dates in force from `from` (today in New York when `None`) on, for every stock or one, by date then
@@ -478,6 +485,33 @@ pub struct SuggestionSnapshot {
     pub suggestions: Vec<Suggestion>,
     pub universe_count: i32,
     pub universe_cap: i32,
+}
+
+/// [`Backend::shadow`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowSnapshot {
+    /// The week's last day.
+    pub to: NaiveDate,
+    pub today: NaiveDate,
+    pub samples: Vec<sim::calibration::Sample>,
+    pub acks_ms: Vec<i64>,
+}
+
+/// `trd.SimShadow`, for the backend in memory.
+#[derive(Debug, Clone)]
+pub struct StoredShadow {
+    pub env: Env,
+    /// When IBKR said the order had ended.
+    pub ended_utc: DateTime<Utc>,
+    pub sample: sim::calibration::Sample,
+}
+
+/// One order's time to IBKR's acknowledgement, for the backend in memory.
+#[derive(Debug, Clone)]
+pub struct StoredAck {
+    pub env: Env,
+    pub sent_utc: DateTime<Utc>,
+    pub ms: i64,
 }
 
 /// A decision on a suggestion.
@@ -870,6 +904,10 @@ pub struct Memory {
     /// When set, the trades, the days and the approvals come from every environment, as a query that lost its `Env =`
     /// would give them, so a test can see the routes refuse rows that aren't theirs.
     pub ignore_env: bool,
+    /// `trd.SimShadow`, in the order the rows were written.
+    pub shadow: Vec<StoredShadow>,
+    /// The times to IBKR's acknowledgement, in the order the orders were sent.
+    pub acks: Vec<StoredAck>,
 }
 
 #[derive(Debug, Clone)]
@@ -1794,6 +1832,30 @@ impl Backend for MemoryBackend {
             v.truncate(usize::try_from(limit).unwrap_or(0));
             v.reverse();
             Ok(v)
+        })
+    }
+
+    async fn shadow(&self, env: Env, to: Option<NaiveDate>) -> Res<ShadowSnapshot> {
+        self.with(|m| {
+            let today = crate::calibration::today(now(m));
+            let to = to.unwrap_or(today);
+            let (_, start, end) = crate::calibration::week(to);
+            Ok(ShadowSnapshot {
+                to,
+                today,
+                samples: m
+                    .shadow
+                    .iter()
+                    .filter(|r| r.env == env && r.ended_utc >= start && r.ended_utc < end)
+                    .map(|r| r.sample.clone())
+                    .collect(),
+                acks_ms: m
+                    .acks
+                    .iter()
+                    .filter(|a| a.env == env && a.sent_utc >= start && a.sent_utc < end)
+                    .map(|a| a.ms)
+                    .collect(),
+            })
         })
     }
 

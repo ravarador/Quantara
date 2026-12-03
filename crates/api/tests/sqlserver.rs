@@ -2797,3 +2797,96 @@ async fn a_backtest_on_real_rows_is_the_same_as_in_memory_and_writes_nothing() {
     );
     db.drop_db().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_calibration_report_on_real_rows_keeps_paper_and_live_apart() {
+    let db = TestDb::create("calib").await;
+    batch(&mut db.admin().await, FIXTURES).await;
+    // Paper's one order: predicted 10 shares at 231.40, 300 ms after the send; IBKR filled 10 at 231.45, 420 ms
+    // after it, and acknowledged it after 280 ms. So: 120 ms late, 0.05 a share worse, 0.50 USD.
+    // Live's one order: nothing predicted, IBKR filled 4. Its row was written a week later.
+    batch(
+        &mut db.admin().await,
+        "INSERT trd.SimShadow (IntentId, Env, SimModelVersion, PredictedFirstFillUtc, PredictedQty, PredictedAvgPrice, PredictedBasis,
+            ActualFirstFillUtc, ActualQty, ActualAvgPrice, CreatedUtc) VALUES
+ ('00000000-0000-0000-0007-000000000002', 'PAPER', 'sim-1', '2026-12-02T15:00:00.300', 10, 231.40, 'Marketable',
+  '2026-12-02T15:00:00.420', 10, 231.45, '2026-12-02T15:00:06'),
+ ('00000000-0000-0000-0007-000000000003', 'LIVE', 'sim-1', NULL, 0, NULL, NULL, '2026-12-09T15:00:01', 4, 231.50, '2026-12-09T15:00:06');
+INSERT trd.OrderEvent (IntentId, Env, EventType, Source, EventUtc) VALUES
+ ('00000000-0000-0000-0007-000000000002', 'PAPER', 'SUBMIT_REQUESTED', 'SYSTEM', '2026-12-02T15:00:00.000'),
+ ('00000000-0000-0000-0007-000000000002', 'PAPER', 'ACKNOWLEDGED', 'BROKER', '2026-12-02T15:00:00.280'),
+ ('00000000-0000-0000-0007-000000000003', 'LIVE', 'SUBMIT_REQUESTED', 'SYSTEM', '2026-12-09T15:00:00.000'),
+ ('00000000-0000-0000-0007-000000000003', 'LIVE', 'ACKNOWLEDGED', 'BROKER', '2026-12-09T15:00:00.090');",
+    )
+    .await;
+    let (_, app) = with_user(&db).await;
+    let c = signed_in(&app).await;
+    let get = |uri: &'static str| {
+        let (app, c) = (app.clone(), c.clone());
+        async move { send(&app, browser("GET", uri, Some(&c), "")).await }
+    };
+    let spread =
+        |n: u32, v: &str| serde_json::json!({ "count": n, "median": v, "min": v, "max": v });
+
+    let a = get("/api/v1/env/paper/calibration?to=2026-12-04").await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(
+        (&a.json["env"], &a.json["from"], &a.json["to"]),
+        (
+            &serde_json::json!("paper"),
+            &serde_json::json!("2026-11-28"),
+            &serde_json::json!("2026-12-04")
+        )
+    );
+    assert_eq!(
+        a.json["versions"].as_array().unwrap().len(),
+        1,
+        "{}",
+        a.text
+    );
+    let v = &a.json["versions"][0];
+    assert_eq!(
+        (&v["orders"], &v["both"], &v["current"]),
+        (
+            &serde_json::json!(1),
+            &serde_json::json!(1),
+            &serde_json::json!(true)
+        )
+    );
+    assert_eq!(v["lateMs"], spread(1, "120"));
+    assert_eq!(v["worsePerShare"], spread(1, "0.05"));
+    assert_eq!(v["worseUsd"], "0.50");
+    assert_eq!(
+        (&v["predictedShares"], &v["actualShares"]),
+        (&serde_json::json!("10"), &serde_json::json!("10"))
+    );
+    assert_eq!(v["byBasis"][0]["basis"], "Marketable");
+    assert_eq!(a.json["arrival"]["measured"], spread(1, "280"));
+
+    // Live that week: nothing. Live the week after: its own order and acknowledgement, and none of Paper's.
+    let a = get("/api/v1/env/live/calibration?to=2026-12-04").await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["versions"], serde_json::json!([]));
+    assert_eq!(a.json["arrival"]["measured"], serde_json::Value::Null);
+    let a = get("/api/v1/env/live/calibration?to=2026-12-11").await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let v = &a.json["versions"][0];
+    assert_eq!(
+        (&v["orders"], &v["brokerOnly"], &v["actualShares"]),
+        (
+            &serde_json::json!(1),
+            &serde_json::json!(1),
+            &serde_json::json!("4")
+        )
+    );
+    assert_eq!(a.json["arrival"]["measured"], spread(1, "90"));
+    let a = get("/api/v1/env/paper/calibration?to=2026-12-11").await;
+    assert_eq!(a.json["versions"], serde_json::json!([]), "{}", a.text);
+
+    // With no date it is the week ending today.
+    let a = get("/api/v1/env/paper/calibration").await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["to"], a.json["today"]);
+    db.drop_db().await;
+}

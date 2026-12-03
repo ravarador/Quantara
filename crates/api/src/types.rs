@@ -1834,3 +1834,102 @@ pub struct BacktestChoices {
     #[serde(with = "rust_decimal::serde::str")]
     pub default_half_spread: Decimal,
 }
+
+/// A set of measurements in short: how many, the middle one, the smallest and the largest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct SpreadView {
+    pub count: u32,
+    /// The middle value; for an even count, the mean of the two middle values.
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub median: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max: Decimal,
+}
+
+/// The orders the shadow simulator predicted a fill for by one rule (Doc 9, 9.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CalibrationBasis {
+    /// `Marketable`, `PriceCame`, `TradeThrough`, `Queue` or `Stop`.
+    pub basis: String,
+    pub predicted: u32,
+    /// Of those, the ones IBKR filled too.
+    pub both: u32,
+    pub late_ms: Option<SpreadView>,
+    pub worse_per_share: Option<SpreadView>,
+}
+
+/// The week's orders predicted by one simulator version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CalibrationVersion {
+    pub version: String,
+    /// The version in force now.
+    pub current: bool,
+    pub orders: u32,
+    pub both: u32,
+    pub sim_only: u32,
+    pub broker_only: u32,
+    pub neither: u32,
+    /// Over the orders both filled: IBKR's first fill minus the predicted one, in milliseconds.
+    pub late_ms: Option<SpreadView>,
+    /// Over the orders both filled: how much worse a share IBKR's price was; negative is better.
+    pub worse_per_share: Option<SpreadView>,
+    /// That, times the shares IBKR filled, added up.
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub worse_usd: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub predicted_shares: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub actual_shares: Decimal,
+    pub by_basis: Vec<CalibrationBasis>,
+}
+
+/// What the week's measurements say about one simulator setting. Nothing here changes the setting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CalibrationTuning {
+    /// `arrival_ms` or `stop_ms`.
+    pub setting: String,
+    pub now_ms: i32,
+    /// For `arrival_ms`, the times from sending an order to IBKR's acknowledgement; for `stop_ms`, what the stops'
+    /// fills were late by.
+    pub measured: Option<SpreadView>,
+    /// `null` with fewer than `needed` measurements.
+    pub suggested_ms: Option<i32>,
+    pub needed: u32,
+}
+
+/// `GET /api/v1/env/{env}/calibration?to=`: the shadow simulator's predictions next to IBKR's fills for the seven
+/// New York days from `from` to `to` (Doc 9, 9.10).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct CalibrationView {
+    pub env: Env,
+    #[ts(type = "string")]
+    pub from: NaiveDate,
+    #[ts(type = "string")]
+    pub to: NaiveDate,
+    #[ts(type = "string")]
+    pub today: NaiveDate,
+    /// The simulator version in force now.
+    pub sim_model_version: String,
+    /// The version in force first.
+    pub versions: Vec<CalibrationVersion>,
+    pub arrival: CalibrationTuning,
+    pub stop: CalibrationTuning,
+}

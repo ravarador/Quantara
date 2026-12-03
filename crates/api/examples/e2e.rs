@@ -588,6 +588,53 @@ async fn main() {
                 status: "RUNNING".into(),
             })
             .collect();
+        // Paper's shadowed orders of Wednesday 2 December 2026 (B64): a buy IBKR filled 150 ms late and 0.02 a share
+        // worse, a stop it filled 400 ms late and 0.05 worse, and a resting sell only the simulator filled. Two
+        // orders were acknowledged, after 280 and 320 ms.
+        {
+            use chrono::TimeZone;
+            use sim::calibration::{Fill, Sample};
+            use sim::engine::Basis;
+            let at = Utc.with_ymd_and_hms(2026, 12, 2, 15, 0, 0).unwrap();
+            let fill = |ms: i64, qty: i64, price: &str| Fill {
+                first_fill_ms: at.timestamp_millis() + ms,
+                qty: Decimal::from(qty),
+                avg_price: price.parse().unwrap(),
+            };
+            m.shadow = [
+                (
+                    true,
+                    Some((fill(300, 100, "10.00"), Basis::Marketable)),
+                    Some(fill(450, 100, "10.02")),
+                ),
+                (
+                    false,
+                    Some((fill(9_250, 100, "9.50"), Basis::Stop)),
+                    Some(fill(9_650, 100, "9.45")),
+                ),
+                (false, Some((fill(30_000, 80, "11.00"), Basis::Queue)), None),
+            ]
+            .into_iter()
+            .map(|(buy, predicted, actual)| api::backend::StoredShadow {
+                env: Env::Paper,
+                ended_utc: at,
+                sample: Sample {
+                    version: store::book::SIM_MODEL.into(),
+                    buy,
+                    predicted,
+                    actual,
+                },
+            })
+            .collect();
+            m.acks = [280, 320]
+                .into_iter()
+                .map(|ms| api::backend::StoredAck {
+                    env: Env::Paper,
+                    sent_utc: at,
+                    ms,
+                })
+                .collect();
+        }
         // The scanner's list for today in New York (B52): two suggestions for Virtual's bot, waiting for you.
         let today = api::review::session_date(chrono::Utc::now());
         let virtual_bot = Uuid::from_u128(0x6001);
