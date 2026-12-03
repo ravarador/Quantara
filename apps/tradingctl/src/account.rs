@@ -1,11 +1,12 @@
 //! `tradingctl account add-virtual` (Stage 5, before B54): the Virtual account, its bot and its first limits, and
-//! `tradingctl account add-paper` (B63): the Paper account a promotion puts its bot in.
+//! `tradingctl account add-paper` (B63): the Paper account a promotion puts its bot in, and `add-live` (B80): the
+//! Live account a promotion from Paper puts its bot in.
 //!
 //! Nothing else makes them: the dashboard and the API only read accounts. The Virtual account starts with the
 //! capital you give, in CAD, and Doc 7, 7.2's Virtual defaults, which you can change on the dashboard's Settings
 //! page. The Paper account takes IBKR's paper code (DU and digits) and the broker defaults, with the order cap
-//! worked out from the equity you give; it gets no bot, because a Paper bot comes only from a promotion. Live comes
-//! later.
+//! worked out from the equity you give; it gets no bot, because a Paper bot comes only from a promotion. The Live
+//! account is the same with IBKR's live code (U and digits) and the same limits, so Paper rehearsed them.
 
 use anyhow::{Result, bail};
 use rust_decimal::Decimal;
@@ -125,6 +126,51 @@ pub async fn add_paper(c: &mut Client, v: &Paper, created_by: &str) -> Result<u1
         );
     }
     let made = accounts::create_paper(
+        c,
+        &NewPaper {
+            name: &v.name,
+            broker_code: &v.broker_code,
+            equity_cad: v.equity_cad,
+            limits: &limits,
+            created_by,
+        },
+    )
+    .await?;
+    Ok(made)
+}
+
+/// Checks the account's name, IBKR's live code (`U` and digits) and the equity the order cap is worked out from.
+pub fn check_live(name: &str, code: &str, equity: &str) -> Result<Paper> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        bail!("the account name must be 1 to 100 characters, with no control characters");
+    }
+    let code = code.trim().to_ascii_uppercase();
+    let digits = code.strip_prefix('U').unwrap_or("");
+    if digits.is_empty() || code.len() > 16 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "--code must be IBKR's live account code, U and digits such as U1234567, not {code:?}. A code that \
+             starts with DU is a paper account: use add-paper for it"
+        );
+    }
+    let cad = cad_amount("--equity", "25000", equity)?;
+    Ok(Paper {
+        name: name.to_string(),
+        broker_code: code,
+        equity_cad: cad,
+    })
+}
+
+/// Makes the Live account and its limits, and gives its id.
+pub async fn add_live(c: &mut Client, v: &Paper, created_by: &str) -> Result<u128> {
+    let limits = risk::Limits::broker_defaults(v.equity_cad);
+    if let Err(bad) = limits.validate() {
+        bail!(
+            "the Live defaults don't pass the limit checks for this equity: {}",
+            bad.join("; ")
+        );
+    }
+    let made = accounts::create_live(
         c,
         &NewPaper {
             name: &v.name,

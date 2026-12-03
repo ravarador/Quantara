@@ -17,11 +17,12 @@ use tiberius::{Row, Uuid};
 pub const ENV: &str = "VIRTUAL";
 
 /// Whose books: the statements below are written for Virtual, and [`Env::sql`] makes them another account's.
-/// Live has no entry: nothing writes Live books until that is built and decided on its own.
+/// Live's are written as Paper's are: the broker's fills, in the Live account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Env {
     Virtual,
     Paper,
+    Live,
 }
 
 impl Env {
@@ -29,6 +30,7 @@ impl Env {
         match self {
             Env::Virtual => "VIRTUAL",
             Env::Paper => "PAPER",
+            Env::Live => "LIVE",
         }
     }
 
@@ -36,7 +38,7 @@ impl Env {
     fn fills_from(self) -> (&'static str, Option<&'static str>) {
         match self {
             Env::Virtual => ("SIMULATED", Some(SIM_MODEL)),
-            Env::Paper => ("BROKER", None),
+            Env::Paper | Env::Live => ("BROKER", None),
         }
     }
 
