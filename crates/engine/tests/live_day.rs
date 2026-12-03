@@ -617,3 +617,136 @@ async fn the_ai_is_told_live_and_the_capped_limits() {
     assert!(!seen.is_empty(), "the morning call was made");
     assert!(seen[0].contains("environment: LIVE"), "{}", seen[0]);
 }
+
+#[tokio::test]
+async fn a_disarmed_live_day_still_sends_its_exits() {
+    let arm = arming();
+    arm.send_modify(|a| {
+        a.arm("ravni", et(9, 0));
+    });
+    let mut day = Day::live(&arm).await;
+    day.through(9, 50).await;
+    assert_eq!(day.held(), Decimal::from(133));
+    arm.send_modify(|a| {
+        a.disarm();
+    });
+    // IBKR drops the take-profit, so the day's exit can't move it: it cancels the stop and sells with an order of
+    // its own. Nobody trades against them, so that order is still there at the close.
+    let target = day.w.ibkr.with(|b| {
+        b.orders
+            .iter()
+            .filter(|(_, o)| o.order.order_type == "LMT" && o.live())
+            .map(|(id, _)| *id)
+            .next()
+            .unwrap()
+    });
+    day.w.ibkr.reject(target, "test");
+    day.quiet = true;
+    day.through(16, 30).await;
+    let sent = day.at_ibkr();
+    // The exit's own sell limits, each moved down by cancelling and sending again until the close.
+    assert!(
+        sent.len() > 3,
+        "the exit went though Live was disarmed: {sent:?}"
+    );
+    assert!(sent[3..].iter().all(|(t, _, _)| t == "LMT"), "{sent:?}");
+    let sells = day.w.ibkr.with(|b| {
+        b.orders
+            .values()
+            .skip(3)
+            .all(|o| o.order.action == ibapi::orders::Action::Sell)
+    });
+    assert!(sells);
+    let e = &day.w.engine;
+    assert_eq!(refused_unarmed(e), 0, "{:?}", e.journal());
+    e.desk().ledger().check().unwrap();
+}
+
+impl Day {
+    /// The same day for an engine started again at 8:00 that had made `entries` entries already this session (its
+    /// kept notes say so), armed, with `behind` Live sessions behind the account.
+    async fn resumed(entries: u64, behind: u32) -> Day {
+        let arm = arming();
+        arm.send_modify(|a| {
+            a.arm("ravni", et(7, 50));
+        });
+        let mut day = Day::start().await;
+        let mut kept: serde_json::Value = serde_json::from_str(&day.w.engine.kept()).unwrap();
+        assert_eq!(kept["desk"]["session"], "2026-12-01");
+        kept["desk"]["entries_today"] = entries.into();
+        let s = settings();
+        let w = &mut day.w;
+        let (adapter, erx) = World::connect(&w.ibkr, &w.clock).await;
+        let desk = Desk::on(
+            BrokerVenue::new(s.account, adapter.clone()),
+            erx,
+            s.account,
+            s.bot,
+            s.limits.clone(),
+            w.engine.desk().ledger().clone(),
+            w.now(),
+        )
+        .unwrap();
+        w.engine = Engine::take_back(
+            s,
+            orb_every_morning(),
+            w.now(),
+            w.mono,
+            desk,
+            &kept.to_string(),
+            Vec::new(),
+        )
+        .await
+        .expect("the engine takes the account back");
+        w.adapter = adapter;
+        w.healthy();
+        // What the start gave the first engine: the stock's history and approval, and the rate.
+        let daily: Vec<domain::Bar> = (0..60)
+            .map(|i| {
+                let close = d("150") * (Decimal::ONE - Decimal::new(60 - i, 3));
+                domain::Bar {
+                    symbol: aapl(),
+                    start: et(9, 30) - TimeDelta::days(90 - i),
+                    seconds: 23_400,
+                    open: close - d("0.20"),
+                    high: close + d("0.50"),
+                    low: close - d("1.00"),
+                    close,
+                    volume: Decimal::from(3_900_000),
+                    label: domain::PriceLabel::Historical,
+                }
+            })
+            .collect();
+        w.engine
+            .seed_history(&aapl(), daily, vec![vec![Decimal::from(10_000); 390]; 60]);
+        w.engine.approve(&[aapl()], w.now());
+        w.engine.set_fx(d("1.4000"), d("1.4005"));
+        w.engine.set_arming(arm.subscribe());
+        w.engine.set_sessions_behind(behind, w.now());
+        // The arming lives as long as the day.
+        std::mem::forget(arm);
+        day
+    }
+}
+
+#[tokio::test]
+async fn the_first_sessions_three_entries_a_day_hold_at_the_risk_check() {
+    // Settings allow 10 entries a day: with 3 made already, a fourth goes once 10 sessions are behind.
+    let mut day = Day::resumed(3, 10).await;
+    day.through(11, 0).await;
+    assert_eq!(entries(&day.w.engine), 1, "{:?}", day.w.engine.journal());
+    // In the first sessions the fourth is refused.
+    let mut day = Day::resumed(3, 0).await;
+    day.through(11, 0).await;
+    assert_eq!(entries(&day.w.engine), 0, "{:?}", day.w.engine.journal());
+    assert!(day.at_ibkr().is_empty());
+    assert!(
+        day.w
+            .engine
+            .journal()
+            .iter()
+            .any(|n| matches!(n, Note::Rejected { .. })),
+        "{:?}",
+        day.w.engine.journal()
+    );
+}
