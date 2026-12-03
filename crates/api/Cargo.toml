@@ -13,6 +13,8 @@ calendar = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz = { workspace = true }
 domain = { workspace = true }
+# The promotion gate check (Doc 12, 12.9): the API feeds it the evidence and serves its verdict.
+gates = { workspace = true }
 marketdata = { workspace = true }
 notify = { workspace = true }
 ops = { workspace = true }
@@ -33,7 +35,6 @@ ai = { workspace = true }
 engine = { workspace = true }
 execution = { workspace = true }
 futures-util = { workspace = true }
-gates = { workspace = true }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
 # The stand-in for the Live adapter, for criterion 9 (Stage 5, B44).

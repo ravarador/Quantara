@@ -6,6 +6,7 @@ import { resetAlerts } from './alerts'
 import { resetArming } from './arming'
 import { resetFixtures } from './fixtures'
 import { resetHalts } from './halts'
+import { resetPromotions } from './promotions'
 import { server } from './server'
 import { resetStocks } from './stocks'
 
@@ -18,5 +19,6 @@ afterEach(() => {
   resetAlerts()
   resetHalts()
   resetArming()
+  resetPromotions()
 })
 afterAll(() => server.close())

@@ -19,10 +19,13 @@ export class ApiError extends Error {
   readonly problem: Problem
   /** Seconds to wait, from Retry-After, for RATE_LIMITED and DB_UNAVAILABLE (Doc 4, 4.7). */
   readonly retryAfter: number | null
-  constructor(problem: Problem, retryAfter: number | null = null) {
+  /** What the answer carried when it wasn't problem details, such as a refused promotion's verdict (409). */
+  readonly body: unknown
+  constructor(problem: Problem, retryAfter: number | null = null, body: unknown = null) {
     super(problem.title)
     this.problem = problem
     this.retryAfter = retryAfter
+    this.body = body
   }
   get code(): string {
     return this.problem.code
@@ -58,6 +61,7 @@ export function createClient(base: string = window.location.origin) {
       throw new ApiError(
         p.success ? p.data : { type: 'about:blank', title: res.statusText, status: res.status, code: 'unexpected', detail: null },
         Number.isFinite(wait) && wait > 0 ? wait : null,
+        p.success ? null : data,
       )
     }
     return data as T

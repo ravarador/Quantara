@@ -8,6 +8,7 @@ use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
 use crate::halts;
 use crate::problem::ApiError;
+use crate::promotions;
 use crate::routes;
 use crate::scanner;
 use crate::status::Monitor;
@@ -319,6 +320,8 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         )
         .route("/v1/halts", get(halts::list::<B>).post(halts::create::<B>))
         .route("/v1/halts/resume", post(halts::resume::<B>))
+        .route("/v1/promotions/check", get(promotions::check::<B>))
+        .route("/v1/promotions", post(promotions::promote::<B>))
         .route("/v1/env/live/arming", get(arming::get::<B>))
         .route("/v1/env/live/arm", post(arming::arm::<B>))
         .route("/v1/env/live/disarm", post(arming::disarm_route::<B>))

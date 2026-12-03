@@ -14,6 +14,7 @@ pub mod halts;
 pub mod heartbeat;
 pub mod limits;
 pub mod problem;
+pub mod promotions;
 pub mod review;
 pub mod routes;
 pub mod scanner;

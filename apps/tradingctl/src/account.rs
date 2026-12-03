@@ -1,14 +1,16 @@
-//! `tradingctl account add-virtual` (Stage 5, before B54): the Virtual account, its bot and its first limits.
+//! `tradingctl account add-virtual` (Stage 5, before B54): the Virtual account, its bot and its first limits, and
+//! `tradingctl account add-paper` (B63): the Paper account a promotion puts its bot in.
 //!
-//! Nothing else makes them: the dashboard and the API only read accounts. The account starts with the capital you
-//! give, in CAD, and Doc 7, 7.2's Virtual defaults, which you can change on the dashboard's Settings page. Paper and
-//! Live come later, with the IBKR account code checked against the environment and the limits from the broker's
-//! equity.
+//! Nothing else makes them: the dashboard and the API only read accounts. The Virtual account starts with the
+//! capital you give, in CAD, and Doc 7, 7.2's Virtual defaults, which you can change on the dashboard's Settings
+//! page. The Paper account takes IBKR's paper code (DU and digits) and the broker defaults, with the order cap
+//! worked out from the equity you give; it gets no bot, because a Paper bot comes only from a promotion. Live comes
+//! later.
 
 use anyhow::{Result, bail};
 use rust_decimal::Decimal;
 use store::Client;
-use store::accounts::{self, Created, NewVirtual};
+use store::accounts::{self, Created, NewPaper, NewVirtual};
 
 /// The most a Virtual account may start with, in CAD: a typo guard, well above any real account here.
 pub const MAX_STARTING_CAD: u32 = 10_000_000;
@@ -30,19 +32,26 @@ pub fn check(name: &str, capital: &str, bot_name: &str) -> Result<Virtual> {
             bail!("the {what} must be 1 to 100 characters, with no control characters");
         }
     }
-    let cad: Decimal = capital.trim().replace(',', "").parse().map_err(|_| {
-        anyhow::anyhow!("--capital must be an amount in CAD, such as 25000, not {capital:?}")
+    let cad = cad_amount("--capital", "25000", capital)?;
+    Ok(Virtual {
+        name: name.to_string(),
+        starting_cad: cad,
+        bot_name: bot_name.to_string(),
+    })
+}
+
+/// An amount in CAD given to `option`: more than 0, at most [`MAX_STARTING_CAD`], to the cent. Thousands commas
+/// are allowed.
+fn cad_amount(option: &str, example: &str, text: &str) -> Result<Decimal> {
+    let cad: Decimal = text.trim().replace(',', "").parse().map_err(|_| {
+        anyhow::anyhow!("{option} must be an amount in CAD, such as {example}, not {text:?}")
     })?;
     if cad <= Decimal::ZERO || cad > Decimal::from(MAX_STARTING_CAD) || cad.scale() > 2 {
         bail!(
-            "--capital must be more than 0 and at most {MAX_STARTING_CAD} CAD, to the cent, not {cad}"
+            "{option} must be more than 0 and at most {MAX_STARTING_CAD} CAD, to the cent, not {cad}"
         );
     }
-    Ok(Virtual {
-        name: name.to_string(),
-        starting_cad: cad.normalize(),
-        bot_name: bot_name.to_string(),
-    })
+    Ok(cad.normalize())
 }
 
 /// Who is running tradingctl, for the limits' CreatedBy and the audit row.
@@ -68,6 +77,59 @@ pub async fn add_virtual(c: &mut Client, v: &Virtual, created_by: &str) -> Resul
             name: &v.name,
             starting_cad: v.starting_cad,
             bot_name: &v.bot_name,
+            limits: &limits,
+            created_by,
+        },
+    )
+    .await?;
+    Ok(made)
+}
+
+/// What `add-paper` was asked for, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paper {
+    pub name: String,
+    pub broker_code: String,
+    pub equity_cad: Decimal,
+}
+
+/// Checks the account's name, IBKR's paper code and the equity the order cap is worked out from.
+pub fn check_paper(name: &str, code: &str, equity: &str) -> Result<Paper> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        bail!("the account name must be 1 to 100 characters, with no control characters");
+    }
+    let code = code.trim().to_ascii_uppercase();
+    let digits = code.strip_prefix("DU").unwrap_or("");
+    if digits.is_empty() || code.len() > 16 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "--code must be IBKR's paper account code, DU and digits such as DU1234567, not {code:?}. A code \
+             that starts with U is a live account, and this command never adds one"
+        );
+    }
+    let cad = cad_amount("--equity", "100000", equity)?;
+    Ok(Paper {
+        name: name.to_string(),
+        broker_code: code,
+        equity_cad: cad,
+    })
+}
+
+/// Makes the Paper account and its limits, and gives its id.
+pub async fn add_paper(c: &mut Client, v: &Paper, created_by: &str) -> Result<u128> {
+    let limits = risk::Limits::broker_defaults(v.equity_cad);
+    if let Err(bad) = limits.validate() {
+        bail!(
+            "the Paper defaults don't pass the limit checks for this equity: {}",
+            bad.join("; ")
+        );
+    }
+    let made = accounts::create_paper(
+        c,
+        &NewPaper {
+            name: &v.name,
+            broker_code: &v.broker_code,
+            equity_cad: v.equity_cad,
             limits: &limits,
             created_by,
         },
