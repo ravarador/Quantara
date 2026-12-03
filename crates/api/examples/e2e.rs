@@ -179,6 +179,44 @@ fn account(n: u128, env: Env) -> Account {
 /// 36 closed trades in Virtual and 12 in Paper from 2 to 27 November 2026, with every strategy, a trade with no
 /// strategy, stocks in USD and one in CAD, losses, a flat trade and an overnight hold, so each filter and grouping
 /// of the review has something to show. Live has none.
+/// Ten whole sessions from 2 to 13 November 2026 and twenty round trips, with nothing in the way.
+fn promotion_facts() -> store::promotion::Facts {
+    let trip = |net: &str, exit: &str| store::promotion::TripRow {
+        net_cad: Some(net.parse().unwrap()),
+        max_qty: Decimal::from(10),
+        fx_rate_at_close: Some(Decimal::new(14, 1)),
+        held_overnight: false,
+        exit_reason: exit.into(),
+    };
+    store::promotion::Facts {
+        counted_from: "2026-10-30T00:00:00Z".parse().unwrap(),
+        open_recon_diffs: 0,
+        open_critical_alerts: 0,
+        ledger_mismatches: 0,
+        sql_edition: "Standard Edition (64-bit)".into(),
+        drill_ok_utc: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+        trips: (0..20)
+            .map(|i| {
+                if i % 4 == 0 {
+                    trip("-8.00", "STOP")
+                } else {
+                    trip("12.50", "TARGET")
+                }
+            })
+            .collect(),
+        snapshot_days: [2, 3, 4, 5, 6, 9, 10, 11, 12, 13]
+            .into_iter()
+            .map(|d| chrono::NaiveDate::from_ymd_opt(2026, 11, d).unwrap())
+            .collect(),
+        service_starts: vec!["2026-11-02T12:00:00Z".parse().unwrap()],
+        halts: Vec::new(),
+        loss_halts: Vec::new(),
+        test_runs: Vec::new(),
+        entries: 0,
+        entries_stopped_in_10s: 0,
+    }
+}
+
 fn trades() -> Vec<StoredTrade> {
     const SYMBOLS: [(&str, &str); 4] = [
         ("AAPL", "USD"),
@@ -465,6 +503,20 @@ async fn main() {
             });
             m.accounts.insert(a.account_id, a);
         }
+        // B63: a Virtual bot with ten whole sessions and twenty round trips behind it, so the promotion page has a
+        // promotion that passes its gate. The Paper account above is where it goes.
+        m.promotion_bots = vec![(
+            Env::Virtual,
+            store::promotion::BotRow {
+                bot_id: 0xb07,
+                name: "Momentum".into(),
+                status: "RUNNING".into(),
+                account_id: 1,
+                account_name: account(1, Env::Virtual).name,
+                promoted_from: None,
+            },
+        )];
+        m.promotion_facts = Some(promotion_facts());
         m.trades = trades();
         m.days = days();
         m.stocks = stocks();
@@ -517,6 +569,7 @@ async fn main() {
         )
     };
     let scanner = backend.clone();
+    let promotions = backend.clone();
     let config = |port: u16| Config {
         allowed_hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")],
         ui_dir: Some(ui.clone()),
@@ -648,6 +701,16 @@ async fn main() {
                 m.universe
                     .retain(|e| seeded_entries.contains(&e.entry_id) || !from_list(e));
                 m.suggestions = seeded_suggestions.clone();
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            // The Virtual bot not promoted yet, so each browser can promote it.
+            "/promotions/reset",
+            axum::routing::post(move || async move {
+                let mut m = promotions.0.lock().unwrap();
+                m.promotion_bots.retain(|(env, _)| *env == Env::Virtual);
+                m.promotions.clear();
                 axum::http::StatusCode::NO_CONTENT
             }),
         )

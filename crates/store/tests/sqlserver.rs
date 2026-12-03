@@ -2522,3 +2522,341 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
     drop(e);
     db.drop_db().await;
 }
+
+/// The rows a promotion's evidence is read from: a Virtual bot with three trades, one before the count starts, two
+/// snapshot days, a start of the service, a halt, a loss trigger, an open difference, an open Critical alert, a
+/// position no execution explains, test runs, and two entries of which one got its stop in time.
+const PROMOTION_SEED: &str = "
+SET NOCOUNT ON;
+DECLARE @av UNIQUEIDENTIFIER = '00000000-0000-0000-0002-000000000001', @ap UNIQUEIDENTIFIER = '00000000-0000-0000-0002-000000000002',
+        @bv UNIQUEIDENTIFIER = '00000000-0000-0000-0003-000000000001', @i1 UNIQUEIDENTIFIER = '00000000-0000-0000-0001-000000000001',
+        @i2 UNIQUEIDENTIFIER = '00000000-0000-0000-0001-000000000002', @i3 UNIQUEIDENTIFIER = '00000000-0000-0000-0001-000000000003',
+        @s UNIQUEIDENTIFIER = '00000000-0000-0000-0004-000000000001', @l UNIQUEIDENTIFIER = '00000000-0000-0000-0005-000000000001';
+INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, IbkrConId, Name, MinTick) VALUES
+ (@i1, 'AAPL', 'NASDAQ', 'USD', 265598, N'Apple Inc', 0.01), (@i2, 'MSFT', 'NASDAQ', 'USD', 272093, N'Microsoft Corp', 0.01),
+ (@i3, 'NVDA', 'NASDAQ', 'USD', 4815747, N'NVIDIA Corp', 0.01);
+INSERT ref.Strategy (StrategyId, Code, Version, Horizon, Description, EnvelopeJson, DefaultParamsJson, CodeHash, CreatedUtc) VALUES
+ (@s, 'ORB', 1, 'INTRADAY', N'Opening range breakout', N'{}', N'{\"or_minutes\":15}', HASHBYTES('SHA2_256', 'orb-v1'), '2026-11-10T00:00:00');
+INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode, StartingCapital, CreatedUtc) VALUES
+ (@av, 'VIRTUAL', N'Virtual', NULL, 10000, '2026-11-01T00:00:00'), (@ap, 'PAPER', N'Paper', 'DU1234567', NULL, '2026-11-01T00:00:00');
+INSERT trd.Bot (BotId, AccountId, Env, Name, CreatedUtc) VALUES (@bv, @av, 'VIRTUAL', N'Virtual bot', '2026-11-01T00:00:00');
+INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES
+ (@bv, 'VIRTUAL', @i1, @s, N'{\"or_minutes\":5}', 'USER'), (@bv, 'VIRTUAL', @i2, @s, N'{\"or_minutes\":15}', 'DEFAULT');
+INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES (@bv, 'VIRTUAL', @i1, @s, N'{\"or_minutes\":10}', 'USER');
+INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES (@bv, 'VIRTUAL', @i3, NULL, NULL, 'USER');
+-- MSFT's newest assignment is the AI's. Its decision row isn't needed here, so the link's rule is off for this one row.
+ALTER TABLE trd.StrategyAssignment NOCHECK CONSTRAINT CK_Assignment_AiLink;
+INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES (@bv, 'VIRTUAL', @i2, @s, N'{\"or_minutes\":20}', 'AI');
+ALTER TABLE trd.StrategyAssignment CHECK CONSTRAINT CK_Assignment_AiLink;
+INSERT trd.UniverseEntry (BotId, Env, InstrumentId, Scope, TradingDate, CanMonitor, CanTrade, RevokedUtc) VALUES
+ (@bv, 'VIRTUAL', @i1, 'STANDING', NULL, 1, 1, NULL), (@bv, 'VIRTUAL', @i2, 'STANDING', NULL, 1, 0, NULL),
+ (@bv, 'VIRTUAL', @i3, 'STANDING', NULL, 1, 1, '2026-11-15T00:00:00'), (@bv, 'VIRTUAL', @i3, 'DAY', '2026-11-12', 1, 1, NULL),
+ (@bv, 'VIRTUAL', @i3, 'DAY', '2099-01-05', 1, 1, NULL);
+INSERT trd.Trade (AccountId, Env, BotId, InstrumentId, EntryStrategyId, Currency, OpenedUtc, ClosedUtc, MaxQty, AvgEntryPrice, AvgExitPrice,
+                  GrossPnlNative, NetPnlNative, TradingPnlCad, FxRateAtClose, HeldOvernight, EntryReason, ExitReason) VALUES
+ (@av, 'VIRTUAL', @bv, @i1, @s, 'USD', '2026-11-05T15:00:00', '2026-11-05T16:00:00', 10, 100, 101, 10, 9, 12.60, 1.40, 0, N'before the count', 'TARGET'),
+ (@av, 'VIRTUAL', @bv, @i1, @s, 'USD', '2026-11-12T15:00:00', '2026-11-12T16:00:00', 10, 100, 102, 20, 18, 25.20, 1.40, 0, N'counted', 'TARGET'),
+ (@av, 'VIRTUAL', @bv, @i2, @s, 'USD', '2026-11-12T15:30:00', '2026-11-13T15:00:00', 5, 200, 198, -10, -11, -15.40, 1.40, 1, N'counted', 'STOP'),
+ (@av, 'VIRTUAL', @bv, @i2, @s, 'USD', '2026-11-13T15:30:00', NULL, 5, 200, NULL, NULL, NULL, NULL, NULL, 0, N'still open', NULL);
+INSERT trd.DailyAccountSnapshot (AccountId, Env, AsOfDate, CashCad, CashUsd, MarketValueUsd, UsdCadRate, RateSource, EquityCad,
+    RealizedTradingPnlCad, UnrealizedPnlCad, FxPnlCad, FeesCad, HighWaterMarkCad, DrawdownPct, OpenPositions, TradesClosed, CalcVersion) VALUES
+ (@av, 'VIRTUAL', '2026-11-05', 10000, 0, 0, 1.4, 'BOC', 10000, 0, 0, 0, 0, 10000, 0, 0, 1, 'v1'),
+ (@av, 'VIRTUAL', '2026-11-12', 10000, 0, 0, 1.4, 'BOC', 10000, 0, 0, 0, 0, 10000, 0, 0, 1, 'v1'),
+ (@av, 'VIRTUAL', '2026-11-13', 10000, 0, 0, 1.4, 'BOC', 10000, 0, 0, 0, 0, 10000, 0, 0, 1, 'v1');
+INSERT ops.SystemEvent (EventType, OccurredUtc) VALUES ('SERVICE_STARTING', '2026-11-04T12:00:00'), ('SERVICE_STARTING', '2026-11-13T16:00:00'),
+ ('SERVICE_STOPPED', '2026-11-13T15:59:00'), ('RESTORE_DRILL_OK', '2026-11-08T07:00:00'), ('RESTORE_DRILL_OK', '2026-11-15T07:00:00'),
+ ('RESTORE_DRILL_FAIL', '2026-11-16T07:00:00');
+INSERT ops.TradingHalt (Scope, Action, Actor, Reason, CreatedUtc) VALUES ('ALL', 'HALT', 'USER', N'test', '2026-11-12T18:00:00'),
+ ('ALL', 'RESUME', 'USER', N'test', '2026-11-12T18:05:00'), ('PAPER', 'HALT', 'USER', N'another environment', '2026-11-12T19:00:00');
+EXEC ops.usp_AppendAudit @Actor = 'SYSTEM', @Action = 'TRIGGER_RAISED', @Env = 'VIRTUAL', @DetailsJson = N'{\"trigger\":\"DAILY_LOSS\"}';
+EXEC ops.usp_AppendAudit @Actor = 'SYSTEM', @Action = 'TRIGGER_RAISED', @Env = 'VIRTUAL', @DetailsJson = N'{\"trigger\":\"HALT\"}';
+EXEC ops.usp_AppendAudit @Actor = 'SYSTEM', @Action = 'TRIGGER_RAISED', @Env = 'PAPER', @DetailsJson = N'{\"trigger\":\"DRAWDOWN\"}';
+DECLARE @run UNIQUEIDENTIFIER = NEWID(), @runp UNIQUEIDENTIFIER = NEWID();
+INSERT trd.ReconciliationRun (RunId, AccountId, Env, TriggerType, StartedUtc) VALUES (@run, @av, 'VIRTUAL', 'PERIODIC', SYSUTCDATETIME()),
+ (@runp, @ap, 'PAPER', 'PERIODIC', SYSUTCDATETIME());
+INSERT trd.ReconciliationDiff (DiffId, RunId, Kind, Expected, Actual, ResolvedUtc) VALUES
+ ('00000000-0000-0000-0009-000000000001', @run, 'POSITION', N'1', N'2', NULL), (NEWID(), @run, 'CASH', N'1', N'2', SYSUTCDATETIME()),
+ (NEWID(), @runp, 'CASH', N'1', N'2', NULL);
+INSERT ops.AlertLog (AlertId, Severity, Category, Message, AcknowledgedUtc) VALUES
+ ('00000000-0000-0000-000A-000000000001', 'CRITICAL', 'TEST', N'open', NULL), (NEWID(), 'CRITICAL', 'TEST', N'seen', SYSUTCDATETIME()),
+ (NEWID(), 'WARN', 'TEST', N'only a warning', NULL);
+INSERT trd.Position (AccountId, Env, InstrumentId, OwnerBotId, Qty, AvgCost, AcbCad, Currency, OpenedUtc, LastExecutionUtc, UpdatedUtc) VALUES
+ (@av, 'VIRTUAL', @i3, @bv, 10, 50, 700, 'USD', SYSUTCDATETIME(), SYSUTCDATETIME(), SYSUTCDATETIME());
+INSERT ops.TestRun (Kind, TestNo, Env, Passed, RunUtc, NotesJson, RecordedBy) VALUES
+ ('PAPER_PLAN', 3, 'PAPER', 0, '2026-11-12T15:00:00', N'{}', N'ravni'), ('PAPER_PLAN', 3, 'PAPER', 1, '2026-11-13T15:00:00', N'{\"flattenMs\":2400}', N'SYSTEM'),
+ ('KILL_DRILL', 1, 'PAPER', 1, '2026-11-13T15:00:00', N'{}', N'SYSTEM'), ('PC_CHECK', 16, 'LIVE', 1, '2026-11-13T15:00:00', N'{}', N'ravni');
+INSERT trd.RiskLimitSet (RiskLimitSetId, AccountId, Env, RiskPerTradePct, MaxPositionPct, MaxStrategySharePct, MaxOpenPositions,
+    MaxTradesPerDay, MaxOrdersPerMinute, MaxDailyLossPct, MaxDrawdownPct, MaxOvernightExposurePct, MaxOrderValueCad, MaxHoldingDays,
+    MinPrice, MaxSpreadBps, MaxParticipationPct, AllowWeekendHolds, HoldThroughEarnings, EntryCutoffMinutes, EffectiveFromUtc, CreatedBy)
+ VALUES (@l, @av, 'VIRTUAL', 1, 20, 50, 5, 20, 10, 2, 10, 50, 5000, 5, 5, 30, 5, 0, 0, 15, SYSUTCDATETIME(), N'test');
+DECLARE @n INT = 1;
+WHILE @n <= 2
+BEGIN
+    DECLARE @rd UNIQUEIDENTIFIER = NEWID(), @e UNIQUEIDENTIFIER = NEWID(), @st UNIQUEIDENTIFIER = NEWID(),
+            @inst UNIQUEIDENTIFIER = CASE @n WHEN 1 THEN @i1 ELSE @i2 END;
+    INSERT trd.RiskDecision (RiskDecisionId, AccountId, Env, BotId, InstrumentId, IsEntry, Outcome, RequestedQty, ApprovedQty, ChecksJson, RiskLimitSetId, EngineVersion)
+        VALUES (@rd, @av, 'VIRTUAL', @bv, @inst, 1, 'APPROVE', 10, 10, N'[]', @l, 'risk-1.0.0');
+    INSERT trd.OrderIntent (IntentId, AccountId, Env, BotId, InstrumentId, Purpose, Side, Qty, OrderType, LimitPrice, TimeInForce, StrategyId, RiskDecisionId, CreatedUtc)
+        VALUES (@e, @av, 'VIRTUAL', @bv, @inst, 'ENTRY', 'BUY', 10, 'LMT', 100, 'DAY', @s, @rd, '2026-11-12T15:00:00');
+    INSERT trd.OrderIntent (IntentId, AccountId, Env, BotId, InstrumentId, ParentIntentId, Purpose, Side, Qty, OrderType, StopPrice, TimeInForce, StrategyId, RiskDecisionId, CreatedUtc)
+        VALUES (@st, @av, 'VIRTUAL', @bv, @inst, @e, 'STOP', 'SELL', 10, 'STP', 95, 'GTC', @s, @rd, '2026-11-12T15:00:00');
+    INSERT trd.OrderEvent (IntentId, Env, EventType, Source, EventUtc) VALUES
+        (@e, 'VIRTUAL', 'PARTIALLY_FILLED', 'SIMULATED', '2026-11-12T15:00:05'), (@e, 'VIRTUAL', 'FILLED', 'SIMULATED', '2026-11-12T15:00:30'),
+        (@st, 'VIRTUAL', 'ACKNOWLEDGED', 'SIMULATED', CASE @n WHEN 1 THEN '2026-11-12T15:00:15' ELSE '2026-11-12T15:00:16' END);
+    SET @n += 1;
+END;";
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn a_promotions_evidence_and_its_record_as_the_service() {
+    use store::promotion;
+    let db = TestDb::create("promotion").await;
+    let mut admin = db.admin().await;
+    store::migrate::run(&mut admin, &repo_db()).await.unwrap();
+    admin
+        .simple_query(PROMOTION_SEED)
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut c = db.engine_client().await;
+    let (av, ap, bv) = (
+        0x0002_0000_0000_0001_u128,
+        0x0002_0000_0000_0002_u128,
+        0x0003_0000_0000_0001_u128,
+    );
+
+    let bots = promotion::bots(&mut c, "VIRTUAL").await.unwrap();
+    assert_eq!(bots.len(), 1);
+    assert_eq!(
+        (bots[0].bot_id, bots[0].name.as_str(), bots[0].account_id),
+        (bv, "Virtual bot", av)
+    );
+    assert_eq!(bots[0].promoted_from, None);
+    assert!(promotion::bots(&mut c, "PAPER").await.unwrap().is_empty());
+    let paper = promotion::accounts(&mut c, "PAPER").await.unwrap();
+    assert_eq!(paper.len(), 1);
+    assert_eq!(
+        (paper[0].account_id, paper[0].status.as_str()),
+        (ap, "ACTIVE")
+    );
+
+    let f = promotion::facts(&mut c, "VIRTUAL", bv, av).await.unwrap();
+    // The newest of the bot's creation (1 Nov) and its strategy's version (10 Nov); no reset, no fills.
+    assert_eq!(f.counted_from.to_rfc3339(), "2026-11-10T00:00:00+00:00");
+    assert_eq!(
+        f.open_recon_diffs, 1,
+        "the Paper one and the resolved one don't count"
+    );
+    assert_eq!(f.open_critical_alerts, 1);
+    assert_eq!(
+        f.ledger_mismatches, 1,
+        "ten NVDA shares no execution explains"
+    );
+    assert!(f.sql_edition.contains("Edition"), "{}", f.sql_edition);
+    assert_eq!(
+        f.drill_ok_utc.map(|t| t.to_rfc3339()).as_deref(),
+        Some("2026-11-15T07:00:00+00:00")
+    );
+    // The trade of 5 Nov is before the count, and the open one isn't a round trip yet.
+    assert_eq!(f.trips.len(), 2);
+    assert_eq!(f.trips[0].net_cad, Some("25.2000".parse().unwrap()));
+    assert_eq!(f.trips[0].exit_reason, "TARGET");
+    assert!(!f.trips[0].held_overnight);
+    assert_eq!(f.trips[1].net_cad, Some("-15.4000".parse().unwrap()));
+    assert_eq!(f.trips[1].exit_reason, "STOP");
+    assert!(f.trips[1].held_overnight);
+    assert_eq!(
+        f.snapshot_days
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["2026-11-12", "2026-11-13"]
+    );
+    assert_eq!(f.service_starts.len(), 1);
+    assert_eq!(
+        f.service_starts[0].to_rfc3339(),
+        "2026-11-13T16:00:00+00:00"
+    );
+    assert_eq!(
+        f.halts
+            .iter()
+            .map(|h| (h.scope.as_str(), h.halt))
+            .collect::<Vec<_>>(),
+        [("ALL", true), ("ALL", false)],
+        "Paper's halt isn't Virtual's"
+    );
+    assert_eq!(f.loss_halts.len(), 1, "one daily-loss trigger in Virtual");
+    assert_eq!(f.test_runs.len(), 4);
+    assert_eq!(
+        (
+            f.test_runs[1].kind.as_str(),
+            f.test_runs[1].test_no,
+            f.test_runs[1].passed,
+            f.test_runs[1].flatten_ms
+        ),
+        ("PAPER_PLAN", 3, true, Some(2400))
+    );
+    assert_eq!(f.test_runs[0].flatten_ms, None);
+    // Both entries filled at 15:00:05; one stop was acknowledged at 15:00:15, the other a second too late.
+    assert_eq!((f.entries, f.entries_stopped_in_10s), (2, 1));
+
+    // Writing needs the transaction, and the trigger refuses while the Virtual difference is open.
+    let n = promotion::NewPromotion {
+        from_bot: bv,
+        from_env: "VIRTUAL",
+        to_env: "PAPER",
+        to_account: ap,
+        bot_name: "Paper bot",
+        gate_json: "{\"step\":\"VIRTUAL_TO_PAPER\"}",
+        decided_by: "ravni",
+        note: Some("first promotion"),
+    };
+    let e = promotion::write(&mut c, &n).await.unwrap_err();
+    assert_eq!(e.code(), Some(51249), "{e}");
+    promotion::begin(&mut c).await.unwrap();
+    let e = promotion::write(&mut c, &n).await.unwrap_err();
+    assert_eq!(
+        e.code(),
+        Some(547),
+        "the count the row carries is refused first: {e}"
+    );
+    promotion::rollback(&mut c).await.unwrap();
+    promotion::rollback(&mut c).await.unwrap();
+    assert_eq!(count(&mut c, "SELECT COUNT(*) FROM trd.Bot;").await, 1);
+    assert_eq!(
+        count(&mut c, "SELECT COUNT(*) FROM trd.Promotion;").await,
+        0
+    );
+
+    admin
+        .simple_query("UPDATE trd.ReconciliationDiff SET ResolvedUtc = SYSUTCDATETIME() WHERE DiffId = '00000000-0000-0000-0009-000000000001';")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+
+    // A wrong target, then the real one.
+    promotion::begin(&mut c).await.unwrap();
+    let wrong = promotion::NewPromotion {
+        to_account: av,
+        ..n.clone()
+    };
+    let e = promotion::write(&mut c, &wrong).await.unwrap_err();
+    assert_eq!(e.code(), Some(promotion::NO_TARGET_ACCOUNT), "{e}");
+    promotion::rollback(&mut c).await.unwrap();
+    // A suspended account is no target either.
+    for (status, refused) in [("SUSPENDED", true), ("ACTIVE", false)] {
+        admin
+            .simple_query(format!(
+                "UPDATE trd.Account SET Status = '{status}' WHERE Env = 'PAPER';"
+            ))
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap();
+        if refused {
+            promotion::begin(&mut c).await.unwrap();
+            let e = promotion::write(&mut c, &n).await.unwrap_err();
+            assert_eq!(e.code(), Some(promotion::NO_TARGET_ACCOUNT), "{e}");
+            promotion::rollback(&mut c).await.unwrap();
+            assert!(
+                promotion::accounts(&mut c, "PAPER")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|a| a.status == "SUSPENDED")
+            );
+        }
+    }
+
+    promotion::begin(&mut c).await.unwrap();
+    let w = promotion::write(&mut c, &n).await.unwrap();
+    promotion::commit(&mut c).await.unwrap();
+    assert_eq!((w.assignments, w.universe_entries), (3, 3));
+    let bots = promotion::bots(&mut c, "PAPER").await.unwrap();
+    assert_eq!(bots.len(), 1);
+    assert_eq!(
+        (
+            bots[0].bot_id,
+            bots[0].name.as_str(),
+            bots[0].status.as_str(),
+            bots[0].account_id,
+            bots[0].promoted_from
+        ),
+        (w.bot_id, "Paper bot", "CREATED", ap, Some(bv))
+    );
+    // The assignments in force, with AAPL's latest parameters and the AI's choice for MSFT copied as yours; the
+    // revoked entry and the past day stay behind.
+    assert_eq!(
+        count(&mut c, "SELECT COUNT(*) FROM trd.vCurrentAssignment AS a JOIN trd.Bot AS b ON b.BotId = a.BotId
+                       WHERE b.Env = 'PAPER' AND a.Env = 'PAPER'
+                         AND ((a.InstrumentId = '00000000-0000-0000-0001-000000000001' AND a.ParamsJson = N'{\"or_minutes\":10}' AND a.Source = 'USER')
+                           OR (a.InstrumentId = '00000000-0000-0000-0001-000000000002' AND a.ParamsJson = N'{\"or_minutes\":20}' AND a.Source = 'USER' AND a.AiDecisionId IS NULL)
+                           OR (a.InstrumentId = '00000000-0000-0000-0001-000000000003' AND a.StrategyId IS NULL));").await,
+        3
+    );
+    assert_eq!(
+        count(&mut c, "SELECT COUNT(*) FROM trd.UniverseEntry AS u JOIN trd.Bot AS b ON b.BotId = u.BotId
+                       WHERE b.Env = 'PAPER' AND u.RevokedUtc IS NULL
+                         AND ((u.Scope = 'STANDING' AND u.InstrumentId IN ('00000000-0000-0000-0001-000000000001', '00000000-0000-0000-0001-000000000002'))
+                           OR (u.Scope = 'DAY' AND u.TradingDate = '2099-01-05'));").await,
+        3
+    );
+    assert_eq!(
+        count(&mut c, "SELECT COUNT(*) FROM trd.UniverseEntry AS u JOIN trd.Bot AS b ON b.BotId = u.BotId
+                       WHERE b.Env = 'PAPER' AND u.InstrumentId = '00000000-0000-0000-0001-000000000002' AND u.CanTrade = 0;").await,
+        1,
+        "watch-only stays watch-only"
+    );
+    // Flat, with no limits and no money of its own.
+    assert_eq!(
+        count(
+            &mut c,
+            "SELECT COUNT(*) FROM trd.Position WHERE Env = 'PAPER';"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &mut c,
+            "SELECT COUNT(*) FROM trd.RiskLimitSet WHERE Env = 'PAPER';"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &mut c,
+            "SELECT COUNT(*) FROM trd.CashLedger WHERE Env = 'PAPER';"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(&mut c, "SELECT COUNT(*) FROM trd.Promotion WHERE FromEnv = 'VIRTUAL' AND ToEnv = 'PAPER' AND OpenReconDiffs = 0
+                       AND DecidedBy = N'ravni' AND Note = N'first promotion' AND JSON_VALUE(GateResultsJson, '$.step') = 'VIRTUAL_TO_PAPER';").await,
+        1
+    );
+    assert_eq!(
+        count(&mut admin, "SELECT COUNT(*) FROM ops.AuditLog WHERE Action = 'BOT_PROMOTED' AND Env = 'PAPER' AND Actor = 'USER'
+                           AND JSON_VALUE(DetailsJson, '$.username') = 'ravni' AND JSON_VALUE(DetailsJson, '$.assignments') = '3';").await,
+        1
+    );
+    let (bad, _) = store::tables::verify_audit_chain(&mut c).await.unwrap();
+    assert_eq!(bad, None);
+
+    // Once is enough.
+    promotion::begin(&mut c).await.unwrap();
+    let e = promotion::write(&mut c, &n).await.unwrap_err();
+    assert_eq!(e.code(), Some(promotion::ALREADY_PROMOTED), "{e}");
+    promotion::rollback(&mut c).await.unwrap();
+    assert_eq!(count(&mut c, "SELECT COUNT(*) FROM trd.Bot;").await, 2);
+    drop(c);
+    drop(admin);
+    db.drop_db().await;
+}

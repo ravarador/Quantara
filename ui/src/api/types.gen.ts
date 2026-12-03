@@ -326,6 +326,20 @@ tradingPnlCad: string, unrealizedPnlCad: string,
 fxPnlCad: string, feesCad: string, highWaterMarkCad: string, drawdownPct: string, openPositions: number, tradesClosed: number, };
 
 /**
+ * One item of the gate check: `C1` to `C6` for both steps, `V1` for Virtual to Paper, `L1` to `L11` for Paper to
+ * Live, and `F1`, `F2`, which are shown only and never block.
+ */
+export type GateItem = { id: string, 
+/**
+ * Whether the item must pass. An item that isn't hard is a figure to look at.
+ */
+hard: boolean, passed: boolean, 
+/**
+ * The figures behind it, in words.
+ */
+detail: string, };
+
+/**
  * A gate, open or blocked with every reason, not only the first.
  */
 export type GateView = { open: boolean, reasons: Array<string>, };
@@ -561,6 +575,68 @@ export type Problem = { type: string, title: string, status: number, code: strin
  * For `VALIDATION`, the body's fields that were refused, by their names in the body, so the page can mark them.
  */
 fields?: Array<string>, };
+
+/**
+ * A bot a promotion can start from, with its account (Doc 12, 12.9).
+ */
+export type PromotionBot = { botId: string, name: string, status: string, accountId: string, accountName: string, };
+
+/**
+ * `GET /api/v1/promotions/check`: the verdict for promoting a bot one step. Also the body of a refused promotion
+ * (409), with every reason at once.
+ */
+export type PromotionCheck = { from: Env, to: Env, 
+/**
+ * The bot the verdict is about; none when there is none to promote, or several and none was chosen.
+ */
+bot: PromotionBot | null, 
+/**
+ * Every bot of the environment the promotion starts from.
+ */
+bots: Array<PromotionBot>, 
+/**
+ * The active accounts the bot can go to.
+ */
+targets: Array<PromotionTarget>, 
+/**
+ * True only when every hard item passed and nothing else is in the way.
+ */
+allowed: boolean, 
+/**
+ * What is in the way besides the gate's items, such as no account to promote into.
+ */
+problems: Array<string>, items: Array<GateItem>, 
+/**
+ * Trips and sessions count from here (Doc 12, 12.9).
+ */
+countedFromUtc: string | null, checkedUtc: string, };
+
+/**
+ * What a promotion made (201).
+ */
+export type PromotionDone = { promotionId: string, botId: string, botName: string, from: Env, to: Env, toAccountId: string, 
+/**
+ * How many strategy assignments and universe entries the new bot was given.
+ */
+assignments: number, universeEntries: number, };
+
+/**
+ * `POST /api/v1/promotions`: promote the bot one step. The PIN is always needed.
+ */
+export type PromotionRequest = { 
+/**
+ * `virtual` or `paper`.
+ */
+from: string, botId?: string, toAccountId?: string, 
+/**
+ * The new bot's name; the old name with the new environment after it when left out.
+ */
+botName?: string, note?: string, pin?: string, };
+
+/**
+ * An account a promoted bot can go to.
+ */
+export type PromotionTarget = { accountId: string, name: string, };
 
 /**
  * `GET /api/v1/market/{symbol}/quote`: the latest quote with its age, once there is market data.

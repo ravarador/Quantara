@@ -1556,3 +1556,103 @@ pub struct ScannerSettings {
     pub max_suggestions: u32,
     pub universe_cap: i32,
 }
+
+/// A bot a promotion can start from, with its account (Doc 12, 12.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PromotionBot {
+    pub bot_id: Uuid,
+    pub name: String,
+    pub status: String,
+    pub account_id: Uuid,
+    pub account_name: String,
+}
+
+/// An account a promoted bot can go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PromotionTarget {
+    pub account_id: Uuid,
+    pub name: String,
+}
+
+/// One item of the gate check: `C1` to `C6` for both steps, `V1` for Virtual to Paper, `L1` to `L11` for Paper to
+/// Live, and `F1`, `F2`, which are shown only and never block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct GateItem {
+    pub id: String,
+    /// Whether the item must pass. An item that isn't hard is a figure to look at.
+    pub hard: bool,
+    pub passed: bool,
+    /// The figures behind it, in words.
+    pub detail: String,
+}
+
+/// `GET /api/v1/promotions/check`: the verdict for promoting a bot one step. Also the body of a refused promotion
+/// (409), with every reason at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PromotionCheck {
+    pub from: Env,
+    pub to: Env,
+    /// The bot the verdict is about; none when there is none to promote, or several and none was chosen.
+    pub bot: Option<PromotionBot>,
+    /// Every bot of the environment the promotion starts from.
+    pub bots: Vec<PromotionBot>,
+    /// The active accounts the bot can go to.
+    pub targets: Vec<PromotionTarget>,
+    /// True only when every hard item passed and nothing else is in the way.
+    pub allowed: bool,
+    /// What is in the way besides the gate's items, such as no account to promote into.
+    pub problems: Vec<String>,
+    pub items: Vec<GateItem>,
+    /// Trips and sessions count from here (Doc 12, 12.9).
+    pub counted_from_utc: Option<DateTime<Utc>>,
+    pub checked_utc: DateTime<Utc>,
+}
+
+/// `POST /api/v1/promotions`: promote the bot one step. The PIN is always needed.
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PromotionRequest {
+    /// `virtual` or `paper`.
+    pub from: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub bot_id: Option<Uuid>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub to_account_id: Option<Uuid>,
+    /// The new bot's name; the old name with the new environment after it when left out.
+    #[serde(default)]
+    #[ts(optional)]
+    pub bot_name: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub note: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+/// What a promotion made (201).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PromotionDone {
+    pub promotion_id: Uuid,
+    pub bot_id: Uuid,
+    pub bot_name: String,
+    pub from: Env,
+    pub to: Env,
+    pub to_account_id: Uuid,
+    /// How many strategy assignments and universe entries the new bot was given.
+    pub assignments: i32,
+    pub universe_entries: i32,
+}

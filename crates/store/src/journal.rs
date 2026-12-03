@@ -72,29 +72,29 @@ pub struct Day {
     pub trades_closed: i32,
 }
 
-fn text(r: &Row, i: usize, what: &'static str) -> Result<String, StoreError> {
+pub(crate) fn text(r: &Row, i: usize, what: &'static str) -> Result<String, StoreError> {
     r.get::<&str, _>(i)
         .map(str::to_string)
         .ok_or(StoreError::Shape(what))
 }
 
-fn dec(r: &Row, i: usize, what: &'static str) -> Result<Decimal, StoreError> {
+pub(crate) fn dec(r: &Row, i: usize, what: &'static str) -> Result<Decimal, StoreError> {
     r.get::<Decimal, _>(i).ok_or(StoreError::Shape(what))
 }
 
-fn id(r: &Row, i: usize, what: &'static str) -> Result<u128, StoreError> {
+pub(crate) fn id(r: &Row, i: usize, what: &'static str) -> Result<u128, StoreError> {
     r.get::<Uuid, _>(i)
         .map(|u| u.as_u128())
         .ok_or(StoreError::Shape(what))
 }
 
-fn time(r: &Row, i: usize, what: &'static str) -> Result<DateTime<Utc>, StoreError> {
+pub(crate) fn time(r: &Row, i: usize, what: &'static str) -> Result<DateTime<Utc>, StoreError> {
     r.get::<NaiveDateTime, _>(i)
         .map(|t| DateTime::from_naive_utc_and_offset(t, Utc))
         .ok_or(StoreError::Shape(what))
 }
 
-fn int(r: &Row, i: usize, what: &'static str) -> Result<i32, StoreError> {
+pub(crate) fn int(r: &Row, i: usize, what: &'static str) -> Result<i32, StoreError> {
     r.get::<i32, _>(i).ok_or(StoreError::Shape(what))
 }
 

@@ -3,9 +3,10 @@
 use crate::backend::{
     ActionRecorded, ActionWrite, ApprovalWrite, Approved, ArmingWrite, Backend, BackendError,
     ChainCheck, Changed, Decided, Decision, EarningsChange, EarningsSnapshot, HaltRecord,
-    HaltWrite, IdKind, LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Res, StockWrite,
-    StoredDay, StoredSet, StoredTrade, SuggestionSnapshot, TelegramChat, TelegramStatus,
-    TradeQuery, UniverseSnapshot, UserRecord, WrittenSet,
+    HaltWrite, IdKind, Judge, LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Promoted,
+    PromotionParties, PromotionWrite, Res, StockWrite, StoredDay, StoredSet, StoredTrade,
+    SuggestionSnapshot, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot, UserRecord,
+    WrittenSet,
 };
 use crate::types::{
     Account, ActionKind, AuditEntry, BotRef, CorporateAction, EarningsDate, EarningsTiming, Env,
@@ -13,7 +14,8 @@ use crate::types::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use store::{
-    Pool, StoreError, alerts, earnings, halts, journal, limits, scanner, stocks, tables, views,
+    Pool, StoreError, alerts, earnings, halts, journal, limits, promotion, scanner, stocks, tables,
+    views,
 };
 use uuid::Uuid;
 
@@ -769,6 +771,92 @@ impl Backend for SqlBackend {
             connected_utc: ch.connected_utc,
         });
         with_conn!(self, c => halts::set_telegram_chat(c, username, row.as_ref()))
+    }
+
+    async fn promotion_parties(&self, from: Env) -> Res<PromotionParties> {
+        let Some(to) = crate::backend::next_env(from) else {
+            return Ok(PromotionParties::default());
+        };
+        let mut conn = self.pool.get().await.map_err(|e| err(e.into()))?;
+        let c: &mut store::Client = &mut conn;
+        Ok(PromotionParties {
+            bots: promotion::bots(c, from.domain().as_str())
+                .await
+                .map_err(err)?,
+            target_accounts: promotion::accounts(c, to.domain().as_str())
+                .await
+                .map_err(err)?,
+            target_bots: promotion::bots(c, to.domain().as_str())
+                .await
+                .map_err(err)?,
+        })
+    }
+
+    async fn promotion_facts(&self, from: Env, bot: Uuid, account: Uuid) -> Res<promotion::Facts> {
+        with_conn!(self, c => promotion::facts(c, from.domain().as_str(), bot.as_u128(), account.as_u128()))
+    }
+
+    async fn promote(&self, w: &PromotionWrite, judge: Judge<'_>) -> Res<Promoted> {
+        let mut conn = self.pool.get().await.map_err(|e| err(e.into()))?;
+        let c: &mut store::Client = &mut conn;
+        let r = promote_in_tx(c, w, judge).await;
+        // Whatever happened, the connection goes back to the pool with no transaction open.
+        let ended = match &r {
+            Ok(Promoted::Done { .. }) => promotion::commit(c).await,
+            _ => promotion::rollback(c).await,
+        };
+        match (r, ended) {
+            (Ok(Promoted::Done { .. }), Err(e)) => Err(err(e)),
+            (r, _) => r,
+        }
+    }
+}
+
+async fn promote_in_tx(
+    c: &mut store::Client,
+    w: &PromotionWrite,
+    judge: Judge<'_>,
+) -> Res<Promoted> {
+    match promotion::begin(c).await {
+        Ok(()) => {}
+        Err(e) if e.code() == Some(promotion::ANOTHER_PROMOTION) => return Ok(Promoted::Busy),
+        Err(e) => return Err(err(e)),
+    }
+    let from = w.from.domain().as_str();
+    let facts = promotion::facts(c, from, w.bot_id.as_u128(), w.account_id.as_u128())
+        .await
+        .map_err(err)?;
+    let Some(gate_json) = judge(&facts) else {
+        return Ok(Promoted::Blocked(Box::new(facts)));
+    };
+    let n = promotion::NewPromotion {
+        from_bot: w.bot_id.as_u128(),
+        from_env: from,
+        to_env: w.to.domain().as_str(),
+        to_account: w.to_account_id.as_u128(),
+        bot_name: &w.bot_name,
+        gate_json: &gate_json,
+        decided_by: &w.username,
+        note: w.note.as_deref(),
+    };
+    match promotion::write(c, &n).await {
+        Ok(d) => Ok(Promoted::Done {
+            bot_id: Uuid::from_u128(d.bot_id),
+            promotion_id: Uuid::from_u128(d.promotion_id),
+            assignments: d.assignments,
+            universe_entries: d.universe_entries,
+        }),
+        Err(e) => match e.code() {
+            Some(promotion::ALREADY_PROMOTED) => Ok(Promoted::AlreadyPromoted),
+            Some(promotion::NO_TARGET_ACCOUNT) => Ok(Promoted::NoTargetAccount),
+            Some(promotion::NO_SOURCE_BOT) => Ok(Promoted::NoSourceBot),
+            // The row's own count (CK_Promotion_NoOpenDiffs) or the trigger's (V003).
+            Some(promotion::OPEN_DIFFERENCE) => Ok(Promoted::OpenDifference),
+            Some(547) if e.to_string().contains("CK_Promotion_NoOpenDiffs") => {
+                Ok(Promoted::OpenDifference)
+            }
+            _ => Err(err(e)),
+        },
     }
 }
 

@@ -12,6 +12,7 @@ use tiberius::{ToSql, Uuid};
 /// The database's refusals, as error numbers.
 pub const VIRTUAL_EXISTS: u32 = 51230;
 pub const ANOTHER_ACCOUNT_CHANGE: u32 = 51231;
+pub const BROKER_CODE_TAKEN: u32 = 51232;
 
 /// What [`create_virtual`] makes.
 #[derive(Debug, Clone)]
@@ -79,8 +80,64 @@ pub async fn create_virtual(c: &mut Client, n: &NewVirtual<'_>) -> Result<Create
     })
 }
 
+/// What [`create_paper`] makes.
+#[derive(Debug, Clone)]
+pub struct NewPaper<'a> {
+    pub name: &'a str,
+    /// IBKR's paper account code, `DU` and digits.
+    pub broker_code: &'a str,
+    /// What the limits' order cap was worked out from, in CAD, for the audit row. The account stores no capital:
+    /// its equity is the broker's.
+    pub equity_cad: Decimal,
+    pub limits: &'a risk::Limits,
+    pub created_by: &'a str,
+}
+
+/// Makes a Paper account with its limits in effect at once and the audit row. It makes no bot: a Paper bot comes
+/// only from promoting a Virtual one (Doc 4). Refused, writing nothing, when an account has that code already.
+pub async fn create_paper(c: &mut Client, n: &NewPaper<'_>) -> Result<u128, StoreError> {
+    let limits = Values::of(n.limits)?;
+    let mut p: Vec<&dyn ToSql> = vec![&n.name, &n.broker_code, &n.equity_cad, &n.created_by];
+    let values = placeholders(p.len() + 1);
+    limits.push(&mut p);
+    let cols = COLUMNS.join(", ");
+    let sql = format!(
+        "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
+         DECLARE @rc INT; EXEC @rc = sp_getapplock @Resource = N'trd.Account', @LockMode = 'Exclusive',
+             @LockOwner = 'Transaction', @LockTimeout = 10000;
+         IF @rc < 0 THROW {ANOTHER_ACCOUNT_CHANGE}, 'Another change to the accounts is running.', 1;
+         IF EXISTS (SELECT 1 FROM trd.Account WHERE BrokerAccountCode = @P2)
+             THROW {BROKER_CODE_TAKEN}, 'An account has that broker code already.', 1;
+         DECLARE @a UNIQUEIDENTIFIER = NEWID();
+         INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode) VALUES (@a, 'PAPER', @P1, @P2);
+         INSERT trd.RiskLimitSet (AccountId, Env, {cols}, EffectiveFromUtc, CreatedBy, Reason)
+             VALUES (@a, 'PAPER', {values}, CAST(SYSUTCDATETIME() AS DATETIME2(3)), @P4,
+                     N'The Paper and Live defaults, Doc 7, 7.2');
+         DECLARE @d NVARCHAR(MAX) = (SELECT @P1 AS name, @P2 AS brokerAccountCode, @P3 AS equityCadForLimits,
+             @P4 AS username, 'tradingctl' AS via FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'ACCOUNT_CREATED', @Env = 'PAPER',
+             @EntityType = 'Account', @EntityId = @a, @DetailsJson = @d;
+         COMMIT TRANSACTION;
+         SELECT @a;"
+    );
+    let row = c
+        .query(sql, &p)
+        .await
+        .map_err(|e| refusal(StoreError::from(e)))?
+        .into_row()
+        .await
+        .map_err(|e| refusal(StoreError::from(e)))?
+        .ok_or(StoreError::Shape("the new account's id"))?;
+    row.get::<Uuid, _>(0)
+        .map(|u| u.as_u128())
+        .ok_or(StoreError::Shape("a new id"))
+}
+
 fn refusal(e: StoreError) -> StoreError {
     match e.code() {
+        Some(BROKER_CODE_TAKEN) => StoreError::Refused(
+            "an account has that IBKR code already; each broker account is added once".into(),
+        ),
         Some(VIRTUAL_EXISTS) => StoreError::Refused(
             "a Virtual account exists already; there is one, and it keeps its trades".into(),
         ),

@@ -60,6 +60,15 @@ DAY_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "day_sql", "-
 DAY_SERVICE_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "service", "--", "--include-ignored", "with_virtual"]
 
 
+# B63: the promotion check and record, at its three levels.
+PROMO_API = ["cargo", "test", "-q", "-p", "api", "--test", "promotions"]
+PROMO_API_SQL = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "--", "--include-ignored", "the_promotion_check"]
+PROMO_STORE = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "--", "--include-ignored", "a_promotions_evidence"]
+AP = "crates/api/src/promotions.rs"
+ASQL = "crates/api/src/sql.rs"
+SP = "crates/store/src/promotion.rs"
+
+
 TRADINGCTL_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--", "--include-ignored"]
 # tradingctl account add-virtual, and the store function behind it.
 ACCT_TEST = ["cargo", "test", "-q", "-p", "tradingctl", "--test", "account", "--", "--include-ignored"]
@@ -1269,10 +1278,68 @@ CASES = {
         # tradingctl account add-virtual (before B54).
         case("AA1 a second Virtual account allowed", [(SACC, "IF EXISTS (SELECT 1 FROM trd.Account WHERE Env = 'VIRTUAL')", "IF 1 = 0")], ACCT_TEST),
         case("AA2 the Paper and Live limits for a Virtual account", [(CA, "risk::Limits::virtual_defaults(v.starting_cad)", "risk::Limits::broker_defaults(v.starting_cad)")], ACCT_TEST),
-        case("AA3 the audit row under another name", [(SACC, "@Action = 'ACCOUNT_CREATED'", "@Action = 'ACCOUNT_ADDED'")], ACCT_TEST),
+        case("AA3 the audit row under another name", [(SACC, "@Action = 'ACCOUNT_CREATED', @Env = 'VIRTUAL'", "@Action = 'ACCOUNT_ADDED', @Env = 'VIRTUAL'")], ACCT_TEST),
         case("AA4 a capital to the tenth of a cent", [(CA, "cad.scale() > 2", "cad.scale() > 3")], ACCT_TEST),
         case("AA5 a capital with thousands commas refused", [(CA, ".replace(',', \"\")", ".replace(';', \"\")")], ACCT_TEST),
         case("AA6 a capital of 0 accepted", [(CA, "if cad <= Decimal::ZERO ||", "if cad < Decimal::ZERO ||")], ACCT_TEST),
+    ],
+    "promotion": [
+        # B63 (ENV-6; Doc 12, 12.9): what counts as evidence.
+        case("PR1 a session the service started in counts", [(AP, "                && !f.service_starts.iter().any(|t| open < t && t < close)\n", "")], PROMO_API),
+        case("PR2 a session with a halt in it counts", [(AP, "                && !halted_during(f, *open, *close)\n", "")], PROMO_API),
+        case("PR3 sessions before the count count", [(AP, "            *open >= f.counted_from\n", "            true\n")], PROMO_API),
+        case("PR4 a trade without a CAD figure counts as zero", [(AP, 't.net_cad.ok_or("a closed trade has no figure in CAD")?', "t.net_cad.unwrap_or_default()")], PROMO_API),
+        case("PR5 backups nobody watches taken as fresh", [(AP, "        _ => None,\n    };\n    let answers", "        _ => Some(0),\n    };\n    let answers")], PROMO_API),
+        case("PR6 the backup's age not grown by the time since it was read", [(AP, "(Some(m), Some(s)) => Some(up(i64::from(m) + s)),", "(Some(m), Some(_)) => Some(up(i64::from(m))),")], PROMO_API, same="the tests read the monitor within the minute, so the time since is 0 either way"),
+        case("PR7 a broken audit chain passes", [(AP, "audit_bad_rows: u32::from(chain.first_bad.is_some()),", "audit_bad_rows: 0,")], PROMO_API),
+        case("PR8 answers for Live taken as given", [(AP, "            == Some(true)\n", "            != Some(false)\n")], PROMO_API),
+        case("PR9 another environment's plan runs count", [(AP, '.filter(|r| r.kind == "PAPER_PLAN" && r.env == source)', '.filter(|r| r.kind == "PAPER_PLAN")')], PROMO_API),
+        case("PR10 a PC check's first run decides, not its latest", [(AP, '            .rev()\n            .find(|r| r.kind == "PC_CHECK" && r.test_no == n)', '            .find(|r| r.kind == "PC_CHECK" && r.test_no == n)')], PROMO_API),
+        # The routes.
+        case("PR11 promoting with a wrong PIN", [(AR, "    if verify(pin, u.pin_hash.clone()).await? {", "    if verify(pin, u.pin_hash.clone()).await? || true {")], PROMO_API),
+        case("PR12 a blocked promotion asks for the PIN first", [(AP, """    let (Some(source), Some(target), true) =
+        (checked.source.clone(), checked.target, checked.view.allowed)
+    else {
+        return Ok(refused(checked.view));
+    };
+    let user = require_pin(&st, &a, req.pin).await?;""", """    let user = require_pin(&st, &a, req.pin).await?;
+    let (Some(source), Some(target), true) =
+        (checked.source.clone(), checked.target, checked.view.allowed)
+    else {
+        return Ok(refused(checked.view));
+    };""")], PROMO_API),
+        case("PR13 the check where the promotion is written always says yes", [(AP, "        Ok(v) if v.allowed() => Some(v.to_json()),", "        Ok(v) => Some(v.to_json()),")], PROMO_API),
+        case("PR14 a bot already promoted not said by the check", [(AP, "            .any(|t| t.promoted_from == Some(b.bot_id))", "            .any(|_| false)")], PROMO_API),
+        case("PR15 a suspended account taken as a target", [(AP, '        .filter(|a| a.status == "ACTIVE")\n', "")], PROMO_API),
+        case("PR16 only the gate's items block, not what is in the way outside it", [(AP, "        allowed: allowed && problems.is_empty(),", "        allowed,")], PROMO_API),
+        case("PR17 the check takes any account as the target", [(AP, "            found.then_some(id)", "            Some(id)")], PROMO_API, same="the problem is still listed, so the verdict isn't allowed and the target is never used"),
+        # The SQL backend: one transaction, committed only when the promotion was written.
+        case("PR18 a blocked promotion's transaction committed", [(ASQL, "            _ => promotion::rollback(c).await,", "            _ => promotion::commit(c).await,")], PROMO_API_SQL, same="a blocked promotion has written nothing by then, so committing and rolling back leave the same rows"),
+        case("PR19 the database's open-difference refusal reported as a bug", [(ASQL, """            Some(547) if e.to_string().contains("CK_Promotion_NoOpenDiffs") => {
+                Ok(Promoted::OpenDifference)
+            }
+""", "")], PROMO_API_SQL),
+        case("PR20 the judge not asked", [(ASQL, "    let Some(gate_json) = judge(&facts) else {", "    let Some(gate_json) = judge(&facts).or(Some(\"{}\".into())) else {")], PROMO_API_SQL),
+        # The database's reads and the write.
+        case("PR21 resolved differences counted as open", [(SP, "                    WHERE r.Env = @P3 AND d.ResolvedUtc IS NULL),", "                    WHERE r.Env = @P3),")], PROMO_STORE),
+        case("PR22 acknowledged Critical alerts counted", [(SP, "WHERE Severity = 'CRITICAL' AND AcknowledgedUtc IS NULL),", "WHERE Severity = 'CRITICAL'),")], PROMO_STORE),
+        case("PR23 open trades counted as round trips", [(SP, "AND ClosedUtc IS NOT NULL AND OpenedUtc >= @P3", "AND OpenedUtc >= @P3")], PROMO_STORE),
+        case("PR24 trades from before the count counted", [(SP, "AND ClosedUtc IS NOT NULL AND OpenedUtc >= @P3", "AND ClosedUtc IS NOT NULL AND @P3 IS NOT NULL")], PROMO_STORE),
+        case("PR25 a failed restore drill taken as the last good one", [(SP, "WHERE EventType = 'RESTORE_DRILL_OK');", "WHERE EventType LIKE 'RESTORE_DRILL%');")], PROMO_STORE),
+        case("PR26 a bot promoted twice", [(SP, "         IF EXISTS (SELECT 1 FROM trd.Bot WHERE PromotedFromBotId = @P1 AND Env = @P4)", "         IF 1 = 0")], PROMO_STORE),
+        case("PR27 an AI assignment copied as the AI's", [(SP, "CASE ca.Source WHEN 'AI' THEN 'USER' ELSE ca.Source END", "ca.Source")], PROMO_STORE),
+        case("PR28 revoked universe entries copied", [(SP, "             WHERE u.BotId = @P1 AND u.Env = @P2 AND u.RevokedUtc IS NULL\n", "             WHERE u.BotId = @P1 AND u.Env = @P2 AND 1 = 1\n")], PROMO_STORE),
+        case("PR29 past days of the universe copied", [(SP, "               AND (u.Scope = 'STANDING' OR u.TradingDate >= CAST(SYSUTCDATETIME() AS DATE));", "               AND (u.Scope = 'STANDING' OR u.TradingDate IS NOT NULL);")], PROMO_STORE),
+        case("PR30 a promotion written outside a transaction", [(SP, "         IF @@TRANCOUNT = 0 THROW 51249, 'A promotion is written inside its transaction.', 1;\n", "")], PROMO_STORE),
+        case("PR31 a promotion into a suspended account", [(SP, "WHERE AccountId = @P3 AND Env = @P4 AND Status = 'ACTIVE')", "WHERE AccountId = @P3 AND Env = @P4)")], PROMO_STORE),
+        case("PR32 the audit row under another name", [(SP, "@Action = 'BOT_PROMOTED'", "@Action = 'PROMOTED'")], PROMO_STORE),
+        # tradingctl account add-paper.
+        case("PR33 a live account code taken for Paper", [(CA, 'let digits = code.strip_prefix("DU").unwrap_or("");', 'let digits = code.strip_prefix("DU").or_else(|| code.strip_prefix("U")).unwrap_or("");')], ACCT_TEST),
+        case("PR34 the same broker account added twice", [(SACC, "         IF EXISTS (SELECT 1 FROM trd.Account WHERE BrokerAccountCode = @P2)", "         IF 1 = 0")], ACCT_TEST),
+        case("PR35 the Virtual limits for a Paper account", [(CA, "risk::Limits::broker_defaults(v.equity_cad)", "risk::Limits::virtual_defaults(v.equity_cad)")], ACCT_TEST),
+        case("PR36 a Paper account made with a bot", [(SACC, "         INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode) VALUES (@a, 'PAPER', @P1, @P2);", "         INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode) VALUES (@a, 'PAPER', @P1, @P2);\n         INSERT trd.Bot (AccountId, Env, Name) VALUES (@a, 'PAPER', N'Momentum');")], ACCT_TEST),
+        case("PR37 a lower-case code stored as typed", [(CA, "let code = code.trim().to_ascii_uppercase();", "let code = code.trim().to_string();")], ACCT_TEST),
+        case("PR38 add-paper's audit row under another name", [(SACC, "@Action = 'ACCOUNT_CREATED', @Env = 'PAPER'", "@Action = 'ACCOUNT_ADDED', @Env = 'PAPER'")], ACCT_TEST),
     ],
     "tradingtask": [
         # Phase 0's command line (B11): the version line the release script checks, and nothing else accepted.
@@ -1885,7 +1952,7 @@ CASES = {
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.

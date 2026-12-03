@@ -5,6 +5,7 @@ import { armingHandlers } from './arming'
 import { handlers } from './fixtures'
 import { haltHandlers } from './halts'
 import { journalHandlers } from './journal'
+import { promotionHandlers } from './promotions'
 import { stockHandlers } from './stocks'
 
-export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers, ...alertHandlers, ...haltHandlers, ...armingHandlers)
+export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers, ...alertHandlers, ...haltHandlers, ...armingHandlers, ...promotionHandlers)

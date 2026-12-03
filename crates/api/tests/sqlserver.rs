@@ -2418,3 +2418,208 @@ async fn the_scanner_earnings_and_corporate_action_routes_on_real_rows_as_the_se
     assert_eq!(a.status, StatusCode::OK, "{}", a.text);
     assert_eq!(a.json["firstBadSeq"], serde_json::Value::Null, "{}", a.text);
 }
+
+const PROMOTION_WORLD: &str = "
+SET NOCOUNT ON;
+DECLARE @av UNIQUEIDENTIFIER = '00000000-0000-0000-0002-000000000001', @ap UNIQUEIDENTIFIER = '00000000-0000-0000-0002-000000000002',
+        @bv UNIQUEIDENTIFIER = '00000000-0000-0000-0003-000000000001', @i1 UNIQUEIDENTIFIER = '00000000-0000-0000-0001-000000000001',
+        @s UNIQUEIDENTIFIER = '00000000-0000-0000-0004-000000000001';
+INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, IbkrConId, Name, MinTick) VALUES
+ (@i1, 'AAPL', 'NASDAQ', 'USD', 265598, N'Apple Inc', 0.01);
+INSERT ref.Strategy (StrategyId, Code, Version, Horizon, Description, EnvelopeJson, DefaultParamsJson, CodeHash, CreatedUtc) VALUES
+ (@s, 'ORB', 1, 'INTRADAY', N'Opening range breakout', N'{}', N'{\"or_minutes\":15}', HASHBYTES('SHA2_256', 'orb-v1'), '2026-11-10T00:00:00');
+INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode, StartingCapital, CreatedUtc) VALUES
+ (@av, 'VIRTUAL', N'Virtual', NULL, 10000, '2026-11-01T00:00:00'), (@ap, 'PAPER', N'Paper', 'DU1234567', NULL, '2026-11-01T00:00:00');
+INSERT trd.Bot (BotId, AccountId, Env, Name, CreatedUtc) VALUES (@bv, @av, 'VIRTUAL', N'Momentum', '2026-11-01T00:00:00');
+INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES
+ (@bv, 'VIRTUAL', @i1, @s, N'{\"or_minutes\":5}', 'USER');
+INSERT trd.UniverseEntry (BotId, Env, InstrumentId, Scope, TradingDate, CanMonitor, CanTrade, RevokedUtc) VALUES
+ (@bv, 'VIRTUAL', @i1, 'STANDING', NULL, 1, 1, NULL);";
+
+async fn count(db: &TestDb, sql: &str) -> i32 {
+    db.admin()
+        .await
+        .simple_query(sql)
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap()
+}
+
+/// B63 on real rows, through the service's own login: the check reads its evidence, a blocked promotion writes
+/// nothing, and the write commits once with its bot, its record and its audit row.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_promotion_check_and_its_record_on_real_rows_as_the_service() {
+    use api::backend::{Backend, Promoted, PromotionWrite};
+    use api::types::Env;
+    use uuid::Uuid;
+
+    let db = TestDb::create("promote").await;
+    batch(&mut db.admin().await, PROMOTION_WORLD).await;
+    let (st, app) = with_user(&db).await;
+    let c = signed_in(&app).await;
+    let (av, ap, bv) = (
+        "00000000-0000-0000-0002-000000000001",
+        "00000000-0000-0000-0002-000000000002",
+        "00000000-0000-0000-0003-000000000001",
+    );
+    const WRITTEN: &str = "SELECT (SELECT COUNT(*) FROM trd.Promotion) + (SELECT COUNT(*) FROM trd.Bot WHERE Env = 'PAPER')
+        + (SELECT COUNT(*) FROM ops.AuditLog WHERE Action = 'BOT_PROMOTED');";
+
+    // The check finds the bot and where it would go, and says no: a new bot has no sessions and no trades.
+    let a = send(
+        &app,
+        browser("GET", "/api/v1/promotions/check?from=virtual", Some(&c), ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["bot"]["botId"], bv, "{}", a.text);
+    assert_eq!(a.json["targets"][0]["accountId"], ap, "{}", a.text);
+    assert_eq!(a.json["problems"], serde_json::json!([]), "{}", a.text);
+    assert_eq!(a.json["allowed"], false, "{}", a.text);
+    let items = a.json["items"].as_array().unwrap();
+    let state = |id: &str| {
+        items
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap_or_else(|| panic!("no item {id}: {}", a.text))["passed"]
+            .clone()
+    };
+    assert_eq!(state("C1"), true, "the audit chain is whole: {}", a.text);
+    assert_eq!(state("C2"), true, "no open difference: {}", a.text);
+    assert_eq!(state("V1"), false, "no sessions yet: {}", a.text);
+
+    // Paper has no bot to promote onward, and says so rather than failing.
+    let a = send(
+        &app,
+        browser("GET", "/api/v1/promotions/check?from=paper", Some(&c), ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(a.json["allowed"], false);
+
+    // Blocked through the route: 409, and nothing written.
+    let a = send(
+        &app,
+        browser(
+            "POST",
+            "/api/v1/promotions",
+            Some(&c),
+            &format!(r#"{{"from":"virtual","pin":"{PIN}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::CONFLICT, "{}", a.text);
+    assert_eq!(count(&db, WRITTEN).await, 0);
+
+    // The same write, straight at the backend. A judge that says no inside the transaction: rolled back.
+    let w = PromotionWrite {
+        username: USER.into(),
+        from: Env::Virtual,
+        to: Env::Paper,
+        bot_id: Uuid::parse_str(bv).unwrap(),
+        account_id: Uuid::parse_str(av).unwrap(),
+        to_account_id: Uuid::parse_str(ap).unwrap(),
+        bot_name: "Momentum".into(),
+        note: Some("first try".into()),
+    };
+    let r = st.backend.promote(&w, &|_| None).await.unwrap();
+    let Promoted::Blocked(f) = r else {
+        panic!("not blocked: {r:?}")
+    };
+    assert!(f.trips.is_empty());
+    assert_eq!(f.open_recon_diffs, 0);
+    assert_eq!(count(&db, WRITTEN).await, 0);
+
+    // A difference that opens between the check and the row: the database's own refusal, and nothing written.
+    batch(
+        &mut db.admin().await,
+        &format!(
+            "DECLARE @run UNIQUEIDENTIFIER = NEWID();
+             INSERT trd.ReconciliationRun (RunId, AccountId, Env, TriggerType, StartedUtc) VALUES (@run, '{av}', 'VIRTUAL', 'PERIODIC', SYSUTCDATETIME());
+             INSERT trd.ReconciliationDiff (DiffId, RunId, Kind, Expected, Actual) VALUES ('00000000-0000-0000-0009-000000000001', @run, 'CASH', N'1', N'2');"
+        ),
+    )
+    .await;
+    let r = st
+        .backend
+        .promote(&w, &|_| Some(r#"{"allowed":true}"#.into()))
+        .await
+        .unwrap();
+    assert_eq!(r, Promoted::OpenDifference);
+    assert_eq!(count(&db, WRITTEN).await, 0);
+    batch(
+        &mut db.admin().await,
+        "UPDATE trd.ReconciliationDiff SET ResolvedUtc = SYSUTCDATETIME(), Resolution = N'test' WHERE ResolvedUtc IS NULL;",
+    )
+    .await;
+
+    // A judge that says yes: the bot, its copies, the record and the audit row, committed.
+    let r = st
+        .backend
+        .promote(&w, &|_| Some(r#"{"allowed":true}"#.into()))
+        .await
+        .unwrap();
+    let Promoted::Done {
+        bot_id,
+        assignments,
+        universe_entries,
+        ..
+    } = r
+    else {
+        panic!("not done: {r:?}")
+    };
+    assert_eq!((assignments, universe_entries), (1, 1));
+    assert_eq!(count(&db, WRITTEN).await, 3);
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "SELECT COUNT(*) FROM trd.Bot b JOIN trd.Promotion p ON p.ToBotId = b.BotId
+                 WHERE b.BotId = '{bot_id}' AND b.Env = 'PAPER' AND b.Status = 'CREATED' AND b.AccountId = '{ap}'
+                   AND b.PromotedFromBotId = '{bv}' AND p.FromBotId = '{bv}' AND p.GateResultsJson = N'{{\"allowed\":true}}'
+                   AND p.Note = N'first try';"
+            )
+        )
+        .await,
+        1
+    );
+    let (first_bad, _) = store::tables::verify_audit_chain(&mut db.admin().await)
+        .await
+        .unwrap();
+    assert_eq!(first_bad, None);
+
+    // Once: a second write is refused, and the check says why.
+    let r = st
+        .backend
+        .promote(&w, &|_| Some(r#"{"allowed":true}"#.into()))
+        .await
+        .unwrap();
+    assert_eq!(r, Promoted::AlreadyPromoted);
+    assert_eq!(count(&db, WRITTEN).await, 3);
+    let a = send(
+        &app,
+        browser("GET", "/api/v1/promotions/check?from=virtual", Some(&c), ""),
+    )
+    .await;
+    assert_eq!(
+        a.json["problems"],
+        serde_json::json!(["This bot was promoted to Paper already."]),
+        "{}",
+        a.text
+    );
+    // And the Paper bot is now there to be checked for Live.
+    let a = send(
+        &app,
+        browser("GET", "/api/v1/promotions/check?from=paper", Some(&c), ""),
+    )
+    .await;
+    assert_eq!(a.json["bot"]["botId"], bot_id.to_string(), "{}", a.text);
+    assert_eq!(a.json["allowed"], false);
+    db.drop_db().await;
+}

@@ -273,6 +273,23 @@ pub trait Backend: Send + Sync + 'static {
     fn record_halt(&self, w: &HaltWrite) -> impl Future<Output = Res<DateTime<Utc>>> + Send;
     /// Live armed or disarmed: its audit row (ENV-5). Nothing reads these back: every start is disarmed.
     fn record_arming(&self, w: &ArmingWrite) -> impl Future<Output = Res<()>> + Send;
+    /// Who a promotion out of `from` is between: that environment's bots, and the next environment's accounts and
+    /// bots (Doc 12, 12.9).
+    fn promotion_parties(&self, from: Env) -> impl Future<Output = Res<PromotionParties>> + Send;
+    /// The evidence for promoting `bot`, whose account is `account`, out of `from`.
+    fn promotion_facts(
+        &self,
+        from: Env,
+        bot: Uuid,
+        account: Uuid,
+    ) -> impl Future<Output = Res<store::promotion::Facts>> + Send;
+    /// Reads the evidence again and hands it to `judge`, then writes the promotion when it allows one: the check
+    /// and the rows it allows are one transaction.
+    fn promote(
+        &self,
+        w: &PromotionWrite,
+        judge: Judge<'_>,
+    ) -> impl Future<Output = Res<Promoted>> + Send;
     /// The Telegram chat you connected, if any.
     fn telegram_chat(&self) -> impl Future<Output = Res<Option<TelegramChat>>> + Send;
     /// Connects a chat, or forgets it with `None`, with its audit row.
@@ -723,6 +740,59 @@ pub struct WrittenSet {
 pub const COOLING_OFF: chrono::Duration =
     chrono::Duration::milliseconds(store::limits::COOLING_OFF_MS);
 
+/// The bots a promotion can start from and where it can go.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromotionParties {
+    pub bots: Vec<store::promotion::BotRow>,
+    pub target_accounts: Vec<store::promotion::AccountRow>,
+    pub target_bots: Vec<store::promotion::BotRow>,
+}
+
+/// Decides on the evidence read inside the promotion's transaction: the verdict's JSON to record when every hard
+/// item passed, or nothing.
+pub type Judge<'a> = &'a (dyn Fn(&store::promotion::Facts) -> Option<String> + Send + Sync);
+
+/// A promotion to write (`POST /api/v1/promotions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionWrite {
+    pub username: String,
+    pub from: Env,
+    pub to: Env,
+    pub bot_id: Uuid,
+    pub account_id: Uuid,
+    pub to_account_id: Uuid,
+    pub bot_name: String,
+    pub note: Option<String>,
+}
+
+/// What became of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Promoted {
+    Done {
+        bot_id: Uuid,
+        promotion_id: Uuid,
+        assignments: i32,
+        universe_entries: i32,
+    },
+    /// The check inside the transaction didn't allow it: the evidence it saw.
+    Blocked(Box<store::promotion::Facts>),
+    /// A reconciliation difference opened between the check and the row: the database's own refusal (V003).
+    OpenDifference,
+    AlreadyPromoted,
+    NoTargetAccount,
+    NoSourceBot,
+    /// Another promotion held the lock.
+    Busy,
+}
+
+/// A promotion the backend in memory wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPromotion {
+    pub write: PromotionWrite,
+    pub gate_json: String,
+    pub bot_id: Uuid,
+}
+
 /// What the audit chain check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainCheck {
@@ -787,6 +857,14 @@ pub struct Memory {
     pub telegram_status: BTreeMap<Uuid, TelegramStatus>,
     /// What the backup monitor's queries read: msdb's backups, the suspect pages and the certificate.
     pub backups: store::backups::Reading,
+    /// The bots a promotion can start from, with their accounts, by environment.
+    pub promotion_bots: Vec<(Env, store::promotion::BotRow)>,
+    /// What the evidence queries read; an empty database's when `None`.
+    pub promotion_facts: Option<store::promotion::Facts>,
+    /// What the promotion's own transaction reads, once, to test evidence that moves after the check.
+    pub promotion_facts_in_tx: Option<store::promotion::Facts>,
+    /// `trd.Promotion`, in the order written.
+    pub promotions: Vec<StoredPromotion>,
     /// When set, every call fails with this, as a database that went away.
     pub down: Option<BackendError>,
     /// When set, the trades, the days and the approvals come from every environment, as a query that lost its `Env =`
@@ -2237,6 +2315,146 @@ impl Backend for MemoryBackend {
             Ok(())
         })
     }
+
+    async fn promotion_parties(&self, from: Env) -> Res<PromotionParties> {
+        self.with(|m| {
+            let Some(to) = next_env(from) else {
+                return Ok(PromotionParties::default());
+            };
+            let of = |m: &Memory, env: Env| -> Vec<store::promotion::BotRow> {
+                m.promotion_bots
+                    .iter()
+                    .filter(|(e, _)| *e == env)
+                    .map(|(_, b)| b.clone())
+                    .collect()
+            };
+            let mut accounts: Vec<&Account> = m.accounts.values().filter(|a| a.env == to).collect();
+            accounts.sort_by_key(|a| (a.created_utc, a.account_id));
+            Ok(PromotionParties {
+                bots: of(m, from),
+                target_accounts: accounts
+                    .into_iter()
+                    .map(|a| store::promotion::AccountRow {
+                        account_id: a.account_id.as_u128(),
+                        name: a.name.clone(),
+                        status: a.status.clone(),
+                    })
+                    .collect(),
+                target_bots: of(m, to),
+            })
+        })
+    }
+
+    async fn promotion_facts(
+        &self,
+        _from: Env,
+        _bot: Uuid,
+        _account: Uuid,
+    ) -> Res<store::promotion::Facts> {
+        self.with(|m| Ok(memory_facts(m)))
+    }
+
+    async fn promote(&self, w: &PromotionWrite, judge: Judge<'_>) -> Res<Promoted> {
+        self.with(|m| {
+            if !m
+                .promotion_bots
+                .iter()
+                .any(|(e, b)| *e == w.from && b.bot_id == w.bot_id.as_u128())
+            {
+                return Ok(Promoted::NoSourceBot);
+            }
+            if !m
+                .accounts
+                .values()
+                .any(|a| a.account_id == w.to_account_id && a.env == w.to && a.status == "ACTIVE")
+            {
+                return Ok(Promoted::NoTargetAccount);
+            }
+            if m.promotion_bots
+                .iter()
+                .any(|(e, b)| *e == w.to && b.promoted_from == Some(w.bot_id.as_u128()))
+            {
+                return Ok(Promoted::AlreadyPromoted);
+            }
+            let facts = match m.promotion_facts_in_tx.take() {
+                Some(f) => f,
+                None => memory_facts(m),
+            };
+            let Some(gate_json) = judge(&facts) else {
+                return Ok(Promoted::Blocked(Box::new(facts)));
+            };
+            if facts.open_recon_diffs > 0 {
+                return Ok(Promoted::OpenDifference);
+            }
+            let bot_id = Uuid::new_v4();
+            let account_name = m
+                .accounts
+                .get(&w.to_account_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_default();
+            m.promotion_bots.push((
+                w.to,
+                store::promotion::BotRow {
+                    bot_id: bot_id.as_u128(),
+                    name: w.bot_name.clone(),
+                    status: "CREATED".into(),
+                    account_id: w.to_account_id.as_u128(),
+                    account_name,
+                    promoted_from: Some(w.bot_id.as_u128()),
+                },
+            ));
+            m.promotions.push(StoredPromotion {
+                write: w.clone(),
+                gate_json,
+                bot_id,
+            });
+            let details = serde_json::json!({
+                "username": w.username, "via": "dashboard", "fromBotId": w.bot_id, "toAccountId": w.to_account_id,
+                "bot": w.bot_name, "note": w.note,
+            });
+            let mut event = ops::audit::Event::new(ops::audit::Actor::User, "BOT_PROMOTED")
+                .env(audit_env(w.to))
+                .details(&details);
+            event.entity_type = Some("Bot".into());
+            push_event(m, event, Some(&w.username));
+            Ok(Promoted::Done {
+                bot_id,
+                promotion_id: Uuid::new_v4(),
+                assignments: 0,
+                universe_entries: 0,
+            })
+        })
+    }
+}
+
+/// The environment a promotion out of `from` goes to (`CK_Promotion_Path`).
+pub const fn next_env(from: Env) -> Option<Env> {
+    match from {
+        Env::Virtual => Some(Env::Paper),
+        Env::Paper => Some(Env::Live),
+        Env::Live => None,
+    }
+}
+
+fn memory_facts(m: &Memory) -> store::promotion::Facts {
+    m.promotion_facts
+        .clone()
+        .unwrap_or_else(|| store::promotion::Facts {
+            counted_from: DateTime::UNIX_EPOCH,
+            open_recon_diffs: 0,
+            open_critical_alerts: 0,
+            ledger_mismatches: 0,
+            sql_edition: "Developer Edition (64-bit)".into(),
+            drill_ok_utc: None,
+            trips: Vec::new(),
+            snapshot_days: Vec::new(),
+            service_starts: Vec::new(),
+            halts: Vec::new(),
+            loss_halts: Vec::new(),
+            test_runs: Vec::new(),
+            entries: 0,
+            entries_stopped_in_10s: 0,
+        })
 }
 
 /// A time as `DATETIME2(3)` keeps it.

@@ -5,7 +5,8 @@
 //!
 //! * [`migrate`](run): `tradingctl migrate` (Doc 3, 3.14), with a copy-only backup first (Doc 10, 10.8).
 //! * [`user`]: your dashboard user, password and PIN (Doc 10, 10.2), asked for through a [`terminal::Terminal`].
-//! * [`account`]: `tradingctl account add-virtual`, the Virtual account, its bot and its first limits.
+//! * [`account`]: `tradingctl account add-virtual`, the Virtual account, its bot and its first limits, and
+//!   `add-paper`, the Paper account a promotion puts its bot in.
 //! * [`backup`]: the backup key and the restore to the latest moment (Doc 10, 10.7 and 10.8). `backup copy` and
 //!   `backup prune` are backupfiles' commands, run by [`files_command`] before anything else.
 
@@ -33,6 +34,11 @@ Usage:
       Make the Virtual account with CAD of starting capital, its bot and Doc 7's Virtual limits, with an audit row.
       NAME defaults to Virtual and the bot to Momentum. Refuses if a Virtual account exists already. --db names the
       database instead of reading it from FILE, such as --db 127.0.0.1:1433/Trading.
+  tradingctl account add-paper --code DU1234567 --equity CAD [--name NAME] [--config FILE | --db HOST:PORT/DATABASE]
+      Make the Paper account for IBKR's paper account code, with Doc 7's Paper limits and an audit row. CAD is the
+      paper account's equity as IBKR shows it: only the limits' order cap is worked out from it. NAME defaults to
+      Paper. It makes no bot: a Paper bot comes from promoting your Virtual bot on the dashboard. Refuses a code
+      that isn't DU and digits, and a code an account has already.
   tradingctl backup init-key KEYFOLDER [--config FILE]
       Export the backup certificate and its private key to KEYFOLDER as TradingBackupCert.cer and .pvk, under a
       password you choose, asked for twice. Makes the certificate first if SQL Server has none. Refuses if either
@@ -222,15 +228,18 @@ fn parse_db(s: &str) -> Result<(String, u16, String)> {
     Ok((host.to_string(), port, database.to_string()))
 }
 
-/// `tradingctl account add-virtual`. Everything is checked before the database is reached.
+/// `tradingctl account add-virtual` and `add-paper`. Everything is checked before the database is reached.
 async fn account_command(args: &[String]) -> Result<()> {
     let Some((which, rest)) = args.split_first() else {
-        bail!("account needs add-virtual\n\n{USAGE}");
+        bail!("account needs add-virtual or add-paper\n\n{USAGE}");
     };
-    if which != "add-virtual" {
-        bail!("unknown account command {which:?}\n\n{USAGE}");
-    }
-    let (mut name, mut bot, mut capital) = ("Virtual".to_string(), "Momentum".to_string(), None);
+    let paper = match which.as_str() {
+        "add-virtual" => false,
+        "add-paper" => true,
+        _ => bail!("unknown account command {which:?}\n\n{USAGE}"),
+    };
+    let mut name = if paper { "Paper" } else { "Virtual" }.to_string();
+    let (mut bot, mut capital, mut code, mut equity) = (None, None, None, None);
     let (mut config, mut db) = (PathBuf::from(ops::config::DEFAULT_PATH), None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -241,19 +250,41 @@ async fn account_command(args: &[String]) -> Result<()> {
         };
         match a.as_str() {
             "--name" => name = value("--name")?,
-            "--bot" => bot = value("--bot")?,
-            "--capital" => capital = Some(value("--capital")?),
+            "--bot" if !paper => bot = Some(value("--bot")?),
+            "--capital" if !paper => capital = Some(value("--capital")?),
+            "--code" if paper => code = Some(value("--code")?),
+            "--equity" if paper => equity = Some(value("--equity")?),
             "--config" => config = PathBuf::from(value("--config")?),
             "--db" => db = Some(parse_db(&value("--db")?)?),
-            other => bail!("unknown option {other:?}\n\n{USAGE}"),
+            other => bail!("unknown option {other:?} for account {which}\n\n{USAGE}"),
         }
     }
-    let Some(capital) = capital else {
-        bail!(
-            "account add-virtual needs --capital, the starting capital in CAD, such as --capital 25000"
-        );
+    enum Ask {
+        Virtual(account::Virtual),
+        Paper(account::Paper),
+    }
+    let ask = if paper {
+        let Some(code) = code else {
+            bail!(
+                "account add-paper needs --code, IBKR's paper account code, such as --code DU1234567"
+            );
+        };
+        let Some(equity) = equity else {
+            bail!(
+                "account add-paper needs --equity, the paper account's equity in CAD as IBKR shows it, such as \
+                 --equity 100000. Only the limits' order cap is worked out from it"
+            );
+        };
+        Ask::Paper(account::check_paper(&name, &code, &equity)?)
+    } else {
+        let Some(capital) = capital else {
+            bail!(
+                "account add-virtual needs --capital, the starting capital in CAD, such as --capital 25000"
+            );
+        };
+        let bot = bot.unwrap_or_else(|| "Momentum".to_string());
+        Ask::Virtual(account::check(&name, &capital, &bot)?)
     };
-    let v = account::check(&name, &capital, &bot)?;
     let s = match db {
         Some((host, port, database)) => store::Settings {
             host,
@@ -267,16 +298,32 @@ async fn account_command(args: &[String]) -> Result<()> {
     };
     println!("Database {}", s.describe());
     let mut c = connect(&s).await?;
-    let made = account::add_virtual(&mut c, &v, &account::who()).await?;
-    println!(
-        "Made the Virtual account {:?} with CAD {} of starting capital, its bot {:?} (status CREATED), and Doc 7's \
-         Virtual limits, in effect now. Account {}, bot {}.",
-        v.name,
-        v.starting_cad,
-        v.bot_name,
-        uuid_text(made.account_id),
-        uuid_text(made.bot_id)
-    );
+    match ask {
+        Ask::Virtual(v) => {
+            let made = account::add_virtual(&mut c, &v, &account::who()).await?;
+            println!(
+                "Made the Virtual account {:?} with CAD {} of starting capital, its bot {:?} (status CREATED), and \
+                 Doc 7's Virtual limits, in effect now. Account {}, bot {}.",
+                v.name,
+                v.starting_cad,
+                v.bot_name,
+                uuid_text(made.account_id),
+                uuid_text(made.bot_id)
+            );
+        }
+        Ask::Paper(v) => {
+            let made = account::add_paper(&mut c, &v, &account::who()).await?;
+            println!(
+                "Made the Paper account {:?} for IBKR's {} with Doc 7's Paper limits, in effect now, the order cap \
+                 worked out from CAD {} of equity. It has no bot: promote your Virtual bot on the dashboard's \
+                 Promote page to put one in it. Account {}.",
+                v.name,
+                v.broker_code,
+                v.equity_cad,
+                uuid_text(made)
+            );
+        }
+    }
     Ok(())
 }
 

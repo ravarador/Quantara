@@ -153,6 +153,20 @@ MUTANTS = [
     ("P132 disarming asks for the PIN", 'src/components/Arming.tsx', "mutationFn: () => api.post<ArmingView>('/api/v1/env/live/disarm'),", "mutationFn: () => api.post<ArmingView>('/api/v1/env/live/disarm', { pin: '' }),"),
     ("P133 a secret the service can't read not said", 'src/components/Secrets.tsx', "{s.readable === false && (", "{s.readable === null && ("),
     ("P134 the form sent with a typo by Enter", 'src/components/Arming.tsx', "if (!ready) return", "if (pin === '') return"),
+    # The promotion page (B63; ENV-6; Doc 12, 12.9).
+    ("P135 only the first reason a promotion is blocked", "src/pages/Promote.tsx", "{inTheWay.map((b) => (", "{inTheWay.slice(0, 1).map((b) => ("),
+    ("P136 a figure that is only shown counted as a blocker", "src/pages/Promote.tsx", "c.items.filter((i) => i.hard && !i.passed)", "c.items.filter((i) => !i.passed)"),
+    ("P137 the PIN box offered while the promotion is blocked", "src/pages/Promote.tsx", "{done === undefined && c.allowed && c.bot !== null && (", "{done === undefined && c.bot !== null && ("),
+    ("P138 a refused promotion's verdict thrown away", "src/pages/Promote.tsx", "        qc.setQueryData(key, e.body)\n", ""),
+    ("P139 the client drops a refusal's body", "src/api/client.ts", "        p.success ? null : data,\n", ""),
+    ("P140 Paper's page asks about Virtual", "src/pages/Promote.tsx", "const q = new URLSearchParams({ from })", "const q = new URLSearchParams({ from: 'virtual' })"),
+    ("P141 the chosen account not sent with the promotion", "src/pages/Promote.tsx", "    if (toAccountId !== '') body.toAccountId = toAccountId\n", ""),
+    ("P142 a wrong PIN stays typed", "src/pages/Promote.tsx", "        if (p.clear) setPin('')\n        setTimeout(() => pinBox.current?.focus(), 0)", "        setTimeout(() => pinBox.current?.focus(), 0)"),
+    ("P143 the form still there after promoting", "src/pages/Promote.tsx", "{done === undefined && c.allowed && c.bot !== null && (", "{c.allowed && c.bot !== null && ("),
+    ("P144 a shown-only figure reads as not yet", "src/pages/Promote.tsx", "if (!i.hard) return { text: 'Shown only', cls: 'gate-shown' }", "if (!i.hard && i.passed) return { text: 'Shown only', cls: 'gate-shown' }"),
+    ("P145 Live's page asks for a check", "src/pages/Promote.tsx", "export const NEXT: Record<Env, Env | null> = { virtual: 'paper', paper: 'live', live: null }", "export const NEXT: Record<Env, Env | null> = { virtual: 'paper', paper: 'live', live: 'live' }"),
+    ("P146 the chosen bot not asked about", "src/pages/Promote.tsx", "      if (botId !== '') q.set('botId', botId)\n", ""),
+    ("P147 the promotion sent without the bot it showed", "src/pages/Promote.tsx", "    if (c.bot !== null) body.botId = c.bot.botId\n", ""),
 ]
 def run():
     out = ""
