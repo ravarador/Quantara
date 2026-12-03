@@ -402,10 +402,11 @@ fn common(ops: &Ops) -> Vec<Item> {
         ),
         hard(
             "C6",
-            !ops.sql_edition.to_ascii_lowercase().contains("developer")
-                && !ops.sql_edition.trim().is_empty(),
+            // Your decision of 2 Dec 2026: the platform stays on SQL Server Developer, so the edition only has
+            // to be readable. The blueprint asked for a Standard licence here (Doc 11, 11.5).
+            !ops.sql_edition.trim().is_empty(),
             format!(
-                "SQL Server edition: {} (needs your Standard licence, not a Developer edition)",
+                "SQL Server edition: {} (any edition passes; it only has to be readable)",
                 ops.sql_edition.trim()
             ),
         ),
@@ -794,12 +795,13 @@ mod tests {
                 }
             }
         }
-        // C6: Developer editions fail, in any case; an empty edition fails
+        // C6: every edition passes, Developer included (your decision); one that can't be read fails
         for (edition, ok) in [
             ("Standard Edition (64-bit)", true),
-            ("Standard Developer Edition (64-bit)", false),
-            ("Enterprise Developer Edition (64-bit)", false),
-            ("DEVELOPER", false),
+            ("Standard Developer Edition (64-bit)", true),
+            ("Enterprise Developer Edition (64-bit)", true),
+            ("Developer Edition (64-bit)", true),
+            ("", false),
             ("  ", false),
         ] {
             let mut o = ops.clone();
@@ -1057,7 +1059,7 @@ mod tests {
             .map(|i| i["id"].as_str().unwrap())
             .collect();
         assert_eq!(blocked, failing(&v));
-        assert_eq!(blocked, ["C6", "L1", "L2", "L3", "L4", "L5", "L11"]);
+        assert_eq!(blocked, ["L1", "L2", "L3", "L4", "L5", "L11"]);
     }
 
     #[test]
