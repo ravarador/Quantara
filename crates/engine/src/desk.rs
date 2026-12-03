@@ -1255,7 +1255,7 @@ impl Desk {
             intent: id,
             sent: self.now,
             stop,
-            target: target.map(cent_down),
+            target,
             filled: Decimal::ZERO,
             cancelling: false,
         });
@@ -1277,7 +1277,7 @@ impl Desk {
                 entry_session: self.session,
                 sessions: 1,
                 stop,
-                target: target.map(cent_down),
+                target,
                 one_r: limit - stop,
                 ai_decision: ai,
                 entry_reason: reason,
