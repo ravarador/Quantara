@@ -1392,7 +1392,13 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let Some(date) = self.today.as_ref().map(|t| t.session.date) else {
             return;
         };
-        let differences = self.reconcile_and_report(true).await;
+        // A broker account's check after the close is the one with IBKR, which reports and is kept on its own:
+        // the books adding up must not report the account reconciled over a difference with IBKR.
+        let differences = if V::BROKER {
+            self.reconcile().await
+        } else {
+            self.reconcile_and_report(true).await
+        };
         let prev = self.snapshots.last();
         let mut snap = snapshot::take(
             self.desk.ledger(),

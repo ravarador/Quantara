@@ -1092,6 +1092,27 @@ async fn an_order_placed_by_hand_blocks_that_stocks_entries() {
 }
 
 #[tokio::test]
+async fn an_entry_spends_no_more_than_the_cash_the_last_check_allowed() {
+    let mut w = World::new(vec![
+        (0, enter("99", Some("102"))),
+        (1, enter("99", Some("102"))),
+    ])
+    .await;
+    // The last check found no cash to spend: IBKR's figure was missing or too old.
+    w.desk.set_entry_cash(Some(Decimal::ZERO));
+    w.minute("100").await;
+    assert!(w.ibkr.with(|b| b.orders.is_empty()));
+    assert!(!w.notes.iter().any(|n| matches!(n, Note::Entered { .. })));
+    // The next one found 2,000 dollars: the entry is cut to what that buys, not what the books alone allow.
+    w.desk.set_entry_cash(Some(d("2000")));
+    w.minute("100").await;
+    let [entry, _, _] = w.bracket();
+    let qty = w.at_ibkr(entry).3;
+    assert!(qty > 0.0 && qty * 100.0 <= 2000.0, "{qty}");
+    w.desk.ledger().check().unwrap();
+}
+
+#[tokio::test]
 async fn stops_larger_than_the_shares_held_are_cut_in_place() {
     let mut w = World::new(vec![(0, enter("99", Some("102")))]).await;
     w.minute("100").await;

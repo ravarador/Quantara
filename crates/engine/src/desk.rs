@@ -2057,6 +2057,11 @@ impl<V: Venue> Desk<V> {
         self.entry_cash = usd;
     }
 
+    /// The cap [`set_entry_cash`](Self::set_entry_cash) holds, or `None` before any reconciliation set one.
+    pub fn entry_cash(&self) -> Option<Decimal> {
+        self.entry_cash
+    }
+
     /// A broker account whose books hold no cash yet starts from the broker's own USD balance. True if the
     /// balance was booked now.
     pub fn open_cash(&mut self, usd: Decimal) -> Result<bool, LedgerError> {
