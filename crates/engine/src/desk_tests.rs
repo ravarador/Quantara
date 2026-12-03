@@ -755,3 +755,104 @@ async fn an_exit_racing_a_target_fill_still_sells_once() {
     );
     w.agree().await;
 }
+
+#[tokio::test]
+async fn an_entrys_stop_and_target_are_rounded_down_to_the_cent() {
+    let mut w = World::new(&["AAPL"]).await;
+    w.desk.assign(
+        &sym("AAPL"),
+        Script::new(vec![(0, enter("99.019", Some("102.019")))]),
+        None,
+    );
+    w.minute("AAPL", "100").await;
+    w.minute("AAPL", "100").await;
+    assert_eq!(
+        w.sent(),
+        [
+            (Purpose::Entry, d("100.06")),
+            (Purpose::Target, d("102.01")),
+            (Purpose::Stop, d("99.01"))
+        ]
+    );
+    let held = &w.desk.held()[&sym("AAPL")];
+    assert_eq!((held.stop, held.target), (d("99.01"), Some(d("102.01"))));
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn an_entry_takes_no_more_than_its_share_of_a_minutes_volume() {
+    let mut w = World::new(&["AAPL"]).await;
+    // 1% of the median minute's 10,000 shares is 100 shares, under what the risk and position limits allow.
+    let mut limits = w.desk.limits().clone();
+    limits.max_participation_pct = Decimal::ONE;
+    w.desk.set_limits(limits);
+    w.desk.assign(
+        &sym("AAPL"),
+        Script::new(vec![(0, enter("99", Some("102")))]),
+        None,
+    );
+    w.minute("AAPL", "100").await;
+    let notes = w.notes();
+    assert!(
+        matches!(&notes[0], Note::Entered { qty, .. } if *qty == d("100")),
+        "{notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_days_own_cutoff_decides_a_late_entry_not_the_limits_usual_one() {
+    // The limits say entries stop 60 minutes before the close; today's calendar says 15 minutes (at 375).
+    for (minute, enters) in [(340, true), (374, false)] {
+        let mut w = World::new(&["AAPL"]).await;
+        let mut limits = w.desk.limits().clone();
+        limits.entry_cutoff_minutes = 60;
+        w.desk.set_limits(limits);
+        w.desk.assign(
+            &sym("AAPL"),
+            Script::new(vec![(minute, enter("99", Some("102")))]),
+            None,
+        );
+        w.now = at(minute);
+        w.minute("AAPL", "100").await;
+        let notes = w.notes();
+        assert_eq!(
+            notes.iter().any(|n| matches!(n, Note::Entered { .. })),
+            enters,
+            "minute {minute}: {notes:?}"
+        );
+        if !enters {
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| matches!(n, Note::Rejected { rule, .. } if *rule == "R06_SESSION")),
+                "{notes:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_entry_too_small_to_size_is_dropped_before_the_risk_check() {
+    let mut w = World::new(&["AAPL"]).await;
+    // Not one share fits under an order cap of 50 CAD.
+    let mut limits = w.desk.limits().clone();
+    limits.max_order_value_cad = d("50");
+    w.desk.set_limits(limits);
+    w.desk.assign(
+        &sym("AAPL"),
+        Script::new(vec![(0, enter("99", Some("102")))]),
+        None,
+    );
+    w.minute("AAPL", "100").await;
+    let notes = w.notes();
+    assert!(
+        matches!(notes[..], [Note::Rejected { .. }]),
+        "one refusal: {notes:?}"
+    );
+    assert!(w.sent().is_empty());
+    assert!(
+        w.desk.booked().is_empty(),
+        "sizing's refusal is no risk decision: {:?}",
+        w.desk.booked()
+    );
+}
