@@ -10,8 +10,8 @@ use broker_ibkr::adapter::{
 use broker_ibkr::connect::{Hello, Refusal};
 use broker_ibkr::gateway::{GatewayError, Update};
 use broker_ibkr::health::Rejection;
-use broker_ibkr::reconcile::{self, Ledger, Saved, Verdict};
 use broker_ibkr::settings::Problem;
+use broker_ibkr::snapshot::{self as reconcile, Side, Status};
 use domain::{
     AccountId, IntentId, Live, OrderIntent, OrderSpec, OrderType, Paper, Purpose, RiskDecisionId,
     Symbol, TimeInForce,
@@ -1167,39 +1167,42 @@ async fn a_restart_is_matched_from_the_snapshot_alone() {
     });
     let r = start(gw).await;
     let snap = r.adapter.snapshot().await.unwrap();
-    let saved = |n, side, state, parent: Option<String>| reconcile::Intent {
-        intent_id: id(n).to_string(),
-        symbol: "AAPL".into(),
-        side,
-        qty: d("10"),
-        state,
-        protective_stop: n == 2,
-        parent,
-        saved_ms: 0,
-    };
-    let intents = [
-        saved(1, reconcile::Side::Buy, Saved::Working, None),
-        saved(2, reconcile::Side::Sell, Saved::Working, Some(e.clone())),
-        saved(3, reconcile::Side::Buy, Saved::Unconfirmed, None),
-    ];
-    let report = reconcile::reconcile(&intents, &Ledger::default(), &snap);
-    let v = |n: u128| {
-        report
-            .verdicts
+    // Everything a reconciliation needs to match the three intents is in the snapshot (the rules themselves are
+    // the engine's, and whole sessions are judged in its tests).
+    assert_eq!(snap.open.len(), 1);
+    let o = &snap.open[0];
+    assert_eq!(
+        (
+            o.order_ref.as_str(),
+            o.order_id,
+            o.status,
+            o.side,
+            o.parent_id
+        ),
+        (s.as_str(), 11, Status::Working, Side::Sell, Some(10))
+    );
+    assert_eq!((o.total_quantity, o.filled), (d("10"), d("0")));
+    assert_eq!(snap.completed.len(), 1);
+    let c = &snap.completed[0];
+    assert_eq!(
+        (c.order_ref.as_str(), c.status, c.side, c.filled),
+        (e.as_str(), Status::Filled, Side::Buy, d("10"))
+    );
+    assert_eq!(
+        snap.executions
             .iter()
-            .find(|(i, _)| *i == id(n).to_string())
-            .unwrap()
-            .1
-            .clone()
-    };
-    assert_eq!(v(1), Verdict::Filled { filled: d("10") });
-    assert_eq!(v(2), Verdict::Working);
-    assert_eq!(v(3), Verdict::NeverSent);
-    assert_eq!(report.new_executions, ["0001.01"]);
+            .map(|x| (x.exec_id.as_str(), x.order_ref.as_str(), x.shares))
+            .collect::<Vec<_>>(),
+        [("0001.01", e.as_str(), d("10"))]
+    );
+    assert_eq!(snap.positions.get("AAPL"), Some(&d("10")));
     assert!(
-        report.position_mismatches.is_empty()
-            && report.missing_stops.is_empty()
-            && report.unknown_orders.is_empty()
+        !snap
+            .open
+            .iter()
+            .chain(&snap.completed)
+            .any(|o| o.order_ref == id(3).to_string()),
+        "the intent that never left is in neither list"
     );
     // The intent that never left is not sent again by the reconciliation, and the adapter knows the other two.
     assert!(r.gw.placed().is_empty());

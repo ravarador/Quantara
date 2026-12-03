@@ -1,5 +1,6 @@
 //! Matching saved intents with what IBKR reports, after a restart, a reconnect, or during the
-//! 5-minute check while trading.
+//! 5-minute check while trading. Stage 4's rules, moved here from the adapter in B62; the snapshot's own types
+//! and the status map stay at the adapter's edge, in [`broker_ibkr::snapshot`], because they read ibapi's types.
 //!
 //! ibapi 5.8.0 notes that TWS does not replay order events, so the adapter rebuilds state from
 //! snapshots: open orders, completed orders, the day's executions and positions. Everything
@@ -23,15 +24,11 @@
 //! - a bracket's stop whose entry may still fill counts as cover for the bot's shares but never as
 //!   excess, and only a live stop counts at all.
 
-use ibapi::orders::OrderStatusKind;
+pub use broker_ibkr::snapshot::{
+    BrokerExecution, BrokerOrder, List, Side, Snapshot, Status, exec_base, status_of,
+};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Buy,
-    Sell,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Saved {
@@ -55,83 +52,6 @@ pub struct Intent {
     pub parent: Option<String>,
     /// When the intent was saved, in milliseconds.
     pub saved_ms: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    /// IBKR may still fill it.
-    Working,
-    Filled,
-    Cancelled,
-    Inactive,
-    /// A status the adapter can't interpret. It counts as live: it may still fill.
-    Unknown,
-}
-
-/// Which of IBKR's lists an order came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum List {
-    Open,
-    Completed,
-}
-
-/// Our status for each of ibapi's. The match is exhaustive and ibapi's enum is not marked
-/// `non_exhaustive`, so a status added in a later ibapi fails to compile here instead of being
-/// guessed.
-pub fn status_of(kind: &OrderStatusKind, list: List) -> Status {
-    use OrderStatusKind as K;
-    match kind {
-        // PreSubmitted is how IBKR shows a stop it holds until the price triggers it, so a
-        // working stop often looks like this.
-        K::PreSubmitted | K::PendingSubmit | K::Submitted => Status::Working,
-        // "Cancellation is not guaranteed at this point" (ibapi): live until IBKR says Cancelled.
-        K::PendingCancel => Status::Working,
-        // ibapi counts ApiCancelled as terminal but calls it a transitional state. In the open
-        // list it stays live until IBKR confirms; in the completed list it is finished.
-        K::ApiCancelled => match list {
-            List::Open => Status::Working,
-            List::Completed => Status::Cancelled,
-        },
-        K::Filled => Status::Filled,
-        K::Cancelled => Status::Cancelled,
-        K::Inactive => Status::Inactive,
-        K::ApiPending | K::Unknown(_) => Status::Unknown,
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct BrokerOrder {
-    pub order_id: i32,
-    pub order_ref: String,
-    pub symbol: String,
-    pub side: Side,
-    pub order_type: String,
-    pub status: Status,
-    /// For a completed order: what IBKR sends as totalQuantity, which is the unfilled part.
-    pub total_quantity: Decimal,
-    pub filled: Decimal,
-    /// IBKR's parentId: set on a bracket's take-profit and stop.
-    pub parent_id: Option<i32>,
-}
-
-#[derive(Debug, Clone)]
-pub struct BrokerExecution {
-    pub exec_id: String,
-    pub order_ref: String,
-    pub symbol: String,
-    pub side: Side,
-    pub shares: Decimal,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Snapshot {
-    pub open: Vec<BrokerOrder>,
-    pub completed: Vec<BrokerOrder>,
-    pub executions: Vec<BrokerExecution>,
-    pub positions: HashMap<String, Decimal>,
-    /// When the first of the snapshot's requests was sent, in milliseconds. Open orders are
-    /// requested before completed ones, so an order that finishes in between is still seen.
-    pub started_ms: i64,
 }
 
 /// What the ledger already holds.
@@ -196,11 +116,6 @@ pub struct Report {
     /// manual close or a partial exit. A stop like that would sell your shares, or sell short,
     /// when it triggers, so it is cut to the bot's shares, or cancelled if there are none.
     pub oversized_stops: Vec<String>,
-}
-
-/// The part of an execution id before its final period: a correction keeps it.
-pub fn exec_base(id: &str) -> &str {
-    id.rsplit_once('.').map_or(id, |(base, _)| base)
 }
 
 fn signed(side: Side, shares: Decimal) -> Decimal {
@@ -391,6 +306,7 @@ fn run(intents: &[Intent], ledger: &Ledger, snap: &Snapshot, mode: Mode) -> Repo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broker_ibkr::snapshot::OrderStatusKind;
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {
@@ -658,16 +574,6 @@ mod tests {
         assert!(r.position_mismatches.is_empty());
     }
 
-    #[test]
-    fn exec_base_drops_only_the_last_segment() {
-        assert_eq!(exec_base("0001f4e8.57427bc1.01.01"), "0001f4e8.57427bc1.01");
-        assert_eq!(
-            exec_base("0001f4e8.57427bc1.01.01.02"),
-            "0001f4e8.57427bc1.01.01"
-        );
-        assert_eq!(exec_base("nodots"), "nodots");
-    }
-
     // ---- Stage 4 review: statuses, in-flight orders, late orders, confirmations, your shares
 
     fn leg(id: &str, state: Saved, parent: Option<&str>, saved_ms: i64) -> Intent {
@@ -682,39 +588,6 @@ mod tests {
         BrokerOrder {
             parent_id: Some(parent_id),
             ..order(id, r, Side::Sell, kind, status, "10", "0")
-        }
-    }
-
-    #[test]
-    fn every_ibapi_status_maps_to_one_of_ours() {
-        use OrderStatusKind as K;
-        let cases = [
-            (K::ApiPending, Status::Unknown, Status::Unknown),
-            (K::PendingSubmit, Status::Working, Status::Working),
-            (K::PendingCancel, Status::Working, Status::Working),
-            (K::PreSubmitted, Status::Working, Status::Working),
-            (K::Submitted, Status::Working, Status::Working),
-            (K::ApiCancelled, Status::Working, Status::Cancelled),
-            (K::Cancelled, Status::Cancelled, Status::Cancelled),
-            (K::Filled, Status::Filled, Status::Filled),
-            (K::Inactive, Status::Inactive, Status::Inactive),
-            (
-                K::Unknown("WarnState".into()),
-                Status::Unknown,
-                Status::Unknown,
-            ),
-        ];
-        for (kind, open, completed) in cases {
-            assert_eq!(
-                status_of(&kind, List::Open),
-                open,
-                "{kind:?} in the open list"
-            );
-            assert_eq!(
-                status_of(&kind, List::Completed),
-                completed,
-                "{kind:?} in the completed list"
-            );
         }
     }
 

@@ -19,15 +19,13 @@
 //! - [`pacing`] keeps historical-data requests, real-time bars included, inside IBKR's limits;
 //! - [`orders`] builds the entry bracket, stop changes and the FX order on ibapi 5.8.0 types;
 //! - [`codes`] decides what the adapter does with each IBKR message code;
-//! - [`reconcile`] matches saved intents with what IBKR reports after a restart and while trading;
-//! - [`protect`] decides what happens when a stop isn't confirmed, and never lets two sells cover the same shares;
-//! - [`cash`] keeps Paper and Live entries inside the USD that both the ledger and IBKR report;
+//! - [`snapshot`] is IBKR's orders, fills and positions as a reconciliation reads them, with the status map (the
+//!   rules that judge a snapshot, protect a position and bound the cash moved to `engine` in B62);
 //! - [`settings`] checks IB Gateway's own settings at connect;
 //! - [`scan`] runs IBKR's market scanner and reads daily bars for the 8:30 scanner list (B52).
 
 pub mod adapter;
 pub mod bars;
-pub mod cash;
 pub mod codes;
 pub mod connect;
 pub mod env;
@@ -38,9 +36,8 @@ pub mod live_gateway;
 pub mod orders;
 pub mod pacing;
 pub mod paper;
-pub mod protect;
-pub mod reconcile;
 pub mod scan;
 pub mod settings;
+pub mod snapshot;
 pub mod stream;
 pub mod ticks;

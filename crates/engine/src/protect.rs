@@ -98,7 +98,7 @@ pub fn may_sell(
 mod tests {
     use super::*;
     use crate::reconcile::{List, status_of};
-    use ibapi::orders::OrderStatusKind;
+    use broker_ibkr::snapshot::OrderStatusKind;
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {

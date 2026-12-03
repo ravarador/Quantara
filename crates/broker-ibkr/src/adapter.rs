@@ -8,7 +8,7 @@
 //!   order id is never sent again.
 //! * **Every leg carries its intent id as `orderRef`**, so after a restart the adapter maps IBKR's orders back to
 //!   their intents from the snapshots alone, since IBKR does not replay events (8.8).
-//! * **Statuses** map through [`crate::reconcile::status_of`], which is exhaustive over ibapi's statuses; a
+//! * **Statuses** map through [`crate::snapshot::status_of`], which is exhaustive over ibapi's statuses; a
 //!   status it can't read counts as live.
 //! * **Fills** are reported once per execution id, and only for this account's orders with one of our refs.
 //! * **Message codes** update [`Health`] (8.9): a lost link stops everything, an order bug stops entries.
@@ -41,7 +41,7 @@ use crate::env::IbkrEnv;
 use crate::gateway::{Gateway, GatewayError, Update};
 use crate::health::{Health, Rejection, Then};
 use crate::orders::{self, BracketPlan, OrderError, from_wire};
-use crate::reconcile::{self, List, Snapshot, Status, exec_base};
+use crate::snapshot::{self as reconcile, List, Snapshot, Status, exec_base};
 use domain::{IntentId, OrderIntent, OrderType, Purpose, TimeInForce};
 use ibapi::contracts::Contract;
 use ibapi::orders::{Action, CommissionReport, ExecutionData, ExecutionSide, Order, OrderData};

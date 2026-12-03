@@ -1,4 +1,5 @@
-//! Whole broker sessions against a stand-in IBKR (Stage 5, B61): "Against scripted broker sessions, including
+//! Whole broker sessions against a stand-in IBKR (Stage 5, B61; here since B62 moved the reconciliation rules
+//! into the engine): "Against scripted broker sessions, including
 //! codes 1100, 1101 and 10197, every order is matched after a restart and none is sent twice."
 //!
 //! [`Ibkr`] behaves like IBKR as far as Doc 8 describes it: it holds a bracket's legs until the transmitting one
@@ -13,16 +14,17 @@
 //!
 //! Each session ends with the checks in [`World::finish`]. Nothing here can reach IBKR.
 
+#[path = "../../broker-ibkr/tests/support/mod.rs"]
 mod support;
 
 use broker_ibkr::adapter::{IbkrAdapter, Options};
 use broker_ibkr::connect::Hello;
 use broker_ibkr::gateway::{Gateway, GatewayError, Update};
-use broker_ibkr::reconcile::{self, Ledger, Saved, Verdict};
 use domain::{
     AccountId, IntentId, OrderIntent, OrderSpec, OrderType, Paper, Purpose, RiskDecisionId, Symbol,
     TimeInForce,
 };
+use engine::reconcile::{self, Ledger, Saved, Verdict};
 use ibapi::accounts::Position;
 use ibapi::config::Config;
 use ibapi::contracts::Contract;

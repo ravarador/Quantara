@@ -12,8 +12,8 @@ use broker_ibkr::adapter::{ConnectError, IbkrAdapter, Options};
 use broker_ibkr::connect::Refusal;
 use broker_ibkr::gateway::Gateway;
 use broker_ibkr::live_gateway::{IbapiGateway, rate_limiter};
-use broker_ibkr::reconcile;
 use broker_ibkr::settings::Problem;
+use broker_ibkr::snapshot as reconcile;
 use domain::{
     AccountId, IntentId, OrderIntent, OrderSpec, OrderType, Paper, Purpose, RiskDecisionId, Symbol,
     TimeInForce,
