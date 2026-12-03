@@ -162,19 +162,37 @@ async fn record(State((log, port)): State<(Log, u16)>, req: Request, next: Next)
 /// A stand-in for Paper's trading day, for the reconciliation screen: it runs, its bot waits for you over a
 /// difference, and AAPL waits on an order of yours. Each check you cause is written down as one that agreed, a
 /// cleared order block goes, and a resume lets the bot run. Live has no day.
-async fn paper_day(link: api::recon::DeskLink, backend: MemoryBackend) {
+/// A message on `reset` puts the day back as it started, so each browser of a run finds it so.
+async fn paper_day(
+    link: api::recon::DeskLink,
+    backend: MemoryBackend,
+    mut reset: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
+) {
     use api::recon::{Ask, DeskState};
     let mut asks = link.listen();
-    let mut state = DeskState {
+    let seeded = DeskState {
         running: true,
         blocked_by_your_orders: vec!["AAPL".into()],
         mismatch: true,
         unexpected: false,
         holds: vec![],
     };
+    let mut state = seeded.clone();
     link.publish(state.clone());
     let mut n = 0x7010_u128;
-    while let Ok(ask) = asks.recv().await {
+    loop {
+        let ask = tokio::select! {
+            ask = asks.recv() => match ask {
+                Ok(ask) => ask,
+                Err(_) => return,
+            },
+            Some(done) = reset.recv() => {
+                state = seeded.clone();
+                link.publish(state.clone());
+                let _ = done.send(());
+                continue;
+            }
+        };
         match ask {
             Ask::Check | Ask::Reload | Ask::TakeCash { .. } => {}
             Ask::ClearOrderBlock { symbol, .. } => {
@@ -205,18 +223,33 @@ async fn paper_day(link: api::recon::DeskLink, backend: MemoryBackend) {
 }
 
 /// A stand-in for Virtual's trading day, for the hold panel: the drawdown limit holds its bot until you clear it.
-async fn virtual_day(link: api::recon::DeskLink) {
+/// A message on `reset` puts the hold back, so each browser of a run finds it.
+async fn virtual_day(
+    link: api::recon::DeskLink,
+    mut reset: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
+) {
     use api::recon::{Ask, DeskState};
     let mut asks = link.listen();
-    let mut state = DeskState {
+    let seeded = DeskState {
         running: true,
         holds: vec!["DRAWDOWN".into()],
         ..DeskState::default()
     };
+    let mut state = seeded.clone();
     link.publish(state.clone());
-    while let Ok(ask) = asks.recv().await {
-        if let Ask::ClearHold { trigger, .. } = ask {
-            state.holds.retain(|h| *h != trigger);
+    loop {
+        tokio::select! {
+            ask = asks.recv() => match ask {
+                Ok(Ask::ClearHold { trigger, .. }) => state.holds.retain(|h| *h != trigger),
+                Ok(_) => {}
+                Err(_) => return,
+            },
+            Some(done) = reset.recv() => {
+                state = seeded.clone();
+                link.publish(state.clone());
+                let _ = done.send(());
+                continue;
+            }
         }
         link.publish(state.clone());
     }
@@ -778,8 +811,13 @@ async fn main() {
             m.universe.iter().map(|e| e.entry_id).collect(),
         )
     };
+    // The reconciliation screen's books, as seeded, for the same reason.
+    let seeded_recon = backend.0.lock().unwrap().recon.clone();
     let scanner = backend.clone();
     let promotions = backend.clone();
+    let desks = backend.clone();
+    let (paper_reset, paper_resets) = tokio::sync::mpsc::unbounded_channel();
+    let (virtual_reset, virtual_resets) = tokio::sync::mpsc::unbounded_channel();
     let config = |port: u16| Config {
         allowed_hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")],
         ui_dir: Some(ui.clone()),
@@ -855,8 +893,12 @@ async fn main() {
     tokio::spawn(api::backups::run(guarded.clone()));
     tokio::spawn(api::backups::run_monitor(guarded.clone()));
     tokio::spawn(api::arming::run(guarded.clone(), api::arming::LOOK_EVERY));
-    tokio::spawn(paper_day(guarded.desks.paper.clone(), backend.clone()));
-    tokio::spawn(virtual_day(guarded.desks.simulated.clone()));
+    tokio::spawn(paper_day(
+        guarded.desks.paper.clone(),
+        backend.clone(),
+        paper_resets,
+    ));
+    tokio::spawn(virtual_day(guarded.desks.simulated.clone(), virtual_resets));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),
@@ -923,6 +965,21 @@ async fn main() {
                 let mut m = promotions.0.lock().unwrap();
                 m.promotion_bots.retain(|(env, _)| *env == Env::Virtual);
                 m.promotions.clear();
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            // Virtual's hold and Paper's difference back as seeded, with the checks and the shares marked as yours
+            // gone, so each browser can clear and settle them again.
+            "/desks/reset",
+            axum::routing::post(move || async move {
+                desks.0.lock().unwrap().recon = seeded_recon.clone();
+                for reset in [&paper_reset, &virtual_reset] {
+                    let (done, published) = tokio::sync::oneshot::channel();
+                    if reset.send(done).is_err() || published.await.is_err() {
+                        return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                    }
+                }
                 axum::http::StatusCode::NO_CONTENT
             }),
         )
