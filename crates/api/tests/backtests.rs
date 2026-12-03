@@ -470,6 +470,22 @@ async fn a_request_that_cannot_run_is_refused_with_its_reason() {
     let w = world().await;
     let days = run_dates();
     let good = || request(&["AAPL"], days[0], days[4]);
+    // A stock listed only in Toronto, in CAD: the platform trades US stocks.
+    w.b.0
+        .lock()
+        .unwrap()
+        .stocks
+        .push(api::backend::StoredStock {
+            stock: api::types::Stock {
+                instrument_id: Uuid::from_u128(0xCAD),
+                symbol: "SHOP".into(),
+                exchange: "TSX".into(),
+                currency: "CAD".into(),
+                name: None,
+            },
+            sec_type: "STK".into(),
+            active: true,
+        });
     let today = api::review::session_date(Utc::now());
     let cases: Vec<(&str, Value, &str)> = vec![
         (
@@ -647,6 +663,15 @@ async fn a_request_that_cannot_run_is_refused_with_its_reason() {
                 b
             },
             "range_minutes = 500 is outside ORB's range",
+        ),
+        (
+            "listed in CAD only",
+            {
+                let mut b = good();
+                b["stocks"][0]["symbol"] = json!("SHOP");
+                b
+            },
+            "SHOP isn't a US stock in the stock list",
         ),
         (
             "not listed",

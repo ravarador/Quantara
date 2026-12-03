@@ -124,6 +124,10 @@ test('stocks are added up to the most a run takes, each with its own strategy an
   type(/^range_minutes/, '10', stocks[1]!)
   type('Strategy', 'BREAKOUT_SWING', stocks[1]!)
   expect(within(stocks[1]!).queryByLabelText(/^range_minutes/)).toBeNull()
+  // And it is gone, not waiting to come back when the strategy does.
+  type('Strategy', 'ORB', stocks[1]!)
+  expect((within(stocks[1]!).getByLabelText(/^range_minutes/) as HTMLInputElement).value).toBe('')
+  type('Strategy', 'BREAKOUT_SWING', stocks[1]!)
   type(/^max_days/, '3', stocks[1]!)
   fireEvent.click(within(f).getByRole('button', { name: 'Remove GONE' }))
   stocks = screen.getAllByTestId('stock')
