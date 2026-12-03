@@ -1403,6 +1403,10 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             // What IBKR has said since the last look, then the check with IBKR when one is due.
             self.desk.pump().await;
             self.after_desk();
+            // A stop IBKR hasn't confirmed within 10 seconds of its fill (ORD-5).
+            let cx = self.context();
+            self.desk.watch_stops(&cx).await;
+            self.after_desk();
             for f in self.desk.venue_mut().take_faults() {
                 self.alerts.push(format!(
                     "The shadow simulator couldn't follow an order: {f}"
@@ -2626,6 +2630,31 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                         "stop: {symbol} had no working stop; placed again at {stop}"
                     ));
                 }
+                Note::StopUnconfirmed {
+                    symbol,
+                    waited_ms,
+                    action,
+                } => {
+                    if !self.bot.triggers().contains(&Trigger::StopUnconfirmed) {
+                        self.bot.raise(Trigger::StopUnconfirmed);
+                        let e = Event::new(Actor::System, "TRIGGER_RAISED")
+                            .env(Self::HENV)
+                            .details(&json!({ "trigger": "STOP_UNCONFIRMED", "symbol": symbol.as_str() }));
+                        self.record(e);
+                    }
+                    let e = Event::new(Actor::System, "STOP_UNCONFIRMED")
+                        .env(Self::HENV)
+                        .details(&json!({
+                            "symbol": symbol.as_str(),
+                            "waited_ms": waited_ms,
+                            "action": action.code(),
+                        }));
+                    self.record(e);
+                    self.alerts.push(format!(
+                        "stop: IBKR didn't confirm {symbol}'s stop within 10 seconds; {}. Entries are halted: check the stop in the IBKR app, then clear the hold on the Overview page.",
+                        stop_check_words(*action)
+                    ));
+                }
                 Note::StopFailed { symbol, why } => {
                     let e = Event::new(Actor::System, "STOP_FAILED_EXIT")
                         .env(Self::HENV)
@@ -2975,5 +3004,24 @@ fn correction(r: &Rejection) -> String {
         Rejection::Schema(m) => format!(
             "Your answer was rejected and nothing was applied: it does not match the schema ({m}). Send the complete answer again."
         ),
+    }
+}
+
+/// What the desk did about a stop IBKR hadn't confirmed, in words for the alert.
+fn stop_check_words(a: crate::desk::StopCheck) -> &'static str {
+    use crate::desk::StopCheck as C;
+    match a {
+        C::AlreadyProtected => "IBKR holds it working, so only its report was late",
+        C::NothingToProtect => "it has already sold",
+        C::NewStop => "IBKR didn't have it working, so one new stop went",
+        C::NewStopRefused => {
+            "IBKR didn't have it working, and another sell there could sell the same shares, so no new stop went and the position has no stop"
+        }
+        C::Exit => {
+            "IBKR didn't have it working and the bid was at or below the stop, so the position is exiting"
+        }
+        C::CancelThenWait => {
+            "IBKR's answer couldn't be read, so the stop is cancelled and a new one goes once IBKR says it has ended"
+        }
     }
 }

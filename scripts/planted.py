@@ -396,6 +396,9 @@ CP_API_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "cash_plan
 CP_UI_TEST = [NPM, "--prefix", "ui", "test", "--silent", "--", "src/components/CashPlan.test.tsx"]
 
 # The Live day (built ahead of B80).
+SC_DESK = "crates/engine/src/desk.rs"
+SC_ENGINE = "crates/engine/src/engine.rs"
+SC_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "stop_confirm", "--test", "paper_day", "--test", "paper_desk"]
 HOLD_BOT = "crates/engine/src/bot.rs"
 HOLD_ENGINE = "crates/engine/src/engine.rs"
 HOLD_DRIVER = "crates/engine/src/driver.rs"
@@ -2642,6 +2645,23 @@ CASES = {
         case("CA4 Live's amount saved as Paper's", [(CP_API, '        Env::Live => Ok((Env::Live, "LIVE")),', '        Env::Live => Ok((Env::Live, "PAPER")),')], CP_API_TEST),
         case("CU1 cents accepted on the page", [(CP_UI, "  if (!/^\\d+$/.test(t))", "  if (!/^\\d+(\\.\\d+)?$/.test(t))")], CP_UI_TEST),
         case("CU2 more than ten million accepted on the page", [(CP_UI, "  if (Number(t) > MAX_USD)", "  if (Number(t) > MAX_USD * 10)")], CP_UI_TEST),
+    ],
+    "stop-confirm": [
+        case("SC1 the clock never starts at the fill", [(SC_DESK, "                if V::BROKER\n                    && let Some(leg) = st.stop\n                {", "                if false\n                    && let Some(leg) = st.stop\n                {")], SC_TEST),
+        case("SC2 a new stop never watched", [(SC_DESK, "                if V::BROKER && self.ledger.position(s).is_some() {", "                if false && self.ledger.position(s).is_some() {")], SC_TEST),
+        case("SC3 a working report never confirms", [(SC_DESK, "            BrokerStatus::Working => self.stop_watch.status(&key, reconcile::Status::Working),", "            BrokerStatus::Working => {}")], SC_TEST),
+        case("SC4 the desk's own cancels still waited for", [(SC_DESK, "            BrokerStatus::Cancelled if self.cancels.contains(&intent) => {", "            BrokerStatus::Cancelled if false => {")], SC_TEST),
+        case("SC5 the desk's cancels never remembered", [(SC_DESK, "        self.cancels.insert(id);", "        let _ = &self.cancels;")], SC_TEST),
+        case("SC6 IBKR's own cancel taken as the desk's", [(SC_DESK, "            BrokerStatus::Cancelled if self.cancels.contains(&intent) => {", "            BrokerStatus::Cancelled if true => {")], SC_TEST),
+        case("SC7 the stops never looked at", [(SC_ENGINE, "            self.desk.watch_stops(&cx).await;", "            let _ = &cx;")], SC_TEST),
+        case("SC8 an unreadable answer taken as readable", [(SC_DESK, "            snapshot_ok: snapshot.is_some(),", "            snapshot_ok: true,")], SC_TEST),
+        case("SC9 a late report checked again and again", [(SC_DESK, "                self.stop_watch.status(&key, reconcile::Status::Working);\n                StopCheck::AlreadyProtected", "                self.stop_watch.entry_filled(&key, s.as_str(), 0);\n                StopCheck::AlreadyProtected")], SC_TEST),
+        case("SC10 the take-profit counted as a second sell", [(SC_DESK, "                            .filter(|b| Some(&b.order_ref) != target.as_ref() && b.order_ref != key)", "                            .filter(|b| b.order_ref != key)")], SC_TEST),
+        case("SC11 a new stop beside another sell", [(SC_DESK, "                if !crate::protect::may_sell(held, &others, s.as_str(), held) {", "                if false && !crate::protect::may_sell(held, &others, s.as_str(), held) {")], SC_TEST),
+        case("SC12 a lost stop with the bid at it gets a new stop", [(SC_DESK, "        let regular_hours = cx.now >= cx.open && cx.now < cx.close;", "        let regular_hours = false && cx.now >= cx.open;")], SC_TEST),
+        case("SC13 the replacement after a cancel never goes", [(SC_DESK, "                    leg.replace = Some((leg.qty, leg.price));", "                    let _ = leg;")], SC_TEST),
+        case("SC14 the account keeps trading", [(SC_ENGINE, "                        self.bot.raise(Trigger::StopUnconfirmed);", "                        let _ = Trigger::StopUnconfirmed;")], SC_TEST),
+        case("SC15 no audit row", [(SC_ENGINE, "                    let e = Event::new(Actor::System, \"STOP_UNCONFIRMED\")", "                    let e = Event::new(Actor::System, \"STOP_CHECKED\")")], SC_TEST),
     ],
     "holds": [
         case("HE1 the panel owns the halt too", [(HOLD_BOT, "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault", "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault | Trigger::Halt")], HOLD_ENGINE_TEST),

@@ -1352,3 +1352,59 @@ async fn a_cleared_order_block_stays_cleared_only_once_your_order_is_gone() {
         cleared[0]
     );
 }
+
+/// ORD-5 through the engine: IBKR holds the 9:44 entry's stop but never reports it. At the next tick past 10
+/// seconds the account's entries halt with STOP_UNCONFIRMED, the desk finds the stop working and sends nothing, you
+/// are told, and the hold panel's clear runs the bot again. The stop still sells at 10:21.
+#[tokio::test]
+async fn a_stop_ibkr_never_reported_halts_the_entries_until_you_clear_it() {
+    let mut day = Day::start().await;
+    day.w.ibkr.with(|b| b.quiet_stops = 1);
+    day.through(9, 46).await;
+    assert_eq!(
+        day.held(),
+        Decimal::from(133),
+        "{:?}",
+        day.w.engine.journal()
+    );
+    let e = &mut day.w.engine;
+    assert!(e.bot().triggers().contains(&Trigger::StopUnconfirmed));
+    assert_eq!(e.bot().state(), State::Suspended);
+    let rows: Vec<serde_json::Value> = e
+        .audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.action == "STOP_UNCONFIRMED")
+        .map(|r| serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["symbol"], "AAPL");
+    assert_eq!(rows[0]["action"], "ALREADY_PROTECTED");
+    assert!(rows[0]["waited_ms"].as_u64().unwrap() >= 10_000);
+    assert!(
+        e.alerts().iter().any(
+            |a| a.contains("IBKR didn't confirm AAPL's stop within 10 seconds")
+                && a.contains("only its report was late")
+        ),
+        "{:?}",
+        e.alerts()
+    );
+    assert_eq!(day.w.ibkr.with(|b| b.orders.len()), 3, "nothing more went");
+
+    // You check the stop in the IBKR app and clear the hold.
+    let (t, mono) = (day.w.now(), day.w.mono);
+    day.w
+        .engine
+        .clear_hold(Trigger::StopUnconfirmed, "ravni", t, mono)
+        .await
+        .unwrap();
+    assert_eq!(day.w.engine.bot().state(), State::Running);
+    day.through(10, 30).await;
+    assert_eq!(day.held(), Decimal::ZERO, "the stop sold");
+    let stopped = &day.w.engine.desk().ledger().trades()[0];
+    assert_eq!(
+        stopped.closed.as_ref().unwrap().reason,
+        execution::ledger::ExitReason::Stop
+    );
+    assert_eq!(day.w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+}
