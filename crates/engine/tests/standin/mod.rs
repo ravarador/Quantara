@@ -12,6 +12,8 @@
 #[path = "../../../broker-ibkr/tests/support/mod.rs"]
 pub mod support;
 
+pub mod desk;
+
 use broker_ibkr::connect::Hello;
 use broker_ibkr::gateway::{Gateway, GatewayError, LedgerRow, Update};
 use ibapi::accounts::Position;
@@ -84,6 +86,10 @@ pub struct Book {
     pub cancel_calls: Vec<i32>,
     /// The currency IBKR reports commissions in, when it isn't USD.
     pub commission_currency: Option<String>,
+    /// A fill's commission report isn't pushed with the fill but kept in `late`, until
+    /// [`Ibkr::send_late_commissions`]: at IBKR it can come seconds after its fill.
+    pub hold_commissions: bool,
+    pub late: Vec<CommissionReport>,
 }
 
 pub struct Ibkr {
@@ -173,7 +179,11 @@ impl Ibkr {
             }
             let (parent, now) = (held.order.parent_id, held.status.clone());
             b.push(Update::Fill(e));
-            b.push(Update::Commission(c));
+            if b.hold_commissions {
+                b.late.push(c);
+            } else {
+                b.push(Update::Commission(c));
+            }
             b.push(Update::Status(status(order_id, now)));
             if done && parent != 0 && !b.keeps_siblings {
                 // One child filled: IBKR cancels the other.
@@ -188,6 +198,15 @@ impl Ibkr {
                 }
             }
             Some(exec_id)
+        })
+    }
+
+    /// The commission reports held back so far arrive now.
+    pub fn send_late_commissions(&self) {
+        self.with(|b| {
+            for c in std::mem::take(&mut b.late) {
+                b.push(Update::Commission(c));
+            }
         })
     }
 

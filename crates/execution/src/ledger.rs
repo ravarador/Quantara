@@ -1362,8 +1362,63 @@ impl Ledger<Virtual> {
     }
 }
 
+/// One thing that happened to a broker account, as [`Ledger::replay_broker`] does it again.
+// Read once at a start and replayed at once: boxing the fill would buy nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerPast {
+    /// A BROKER_SYNC row.
+    Sync {
+        currency: Currency,
+        amount: Decimal,
+        note: String,
+        at: DateTime<Utc>,
+    },
+    /// An execution as it was first recorded: with the commission it came with, which from a broker is none.
+    Fill(Fill),
+    /// The commission that came for an execution afterwards.
+    Commission {
+        exec_id: String,
+        usd: Decimal,
+        at: DateTime<Utc>,
+    },
+}
+
 /// Paper and Live: the broker is the truth (Doc 2), so reconciliation can write a BROKER_SYNC row.
 impl<E: BrokerEnv> Ledger<E> {
+    /// A ledger made by doing a broker account's history again, oldest first, as a start does with the rows the
+    /// database kept. The same history gives the same cash rows in the same order and the same positions. As
+    /// with [`Ledger::replay`], no money is reserved and a trade's lowest and highest prices come from its fills.
+    pub fn replay_broker(
+        past: impl IntoIterator<Item = BrokerPast>,
+    ) -> Result<Ledger<E>, LedgerError> {
+        let mut l = Ledger::new();
+        for p in past {
+            match p {
+                BrokerPast::Sync {
+                    currency,
+                    amount,
+                    note,
+                    at,
+                } => l.broker_sync(currency, amount, &note, at)?,
+                BrokerPast::Fill(f) => {
+                    let id = f.exec_id.clone();
+                    if !l.record_fill(f)? {
+                        return Err(LedgerError::Rule(format!("execution {id} is there twice")));
+                    }
+                }
+                BrokerPast::Commission { exec_id, usd, at } => {
+                    if !l.record_commission(&exec_id, usd, at)? {
+                        return Err(LedgerError::Rule(format!(
+                            "execution {exec_id} has its commission twice"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(l)
+    }
+
     pub fn broker_sync(
         &mut self,
         currency: Currency,

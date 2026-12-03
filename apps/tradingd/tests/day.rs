@@ -569,6 +569,7 @@ impl DayStore for Memory {
                     execution: c.execution,
                     fx: c.fx,
                     corporate_action: c.corporate_action,
+                    note: c.note.clone(),
                     at: c.at,
                 });
             }

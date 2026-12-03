@@ -5,19 +5,24 @@
 //! The engine numbers its intents, fills and ledger rows from 1 at every start, so each row's id is made from the
 //! run and that number: the same row gets the same id however often it is saved, and two runs never share one.
 //!
+//! A Paper account's books go the same way, with what a broker makes different: an order's id is its reference at
+//! IBKR and is saved as it is, a fill is known by IBKR's own id for it, and its commission comes in a later step
+//! than the fill ([`rows::Step::commissions`]). [`rebuild_broker`] makes its ledger again at a start.
+//!
 //! At a start, [`rebuild`] makes the account's ledger again from the rows the database kept, and checks it against
 //! them row by row. The engine carries on from it ([`Books::resumed`]), and the fills and trades it took back keep
 //! the ids they have in the database.
 
 use chrono::{DateTime, Utc};
 use chrono_tz::America::New_York;
-use domain::{BotId, Currency, IntentId, Side, Symbol, Virtual};
-use engine::desk::Booked;
+use domain::{BotId, BrokerEnv, Currency, EnvKind, IntentId, Side, Symbol, Virtual};
+use engine::desk::{Booked, Desk};
 use engine::engine::{Advisor, Engine};
 use engine::snapshot::CALC_VERSION;
+use engine::venue::Venue;
 use execution::ledger::{
-    EntryContext, EntryKind, ExitReason, Fill, FxConversion, FxReason, Ledger, Link, Past,
-    RateSource, Trade, Why, round4,
+    BrokerPast, EntryContext, EntryKind, ExitReason, Fill, FxConversion, FxReason, Ledger, Link,
+    Past, RateSource, Trade, Why, round4,
 };
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -36,8 +41,12 @@ pub struct Books {
     conversions: usize,
     cash: usize,
     snapshots: usize,
-    /// Per trade: how many executions it had and whether it was closed, when it was last saved.
-    trades: Vec<(usize, bool)>,
+    /// Per trade: how many executions it had, whether it was closed and its fees, when it was last saved.
+    trades: Vec<(usize, bool, Decimal)>,
+    /// A broker account's books: see the module's notes.
+    broker: bool,
+    /// The fills saved without a commission, by their place in the ledger: a broker's comes later.
+    unpaid: BTreeSet<usize>,
     /// The engine's ids of the intents booked so far.
     sent: BTreeSet<u128>,
     /// The engine's notes for its next start, as last handed over.
@@ -67,6 +76,8 @@ impl Books {
             cash: 0,
             snapshots: 0,
             trades: Vec::new(),
+            broker: false,
+            unpaid: BTreeSet::new(),
             sent: BTreeSet::new(),
             kept: None,
             old_executions: BTreeMap::new(),
@@ -76,23 +87,53 @@ impl Books {
 
     /// The books of a run that took the account back: everything in `e`'s ledger now is in the database already,
     /// under the ids `rebuilt` found there, and only what comes after it is new.
-    pub fn resumed<A: Advisor>(
+    pub fn resumed<A: Advisor, V: Venue>(
         bot: u128,
         started: DateTime<Utc>,
         engine_version: &str,
-        e: &Engine<A>,
-        rebuilt: &Rebuilt,
+        e: &Engine<A, V>,
+        rebuilt: &Rebuilt<V::Env>,
     ) -> Books {
-        let ledger = e.desk().ledger();
+        Books::resumed_of(
+            bot,
+            started,
+            engine_version,
+            e.desk(),
+            e.snapshots().len(),
+            rebuilt,
+        )
+    }
+
+    /// [`Books::resumed`] from the engine's parts: its desk and how many day snapshots it holds.
+    pub fn resumed_of<V: Venue>(
+        bot: u128,
+        started: DateTime<Utc>,
+        engine_version: &str,
+        desk: &Desk<V>,
+        snapshots: usize,
+        rebuilt: &Rebuilt<V::Env>,
+    ) -> Books {
+        let ledger = desk.ledger();
         let mut b = Books::new(bot, started, engine_version);
+        b.broker = V::BROKER;
+        if V::BROKER {
+            // A commission can still come for a fill the run before saved without one.
+            b.unpaid = ledger
+                .executions()
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| x.commission.is_zero())
+                .map(|(i, _)| i)
+                .collect();
+        }
         b.executions = ledger.executions().len();
         b.conversions = ledger.conversions().len();
         b.cash = ledger.entries().len();
-        b.snapshots = e.snapshots().len();
+        b.snapshots = snapshots;
         b.trades = ledger
             .trades()
             .iter()
-            .map(|t| (t.executions.len(), t.closed.is_some()))
+            .map(|t| (t.executions.len(), t.closed.is_some(), t.fees_usd))
             .collect();
         b.old_executions = rebuilt.executions.clone();
         b.old_trades = rebuilt.trades.clone();
@@ -114,7 +155,12 @@ impl Books {
         u128::from_be_bytes(b)
     }
 
+    /// A broker account's order is saved under its own id: that id is the order's reference at the broker, and
+    /// the desk never makes one twice ([`engine::desk::run_ids`]).
     fn intent(&self, id: u128) -> u128 {
+        if self.broker {
+            return id;
+        }
         self.id("intent", &id.to_string())
     }
 
@@ -137,7 +183,11 @@ impl Books {
     }
 
     /// `trd.Execution.ExecRef` must be unique in Virtual for good, and the simulator counts from 1 at each start.
+    /// A broker's own id for a fill is unique already, and is the name reconciliation knows it by.
     fn exec_ref(&self, exec_id: &str) -> String {
+        if self.broker {
+            return exec_id.to_string();
+        }
         let run: String = self.run[..4].iter().map(|b| format!("{b:02x}")).collect();
         match exec_id.strip_prefix("SIM-") {
             Some(n) => format!("SIM-{run}-{n}"),
@@ -146,8 +196,19 @@ impl Books {
     }
 
     /// What the engine added since the last call. Empty when nothing was.
-    pub fn step<A: Advisor>(&mut self, e: &Engine<A>) -> rows::Step {
-        let desk = e.desk();
+    pub fn step<A: Advisor, V: Venue>(&mut self, e: &Engine<A, V>) -> rows::Step {
+        self.step_of(e.desk(), e.snapshots(), e.kept())
+    }
+
+    /// [`Books::step`] from the engine's parts: its desk, the day snapshots it has taken and its notes for the
+    /// next start.
+    pub fn step_of<V: Venue>(
+        &mut self,
+        desk: &Desk<V>,
+        snapshots: &[engine::snapshot::Snapshot],
+        kept: String,
+    ) -> rows::Step {
+        self.broker = V::BROKER;
         let ledger = desk.ledger();
         let mut step = rows::Step::default();
 
@@ -172,6 +233,8 @@ impl Books {
                         event_type: v.kind.db_name(),
                         source: if v.kind.from_desk() {
                             "SYSTEM"
+                        } else if V::BROKER {
+                            "BROKER"
                         } else {
                             "SIMULATED"
                         },
@@ -198,6 +261,7 @@ impl Books {
                         strategy: i
                             .strategy
                             .map(|(c, v)| (c.to_string(), i32::try_from(v).unwrap_or(i32::MAX))),
+                        parent: i.parent.map(|p| self.intent(p.as_u128())),
                         at: i.at,
                     });
                 }
@@ -206,11 +270,32 @@ impl Books {
         self.booked = desk.booked().len();
 
         let fills = ledger.executions();
-        for x in &fills[self.executions..] {
+        // A commission that has come for a fill saved without one.
+        let paid: Vec<usize> = self
+            .unpaid
+            .iter()
+            .copied()
+            .filter(|i| fills.get(*i).is_some_and(|x| x.commission > Decimal::ZERO))
+            .collect();
+        for i in paid {
+            self.unpaid.remove(&i);
+            step.commissions.push(rows::Commission {
+                execution: self.execution(&fills[i].exec_id),
+                amount: round4(fills[i].commission),
+            });
+        }
+        for (n, x) in fills.iter().enumerate().skip(self.executions) {
             // The desk's fills always come from one of its own intents; one that didn't has no row to point at.
-            let Some(intent) = x.intent.filter(|i| self.sent.contains(&i.as_u128())) else {
+            // A broker account's order can be one an earlier run sent, whose row is there under the same id.
+            let Some(intent) = x
+                .intent
+                .filter(|i| V::BROKER || self.sent.contains(&i.as_u128()))
+            else {
                 continue;
             };
+            if V::BROKER && x.commission.is_zero() {
+                self.unpaid.insert(n);
+            }
             step.executions.push(rows::Execution {
                 id: self.execution(&x.exec_id),
                 exec_ref: self.exec_ref(&x.exec_id),
@@ -256,7 +341,10 @@ impl Books {
                 Link::Fx(id) => (None, Some(self.fx(*id)), None),
                 Link::CorporateAction(id) => (None, None, Some(*id)),
             };
-            debug_assert!(c.kind != EntryKind::BrokerSync, "Virtual has no broker");
+            debug_assert!(
+                V::BROKER || c.kind != EntryKind::BrokerSync,
+                "Virtual has no broker"
+            );
             step.cash.push(rows::Cash {
                 id: self.id("cash", &c.seq.to_string()),
                 currency: c.currency.as_str(),
@@ -272,7 +360,7 @@ impl Books {
         self.cash = ledger.entries().len();
 
         for (i, t) in ledger.trades().iter().enumerate() {
-            let now = (t.executions.len(), t.closed.is_some());
+            let now = (t.executions.len(), t.closed.is_some(), t.fees_usd);
             if self.trades.get(i) == Some(&now) {
                 continue;
             }
@@ -284,7 +372,8 @@ impl Books {
             }
         }
 
-        if filled {
+        // A late commission changes what the shares still held cost.
+        if filled || !step.commissions.is_empty() {
             let held = desk.held();
             step.positions = Some(
                 ledger
@@ -304,7 +393,7 @@ impl Books {
             );
         }
 
-        for s in &e.snapshots()[self.snapshots..] {
+        for s in &snapshots[self.snapshots..] {
             step.snapshots.push(rows::Snapshot {
                 as_of: s.as_of,
                 cash_cad: s.cash_cad,
@@ -324,9 +413,8 @@ impl Books {
                 calc_version: CALC_VERSION.to_string(),
             });
         }
-        self.snapshots = e.snapshots().len();
+        self.snapshots = snapshots.len();
 
-        let kept = e.kept();
         if self.kept.as_deref() != Some(kept.as_str()) {
             step.state = Some(kept.clone());
             self.kept = Some(kept);
@@ -369,8 +457,8 @@ impl Books {
 
 /// A Virtual account's ledger made again from the database's rows.
 #[derive(Debug, Clone)]
-pub struct Rebuilt {
-    pub ledger: Ledger<Virtual>,
+pub struct Rebuilt<E: EnvKind = Virtual> {
+    pub ledger: Ledger<E>,
     /// The engine's notes that were saved with the last step.
     pub kept: String,
     /// The database's id for each fill, by the ledger's name for it (its `ExecRef`).
@@ -544,7 +632,128 @@ pub fn rebuild(saved: &rows::Saved, bot: u128) -> Result<Rebuilt, String> {
         }
     }
     let ledger = Ledger::replay(past).map_err(|e| e.to_string())?;
+    checked(ledger, saved, kept)
+}
 
+/// The fill a BUY or SELL cash row was written for, as the ledger takes it, with `commission`.
+fn fill_of(
+    c: &rows::CashRow,
+    x: &rows::ExecutionRow,
+    trade: Option<&&rows::TradeRow>,
+    bot: u128,
+    commission: Decimal,
+) -> Result<Fill, String> {
+    // A price with more places than the table keeps, and the money that moved is what the books are made of:
+    // the price is taken from the fill's own cash row, so the replay moves exactly that money.
+    let price = if x.qty > Decimal::ZERO {
+        c.amount.abs() / x.qty
+    } else {
+        x.price
+    };
+    let side = match x.side.as_str() {
+        "BUY" => Side::Buy,
+        _ => Side::Sell,
+    };
+    let why = match side {
+        Side::Buy => Why::Entry(EntryContext {
+            strategy: trade.and_then(|t| t.strategy.clone()),
+            ai_decision: None,
+            regime: trade.and_then(|t| t.regime.clone()),
+            reason: trade.map(|t| t.entry_reason.clone()).unwrap_or_default(),
+        }),
+        Side::Sell => Why::Exit(
+            trade
+                .and_then(|t| t.exit_reason.as_deref())
+                .and_then(exit_reason)
+                .unwrap_or(ExitReason::Signal),
+        ),
+    };
+    Ok(Fill {
+        exec_id: x.exec_ref.clone(),
+        intent: Some(IntentId::from_u128(x.intent)),
+        bot: Some(BotId::from_u128(bot)),
+        symbol: Symbol::new(&x.symbol).map_err(|e| format!("{}: {e:?}", x.symbol))?,
+        side,
+        qty: x.qty,
+        price,
+        commission,
+        at: x.at,
+        session: x.at.with_timezone(&New_York).date_naive(),
+        usd_cad: x
+            .usd_cad
+            .ok_or("a fill saved without its USD.CAD rate (from an earlier version)")?,
+        why,
+    })
+}
+
+/// A broker account's ledger made again from the database's rows, each cash row in the order it was written: a
+/// balance taken from the broker, a fill, and the commission that came for a fill afterwards. The result is
+/// checked against the same rows as [`rebuild`] checks a Virtual account's. A broker account can't begin again
+/// as a Virtual one does, so on an error the caller must not trade it.
+pub fn rebuild_broker<E: BrokerEnv>(saved: &rows::Saved, bot: u128) -> Result<Rebuilt<E>, String> {
+    let kept = saved
+        .state
+        .clone()
+        .ok_or("the engine's own notes were never saved with these books")?;
+    let fills: HashMap<u128, &rows::ExecutionRow> =
+        saved.executions.iter().map(|x| (x.id, x)).collect();
+    let trades: HashMap<u128, &rows::TradeRow> = saved.trades.iter().map(|t| (t.id, t)).collect();
+    let mut past = Vec::new();
+    let mut seen = BTreeSet::new();
+    for c in &saved.cash {
+        let cur = currency(&c.currency)?;
+        match c.entry_type.as_str() {
+            "BROKER_SYNC" => past.push(BrokerPast::Sync {
+                currency: cur,
+                amount: c.amount,
+                note: c.note.clone().unwrap_or_default(),
+                at: c.at,
+            }),
+            "BUY" | "SELL" => {
+                let id = c
+                    .execution
+                    .ok_or("a fill's cash row that names no execution")?;
+                if !seen.insert(id) {
+                    return Err("an execution with two cash rows of its own".into());
+                }
+                let x = fills
+                    .get(&id)
+                    .ok_or("a cash row whose execution isn't there")?;
+                let trade = x.trade.and_then(|t| trades.get(&t));
+                past.push(BrokerPast::Fill(fill_of(c, x, trade, bot, Decimal::ZERO)?));
+            }
+            "COMMISSION" => {
+                let id = c
+                    .execution
+                    .ok_or("a commission's cash row that names no execution")?;
+                let x = fills
+                    .get(&id)
+                    .ok_or("a cash row whose execution isn't there")?;
+                past.push(BrokerPast::Commission {
+                    exec_id: x.exec_ref.clone(),
+                    usd: -c.amount,
+                    at: c.at,
+                });
+            }
+            other => {
+                return Err(format!(
+                    "the books hold a {other} row, which a start can't do again"
+                ));
+            }
+        }
+    }
+    let ledger = Ledger::<E>::replay_broker(past).map_err(|e| e.to_string())?;
+    checked(ledger, saved, kept)
+}
+
+/// The replay against the rows it was made from, and the ids those rows have in the database.
+fn checked<E: EnvKind>(
+    ledger: Ledger<E>,
+    saved: &rows::Saved,
+    kept: String,
+) -> Result<Rebuilt<E>, String> {
+    let fills: HashMap<u128, &rows::ExecutionRow> =
+        saved.executions.iter().map(|x| (x.id, x)).collect();
     // The replay against the rows it was made from.
     if ledger.entries().len() != saved.cash.len() {
         return Err(format!(

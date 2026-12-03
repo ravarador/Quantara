@@ -454,6 +454,7 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
                 stop: stop.map(d),
                 tif,
                 strategy: Some(("ORB".into(), 1)),
+                parent: None,
                 at,
             }
         };
