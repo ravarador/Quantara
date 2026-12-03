@@ -213,6 +213,36 @@ impl Ibkr {
 }
 
 impl Book {
+    /// A sell limit someone placed in TWS: working, with none of our references.
+    pub fn by_hand(&mut self, order_id: i32, symbol: &str, shares: f64, limit: f64) {
+        let template = self.orders.values().next().cloned();
+        let mut contract = template
+            .as_ref()
+            .map(|o| o.contract.clone())
+            .unwrap_or_else(|| Contract::stock(symbol).build());
+        contract.symbol = ibapi::contracts::Symbol::from(symbol);
+        let order = Order {
+            order_id,
+            action: Action::Sell,
+            order_type: "LMT".into(),
+            total_quantity: shares,
+            limit_price: Some(limit),
+            account: PAPER_ACCOUNT.to_string(),
+            transmit: true,
+            ..Order::default()
+        };
+        self.orders.insert(
+            order_id,
+            Held {
+                contract,
+                order,
+                transmitted: true,
+                status: K::Submitted,
+                filled: 0.0,
+            },
+        );
+    }
+
     pub fn push(&mut self, u: Update) {
         if self.hearing
             && let Some(tx) = &self.stream

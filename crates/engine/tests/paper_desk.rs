@@ -15,16 +15,18 @@ use domain::{
     AccountId, Bar, BotId, Currency, Horizon, IntentId, Paper, PositionView, PriceLabel, Purpose,
     Quote, Signal, Symbol,
 };
-use engine::desk::{Booked, Context, Desk, Note, OrderEventKind};
+use engine::desk::{Block, Booked, Context, Desk, Note, OrderEventKind};
+use engine::reconciler::{self, Action, Books, Outcome, Reconciler, Round, Why};
 use engine::runner::Step;
 use engine::venue::BrokerVenue;
 use execution::ledger::{ExitReason, Ledger};
 use ibapi::orders::OrderStatusKind as K;
+use ports::ExecutionAdapter;
 use risk::Limits;
 use rust_decimal::Decimal;
 use standin::support::PAPER_ACCOUNT;
 use standin::{Ibkr, START_USD, dec};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -95,6 +97,7 @@ struct World {
     desk: PaperDesk,
     now: DateTime<Utc>,
     notes: Vec<Note>,
+    reconciler: Reconciler,
 }
 
 impl World {
@@ -152,6 +155,7 @@ impl World {
             desk,
             now: at(0),
             notes: Vec::new(),
+            reconciler: Reconciler::new(),
         }
     }
 
@@ -185,16 +189,57 @@ impl World {
     /// Lets the adapter take everything IBKR pushed so far, and the desk everything the adapter then said. The
     /// two farm codes change nothing about orders: when the second one shows, all before it was taken.
     async fn sync(&mut self) {
-        let mut h = self.adapter.health();
-        for (code, up) in [(2103, false), (2104, true)] {
-            self.ibkr.code(code, None);
-            tokio::time::timeout(Duration::from_secs(5), h.wait_for(|h| h.data_farm_up == up))
-                .await
-                .expect("the adapter took the updates")
-                .unwrap();
+        if self.ibkr.with(|b| b.hearing) {
+            let mut h = self.adapter.health();
+            for (code, up) in [(2103, false), (2104, true)] {
+                self.ibkr.code(code, None);
+                tokio::time::timeout(Duration::from_secs(5), h.wait_for(|h| h.data_farm_up == up))
+                    .await
+                    .expect("the adapter took the updates")
+                    .unwrap();
+            }
         }
         self.desk.pump().await;
         self.notes.extend(self.desk.take_notes());
+    }
+
+    /// One reconciliation, as the engine runs it: IBKR is read through the adapter and judged against the desk's
+    /// books, and the desk carries out what the check asks. Returns the round and what the desk couldn't do.
+    async fn check(&mut self, why: Why) -> (Round, Vec<String>) {
+        let seen = reconciler::look(&self.adapter).await;
+        let intents = self.desk.open_intents();
+        let ledger = self.desk.reconcile_ledger(&BTreeMap::new());
+        let round = self.reconciler.judge(
+            why,
+            true,
+            &Books {
+                intents: &intents,
+                ledger: &ledger,
+                ledger_usd: self.desk.ledger().cash(Currency::Usd),
+                reserved_usd: self.desk.ledger().reserved_usd(),
+                filled_since: &HashSet::new(),
+                cash_moved_since: false,
+            },
+            &seen,
+            seen.cash.map_or(0, |c| c.at_ms),
+        );
+        let fills = ExecutionAdapter::executions(&*self.adapter).await.unwrap();
+        let commissions = self.adapter.commissions().await.unwrap();
+        let cx = self.cx();
+        let failed = self
+            .desk
+            .apply_all(&round.actions, &fills, &commissions, &cx)
+            .await;
+        self.sync().await;
+        (round, failed)
+    }
+
+    /// IBKR does something while the adapter isn't listening: what it pushes then is lost for good.
+    fn unheard<T>(&self, f: impl FnOnce(&Ibkr) -> T) -> T {
+        self.ibkr.with(|b| b.hearing = false);
+        let r = f(&self.ibkr);
+        self.ibkr.with(|b| b.hearing = true);
+        r
     }
 
     /// The bar that started a minute ago closes at `close`, with a quote a cent either side of it.
@@ -855,5 +900,246 @@ async fn the_shadow_simulator_follows_each_order_and_keeps_what_ibkr_did_beside_
     assert!(predicted.avg_price >= d("100.43"), "{predicted:?}");
     // The stop was cancelled at IBKR with nothing sold.
     assert_eq!(by_intent[&stop_i].actual, None);
+    w.finish(0);
+}
+
+// ---- The reconciliation's side of the desk (Doc 8, 8.8) ---------------------------------------------------------
+
+#[tokio::test]
+async fn a_quiet_check_asks_nothing_of_the_desk() {
+    let (mut w, _) = World::entered(Some("102"), vec![]).await;
+    let (round, failed) = w.check(Why::Periodic).await;
+    assert_eq!(round.outcome, Outcome::Ok, "{:?}", round.differences);
+    assert_eq!(round.actions, vec![]);
+    assert_eq!(failed, Vec::<String>::new());
+    // The desk's open orders are the two children, both confirmed, each tied to its entry.
+    let [entry, target, stop] = w.bracket();
+    let open = w.desk.open_intents();
+    let entry_id = w.intent(entry).to_string();
+    let mut ids: Vec<String> = open.iter().map(|i| i.intent_id.clone()).collect();
+    ids.sort();
+    let mut want = vec![w.intent(target).to_string(), w.intent(stop).to_string()];
+    want.sort();
+    assert_eq!(ids, want);
+    for i in &open {
+        assert_eq!(i.state, engine::reconcile::Saved::Working);
+        assert_eq!(i.parent.as_deref(), Some(entry_id.as_str()));
+        assert_eq!(i.protective_stop, i.intent_id == w.intent(stop).to_string());
+    }
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn a_fill_the_desk_never_heard_of_is_booked_by_the_next_check_with_its_commission() {
+    let mut w = World::new(vec![(0, enter("99", Some("102")))]).await;
+    w.minute("100").await;
+    let [entry, target, stop] = w.bracket();
+    let qty = w.at_ibkr(entry).3;
+    // The entry fills while the link is down for a moment: the fill, its commission and the status are lost.
+    w.unheard(|ibkr| ibkr.fill(entry, qty))
+        .expect("IBKR fills it");
+    w.sync().await;
+    assert_eq!(w.held(), Decimal::ZERO, "the desk heard nothing");
+    let (round, failed) = w.check(Why::Reconnect).await;
+    assert_eq!(failed, Vec::<String>::new());
+    assert!(
+        round
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::RecordFill { .. })),
+        "{:?}",
+        round.actions
+    );
+    assert_eq!(w.held(), dec(qty));
+    assert!(w.desk.ledger().reserved_usd().is_zero());
+    assert_eq!(w.desk.ledger().trades()[0].fees_usd, Decimal::ONE);
+    assert!(
+        w.notes
+            .iter()
+            .any(|n| matches!(n, Note::Protected { qty: q, .. } if *q == dec(qty))),
+        "{:?}",
+        w.notes
+    );
+    assert_eq!(
+        w.events(w.intent(entry)).last(),
+        Some(&OrderEventKind::Filled)
+    );
+    // The children are as they went: nothing was placed again.
+    assert_eq!(w.ibkr.with(|b| b.orders.len()), 3);
+    assert_eq!((w.at_ibkr(target).3, w.at_ibkr(stop).3), (qty, qty));
+    // The check after it finds nothing left to do.
+    let (round, failed) = w.check(Why::Periodic).await;
+    assert_eq!((round.actions, failed), (vec![], vec![]));
+    assert_eq!(round.outcome, Outcome::Ok, "{:?}", round.differences);
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn a_stop_ibkr_lost_is_placed_again_by_the_check() {
+    let (mut w, qty) = World::entered(Some("102"), vec![]).await;
+    let [_, _, stop] = w.bracket();
+    w.unheard(|ibkr| ibkr.with(|b| b.end(stop)));
+    w.sync().await;
+    let (round, failed) = w.check(Why::Periodic).await;
+    assert_eq!(failed, Vec::<String>::new());
+    assert!(
+        round.actions.contains(&Action::PlaceStop {
+            symbol: "AAPL".into()
+        }),
+        "{:?}",
+        round.actions
+    );
+    let ids: Vec<i32> = w.ibkr.with(|b| b.orders.keys().copied().collect());
+    assert_eq!(ids.len(), 4, "a new stop: {ids:?}");
+    assert_eq!(
+        w.at_ibkr(ids[3]),
+        (
+            "STP".into(),
+            None,
+            Some(99.0),
+            w.at_ibkr(ids[3]).3,
+            K::PreSubmitted
+        )
+    );
+    assert_eq!(dec(w.at_ibkr(ids[3]).3), qty);
+    assert!(
+        w.notes
+            .iter()
+            .any(|n| matches!(n, Note::StopPlacedAgain { stop, .. } if *stop == d("99"))),
+        "{:?}",
+        w.notes
+    );
+    // The new stop is the desk's own order: when it sells, the desk cancels the take-profit itself.
+    w.fill(ids[3], w.at_ibkr(ids[3]).3, None).await;
+    assert_eq!(w.held(), Decimal::ZERO);
+    let [_, target, _] = w.bracket();
+    assert_eq!(w.at_ibkr(target).4, K::Cancelled);
+    // With the position sold, and the take-profit's cancel heard, a check finds the books and IBKR agree.
+    w.sync().await;
+    let (round, failed) = w.check(Why::Periodic).await;
+    assert_eq!((round.actions, failed), (vec![], vec![]));
+    assert_eq!(round.outcome, Outcome::Ok, "{:?}", round.differences);
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn a_bracket_ibkr_never_received_is_marked_never_sent_and_frees_its_money() {
+    let mut w = World::new(vec![(0, enter("99", Some("102")))]).await;
+    // The bracket leaves, the adapter hears no confirmation, and IBKR turns out never to have had it.
+    w.ibkr.with(|b| b.hearing = false);
+    w.minute("100").await;
+    assert!(!w.desk.ledger().reserved_usd().is_zero());
+    w.ibkr.with(|b| {
+        b.orders.clear();
+        b.hearing = true;
+    });
+    let (round, failed) = w.check(Why::Startup).await;
+    assert_eq!(failed, Vec::<String>::new());
+    let never: Vec<&Action> = round
+        .actions
+        .iter()
+        .filter(|a| matches!(a, Action::MarkNeverSent { .. }))
+        .collect();
+    assert_eq!(never.len(), 3, "{:?}", round.actions);
+    assert!(w.desk.ledger().reserved_usd().is_zero());
+    assert!(w.desk.held().is_empty());
+    // Each order's history ends refused, and the desk keeps the three known in case they turn up.
+    let open = w.desk.open_intents();
+    assert_eq!(open.len(), 3);
+    for i in &open {
+        assert_eq!(i.state, engine::reconcile::Saved::NeverSent);
+        let id = IntentId::parse(&i.intent_id).unwrap();
+        assert_eq!(w.events(id).last(), Some(&OrderEventKind::Rejected));
+    }
+    // Marked once: the next check has nothing to do.
+    let (round, _) = w.check(Why::Periodic).await;
+    assert_eq!(round.actions, vec![]);
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn an_order_placed_by_hand_blocks_that_stocks_entries() {
+    let mut w = World::new(vec![(1, enter("99", Some("102")))]).await;
+    w.minute("100").await;
+    assert!(w.ibkr.with(|b| b.orders.is_empty()));
+    // Someone places a sell for AAPL in TWS, with no reference of ours.
+    w.ibkr.with(|b| b.by_hand(900, "AAPL", 5.0, 150.0));
+    let (round, failed) = w.check(Why::Periodic).await;
+    assert_eq!(failed, Vec::<String>::new());
+    assert!(
+        round
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::BlockStock { symbol, order_id: 900 } if symbol == "AAPL")),
+        "{:?}",
+        round.actions
+    );
+    assert!(w.desk.blocks(&aapl()).contains(&Block::ForeignOrder));
+    // The strategy's entry at the next bar is refused.
+    w.minute("100").await;
+    assert_eq!(
+        w.ibkr.with(|b| b.orders.len()),
+        1,
+        "only the order placed by hand"
+    );
+    assert!(
+        w.notes.iter().any(|n| matches!(n, Note::Rejected { .. })),
+        "{:?}",
+        w.notes
+    );
+    assert!(!w.notes.iter().any(|n| matches!(n, Note::Entered { .. })));
+    w.desk.ledger().check().unwrap();
+}
+
+#[tokio::test]
+async fn stops_larger_than_the_shares_held_are_cut_in_place() {
+    let mut w = World::new(vec![(0, enter("99", Some("102")))]).await;
+    w.minute("100").await;
+    let [entry, target, stop] = w.bracket();
+    w.fill(entry, 40.0, None).await;
+    let whole = w.at_ibkr(stop).3;
+    assert!(whole > 40.0);
+    let cx = w.cx();
+    let cut = Action::CutStop {
+        symbol: "AAPL".into(),
+    };
+    w.desk.apply(&cut, &[], &cx).await.unwrap();
+    w.sync().await;
+    assert_eq!((w.at_ibkr(target).3, w.at_ibkr(stop).3), (40.0, 40.0));
+    assert_eq!(w.ibkr.with(|b| b.orders.len()), 3);
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn what_the_desk_cant_do_for_a_check_comes_back_as_a_line_for_you() {
+    let (mut w, _) = World::entered(Some("102"), vec![]).await;
+    let cx = w.cx();
+    let actions = [
+        Action::ReplaceFill {
+            old: "0000e0d5.00000001.01.01".into(),
+            new: "0000e0d5.00000001.01.02".into(),
+        },
+        Action::RecordFill {
+            exec_id: "nobody.knows.01.01".into(),
+        },
+        Action::Confirm {
+            intent: "not an id".into(),
+        },
+    ];
+    let failed = w.desk.apply_all(&actions, &[], &[], &cx).await;
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(
+        failed[0].contains("IBKR no longer lists the fill nobody.knows.01.01"),
+        "{failed:?}"
+    );
+    assert!(
+        failed[1].contains("a correction isn't booked yet"),
+        "{failed:?}"
+    );
+    assert!(
+        failed[2].contains("not one of the desk's order ids"),
+        "{failed:?}"
+    );
+    w.sync().await;
     w.finish(0);
 }
