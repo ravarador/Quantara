@@ -302,6 +302,8 @@ impl<E: EnvKind, A: ExecutionAdapter<E>, O: Outbox<E>, F: Faults> AccountActor<E
                     let _ = self.set_state(intent, IntentState::Cancelled).await;
                 }
             }
+            // Positions and intent states don't depend on what a fill cost: the ledger books it (B62).
+            BrokerEvent::Commission(_) => {}
         }
     }
 

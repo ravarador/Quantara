@@ -9,8 +9,8 @@ use ibapi::accounts::Position;
 use ibapi::config::{ApiConfig, ApiPrecautions, ApiSettings, Config};
 use ibapi::contracts::Contract;
 use ibapi::orders::{
-    Action, Execution, ExecutionData, ExecutionSide, Order, OrderData, OrderState, OrderStatus,
-    OrderStatusKind,
+    Action, CommissionReport, Execution, ExecutionData, ExecutionSide, Order, OrderData,
+    OrderState, OrderStatus, OrderStatusKind,
 };
 use std::sync::Mutex;
 
@@ -46,11 +46,16 @@ pub struct Script {
     pub completed: Vec<OrderData>,
     pub executions: Vec<ExecutionData>,
     pub positions: Vec<Position>,
+    pub commissions: Vec<CommissionReport>,
     /// Every order sent, in order.
     pub placed: Vec<(i32, Contract, Order)>,
     pub cancels: Vec<i32>,
     /// The next place fails with this.
     pub place_fails: Option<GatewayError>,
+    /// The place with this number, counting from 1 over every order sent, fails.
+    pub place_number_fails: Option<usize>,
+    /// Once this many orders were sent, the Gateway reports another login's account.
+    pub other_login_after: Option<usize>,
     /// Every list request fails while this is set.
     pub lists_fail: Option<GatewayError>,
     /// How many times the hello and the settings were read.
@@ -112,7 +117,11 @@ impl Gateway for ScriptedGateway {
     async fn hello(&self) -> Hello {
         let mut s = self.s.lock().unwrap();
         s.hellos += 1;
-        s.hello.clone().expect("no hello scripted")
+        let mut hello = s.hello.clone().expect("no hello scripted");
+        if s.other_login_after.is_some_and(|n| s.placed.len() >= n) {
+            hello.accounts = vec!["DU9999999".to_string()];
+        }
+        hello
     }
 
     async fn config(&self) -> Result<Config, GatewayError> {
@@ -131,6 +140,14 @@ impl Gateway for ScriptedGateway {
         s.placed.push((order_id, contract.clone(), order.clone()));
         if let Some(e) = s.place_fails.take() {
             return Err(e);
+        }
+        if s.place_number_fails == Some(s.placed.len()) {
+            return Err(GatewayError("the socket closed".into()));
+        }
+        // The same order id again changes the order; it does not add one.
+        if let Some(o) = s.open.iter_mut().find(|o| o.order_id == order_id) {
+            o.order = order.clone();
+            return Ok(());
         }
         s.open.push(OrderData {
             order_id,
@@ -159,6 +176,10 @@ impl Gateway for ScriptedGateway {
 
     async fn executions(&self) -> Result<Vec<ExecutionData>, GatewayError> {
         self.list(|s| s.executions.clone())
+    }
+
+    async fn commissions(&self) -> Result<Vec<CommissionReport>, GatewayError> {
+        self.list(|s| s.commissions.clone())
     }
 
     async fn positions(&self) -> Result<Vec<Position>, GatewayError> {
@@ -256,4 +277,14 @@ pub fn completed_data(
     );
     o.order.order_id = 0;
     o
+}
+
+pub fn commission(exec_id: &str, amount: f64, realized: Option<f64>) -> CommissionReport {
+    CommissionReport {
+        execution_id: exec_id.to_string(),
+        commission: amount,
+        currency: "USD".to_string(),
+        realized_pnl: realized,
+        ..CommissionReport::default()
+    }
 }

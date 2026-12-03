@@ -1445,6 +1445,8 @@ impl Desk {
                 match e {
                     BrokerEvent::Fill(x) => self.on_fill(x).await,
                     BrokerEvent::Status { intent, status } => self.on_status(intent, status).await,
+                    // The simulator charges its costs with the fill; a broker's report is booked in B62.
+                    BrokerEvent::Commission(_) => {}
                 }
             }
             if !any {

@@ -13,7 +13,8 @@ use ibapi::accounts::{Position, PositionUpdate};
 use ibapi::config::Config;
 use ibapi::contracts::Contract;
 use ibapi::orders::{
-    ExecutionData, ExecutionFilter, Executions, Order, OrderData, OrderUpdate, Orders,
+    CommissionReport, ExecutionData, ExecutionFilter, Executions, Order, OrderData, OrderUpdate,
+    Orders,
 };
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::{Client, RateLimiter};
@@ -229,6 +230,25 @@ impl Gateway for IbapiGateway {
             .filter_map(|e| match e {
                 Executions::ExecutionData(d) => Some(d),
                 Executions::CommissionReport(_) => None,
+            })
+            .collect())
+    }
+
+    async fn commissions(&self) -> Result<Vec<CommissionReport>, GatewayError> {
+        let mut s = self
+            .client
+            .executions(ExecutionFilter::default())
+            .await
+            .map_err(gw)?;
+        let items = s
+            .collect_to_end_within(self.list_timeout)
+            .await
+            .map_err(gw)?;
+        Ok(items
+            .into_iter()
+            .filter_map(|e| match e {
+                Executions::CommissionReport(c) => Some(c),
+                Executions::ExecutionData(_) => None,
             })
             .collect())
     }
