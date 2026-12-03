@@ -1,0 +1,339 @@
+//! Where a desk's orders go: the simulator for Virtual, IBKR for Paper and Live (Doc 2, ENV-1 to ENV-3).
+//!
+//! The desk is the same for every environment. What differs between them is here: who fills the orders, what a
+//! fill costs and when that is known, and how the money for an entry is set aside.
+
+use crate::shadow::{Row, Shadow};
+use chrono::{DateTime, Utc};
+use domain::{AccountId, BrokerEnv, Env, EnvKind, IntentId, OrderIntent, Side, Symbol, Virtual};
+use execution::ledger::{Budget, DEFAULT_FX_FEE_RATE, FxQuote, Ledger, LedgerError, Reservation};
+use execution::{AccountActor, PlaceError, SimAdapter};
+use ports::{AdapterError, BracketAdapter, BrokerEvent, ExecutionAdapter};
+use rust_decimal::{Decimal, RoundingStrategy};
+use sim::costs::{Fixed, RegFees, Segment, reg_fees};
+use sim::engine::{Input, Ms, Params};
+use std::collections::HashMap;
+use std::future::Future;
+use tokio::sync::mpsc;
+
+pub trait Venue: Send + 'static {
+    type Env: EnvKind;
+    type Adapter: ExecutionAdapter<Self::Env>;
+    const ENV: Env;
+
+    /// The account's single sender of orders.
+    fn actor(&self) -> &AccountActor<Self::Env, Self::Adapter>;
+    fn actor_mut(&mut self) -> &mut AccountActor<Self::Env, Self::Adapter>;
+
+    /// A quote, a print, the open or the close, as the desk saw it. The simulator fills from it.
+    fn market(
+        &mut self,
+        symbol: &Symbol,
+        input: Input,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// What a fill cost, where the venue knows it with the fill. A broker reports it afterwards, so its venue
+    /// answers zero and the commission is booked when it arrives.
+    fn cost(&mut self, intent: IntentId, side: Side, qty: Decimal, price: Decimal) -> Decimal;
+
+    /// Sets the money for an entry aside, all or nothing.
+    fn reserve(
+        ledger: &mut Ledger<Self::Env>,
+        intent: IntentId,
+        r: Reservation,
+        budget: Budget,
+        fx: FxQuote,
+        now: DateTime<Utc>,
+    ) -> Result<(), LedgerError>;
+
+    /// One order, through the account's actor.
+    fn place(
+        &mut self,
+        intent: &OrderIntent<Self::Env>,
+    ) -> impl Future<Output = Result<(), PlaceError<Self::Env>>> + Send {
+        async move { self.actor_mut().place(intent).await.map(drop) }
+    }
+
+    /// Asks for an order's cancel. It is cancelled when its status says so.
+    fn cancel(
+        &mut self,
+        intent: IntentId,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        async move { self.actor().adapter().cancel(intent).await }
+    }
+
+    /// A fill the desk booked, at `at_ms` on the clock of the market inputs.
+    fn filled(&mut self, _intent: IntentId, _at_ms: Ms, _qty: Decimal, _price: Decimal) {}
+
+    /// The venue said the order has ended: filled whole or cancelled.
+    fn ended(&mut self, _intent: IntentId) {}
+
+    /// A broker: it holds an entry's take-profit and stop itself, as a bracket, changes a working order in
+    /// place, says with a status of its own that it has an order, and reports a fill's commission afterwards
+    /// (Doc 8). The simulator's venue is none: it takes single orders, and the desk links them.
+    const BROKER: bool = false;
+
+    /// An entry with its take-profit and stop, as one bracket.
+    fn bracket(
+        &mut self,
+        _entry: &OrderIntent<Self::Env>,
+        _target: &OrderIntent<Self::Env>,
+        _stop: &OrderIntent<Self::Env>,
+    ) -> impl Future<Output = Result<(), PlaceError<Self::Env>>> + Send {
+        async { Err(PlaceError::Adapter(single_orders_only())) }
+    }
+
+    /// Moves a working stop up, in place.
+    fn raise_stop(
+        &mut self,
+        _intent: IntentId,
+        _to: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        async { Err(single_orders_only()) }
+    }
+
+    /// Moves a working take-profit to another limit, in place.
+    fn reprice_target(
+        &mut self,
+        _intent: IntentId,
+        _to: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        async { Err(single_orders_only()) }
+    }
+
+    /// Makes a working stop or take-profit smaller, in place.
+    fn resize(
+        &mut self,
+        _intent: IntentId,
+        _qty: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        async { Err(single_orders_only()) }
+    }
+
+    /// Books a commission the venue reported after its fill. True if it was booked now.
+    fn commission(
+        _ledger: &mut Ledger<Self::Env>,
+        _exec_id: &str,
+        _usd: Decimal,
+        _at: DateTime<Utc>,
+    ) -> Result<bool, LedgerError> {
+        Ok(false)
+    }
+}
+
+fn single_orders_only() -> AdapterError {
+    AdapterError::Unavailable("this venue takes single orders only".into())
+}
+
+/// The simulator: every order is a single order, filled from the market data the desk feeds it, at Virtual's
+/// costs (Doc 9).
+pub struct SimVenue {
+    pub(crate) actor: AccountActor<Virtual, SimAdapter>,
+    segments: HashMap<IntentId, Segment>,
+    fixed: Fixed,
+    reg: RegFees,
+}
+
+impl SimVenue {
+    /// A simulator of its own for `account`, reporting to `events`.
+    pub fn new(account: AccountId<Virtual>, events: mpsc::Sender<BrokerEvent>) -> SimVenue {
+        SimVenue {
+            actor: AccountActor::new(account, SimAdapter::with_events(events)),
+            segments: HashMap::new(),
+            fixed: Fixed::default(),
+            reg: RegFees::default(),
+        }
+    }
+}
+
+impl Venue for SimVenue {
+    type Env = Virtual;
+    type Adapter = SimAdapter;
+    const ENV: Env = Env::Virtual;
+
+    fn actor(&self) -> &AccountActor<Virtual, SimAdapter> {
+        &self.actor
+    }
+
+    fn actor_mut(&mut self) -> &mut AccountActor<Virtual, SimAdapter> {
+        &mut self.actor
+    }
+
+    async fn market(&mut self, symbol: &Symbol, input: Input) -> Result<(), String> {
+        self.actor
+            .adapter()
+            .market(symbol, input)
+            .await
+            .map_err(|e| format!("the simulator refused market data: {e}"))
+    }
+
+    fn cost(&mut self, intent: IntentId, side: Side, qty: Decimal, price: Decimal) -> Decimal {
+        let seg = self.segments.entry(intent).or_default();
+        let sim_side = match side {
+            Side::Buy => sim::engine::Side::Buy,
+            Side::Sell => sim::engine::Side::Sell,
+        };
+        (seg.execution(&self.fixed, qty, price) + reg_fees(&self.reg, sim_side, qty, price))
+            .round_dp_with_strategy(4, RoundingStrategy::ToPositiveInfinity)
+    }
+
+    /// Buys the USD the entry lacks with CAD at the live ask, fee included, and then reserves it (Doc 9, 9.7).
+    fn reserve(
+        ledger: &mut Ledger<Virtual>,
+        intent: IntentId,
+        r: Reservation,
+        budget: Budget,
+        fx: FxQuote,
+        now: DateTime<Utc>,
+    ) -> Result<(), LedgerError> {
+        ledger
+            .reserve_entry(intent, r, budget, fx, DEFAULT_FX_FEE_RATE, now)
+            .map(drop)
+    }
+}
+
+/// IBKR, for Paper or Live: the account's actor on a broker adapter (Doc 8). The money for an entry must be in
+/// the account as USD already; nothing is converted on the way.
+///
+/// Every order that goes to the broker also goes to the account's shadow simulator, with the market the desk
+/// sees and each fill the broker reports (Doc 9, 9.10). The shadow decides nothing: what it refuses is kept in
+/// [`BrokerVenue::take_shadow_faults`] and trading goes on.
+pub struct BrokerVenue<E: BrokerEnv, A: BracketAdapter<E>> {
+    actor: AccountActor<E, A>,
+    shadow: Shadow<E>,
+    shadow_faults: Vec<String>,
+}
+
+impl<E: BrokerEnv, A: BracketAdapter<E>> BrokerVenue<E, A> {
+    /// `adapter` reports its fills, statuses and commissions on the channel the desk reads.
+    pub fn new(account: AccountId<E>, adapter: A) -> Self {
+        Self::with_shadow(account, adapter, Params::default())
+    }
+
+    /// The same, with the shadow simulator's settings given.
+    pub fn with_shadow(account: AccountId<E>, adapter: A, shadow: Params) -> Self {
+        BrokerVenue {
+            actor: AccountActor::new(account, adapter),
+            shadow: Shadow::new(shadow),
+            shadow_faults: Vec::new(),
+        }
+    }
+
+    /// The shadow's rows that are due: one for each order the broker ended a while ago.
+    pub fn take_shadow(&mut self) -> Vec<Row> {
+        self.shadow.take()
+    }
+
+    /// Every ended order's row, due or not, for a shutdown.
+    pub fn take_all_shadow(&mut self) -> Vec<Row> {
+        self.shadow.take_all()
+    }
+
+    /// What the shadow couldn't follow since the last call, one line each.
+    pub fn take_shadow_faults(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.shadow_faults)
+    }
+
+    fn shadowed<T, X: std::fmt::Display>(&mut self, what: &str, r: Result<T, X>) {
+        if let Err(e) = r {
+            self.shadow_faults.push(format!("{what}: {e}"));
+        }
+    }
+}
+
+impl<E: BrokerEnv, A: BracketAdapter<E>> Venue for BrokerVenue<E, A> {
+    type Env = E;
+    type Adapter = A;
+    const ENV: Env = E::ENV;
+    const BROKER: bool = true;
+
+    fn actor(&self) -> &AccountActor<E, A> {
+        &self.actor
+    }
+
+    fn actor_mut(&mut self) -> &mut AccountActor<E, A> {
+        &mut self.actor
+    }
+
+    async fn market(&mut self, symbol: &Symbol, input: Input) -> Result<(), String> {
+        let r = self.shadow.market(symbol, input);
+        self.shadowed("market data", r);
+        Ok(())
+    }
+
+    async fn place(&mut self, intent: &OrderIntent<E>) -> Result<(), PlaceError<E>> {
+        self.actor.place(intent).await?;
+        let r = self.shadow.submit(intent);
+        self.shadowed("an order", r);
+        Ok(())
+    }
+
+    async fn cancel(&mut self, intent: IntentId) -> Result<(), AdapterError> {
+        self.actor.adapter().cancel(intent).await?;
+        let r = self.shadow.cancel(intent);
+        self.shadowed("a cancel", r);
+        Ok(())
+    }
+
+    fn filled(&mut self, intent: IntentId, at_ms: Ms, qty: Decimal, price: Decimal) {
+        self.shadow.fill(intent, at_ms, qty, price);
+    }
+
+    fn ended(&mut self, intent: IntentId) {
+        self.shadow.ended(intent);
+    }
+
+    fn cost(&mut self, _intent: IntentId, _side: Side, _qty: Decimal, _price: Decimal) -> Decimal {
+        Decimal::ZERO
+    }
+
+    fn reserve(
+        ledger: &mut Ledger<E>,
+        intent: IntentId,
+        r: Reservation,
+        budget: Budget,
+        _fx: FxQuote,
+        _now: DateTime<Utc>,
+    ) -> Result<(), LedgerError> {
+        ledger.reserve(intent, r, budget)
+    }
+
+    async fn bracket(
+        &mut self,
+        entry: &OrderIntent<E>,
+        target: &OrderIntent<E>,
+        stop: &OrderIntent<E>,
+    ) -> Result<(), PlaceError<E>> {
+        self.actor.place_bracket(entry, target, stop).await?;
+        let r = self.shadow.bracket(entry, target, stop);
+        self.shadowed("a bracket", r);
+        Ok(())
+    }
+
+    async fn raise_stop(&mut self, intent: IntentId, to: Decimal) -> Result<(), AdapterError> {
+        self.actor.adapter().raise_stop(intent, to).await?;
+        let r = self.shadow.modify(intent, to);
+        self.shadowed("a stop's new price", r);
+        Ok(())
+    }
+
+    async fn reprice_target(&mut self, intent: IntentId, to: Decimal) -> Result<(), AdapterError> {
+        self.actor.adapter().reprice_target(intent, to).await?;
+        let r = self.shadow.modify(intent, to);
+        self.shadowed("a take-profit's new price", r);
+        Ok(())
+    }
+
+    async fn resize(&mut self, intent: IntentId, qty: Decimal) -> Result<(), AdapterError> {
+        self.actor.adapter().resize(intent, qty).await
+    }
+
+    fn commission(
+        ledger: &mut Ledger<E>,
+        exec_id: &str,
+        usd: Decimal,
+        at: DateTime<Utc>,
+    ) -> Result<bool, LedgerError> {
+        ledger.record_commission(exec_id, usd, at)
+    }
+}

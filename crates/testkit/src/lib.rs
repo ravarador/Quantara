@@ -10,7 +10,7 @@ pub mod clock;
 pub mod days;
 pub mod feed;
 
-pub use broker::{Reply, ScriptedBroker};
+pub use broker::{Change, Reply, ScriptedBroker};
 pub use clock::TestClock;
 pub use days::{BuiltDay, DaySpec, SymbolSpec};
 pub use feed::{FeedCall, ScriptedFeed};

@@ -199,6 +199,10 @@ EMON = "crates/engine/src/monitor.rs"
 EENG = "crates/engine/src/engine.rs"
 EDESK = "crates/engine/src/desk.rs"
 EENTRY = "crates/engine/src/entry.rs"
+EVENUE = "crates/engine/src/venue.rs"
+XACTOR = "crates/execution/src/actor.rs"
+PD_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "paper_desk"]
+XACTOR_TEST = ["cargo", "test", "-q", "-p", "execution", "--test", "actor"]
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
@@ -454,15 +458,15 @@ CASES = {
         case("XF6 the abort hook in the normal build", [(XFLT, '#[cfg(feature = "fault-injection")]\n#[derive(Debug, Clone, Copy)]\npub struct AbortAt', '#[derive(Debug, Clone, Copy)]\npub struct AbortAt'), (XFLT, '#[cfg(feature = "fault-injection")]\nimpl AbortAt {', 'impl AbortAt {'), (XFLT, '#[cfg(feature = "fault-injection")]\nimpl Faults for AbortAt {', 'impl Faults for AbortAt {')], EXEC_UI, COMPILED),
         # Sending.
         case("X3 another account's order sent", [(XACT, "if intent.account != self.account {", "if intent.account != self.account && intent.bot.is_some() {")], EXEC_TEST, "no reply scripted"),
-        case("X4 the broker's refusal reworded", [(XACT, "Err(PlaceError::Adapter(e))", "Err(PlaceError::Adapter(AdapterError::Unavailable(e.to_string())))")], EXEC_TEST),
+        case("X4 the broker's refusal reworded", [(XACT, "let _ = self.set_state(intent.id, IntentState::Rejected).await;\n                Err(PlaceError::Adapter(e))", "let _ = self.set_state(intent.id, IntentState::Rejected).await;\n                Err(PlaceError::Adapter(AdapterError::Unavailable(e.to_string())))")], EXEC_TEST),
         case("X5 the simulator answers as Paper", [(XSIM, "                env: domain::Env::Virtual,", "                env: domain::Env::Paper,")], EXEC_TEST),
         case("X6 the simulator forgets its orders", [(XSIM, "            st.sent.push(intent.clone());\n", "")], EXEC_TEST),
         case("X7 the actor names the wrong environment", [(XACT, "    pub fn env(&self) -> Env {\n        E::ENV", "    pub fn env(&self) -> Env {\n        Env::Virtual")], EXEC_TEST),
         case("X8 the wrong-account error names them the other way round", [(XACT, "                actor: self.account,\n                intent: intent.account,", "                actor: intent.account,\n                intent: self.account,")], EXEC_TEST),
         # Save before acting, and the three crash points (Doc 2; Doc 13, 13.7).
         case("X9 the intent saved only after it is sent", [(XACT, "        self.outbox.save(intent).await.map_err(PlaceError::Outbox)?;\n", ""), (XACT, "            Ok(ack) => {\n                self.faults.at(FaultPoint::AfterHandOff);", "            Ok(ack) => {\n                let _ = self.outbox.save(intent).await;\n                self.faults.at(FaultPoint::AfterHandOff);")], EXEC_TEST),
-        case("X10 no crash point after the commit", [(XACT, "        self.faults.at(FaultPoint::AfterOutboxCommit);\n", "")], EXEC_TEST),
-        case("X11 the hand-off point before the hand-off", [(XACT, "        self.faults.at(FaultPoint::AfterOutboxCommit);\n", "        self.faults.at(FaultPoint::AfterOutboxCommit);\n        self.faults.at(FaultPoint::AfterHandOff);\n"), (XACT, "                self.faults.at(FaultPoint::AfterHandOff);\n", "")], EXEC_TEST),
+        case("X10 no crash point after the commit", [(XACT, "        self.faults.at(FaultPoint::AfterOutboxCommit);\n        match self.adapter.submit(intent).await {", "        match self.adapter.submit(intent).await {")], EXEC_TEST),
+        case("X11 the hand-off point before the hand-off", [(XACT, "        self.faults.at(FaultPoint::AfterOutboxCommit);\n        match self.adapter.submit(intent).await {\n            Ok(ack) => {\n                self.faults.at(FaultPoint::AfterHandOff);\n", "        self.faults.at(FaultPoint::AfterOutboxCommit);\n        self.faults.at(FaultPoint::AfterHandOff);\n        match self.adapter.submit(intent).await {\n            Ok(ack) => {\n")], EXEC_TEST),
         case("X12 the first-fill point before the fill is committed", [(XACT, "                match self.outbox.record_execution(&e).await {\n                    Ok(true) => {\n                        if !self.first_fill_seen {\n                            self.first_fill_seen = true;\n                            self.faults.at(FaultPoint::AfterFirstFill);\n                        }\n", "                if !self.first_fill_seen {\n                    self.first_fill_seen = true;\n                    self.faults.at(FaultPoint::AfterFirstFill);\n                }\n                match self.outbox.record_execution(&e).await {\n                    Ok(true) => {\n")], EXEC_TEST),
         case("X13 a fill reported twice applied twice", [(XACT, "                if self.applied.contains(&e.exec_id) {\n                    return;\n                }\n", ""), (XACT, "        if !self.applied.insert(e.exec_id.clone()) {\n            return;\n        }\n", "        self.applied.insert(e.exec_id.clone());\n"), (XOUT, "        if m.executions.iter().any(|x| x.exec_id == e.exec_id) {\n            return Ok(false);\n        }\n", "")], EXEC_TEST),
         case("X14 the actor forgets which fills it applied", [(XACT, "                if self.applied.contains(&e.exec_id) {\n                    return;\n                }\n", ""), (XACT, "        if !self.applied.insert(e.exec_id.clone()) {\n            return;\n        }\n", "        self.applied.insert(e.exec_id.clone());\n")], EXEC_TEST, same="the outbox refuses an exec id it already has, and only a new one is applied"),
@@ -1781,7 +1785,7 @@ CASES = {
         case('E24 the exit sells while the target still works', [(EDESK, '        let legs: Vec<IntentId> = [st.stop, st.target]', '        let legs: Vec<IntentId> = [st.stop]')], ENGINE_TEST),
         case("E25 the exit sells once one leg is gone, not both", [(EDESK, '        if !legs.is_empty() {\n            if !w.legs_cancelled {', '        if !legs.is_empty() && !w.legs_cancelled {\n            if !w.legs_cancelled {')], ENGINE_TEST,
              same="the simulator confirms the second cancel before any fill can follow the first, so selling after one confirmation sells once here too (desk test an_exit_racing_a_target_fill_still_sells_once); the wait matters with a broker whose cancels can come late, Paper and Live"),
-        case('E26 the last exit try at the usual price', [(EDESK, '            cent_down(q.bid * Decimal::new(99, 2))', '            cent_down(q.bid - five_bp(q.bid))')], ENGINE_TEST),
+        case('E26 the last exit try at the usual price', [(EDESK, '        cent_down(bid * Decimal::new(99, 2))', '        cent_down(bid - five_bp(bid))')], ENGINE_TEST),
         case('E27 the last exit try one try later', [(EDESK, 'pub const EXIT_LAST_TRY: u32 = 4;', 'pub const EXIT_LAST_TRY: u32 = 5;')], ENGINE_TEST),
         case('E28 an entry works for two minutes', [(EDESK, 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(60);', 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(120);')], ENGINE_TEST),
         case('E29 a stop moved down', [(EDESK, '        if to <= leg.price {', '        if to == leg.price {')], ENGINE_TEST),
@@ -1835,6 +1839,52 @@ CASES = {
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
     ],
     # A commission that arrives after its fill (the Paper desk stage, part 1).
+    "paper-shadow": [
+        case("PS1 a bracket isn't given to the shadow", [(EVENUE, '        let r = self.shadow.bracket(entry, target, stop);\n        self.shadowed("a bracket", r);\n', '')], PD_TEST),
+        case("PS2 the shadow isn't told of a fill", [(EVENUE, '        self.shadow.fill(intent, at_ms, qty, price);', '        let _ = (intent, at_ms, qty, price);')], PD_TEST),
+        case("PS3 the shadow isn't told an order ended", [(EVENUE, '        self.shadow.ended(intent);', '        let _ = intent;')], PD_TEST),
+        case("PS4 the shadow gets no market data", [(EVENUE, '        let r = self.shadow.market(symbol, input);', '        let r: Result<(), String> = Ok(());\n        let _ = (symbol, input);')], PD_TEST),
+        case("PS5 a moved take-profit stays where it was in the shadow", [(EVENUE, '        let r = self.shadow.modify(intent, to);\n        self.shadowed("a take-profit\'s new price", r);\n', '')], PD_TEST),
+        case("PS6 the desk tells its venue of no fill", [(EDESK, '                self.venue.filled(x.intent, at_ms, x.qty, x.price);\n', '                let _ = at_ms;\n')], PD_TEST),
+        case("PS7 the desk tells its venue of no order's end", [(EDESK, '        self.venue.ended(intent);\n', '')], PD_TEST),
+        case("PS8 what the shadow refuses is dropped unseen", [(EVENUE, '            self.shadow_faults.push(format!("{what}: {e}"));', '            let _ = (what, e);')], PD_TEST, same="the shadow refuses nothing in these sessions: it takes every order the desk sends"),
+    ],
+    "paper-desk": [
+        case('PD1 the entry goes to the broker alone', [(EDESK, "            Some(take) if V::BROKER => self.send_bracket(id, s, qty, limit, take, stop).await,\n", "")], PD_TEST),
+        case('PD2 the far take-profit is 10 times the risk', [(EDESK, 'pub const FAR_TARGET_R: Decimal = Decimal::from_parts(20, 0, 0, false, 0);', 'pub const FAR_TARGET_R: Decimal = Decimal::from_parts(10, 0, 0, false, 0);')], PD_TEST),
+        case("PD3 a broker's status is no acknowledgement", [(EDESK, '        if status != BrokerStatus::Cancelled {\n            self.ack(intent);\n        }\n', '')], PD_TEST),
+        case("PD4 a broker's commission is dropped", [(EDESK, '                    BrokerEvent::Commission(c) => self.on_commission(c),', '                    BrokerEvent::Commission(_) => {}')], PD_TEST),
+        case('PD5 a commission in another currency is booked as USD', [(EDESK, '        if c.currency != "USD" {', '        if false {')], PD_TEST),
+        case("PD6 a moved take-profit's fill is booked as a target reached", [(EDESK, '            Purpose::Target => Why::Exit(walked.unwrap_or(ExitReason::Target)),', '            Purpose::Target => Why::Exit(ExitReason::Target),')], PD_TEST),
+        case("PD7 a moved take-profit's close is reported as a target reached", [(EDESK, '                    Purpose::Target => walked.unwrap_or(ExitReason::Target),', '                    Purpose::Target => ExitReason::Target,')], PD_TEST),
+        case("PD8 the desk cancels the child the broker cancels itself", [(EDESK, '                        .filter(|l| by_bracket && l.bracket && l.intent != x.intent)', '                        .filter(|l| false && l.bracket && l.intent != x.intent)')], PD_TEST),
+        case('PD9 a leftover child waits 100 seconds', [(EDESK, 'pub const LEFTOVER_LEG: TimeDelta = TimeDelta::seconds(10);', 'pub const LEFTOVER_LEG: TimeDelta = TimeDelta::seconds(100);')], PD_TEST),
+        case('PD10 a leftover child is never looked at again', [(EDESK, '                    if !theirs.is_empty() {\n                        st.leftover_since = Some(self.now);\n                    }\n', '')], PD_TEST),
+        case('PD11 the order that sold part is made smaller too', [(EDESK, 'self.resize(&s, left, V::BROKER.then_some(x.intent)).await;', 'self.resize(&s, left, None).await;')], PD_TEST),
+        case('PD12 a child is cancelled and placed again, not changed in place', [(EDESK, '            let in_place = if V::BROKER {\n                match self.venue.resize(intent, left).await {', '            let in_place = if false {\n                match self.venue.resize(intent, left).await {')], PD_TEST),
+        case("PD13 a second stop is placed beside the bracket's", [(EDESK, '        if has_stop || self.place_leg(s, Purpose::Stop, qty, stop).await {', '        if self.place_leg(s, Purpose::Stop, qty, stop).await {')], PD_TEST),
+        case("PD14 a second take-profit is placed beside the bracket's", [(EDESK, '        if !has_target && let Some(t) = target {', '        if let Some(t) = target {')], PD_TEST),
+        case("PD15 the bracket's children keep the size of the whole entry", [(EDESK, '        if has_target || has_stop {\n            self.resize(s, qty, None).await;\n        }\n', '')], PD_TEST),
+        case('PD16 a stop is cancelled and placed again to move it', [(EDESK, '        if V::BROKER {\n            // The same order, at the higher price', '        if false {\n            // The same order, at the higher price')], PD_TEST),
+        case("PD17 the desk forgets where it moved the stop", [(EDESK, '                    if let Some(l) = &mut st.stop {\n                        l.price = to;\n                    }\n', '')], PD_TEST),
+        case("PD18 the position's record keeps the old stop", [(EDESK, '                    if let Some(h) = &mut st.held {\n                        h.stop = to;\n                    }\n                    self.notes.push(Note::StopMoved {', '                    self.notes.push(Note::StopMoved {')], PD_TEST),
+        case('PD19 the exit at a broker cancels and sells at once', [(EDESK, '        if V::BROKER && !w.no_walk && st.target.is_some() {', '        if false && !w.no_walk && st.target.is_some() {')], PD_TEST),
+        case('PD20 a moved take-profit is cancelled after 15 seconds', [(EDESK, '            Some((_, sent)) if w.walking && !w.cancelling && now - sent >= EXIT_REPRICE => {', '            Some((_, sent)) if false && w.walking && !w.cancelling && now - sent >= EXIT_REPRICE => {')], PD_TEST),
+        case("PD21 the moved take-profit's tries aren't counted", [(EDESK, '                w.tries = tries;\n', '')], PD_TEST),
+        case("PD22 a take-profit that won't move is tried again for ever", [(EDESK, '                w.walking = false;\n                w.no_walk = true;\n                w.order = None;\n                self.notes.push', '                w.walking = false;\n                w.order = None;\n                self.notes.push')], PD_TEST),
+        case('PD23 the exit never ends after its take-profit sold', [(EDESK, '                    w.cancelling = false;\n                    if left.is_zero() {\n                        st.exit = None;\n                    }\n', '                    w.cancelling = false;\n')], PD_TEST),
+        case("PD24 the desk forgets the bracket's take-profit", [(EDESK, '        st.target = leg(target_id, take);\n', '        let _ = (target_id, take);\n')], PD_TEST),
+        case("PD25 the desk forgets the bracket's stop", [(EDESK, '        st.stop = leg(stop_id, stop);\n', '')], PD_TEST),
+        case("PD26 the broker venue books no commission", [(EVENUE, '        ledger.record_commission(exec_id, usd, at)', '        let _ = (ledger, exec_id, usd, at);\n        Ok(false)')], PD_TEST),
+        case("PD27 the broker venue sets no money aside", [(EVENUE, '        ledger.reserve(intent, r, budget)', '        let _ = (ledger, intent, r, budget);\n        Ok(())')], PD_TEST),
+        case("PD28 the broker venue moves the take-profit when asked to raise the stop", [(EVENUE, '        self.actor.adapter().raise_stop(intent, to).await', '        self.actor.adapter().reprice_target(intent, to).await')], PD_TEST),
+        case("PD29 the broker venue says a fill cost a dollar at once", [(EVENUE, '    fn cost(&mut self, _intent: IntentId, _side: Side, _qty: Decimal, _price: Decimal) -> Decimal {\n        Decimal::ZERO', '    fn cost(&mut self, _intent: IntentId, _side: Side, _qty: Decimal, _price: Decimal) -> Decimal {\n        Decimal::ONE')], PD_TEST),
+        case("PD30 the simulator's order is acknowledged by a status only", [(EDESK, '                if !V::BROKER {\n                    self.ack(id);\n                }\n', '')], ENGINE_TEST),
+        case("PD31 a bracket goes while entries are halted", [(XACTOR, '        if self.halted {\n            return Err(PlaceError::Halted);\n        }\n        for leg in legs {', '        for leg in legs {')], XACTOR_TEST),
+        case("PD32 a bracket for another account goes", [(XACTOR, '        if let Some(other) = legs.iter().find(|i| i.account != self.account) {', '        if let Some(other) = legs.iter().find(|i| false && i.account != self.account) {')], XACTOR_TEST),
+        case("PD33 a refused bracket's legs stay saved as unsent", [(XACTOR, '                for leg in legs {\n                    let _ = self.set_state(leg.id, IntentState::Rejected).await;\n                }', '')], XACTOR_TEST),
+        case("PD34 a bracket's legs aren't marked sent", [(XACTOR, '                for leg in legs {\n                    if self.set_state(leg.id, IntentState::Sent).await.is_err() {\n                        self.halted = true;\n                    }\n                }', '')], XACTOR_TEST),
+    ],
     "entry": [
         case('EN1 the entry limit ignores the close', [(EENTRY, '        (quote.ask + five_bp(quote.ask))\n            .min(bar_close * (Decimal::ONE + MAX_ENTRY_SLIPPAGE_PCT / Decimal::ONE_HUNDRED)),', '        quote.ask + five_bp(quote.ask),')], ENGINE_TEST),
         case('EN2 the stop is not rounded down to the cent', [(EENTRY, '    let stop = cent_down(a.stop);', '    let stop = a.stop;')], ENGINE_TEST),

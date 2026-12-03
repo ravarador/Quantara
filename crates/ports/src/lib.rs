@@ -113,6 +113,74 @@ pub trait ExecutionAdapter<E: EnvKind>: Send + Sync + 'static {
     fn executions(&self) -> impl Future<Output = Result<Vec<Execution>, AdapterError>> + Send;
 }
 
+/// A broker that takes an entry with its take-profit and stop as one bracket and changes a working order in place
+/// (Doc 8, 8.6). IBKR does; the simulator's adapter takes single orders only, and the desk links them itself.
+pub trait BracketAdapter<E: EnvKind>: ExecutionAdapter<E> {
+    /// The three legs together: the broker acts on none of them before it has all three.
+    fn submit_bracket(
+        &self,
+        entry: &OrderIntent<E>,
+        target: &OrderIntent<E>,
+        stop: &OrderIntent<E>,
+    ) -> impl Future<Output = Result<[SubmitAck; 3], AdapterError>> + Send;
+
+    /// Moves a working stop up. A lower stop is refused.
+    fn raise_stop(
+        &self,
+        intent: IntentId,
+        new_stop: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send;
+
+    /// Moves a working take-profit to another limit price.
+    fn reprice_target(
+        &self,
+        intent: IntentId,
+        new_limit: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send;
+
+    /// Makes a working stop or take-profit smaller. A larger size is refused.
+    fn resize(
+        &self,
+        intent: IntentId,
+        new_qty: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send;
+}
+
+impl<E: EnvKind, A: BracketAdapter<E>> BracketAdapter<E> for std::sync::Arc<A> {
+    fn submit_bracket(
+        &self,
+        entry: &OrderIntent<E>,
+        target: &OrderIntent<E>,
+        stop: &OrderIntent<E>,
+    ) -> impl Future<Output = Result<[SubmitAck; 3], AdapterError>> + Send {
+        (**self).submit_bracket(entry, target, stop)
+    }
+
+    fn raise_stop(
+        &self,
+        intent: IntentId,
+        new_stop: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        (**self).raise_stop(intent, new_stop)
+    }
+
+    fn reprice_target(
+        &self,
+        intent: IntentId,
+        new_limit: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        (**self).reprice_target(intent, new_limit)
+    }
+
+    fn resize(
+        &self,
+        intent: IntentId,
+        new_qty: Decimal,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        (**self).resize(intent, new_qty)
+    }
+}
+
 /// A shared adapter is still an adapter for the same environment only: the simulator's is shared by its account
 /// actor and the market data hub that feeds it.
 impl<E: EnvKind, A: ExecutionAdapter<E>> ExecutionAdapter<E> for std::sync::Arc<A> {

@@ -909,6 +909,33 @@ fn bracket_prices<E: domain::EnvKind>(
     }
 }
 
+impl<E: IbkrEnv, G: Gateway> ports::BracketAdapter<E> for IbkrAdapter<E, G> {
+    async fn submit_bracket(
+        &self,
+        entry: &OrderIntent<E>,
+        target: &OrderIntent<E>,
+        stop: &OrderIntent<E>,
+    ) -> Result<[SubmitAck; 3], AdapterError> {
+        IbkrAdapter::submit_bracket(self, entry, target, stop).await
+    }
+
+    async fn raise_stop(&self, intent: IntentId, new_stop: Decimal) -> Result<(), AdapterError> {
+        IbkrAdapter::raise_stop(self, intent, new_stop).await
+    }
+
+    async fn reprice_target(
+        &self,
+        intent: IntentId,
+        new_limit: Decimal,
+    ) -> Result<(), AdapterError> {
+        IbkrAdapter::reprice_target(self, intent, new_limit).await
+    }
+
+    async fn resize(&self, intent: IntentId, new_qty: Decimal) -> Result<(), AdapterError> {
+        IbkrAdapter::resize(self, intent, new_qty).await
+    }
+}
+
 impl<E: IbkrEnv, G: Gateway> ExecutionAdapter<E> for IbkrAdapter<E, G> {
     async fn submit(&self, intent: &OrderIntent<E>) -> Result<SubmitAck, AdapterError> {
         self.check_account().await?;

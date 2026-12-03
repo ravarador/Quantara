@@ -1,5 +1,8 @@
 use domain::{BrokerEnv, IntentId, OrderIntent};
-use ports::{AdapterError, BrokerOrder, BrokerStatus, Execution, ExecutionAdapter, SubmitAck};
+use ports::{
+    AdapterError, BracketAdapter, BrokerOrder, BrokerStatus, Execution, ExecutionAdapter, SubmitAck,
+};
+use rust_decimal::Decimal;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -31,6 +34,15 @@ pub struct ScriptedBroker<E: BrokerEnv> {
     accepted: Mutex<Vec<IntentId>>,
     cancels: Mutex<Vec<IntentId>>,
     executions: Mutex<Vec<Execution>>,
+    changes: Mutex<Vec<(IntentId, Change)>>,
+}
+
+/// A change to a working order the broker was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Stop(Decimal),
+    Limit(Decimal),
+    Qty(Decimal),
 }
 
 impl<E: BrokerEnv> ScriptedBroker<E> {
@@ -42,6 +54,7 @@ impl<E: BrokerEnv> ScriptedBroker<E> {
             accepted: Mutex::new(Vec::new()),
             cancels: Mutex::new(Vec::new()),
             executions: Mutex::new(Vec::new()),
+            changes: Mutex::new(Vec::new()),
         }
     }
 
@@ -49,6 +62,11 @@ impl<E: BrokerEnv> ScriptedBroker<E> {
     pub fn executed(&self, e: Execution) -> &Self {
         self.executions.lock().unwrap().push(e);
         self
+    }
+
+    /// Every change to a working order it was asked for, in order.
+    pub fn changes(&self) -> Vec<(IntentId, Change)> {
+        self.changes.lock().unwrap().clone()
     }
 
     /// Every cancel it was asked for, in order.
@@ -117,5 +135,69 @@ impl<E: BrokerEnv> ExecutionAdapter<E> for ScriptedBroker<E> {
 
     async fn executions(&self) -> Result<Vec<Execution>, AdapterError> {
         Ok(self.executions.lock().unwrap().clone())
+    }
+}
+
+/// A bracket takes one scripted reply for its three legs. Changes are logged and accepted.
+impl<E: BrokerEnv> BracketAdapter<E> for ScriptedBroker<E> {
+    async fn submit_bracket(
+        &self,
+        entry: &OrderIntent<E>,
+        target: &OrderIntent<E>,
+        stop: &OrderIntent<E>,
+    ) -> Result<[SubmitAck; 3], AdapterError> {
+        let legs = [entry, target, stop];
+        self.sent
+            .lock()
+            .unwrap()
+            .extend(legs.iter().map(|i| (*i).clone()));
+        let reply = self.replies.lock().unwrap().pop_front();
+        match reply {
+            Some(Reply::Ack) => {
+                self.accepted
+                    .lock()
+                    .unwrap()
+                    .extend(legs.iter().map(|i| i.id));
+                Ok(legs.map(|i| SubmitAck {
+                    env: E::ENV,
+                    intent: i.id,
+                }))
+            }
+            Some(Reply::Reject { code, message }) => Err(AdapterError::Rejected { code, message }),
+            Some(Reply::Unavailable(why)) => Err(AdapterError::Unavailable(why)),
+            Some(Reply::Hang) => std::future::pending().await,
+            None => panic!(
+                "ScriptedBroker: no reply scripted for the bracket of intent {}",
+                entry.id
+            ),
+        }
+    }
+
+    async fn raise_stop(&self, intent: IntentId, new_stop: Decimal) -> Result<(), AdapterError> {
+        self.changes
+            .lock()
+            .unwrap()
+            .push((intent, Change::Stop(new_stop)));
+        Ok(())
+    }
+
+    async fn reprice_target(
+        &self,
+        intent: IntentId,
+        new_limit: Decimal,
+    ) -> Result<(), AdapterError> {
+        self.changes
+            .lock()
+            .unwrap()
+            .push((intent, Change::Limit(new_limit)));
+        Ok(())
+    }
+
+    async fn resize(&self, intent: IntentId, new_qty: Decimal) -> Result<(), AdapterError> {
+        self.changes
+            .lock()
+            .unwrap()
+            .push((intent, Change::Qty(new_qty)));
+        Ok(())
     }
 }
