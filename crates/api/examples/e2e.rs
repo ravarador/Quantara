@@ -69,6 +69,11 @@ struct Pinged {
 
 /// The answer healthchecks.io gives from now on.
 #[derive(serde::Deserialize)]
+struct GatewayUp {
+    up: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct Answer {
     code: u16,
 }
@@ -287,7 +292,6 @@ fn promotion_facts() -> store::promotion::Facts {
     store::promotion::Facts {
         counted_from: "2026-10-30T00:00:00Z".parse().unwrap(),
         open_recon_diffs: 0,
-        open_critical_alerts: 0,
         ledger_mismatches: 0,
         sql_edition: "Standard Edition (64-bit)".into(),
         drill_ok_utc: Some(chrono::Utc::now() - chrono::Duration::days(1)),
@@ -595,8 +599,9 @@ fn secret(name: &str) -> Secret {
 
 /// What tradingd's own loops would report: the database and Virtual's account and reconciliation are fine, Paper's
 /// Gateway is down, and nothing reports market data, the clock or the disk yet.
-async fn report(monitor: Monitor) {
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+/// `paper_gateway_up` is false as the server starts; `POST /gateway/paper` on 18760 changes it.
+async fn report(monitor: Monitor, paper_gateway_up: Arc<std::sync::atomic::AtomicBool>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tick.tick().await;
         monitor.report(Check::Database, Status::Healthy);
@@ -605,10 +610,12 @@ async fn report(monitor: Monitor) {
             Check::Reconciled(ops::health::Env::Virtual),
             Status::Healthy,
         );
-        monitor.report(
-            Check::Gateway(ops::health::Env::Paper),
-            Status::Down("no IB Gateway in the browser tests".into()),
-        );
+        let gateway = if paper_gateway_up.load(std::sync::atomic::Ordering::SeqCst) {
+            Status::Healthy
+        } else {
+            Status::Down("no IB Gateway in the browser tests".into())
+        };
+        monitor.report(Check::Gateway(ops::health::Env::Paper), gateway);
     }
 }
 
@@ -823,7 +830,8 @@ async fn main() {
         ui_dir: Some(ui.clone()),
     };
     let monitor = Monitor::new(concat!("e2e ", env!("CARGO_PKG_VERSION")));
-    tokio::spawn(report(monitor.clone()));
+    let paper_gateway_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(report(monitor.clone(), paper_gateway_up.clone()));
     let log: Log = Arc::default();
     // The two APIs keep their own sessions and sign-in counts, so one test's wrong passwords don't slow another's.
     // One folder for every run, emptied as the server starts: the tests stop the server by killing it, which would
@@ -900,6 +908,7 @@ async fn main() {
     ));
     tokio::spawn(virtual_day(guarded.desks.simulated.clone(), virtual_resets));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
+    let gateway_alerts = guarded.alerts.clone();
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),
         record,
@@ -966,6 +975,25 @@ async fn main() {
                 m.promotion_bots.retain(|(env, _)| *env == Env::Virtual);
                 m.promotions.clear();
                 axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            // Paper's Gateway up (`{"up": true}`) or down again, as the health board hears within a second. It answers
+            // once the alerts agree: Paper's Gateway alert, a Critical one, gone or back on the list.
+            "/gateway/paper",
+            axum::routing::post(move |Json(g): Json<GatewayUp>| async move {
+                paper_gateway_up.store(g.up, std::sync::atomic::Ordering::SeqCst);
+                for _ in 0..300 {
+                    let listed = gateway_alerts
+                        .active()
+                        .iter()
+                        .any(|a| a.key == "gateway.paper");
+                    if listed != g.up {
+                        return axum::http::StatusCode::NO_CONTENT;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
             }),
         )
         .route(

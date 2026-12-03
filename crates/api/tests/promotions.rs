@@ -64,7 +64,6 @@ fn good() -> Facts {
     Facts {
         counted_from: "2026-10-30T00:00:00Z".parse().unwrap(),
         open_recon_diffs: 0,
-        open_critical_alerts: 0,
         ledger_mismatches: 0,
         // The edition on your PC: it passes, by your decision of 2 Dec 2026.
         sql_edition: "Developer Edition (64-bit)".into(),
@@ -112,6 +111,7 @@ fn reading(log: Option<i32>, full: Option<i32>) -> Reading {
 
 struct World {
     b: MemoryBackend,
+    st: api::Api<MemoryBackend>,
     app: Router,
     cookie: String,
     _monitor: tokio::task::JoinHandle<()>,
@@ -158,6 +158,7 @@ impl World {
         let cookie = signed_in(&app).await;
         World {
             b,
+            st,
             app,
             cookie,
             _monitor: task,
@@ -326,12 +327,14 @@ async fn a_blocked_promotion_lists_every_reason_at_once() {
     let w = World::new().await;
     w.facts(|f| {
         f.open_recon_diffs = 1;
-        f.open_critical_alerts = 2;
         f.ledger_mismatches = 1;
         f.sql_edition = "  ".into();
         f.drill_ok_utc = Some(Utc::now() - Duration::days(9));
         f.trips.truncate(3);
     });
+    // A Critical condition that holds now, as the Alerts page lists it.
+    w.st.alerts
+        .condition("gateway.paper", None, true, "IB Gateway (Paper) is down");
     let a = w.check("?from=virtual").await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.text);
     assert_eq!(a.json["allowed"], false);
@@ -616,15 +619,15 @@ async fn without_a_bot_or_an_account_the_check_says_what_is_missing() {
 #[tokio::test]
 async fn the_check_runs_again_where_the_promotion_is_written() {
     let w = World::new().await;
-    // Everything passes when you look and when the PIN is checked; then a Critical alert opens before the write.
+    // Everything passes when you look and when the PIN is checked; then a ledger mismatch shows before the write.
     let mut moved = good();
-    moved.open_critical_alerts = 1;
+    moved.ledger_mismatches = 1;
     w.b.0.lock().unwrap().promotion_facts_in_tx = Some(moved);
     let a = w.promote(json!({ "from": "virtual", "pin": PIN })).await;
     assert_eq!(a.status, StatusCode::CONFLICT, "{}", a.text);
     assert_eq!(
         failing(&a),
-        ["C3"],
+        ["C4"],
         "the verdict the transaction saw: {}",
         a.text
     );
@@ -846,4 +849,32 @@ async fn a_broken_audit_chain_blocks_and_a_suspended_account_is_no_target() {
         a.json["problems"],
         json!(["There is no Paper account yet: run tradingctl account add-paper first."])
     );
+}
+
+#[tokio::test]
+async fn c3_counts_the_critical_alerts_that_need_you_now_not_the_ones_that_cleared() {
+    let w = World::new().await;
+    // IB Gateway down: a Critical condition, on the Alerts page while it holds.
+    w.st.alerts
+        .condition("gateway.paper", None, true, "IB Gateway (Paper) is down");
+    let a = w.check("?from=virtual").await;
+    assert_eq!(failing(&a), ["C3"], "{}", a.text);
+    assert!(
+        item(&a, "C3")["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("1 open Critical alerts"),
+        "{}",
+        a.text
+    );
+    // Gateway back: the condition cleared, and ops.AlertLog still holds its row unacknowledged, which is what
+    // blocked C3 on the PC on 3 Dec.
+    w.st.alerts.condition("gateway.paper", None, false, "");
+    let a = w.check("?from=virtual").await;
+    assert_eq!(failing(&a), Vec::<String>::new(), "{}", a.text);
+    // A Warning holding doesn't count either.
+    w.st.alerts
+        .condition("feed.paper", None, true, "Market data is down");
+    let a = w.check("?from=virtual").await;
+    assert_eq!(failing(&a), Vec::<String>::new(), "{}", a.text);
 }

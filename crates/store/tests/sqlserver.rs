@@ -2749,7 +2749,6 @@ async fn a_promotions_evidence_and_its_record_as_the_service() {
         f.open_recon_diffs, 1,
         "the Paper one and the resolved one don't count"
     );
-    assert_eq!(f.open_critical_alerts, 1);
     assert_eq!(
         f.ledger_mismatches, 1,
         "ten NVDA shares no execution explains"

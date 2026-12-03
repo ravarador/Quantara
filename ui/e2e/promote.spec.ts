@@ -12,8 +12,25 @@ async function resetPromotions(): Promise<void> {
   expect(r.status).toBe(204)
 }
 
-test.beforeEach(resetPromotions)
-test.afterEach(resetPromotions)
+// The server's Paper Gateway is down, a Critical alert, which C3 rightly counts: these tests bring it up and leave it
+// down again for the alert and health tests.
+async function paperGateway(up: boolean): Promise<void> {
+  const r = await fetch(`${CONTROL}/gateway/paper`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ up }),
+  })
+  expect(r.status).toBe(204)
+}
+
+test.beforeEach(async () => {
+  await resetPromotions()
+  await paperGateway(true)
+})
+test.afterEach(async () => {
+  await resetPromotions()
+  await paperGateway(false)
+})
 
 test('the verdict shows every item, and promoting with the PIN makes the Paper bot once', async ({ page }) => {
   await signIn(page)

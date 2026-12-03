@@ -2685,7 +2685,6 @@ fn memory_facts(m: &Memory) -> store::promotion::Facts {
         .unwrap_or_else(|| store::promotion::Facts {
             counted_from: DateTime::UNIX_EPOCH,
             open_recon_diffs: 0,
-            open_critical_alerts: 0,
             ledger_mismatches: 0,
             sql_edition: "Developer Edition (64-bit)".into(),
             drill_ok_utc: None,

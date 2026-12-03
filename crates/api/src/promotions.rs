@@ -39,6 +39,10 @@ const PC_CHECKS: i32 = 16;
 pub struct Outside {
     /// The audit chain check run for this verdict: how many rows it found bad.
     pub audit_bad_rows: u32,
+    /// The Critical alerts the Alerts page lists as needing you now: conditions that still hold and events not yet
+    /// acknowledged. `ops.AlertLog` can't say this: it keeps no record of a condition clearing, so a Gateway that
+    /// was down once would block every promotion after it.
+    pub open_critical_alerts: u32,
     /// The backup monitor's last reading, as minutes ago now; `None` when there is no backup or no monitor.
     pub log_backup_min_ago: Option<u32>,
     pub full_backup_min_ago: Option<u32>,
@@ -125,7 +129,7 @@ pub fn evidence(
         audit_checked_min_ago: Some(0),
         audit_bad_rows: out.audit_bad_rows,
         open_recon_diffs: up(i64::from(f.open_recon_diffs)),
-        open_critical_alerts: up(i64::from(f.open_critical_alerts)),
+        open_critical_alerts: out.open_critical_alerts,
         ledger_mismatches: up(i64::from(f.ledger_mismatches)),
         log_backup_min_ago: out.log_backup_min_ago,
         // A part of an hour or of a day counts as a whole one, so an age is never shown younger than it is.
@@ -334,8 +338,15 @@ async fn outside<B: Backend>(st: &Api<B>, now: DateTime<Utc>) -> Result<Outside,
             .and_then(serde_json::Value::as_bool)
             == Some(true)
     };
+    let open_critical_alerts = st
+        .alerts
+        .active()
+        .iter()
+        .filter(|a| a.severity == ops::alerts::Severity::Critical)
+        .count();
     Ok(Outside {
         audit_bad_rows: u32::from(chain.first_bad.is_some()),
+        open_critical_alerts: u32::try_from(open_critical_alerts).unwrap_or(u32::MAX),
         log_backup_min_ago: age(view.as_ref().and_then(|v| v.log_minutes_ago)),
         full_backup_min_ago: age(view.as_ref().and_then(|v| v.full_minutes_ago)),
         market_data_ok_for_ai: yes("marketDataOkForAi"),
