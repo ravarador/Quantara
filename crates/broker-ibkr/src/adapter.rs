@@ -553,6 +553,13 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
             .await
     }
 
+    /// Makes a working stop or take-profit smaller, for an entry that filled only in part (Doc 5). The same
+    /// order id goes again with the new quantity and nothing else changed (8.6). A larger size is refused before
+    /// anything is sent.
+    pub async fn resize(&self, intent: IntentId, new_qty: Decimal) -> Result<(), AdapterError> {
+        self.change(intent, |o| orders::resize(o, new_qty)).await
+    }
+
     async fn change(
         &self,
         intent: IntentId,

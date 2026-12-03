@@ -1555,8 +1555,9 @@ async fn the_account_is_checked_before_every_order_change_and_cancel() {
     assert_eq!(hellos(&r), at_start + 4, "one check for each leg");
     r.adapter.raise_stop(id(4), d("181.00")).await.unwrap();
     r.adapter.reprice_target(id(3), d("194.00")).await.unwrap();
+    r.adapter.resize(id(4), d("1")).await.unwrap();
     r.adapter.cancel(id(1)).await.unwrap();
-    assert_eq!(hellos(&r), at_start + 7);
+    assert_eq!(hellos(&r), at_start + 8);
 }
 
 #[tokio::test]
@@ -1584,6 +1585,7 @@ async fn nothing_goes_while_the_gateway_reports_another_account() {
     );
     unavailable(r.adapter.raise_stop(id(3), d("181.00")).await);
     unavailable(r.adapter.reprice_target(id(2), d("194.00")).await);
+    unavailable(r.adapter.resize(id(2), d("1")).await);
     unavailable(r.adapter.cancel(id(1)).await);
     assert_eq!(r.gw.placed().len(), 3, "only the first bracket ever left");
     assert!(r.gw.cancels().is_empty());
@@ -1714,6 +1716,73 @@ async fn repricing_a_take_profit_keeps_it_a_limit_order() {
     );
     refused_before_sending(r.adapter.reprice_target(id(2), d("0")).await, "NotPositive");
     assert_eq!(r.gw.placed().len(), 5);
+}
+
+#[tokio::test]
+async fn resizing_a_child_sends_the_same_order_with_fewer_shares() {
+    let r = start(ScriptedGateway::paper()).await;
+    r.adapter
+        .submit_bracket(&entry(1), &target(2), &stop(3))
+        .await
+        .unwrap();
+    let whole = r.gw.placed()[2].2.total_quantity;
+    assert!(whole >= 3.0, "the bracket is for three shares or more");
+    let fewer = Decimal::try_from(whole).unwrap() - d("1");
+    r.adapter.resize(id(3), fewer).await.unwrap();
+    r.adapter.resize(id(2), fewer).await.unwrap();
+    let placed = r.gw.placed();
+    assert_eq!(placed.len(), 5);
+    for (k, n) in [(3, 3), (4, 2)] {
+        let (order_id, contract, o) = &placed[k];
+        let first = &placed[n as usize - 1].2;
+        assert_eq!((*order_id, o.order_id), (n, n));
+        assert_eq!(contract.symbol.to_string(), "AAPL");
+        assert_eq!(o.total_quantity, whole - 1.0);
+        assert!(o.transmit);
+        // Nothing else about the order changed.
+        assert_eq!(
+            (
+                &o.order_type,
+                o.action,
+                o.limit_price,
+                o.aux_price,
+                &o.tif,
+                &o.order_ref,
+                &o.account,
+                o.parent_id
+            ),
+            (
+                &first.order_type,
+                first.action,
+                first.limit_price,
+                first.aux_price,
+                &first.tif,
+                &first.order_ref,
+                &first.account,
+                first.parent_id
+            )
+        );
+    }
+    assert_eq!(r.saved.lock().unwrap().len(), 3, "a change needs no new id");
+    // A later change starts from the smaller order: the stop goes up with the new size, and the old size is
+    // now a larger one.
+    r.adapter.raise_stop(id(3), d("182.50")).await.unwrap();
+    assert_eq!(r.gw.placed()[5].2.total_quantity, whole - 1.0);
+    refused_before_sending(
+        r.adapter
+            .resize(id(3), Decimal::try_from(whole).unwrap())
+            .await,
+        "QuantityUp",
+    );
+    refused_before_sending(r.adapter.resize(id(2), d("0")).await, "Quantity");
+    refused_before_sending(r.adapter.resize(id(2), d("1.5")).await, "Quantity");
+    // The entry is a buy: its size is never changed this way.
+    refused_before_sending(r.adapter.resize(id(1), d("1")).await, "NotASell");
+    assert_eq!(r.gw.placed().len(), 6);
+    assert!(matches!(
+        r.adapter.resize(id(9), d("1")).await,
+        Err(AdapterError::Rejected { code, .. }) if code == NO_SUCH_ORDER
+    ));
 }
 
 #[tokio::test]

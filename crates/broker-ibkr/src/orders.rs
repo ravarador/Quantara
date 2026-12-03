@@ -26,6 +26,8 @@ pub enum OrderError {
     NotAStop,
     StopDown { old: Decimal, new: Decimal },
     NotASellLimit,
+    NotASell,
+    QuantityUp { old: Decimal, new: Decimal },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +147,25 @@ pub fn reprice_limit(current: &Order, new_limit: Decimal) -> Result<Order, Order
     let wire = on_tick("limit", new_limit, STOCK_TICK)?;
     let mut o = current.clone();
     o.limit_price = Some(wire);
+    o.transmit = true;
+    Ok(o)
+}
+
+/// The same sell order for fewer shares, for a stop or take-profit whose entry filled only in part (Doc 5: the
+/// children are resized to the filled quantity). A buy is refused, and so is a larger size: a sell for more
+/// shares than are held could open a short position.
+pub fn resize(current: &Order, new_qty: Decimal) -> Result<Order, OrderError> {
+    if current.action != Action::Sell {
+        return Err(OrderError::NotASell);
+    }
+    let wire = shares(new_qty)?;
+    let old =
+        Decimal::from_str(&current.total_quantity.to_string()).map_err(|_| OrderError::NotASell)?;
+    if new_qty > old {
+        return Err(OrderError::QuantityUp { old, new: new_qty });
+    }
+    let mut o = current.clone();
+    o.total_quantity = wire;
     o.transmit = true;
     Ok(o)
 }
@@ -576,6 +597,47 @@ mod tests {
             raise_stop(stop, d("100.405")),
             Err(OrderError::NotOnTick("stop", d("100.405")))
         );
+    }
+
+    #[test]
+    fn a_child_is_only_ever_made_smaller() {
+        let legs = entry_bracket(&plan()).unwrap();
+        let whole = Decimal::from_str(&legs[2].total_quantity.to_string()).unwrap();
+        assert!(whole > d("2"), "the plan buys more than two shares");
+        for leg in [&legs[1], &legs[2]] {
+            let less = resize(leg, whole - d("1")).unwrap();
+            assert_eq!(less.total_quantity, leg.total_quantity - 1.0);
+            assert!(less.transmit);
+            assert_eq!(
+                (
+                    less.order_id,
+                    &less.order_type,
+                    less.parent_id,
+                    &less.order_ref
+                ),
+                (leg.order_id, &leg.order_type, leg.parent_id, &leg.order_ref)
+            );
+            assert_eq!(
+                (less.limit_price, less.aux_price, &less.tif),
+                (leg.limit_price, leg.aux_price, &leg.tif)
+            );
+            // The same size again is no change and is allowed; one share is the least.
+            assert_eq!(
+                resize(leg, whole).unwrap().total_quantity,
+                leg.total_quantity
+            );
+            assert_eq!(resize(leg, d("1")).unwrap().total_quantity, 1.0);
+            assert_eq!(
+                resize(leg, whole + d("1")),
+                Err(OrderError::QuantityUp {
+                    old: whole,
+                    new: whole + d("1")
+                })
+            );
+            assert_eq!(resize(leg, d("0")), Err(OrderError::Quantity(d("0"))));
+            assert_eq!(resize(leg, d("1.5")), Err(OrderError::Quantity(d("1.5"))));
+        }
+        assert_eq!(resize(&legs[0], d("1")), Err(OrderError::NotASell));
     }
 
     #[test]

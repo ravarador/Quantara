@@ -12,6 +12,7 @@
 //! sells as a marketable limit at the bid less the larger of 1 cent and 5 basis points, re-priced every 15 seconds,
 //! and from the fourth try 1% below the bid.
 
+use crate::entry::Outcome;
 use crate::runner::Step;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use domain::{
@@ -24,8 +25,7 @@ use execution::ledger::{
 };
 use execution::{AccountActor, BROKER_INBOX, SimAdapter};
 use ports::{BrokerEvent, BrokerStatus};
-use risk::sizing::{Commission, Sizing, SizingInput, size};
-use risk::{Decision, Limits};
+use risk::Limits;
 use rust_decimal::{Decimal, RoundingStrategy};
 use sim::costs::{Fixed, RegFees, Segment, reg_fees};
 use sim::engine::{Input, Ms};
@@ -47,11 +47,11 @@ pub const MAX_COST_SHARE_PCT: Decimal = Decimal::from_parts(20, 0, 0, false, 0);
 /// Bars of volume the liquidity cap looks at.
 const LIQUIDITY_BARS: usize = 20;
 
-fn cent_down(x: Decimal) -> Decimal {
+pub(crate) fn cent_down(x: Decimal) -> Decimal {
     x.round_dp_with_strategy(2, RoundingStrategy::ToNegativeInfinity)
 }
 
-fn five_bp(price: Decimal) -> Decimal {
+pub(crate) fn five_bp(price: Decimal) -> Decimal {
     (price * Decimal::new(5, 4)).max(Decimal::new(1, 2))
 }
 
@@ -1129,43 +1129,6 @@ impl Desk {
             );
             return;
         }
-        // Rounded down to the cent, so the limit never passes either bound.
-        let limit = cent_down(
-            (q.ask + five_bp(q.ask))
-                .min(bar.close * (Decimal::ONE + MAX_ENTRY_SLIPPAGE_PCT / Decimal::ONE_HUNDRED)),
-        );
-        let stop = cent_down(stop);
-        let account = self.account_view(cx);
-        let sizing = size(&SizingInput {
-            equity_cad: account.equity_cad,
-            usd_cad: self.usd_cad,
-            entry_usd: limit,
-            stop_usd: stop,
-            target_usd: target,
-            spread_usd: q.spread(),
-            risk_per_trade_pct: self.limits.risk_per_trade_pct,
-            max_position_pct: self.limits.max_position_pct,
-            max_order_value_cad: self.limits.max_order_value_cad,
-            available_usd: account.available_usd,
-            liquidity_cap_shares: (self.limits.max_participation_pct / Decimal::ONE_HUNDRED
-                * self.median_volume(s))
-            .floor(),
-            max_cost_share_of_reward_pct: MAX_COST_SHARE_PCT,
-            commission: Commission::ibkr_fixed_us(),
-        });
-        let qty = match sizing {
-            Sizing::Size { qty, .. } => qty,
-            Sizing::Reject { rule, .. } => {
-                self.notes.push(Note::Rejected {
-                    symbol: s.clone(),
-                    rule,
-                    at: self.now,
-                });
-                return;
-            }
-        };
-        let commission = Commission::ibkr_fixed_us().one_side(qty, limit);
-        let st = &self.stocks[s];
         let stock = risk::Stock {
             approved_today: cx.universe.contains(s),
             owned_by_bot: true,
@@ -1181,37 +1144,36 @@ impl Desk {
                 at: q.at,
             }),
         };
-        let entry = risk::Entry {
+        let account = self.account_view(cx);
+        let outcome = crate::entry::decide(&crate::entry::Ask {
             env: Env::Virtual,
-            qty,
-            limit_usd: limit,
-            stop_usd: stop,
+            quote: &q,
+            bar_close: bar.close,
+            stop,
+            target,
             horizon,
-            entry_commission_usd: commission,
-        };
-        let session = risk::Session {
-            open: cx.open,
-            close: cx.close,
-            hold_decision_at: cx.hold_or_exit,
-            break_before_next_session: cx.break_before_next_session,
-        };
-        let mut limits = self.limits.clone();
-        limits.entry_cutoff_minutes =
-            u32::try_from((cx.close - cx.entry_cutoff).num_minutes()).unwrap_or(15);
-        let decision = risk::evaluate_entry(&risk::EntryCtx {
-            entry: &entry,
+            limits: &self.limits,
+            settings: &self.settings,
             account: &account,
             stock: &stock,
-            session: Some(&session),
-            limits: &limits,
-            settings: &self.settings,
+            cx,
             now: self.now,
         });
-        let requested = qty;
-        let checks_json = decision.checks_json();
-        let qty = match decision {
-            Decision::Approve { qty, .. } => qty,
-            Decision::Reject { rule, .. } => {
+        let plan = match outcome {
+            Outcome::Approved(plan) => plan,
+            Outcome::Unsized { rule } => {
+                self.notes.push(Note::Rejected {
+                    symbol: s.clone(),
+                    rule,
+                    at: self.now,
+                });
+                return;
+            }
+            Outcome::Refused {
+                rule,
+                requested,
+                checks_json,
+            } => {
                 let id = self.id();
                 self.booked.push(Booked::Risk(RiskRow {
                     id,
@@ -1230,16 +1192,24 @@ impl Desk {
                 });
                 return;
             }
+            Outcome::Closed => {
+                self.notes.push(Note::Rejected {
+                    symbol: s.clone(),
+                    rule: "R01_SYSTEM_HEALTHY",
+                    at: self.now,
+                });
+                return;
+            }
         };
-        if !cx.entries_open {
-            // The risk check saw the same health and should have refused; fail closed regardless.
-            self.notes.push(Note::Rejected {
-                symbol: s.clone(),
-                rule: "R01_SYSTEM_HEALTHY",
-                at: self.now,
-            });
-            return;
-        }
+        let crate::entry::Plan {
+            requested,
+            qty,
+            limit,
+            stop,
+            target,
+            commission,
+            checks_json,
+        } = plan;
         let id = IntentId::from_u128(self.id());
         self.booked.push(Booked::Risk(RiskRow {
             id: id.as_u128(),
@@ -1285,7 +1255,7 @@ impl Desk {
             intent: id,
             sent: self.now,
             stop,
-            target: target.map(cent_down),
+            target,
             filled: Decimal::ZERO,
             cancelling: false,
         });
@@ -1307,7 +1277,7 @@ impl Desk {
                 entry_session: self.session,
                 sessions: 1,
                 stop,
-                target: target.map(cent_down),
+                target,
                 one_r: limit - stop,
                 ai_decision: ai,
                 entry_reason: reason,

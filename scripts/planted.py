@@ -123,6 +123,10 @@ XOUT = "crates/execution/src/outbox.rs"
 XFLT = "crates/execution/src/fault.rs"
 PORTS = "crates/ports/src/lib.rs"
 XLED = "crates/execution/src/ledger.rs"
+IBORD = "crates/broker-ibkr/src/orders.rs"
+IBADP = "crates/broker-ibkr/src/adapter.rs"
+RZ_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "adapter"]
+LC_TEST = ["cargo", "test", "-q", "-p", "execution", "--lib", "ledger"]
 # The ledger's own tests: its unit tests, worked examples, the ledger property and the five synthetic days.
 XLED_TEST = EXEC_TEST + ["--lib", "--test", "ledger", "--test", "ledger_props", "--test", "ledger_days"]
 
@@ -194,6 +198,7 @@ EBOT = "crates/engine/src/bot.rs"
 EMON = "crates/engine/src/monitor.rs"
 EENG = "crates/engine/src/engine.rs"
 EDESK = "crates/engine/src/desk.rs"
+EENTRY = "crates/engine/src/entry.rs"
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
@@ -1783,7 +1788,7 @@ CASES = {
         case('E30 a strategy panic takes the desk down', [(EDESK, '        let result = catch_unwind(AssertUnwindSafe(|| runner.step(bar, &f, view.as_ref())));', '        let result = catch_unwind(AssertUnwindSafe(|| ()))\n            .map(|()| runner.step(bar, &f, view.as_ref()));')], ENGINE_TEST),
         case('E31 a signal acts on a quote from before the bar', [(EDESK, '            .is_some_and(|q| t - q.at <= age && q.at - t <= age)', '            .is_some_and(|q| q.at - t <= age)')], ENGINE_TEST),
         case("E32 the morning check doesn't place missing stops", [(EDESK, '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none())', '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none() && false)')], ENGINE_TEST),
-        case('E33 an entry sent with entries closed', [(EDESK, '        if !cx.entries_open {\n            // The risk check saw', '        if false {\n            // The risk check saw')], ENGINE_TEST,
+        case('E33 an entry sent with entries closed', [(EENTRY, '    if !cx.entries_open {\n        // The risk check saw', '    if false {\n        // The risk check saw')], ENGINE_TEST,
              same="the risk check refuses first whenever entries are closed (R01 health, R03 the halt and the bot's status, R04 and R05 the latched limits), so the desk's own guard is defence in depth"),
         case('E34 the entry pays up to 1% over the close', [(EDESK, 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(25, 0, 0, false, 2);', 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(100, 0, 0, false, 2);')], ENGINE_TEST),
         # The day's schedule, the snapshot and the watchdog.
@@ -1828,6 +1833,40 @@ CASES = {
         case('EA11 the performance window one trade longer', [(EPR, '        if v.len() < PERFORMANCE_WINDOW {', '        if v.len() <= PERFORMANCE_WINDOW {')], ENGINE_TEST),
         case('EA12 NO_TRADE shown as NO_TRADE_V1', [(EENG, '            if code == ai::catalogue::NO_TRADE {\n                return code.to_string();', '            if false {\n                return code.to_string();')], ENGINE_TEST),
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
+    ],
+    # A commission that arrives after its fill (the Paper desk stage, part 1).
+    "entry": [
+        case('EN1 the entry limit ignores the close', [(EENTRY, '        (quote.ask + five_bp(quote.ask))\n            .min(bar_close * (Decimal::ONE + MAX_ENTRY_SLIPPAGE_PCT / Decimal::ONE_HUNDRED)),', '        quote.ask + five_bp(quote.ask),')], ENGINE_TEST),
+        case('EN2 the stop is not rounded down to the cent', [(EENTRY, '    let stop = cent_down(a.stop);', '    let stop = a.stop;')], ENGINE_TEST),
+        case('EN3 the liquidity cap is a hundred times too wide', [(EENTRY, '        liquidity_cap_shares: (a.limits.max_participation_pct / Decimal::ONE_HUNDRED\n', '        liquidity_cap_shares: (a.limits.max_participation_pct\n')], ENGINE_TEST),
+        case("EN4 the entry cutoff is the limits' own, not the day's", [(EENTRY, '    limits.entry_cutoff_minutes =\n        u32::try_from((cx.close - cx.entry_cutoff).num_minutes()).unwrap_or(15);\n', '    let _ = &mut limits;\n')], ENGINE_TEST),
+        case('EN5 the target is not rounded down to the cent', [(EENTRY, '        target: a.target.map(cent_down),', '        target: a.target,')], ENGINE_TEST),
+        case('EN6 a refusal by the risk check sends the entry', [(EENTRY, '            return Outcome::Refused {\n                rule,\n                requested,\n                checks_json,\n            };', '            let _ = rule;\n            requested')], ENGINE_TEST),
+        case('EN7 sizing refusals are sent at one share', [(EENTRY, "        Sizing::Reject { rule, .. } => return Outcome::Unsized { rule },", "        Sizing::Reject { .. } => Decimal::ONE,")], ENGINE_TEST),
+    ],
+    "resize": [
+        case('RZ1 a buy can be resized', [(IBORD, '    if current.action != Action::Sell {\n        return Err(OrderError::NotASell);\n    }\n    let wire = shares(new_qty)?;', '    let wire = shares(new_qty)?;')], RZ_TEST),
+        case('RZ2 a child can be made larger', [(IBORD, '    if new_qty > old {\n        return Err(OrderError::QuantityUp', '    if false {\n        return Err(OrderError::QuantityUp')], RZ_TEST),
+        case('RZ3 the same size is refused', [(IBORD, '    if new_qty > old {\n        return Err(OrderError::QuantityUp', '    if new_qty >= old {\n        return Err(OrderError::QuantityUp')], RZ_TEST),
+        case('RZ4 the size is not changed', [(IBORD, '    o.total_quantity = wire;\n', '')], RZ_TEST),
+        case('RZ5 the resized order is held back', [(IBORD, '    o.total_quantity = wire;\n    o.transmit = true;', '    o.total_quantity = wire;\n    o.transmit = false;')], RZ_TEST),
+        case('RZ6 the adapter sends a resize as a new stop price', [(IBADP, 'self.change(intent, |o| orders::resize(o, new_qty)).await', 'self.change(intent, |o| orders::raise_stop(o, new_qty)).await')], RZ_TEST),
+        case('RZ7 a change is not remembered for the next one', [(IBADP, '        self.book\n            .lock()\n            .unwrap()\n            .standing\n            .insert(id, (contract, order));\n        Ok(())', '        let _ = (contract, order);\n        Ok(())')], RZ_TEST),
+    ],
+    "late-commission": [
+        case('LC1 a late commission counted twice', [(XLED, '        if self.executions[i].commission > Decimal::ZERO || commission.is_zero() {', '        if commission.is_zero() {')], LC_TEST),
+        case('LC2 a zero commission writes a row', [(XLED, '        if self.executions[i].commission > Decimal::ZERO || commission.is_zero() {', '        if self.executions[i].commission > Decimal::ZERO {')], LC_TEST),
+        case('LC3 a late commission pays money in', [(XLED, '            -commission,\n            EntryKind::Commission,\n            Link::Execution(exec_id.to_string()),', '            commission,\n            EntryKind::Commission,\n            Link::Execution(exec_id.to_string()),')], LC_TEST),
+        case('LC4 the execution keeps no commission', [(XLED, '        self.executions[i].commission = commission;\n', '')], LC_TEST),
+        case("LC5 the trade's fees left as they were", [(XLED, '            t.fees_usd += commission;\n            if let Some(c) = &mut t.closed {', '            if let Some(c) = &mut t.closed {')], LC_TEST),
+        case("LC6 a closed trade's result left as it was", [(XLED, '                c.net_usd -= commission;\n', '')], LC_TEST),
+        case("LC7 a closed trade's CAD result left as it was", [(XLED, '                c.trading_pnl_cad = round4(c.net_usd * c.fx_at_close);\n            }\n        }\n        // The shares still held', '            }\n        }\n        // The shares still held')], LC_TEST),
+        case('LC8 the shares held keep their old cost', [(XLED, '            p.avg_cost = avg;\n            p.acb_cad = acb;', '            p.acb_cad = acb;')], LC_TEST),
+        case('LC9 the shares held keep their old cost base', [(XLED, '            p.avg_cost = avg;\n            p.acb_cad = acb;', '            p.avg_cost = avg;')], LC_TEST),
+        case('LC10 a commission before its fill accepted', [(XLED, "            return Err(LedgerError::Rule(format!(\n                \"execution {exec_id} isn't recorded, so its commission can't be\"\n            )));", "            return Ok(false);")], LC_TEST),
+        case('LC11 a negative commission accepted', [(XLED, '        if usd < Decimal::ZERO {\n            return Err(LedgerError::Rule(format!(\n                "execution {exec_id}: a commission is zero or more (CK_Commission_Amount)"', '        if usd < Decimal::MIN {\n            return Err(LedgerError::Rule(format!(\n                "execution {exec_id}: a commission is zero or more (CK_Commission_Amount)"')], LC_TEST),
+        case('LC12 a late commission kept unrounded', [(XLED, '        let commission = round4(usd);\n        if self.executions[i].commission', '        let commission = usd;\n        if self.executions[i].commission')], LC_TEST),
+        case("LC13 a closed trade's commission changes the next position", [(XLED, '        if self.positions.get(&symbol).map(|p| p.trade) == trade\n', '        if true\n')], LC_TEST, same="the position's numbers are read from the rows, and a closed trade's rows never count towards the next position"),
     ],
     # The shadow simulator and the calibration report (B64).
     "calibration": [
