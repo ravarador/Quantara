@@ -490,6 +490,9 @@ mod tests {
         let v = session_volumes(&cal, bars);
         let day = |n: u32| NaiveDate::from_ymd_opt(2026, 12, n).unwrap();
         assert_eq!(v.len(), 2);
+        // A whole session followed by a bar that starts at the close: 390 minutes, and the late bar is not one.
+        let whole = (0..=390).map(|m| (at(6, m), d("7")));
+        assert_eq!(session_volumes(&cal, whole)[&day(7)].len(), 390);
         assert_eq!(v[&day(1)], vec![d("10"), d("20"), d("30")]);
         assert_eq!(v[&day(2)], vec![d("1"), d("2")]);
     }
