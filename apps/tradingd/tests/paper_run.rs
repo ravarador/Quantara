@@ -157,6 +157,8 @@ fn market(ibkr: &Ibkr, bid: Decimal, ask: Decimal) -> usize {
 struct Rows {
     /// The Paper account has a bot: a promotion made one.
     has_bot: bool,
+    /// The limits in Settings, when a test changes them.
+    limits: Option<Limits>,
     /// Every step saved, the ones written before an order was sent among them, in the order they were saved.
     book: Vec<Step>,
     /// How many of `book` came from the journal, before an order left.
@@ -477,8 +479,8 @@ impl Reads for Memory {
         }])
     }
     async fn limits(&self, _account: u128) -> Result<Option<Limits>, String> {
-        drop(self.up("limits")?);
-        Ok(Some(limits()))
+        let rows = self.up("limits")?;
+        Ok(Some(rows.limits.clone().unwrap_or_else(limits)))
     }
     async fn earnings(
         &self,
@@ -1814,6 +1816,40 @@ async fn the_shared_inputs_are_copied_to_paper_without_ever_holding_virtual_up()
     assert_eq!(fan.dropped(), 3);
 }
 
+/// The hold panel on the Paper day: a drawdown limit of 0% holds the bot, the panel shows it until you clear it,
+/// and the clear runs the bot again.
+#[tokio::test(start_paused = true)]
+async fn the_hold_panel_shows_and_clears_the_paper_days_drawdown_hold() {
+    let mut w = World::new();
+    let run = w.start();
+    w.until(et(8, 1)).await;
+    assert!(w.desk.state().running);
+    assert!(w.desk.state().holds.is_empty());
+    let mut none_allowed = limits();
+    none_allowed.max_drawdown_pct = Decimal::ZERO;
+    w.rows.lock().unwrap().limits = Some(none_allowed);
+    w.until(et(8, 2)).await;
+    assert_eq!(w.desk.state().holds, ["DRAWDOWN"]);
+    w.rows.lock().unwrap().limits = None;
+    w.until(et(8, 3)).await;
+    assert_eq!(w.desk.state().holds, ["DRAWDOWN"], "it waits for you");
+    assert!(w.desk.ask(Ask::ClearHold {
+        trigger: "DRAWDOWN".into(),
+        by: "ravni".into()
+    }));
+    w.until(et(8, 4)).await;
+    assert!(w.desk.state().holds.is_empty(), "{:?}", w.desk.state());
+    let engine = w.stop(run).await.expect("the Paper day ran");
+    assert!(engine.bot().triggers().is_empty());
+    assert!(
+        engine
+            .audit()
+            .rows()
+            .iter()
+            .any(|r| r.event.action == "DRAWDOWN_PERIOD_RESET")
+    );
+}
+
 /// What you do on the reconciliation screen reaches the engine that trades the account: a check when you ask,
 /// your shares and the open differences read again, IBKR's cash figure, a cleared order block, and the bot
 /// running again. The screen sees how the day stands, and that none runs once it stopped.
@@ -1954,6 +1990,14 @@ async fn what_you_do_on_the_reconciliation_screen_reaches_the_paper_engine() {
     }
     assert_eq!(checks(&w)[before..], [check("MANUAL", "OK", 0)]);
 
+    // The hold panel's clear reaches the engine too; nothing holds the bot, so it is refused.
+    assert!(w.desk.ask(Ask::ClearHold {
+        trigger: "ACTOR_FAULT".into(),
+        by: "ravni".into()
+    }));
+    w.until(et(8, 27)).await;
+    assert_eq!(w.desk.state(), quiet);
+
     let engine = w.stop(run).await.expect("the Paper day ran");
     assert!(engine.bot().triggers().is_empty());
     assert_eq!(engine.yours().get(&aapl()), Some(&d("50")));
@@ -1980,6 +2024,13 @@ async fn what_you_do_on_the_reconciliation_screen_reaches_the_paper_engine() {
         did("BROKER_SYNC")
     );
     assert_eq!(did("RESUME").len(), 2);
+    let refused = did("HOLD_CLEAR_REFUSED");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].contains("\"trigger\":\"ACTOR_FAULT\"")
+            && refused[0].contains("\"by\":\"ravni\""),
+        "{refused:?}"
+    );
     // Once the day has stopped the screen is told that none runs, and nothing can be asked of it.
     assert_eq!(w.desk.state(), DeskState::default());
     assert!(!w.desk.ask(Ask::Check));

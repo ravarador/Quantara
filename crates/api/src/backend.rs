@@ -330,6 +330,13 @@ pub trait Backend: Send + Sync + 'static {
         username: &str,
         symbol: Option<&str>,
     ) -> impl Future<Output = Res<()>> + Send;
+    /// You cleared a hold on the dashboard's panel: its audit row, before the day hears of it.
+    fn hold_cleared(
+        &self,
+        env: Env,
+        username: &str,
+        hold: &str,
+    ) -> impl Future<Output = Res<()>> + Send;
     /// The Telegram chat you connected, if any.
     fn telegram_chat(&self) -> impl Future<Output = Res<Option<TelegramChat>>> + Send;
     /// Connects a chat, or forgets it with `None`, with its audit row.
@@ -357,6 +364,11 @@ pub fn recon_details(username: &str, symbol: Option<&str>) -> serde_json::Value 
         Some(s) => serde_json::json!({ "username": username, "via": "dashboard", "symbol": s }),
         None => serde_json::json!({ "username": username, "via": "dashboard" }),
     }
+}
+
+/// The details of a hold's audit row.
+pub fn hold_details(username: &str, hold: &str) -> serde_json::Value {
+    serde_json::json!({ "username": username, "via": "dashboard", "hold": hold })
 }
 
 /// What marking shares as yours came to.
@@ -2531,6 +2543,17 @@ impl Backend for MemoryBackend {
                 .details(&recon_details(username, symbol))
                 .env(audit_env(env));
             event.entity_type = Some("Reconciliation".into());
+            push_event(m, event, Some(username));
+            Ok(())
+        })
+    }
+
+    async fn hold_cleared(&self, env: Env, username: &str, hold: &str) -> Res<()> {
+        self.with(|m| {
+            let mut event = ops::audit::Event::new(ops::audit::Actor::User, "HOLD_CLEARED")
+                .details(&hold_details(username, hold))
+                .env(audit_env(env));
+            event.entity_type = Some("Bot".into());
             push_event(m, event, Some(username));
             Ok(())
         })

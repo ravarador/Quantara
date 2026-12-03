@@ -48,6 +48,9 @@ pub enum Ask {
     ClearOrderBlock { symbol: String, by: String },
     /// The position nobody explained is settled: the account may trade again.
     Resume { by: String },
+    /// A hold the dashboard's panel clears (`engine::bot::Trigger::code`), and who cleared it: see
+    /// [`crate::holds`]. Virtual's day takes this ask and no other.
+    ClearHold { trigger: String, by: String },
 }
 
 /// What an environment's trading day tells the screen.
@@ -60,6 +63,8 @@ pub struct DeskState {
     pub mismatch: bool,
     /// The bot waits for you because a check found a position or a fill no order of its own explains.
     pub unexpected: bool,
+    /// The holds the dashboard's panel clears that are raised now, by their codes, in the engine's order.
+    pub holds: Vec<String>,
 }
 
 /// One environment's link between the screen and its trading day. Cloning it is cheap.
@@ -113,14 +118,26 @@ impl DeskLink {
     }
 }
 
-/// The links of the environments that trade at IBKR.
+/// Each environment's link to its trading day. The reconciliation screen uses Paper's and Live's; the hold panel
+/// uses all three.
 #[derive(Clone, Default)]
 pub struct Desks {
     pub paper: DeskLink,
     pub live: DeskLink,
+    /// Virtual's: only the hold panel's asks.
+    pub simulated: DeskLink,
 }
 
 impl Desks {
+    /// The environment's day, for the hold panel.
+    pub fn day(&self, env: Env) -> &DeskLink {
+        match env {
+            Env::Virtual => &self.simulated,
+            Env::Paper => &self.paper,
+            Env::Live => &self.live,
+        }
+    }
+
     /// Virtual has none: its account is simulated, with no broker to check it against.
     pub fn of(&self, env: Env) -> Option<&DeskLink> {
         match env {
@@ -429,6 +446,7 @@ mod tests {
             blocked_by_your_orders: vec!["AAPL".into()],
             mismatch: false,
             unexpected: true,
+            holds: vec![],
         };
         l.publish(up.clone());
         assert_eq!(l.state(), up);

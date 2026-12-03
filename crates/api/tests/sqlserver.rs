@@ -3100,6 +3100,42 @@ async fn the_reconciliation_screen_on_real_rows_as_the_service() {
             "RECON_RESUMED:-"
         ]
     );
+
+    // The hold panel's clear is audited the same way, against the bot, in Virtual too.
+    let mut virt = st.desks.simulated.listen();
+    st.desks.simulated.publish(api::recon::DeskState {
+        running: true,
+        holds: vec!["DRAWDOWN".into()],
+        ..Default::default()
+    });
+    let a = send(
+        &app,
+        browser(
+            "POST",
+            "/api/v1/env/virtual/holds/clear",
+            Some(&c),
+            &json!({ "pin": PIN, "hold": "DRAWDOWN" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert!(virt.try_recv().is_ok());
+    let rows = admin
+        .query(
+            "SELECT Env + ':' + EntityType + ':' + JSON_VALUE(DetailsJson, '$.hold') FROM ops.AuditLog
+             WHERE Action = 'HOLD_CLEARED' AND Actor = 'USER' AND JSON_VALUE(DetailsJson, '$.username') = @P1;",
+            &[&USER],
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+        .collect();
+    assert_eq!(rows, ["VIRTUAL:Bot:DRAWDOWN"]);
     let (bad, _) = store::tables::verify_audit_chain(&mut admin).await.unwrap();
     assert_eq!(bad, None);
     drop(admin);

@@ -1340,6 +1340,41 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         Ok(())
     }
 
+    /// A hold cleared from the dashboard's panel (Doc 5, 5.3): the trigger is resolved and the bot runs again,
+    /// unless another trigger still holds it. Only the triggers with no screen of their own are taken here. A
+    /// refusal, such as an account fault whose reconciliation still differs, is audited and told to you, and
+    /// nothing changes.
+    pub async fn clear_hold(
+        &mut self,
+        t: Trigger,
+        by: &str,
+        now: DateTime<Utc>,
+        mono: Millis,
+    ) -> Result<(), String> {
+        let done = if t.cleared_on_dashboard() {
+            self.resolve(t, now, mono).await
+        } else {
+            Err(format!("{} isn't cleared from the hold panel", t.code()))
+        };
+        match done {
+            Ok(()) => {
+                if self.bot.state() == State::Paused {
+                    let _ = self.resume(now);
+                }
+                Ok(())
+            }
+            Err(why) => {
+                let e = Event::new(Actor::User, "HOLD_CLEAR_REFUSED")
+                    .env(Self::HENV)
+                    .details(&json!({ "trigger": t.code(), "by": by, "why": why }));
+                self.record(e);
+                self.alerts
+                    .push(format!("{} couldn't be cleared: {why}", t.code()));
+                Err(why)
+            }
+        }
+    }
+
     /// Paused to Running.
     pub fn resume(&mut self, now: DateTime<Utc>) -> Result<(), String> {
         self.now = self.now.max(now);

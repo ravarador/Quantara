@@ -396,6 +396,18 @@ CP_API_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "cash_plan
 CP_UI_TEST = [NPM, "--prefix", "ui", "test", "--silent", "--", "src/components/CashPlan.test.tsx"]
 
 # The Live day (built ahead of B80).
+HOLD_BOT = "crates/engine/src/bot.rs"
+HOLD_ENGINE = "crates/engine/src/engine.rs"
+HOLD_DRIVER = "crates/engine/src/driver.rs"
+HOLD_DAY = "apps/tradingd/src/day.rs"
+HOLD_PAPER = "apps/tradingd/src/paper.rs"
+HOLD_API = "crates/api/src/holds.rs"
+HOLD_RECON = "crates/api/src/recon.rs"
+HOLD_STORE = "crates/store/src/recon.rs"
+HOLD_ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "five_days"]
+HOLD_DAY_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "day", "--test", "paper_run"]
+HOLD_API_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "holds"]
+HOLD_SQL_TEST = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "reconciliation_screen_on_real", "--", "--include-ignored"]
 LD_DESK = "crates/engine/src/desk.rs"
 LD_ENGINE = "crates/engine/src/engine.rs"
 LD_PAPER = "apps/tradingd/src/paper.rs"
@@ -2631,6 +2643,27 @@ CASES = {
         case("CU1 cents accepted on the page", [(CP_UI, "  if (!/^\\d+$/.test(t))", "  if (!/^\\d+(\\.\\d+)?$/.test(t))")], CP_UI_TEST),
         case("CU2 more than ten million accepted on the page", [(CP_UI, "  if (Number(t) > MAX_USD)", "  if (Number(t) > MAX_USD * 10)")], CP_UI_TEST),
     ],
+    "holds": [
+        case("HE1 the panel owns the halt too", [(HOLD_BOT, "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault", "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault | Trigger::Halt")], HOLD_ENGINE_TEST),
+        case("HE2 a code read in any case", [(HOLD_BOT, "        Trigger::ALL.into_iter().find(|t| t.code() == code)", "        Trigger::ALL.into_iter().find(|t| t.code().eq_ignore_ascii_case(code))")], HOLD_ENGINE_TEST),
+        case("HE3 the engine clears what has its own screen", [(HOLD_ENGINE, "        let done = if t.cleared_on_dashboard() {", "        let done = if true {")], HOLD_ENGINE_TEST),
+        case("HE4 a cleared hold leaves the bot paused", [(HOLD_ENGINE, "                if self.bot.state() == State::Paused {\n                    let _ = self.resume(now);", "                if false {\n                    let _ = self.resume(now);")], HOLD_ENGINE_TEST),
+        case("HE5 a refusal not audited", [(HOLD_ENGINE, "                    .details(&json!({ \"trigger\": t.code(), \"by\": by, \"why\": why }));\n                self.record(e);", "                    .details(&json!({ \"trigger\": t.code(), \"by\": by, \"why\": why }));\n                let _ = e;")], HOLD_ENGINE_TEST),
+        case("HE6 a refusal not told", [(HOLD_ENGINE, "                self.alerts\n                    .push(format!(\"{} couldn't be cleared: {why}\", t.code()));", "                let _ = &self.alerts;")], HOLD_ENGINE_TEST),
+        case("HD1 the loop drops the panel's clear", [(HOLD_DRIVER, "                        let _ = engine.clear_hold(t, &by, now, mono).await;", "                        let _ = (t, by);")], HOLD_DAY_TEST),
+        case("HT1 Virtual shows no holds", [(HOLD_DAY, "                holds: holds(e.bot().triggers()),", "                holds: vec![],")], HOLD_DAY_TEST),
+        case("HT2 Virtual drops the panel's asks", [(HOLD_DAY, "        if let Ask::ClearHold { trigger, by } = ask {", "        if let Ask::ClearHold { trigger, by } = ask\n            && false\n        {")], HOLD_DAY_TEST),
+        case("HT3 Paper shows no holds", [(HOLD_PAPER, "        holds: crate::day::holds(triggers),", "        holds: vec![],")], HOLD_DAY_TEST),
+        case("HT4 Paper drops the panel's asks", [(HOLD_PAPER, "                crate::day::hold_input(&trigger, by).into_iter().collect()", "                {\n                    let _ = (trigger, by);\n                    vec![]\n                }")], HOLD_DAY_TEST),
+        case("HT5 every hold shown, the ones that clear themselves too", [(HOLD_DAY, "        .filter(|t| t.cleared_on_dashboard())\n        .map(|t| t.code().to_string())", "        .filter(|t| !t.clears_by_itself() || true)\n        .map(|t| t.code().to_string())")], HOLD_DAY_TEST),
+        case("HA1 a halt cleared on the panel", [(HOLD_API, "        Some(t) if t.cleared_on_dashboard() => {}", "        Some(t) if t.cleared_on_dashboard() || t == Trigger::Halt => {}")], HOLD_API_TEST),
+        case("HA2 the code not trimmed", [(HOLD_API, "    let hold = req.hold.trim().to_string();", "    let hold = req.hold.to_string();")], HOLD_API_TEST),
+        case("HA3 a hold that isn't raised sent on", [(HOLD_API, "    if !s.holds.contains(&hold) {", "    if false {")], HOLD_API_TEST),
+        case("HA4 no audit row", [(HOLD_API, "    st.backend.hold_cleared(env, &u.username, &hold).await?;", "    let _ = &u.username;")], HOLD_API_TEST),
+        case("HA5 every clear sent to Paper's day", [(HOLD_API, "    let l = st.desks.day(env);", "    let l = &st.desks.paper;")], HOLD_API_TEST),
+        case("HA6 Virtual's panel on Paper's day", [(HOLD_RECON, "            Env::Virtual => &self.simulated,", "            Env::Virtual => &self.paper,")], HOLD_API_TEST),
+        case("HS1 the audit row filed against the reconciliation", [(HOLD_STORE, "@Action = 'HOLD_CLEARED', @Env = @P1, @EntityType = 'Bot',", "@Action = 'HOLD_CLEARED', @Env = @P1, @EntityType = 'Reconciliation',")], HOLD_SQL_TEST),
+    ],
     "live-day": [
         case("LD1 Live always taken as armed", [(LD_DESK, "            live_armed: self.live_armed(),", "            live_armed: true,")], LD_ENGINE_TEST),
         case("LD2 a Live desk without an arming taken as armed", [(LD_DESK, "                .is_some_and(|a| a.borrow().is_armed(self.now))", "                .is_none_or(|a| a.borrow().is_armed(self.now))")], LD_ENGINE_TEST),
@@ -2683,7 +2716,7 @@ CASES = {
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"live-day": "TRADING_TEST_SQL_LOGIN", "recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"holds": "TRADING_TEST_SQL_LOGIN", "live-day": "TRADING_TEST_SQL_LOGIN", "recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.

@@ -91,6 +91,7 @@ fn running(blocked: &[&str], unexpected: bool) -> DeskState {
         blocked_by_your_orders: blocked.iter().map(|s| s.to_string()).collect(),
         mismatch: !unexpected,
         unexpected,
+        holds: vec![],
     }
 }
 

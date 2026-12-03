@@ -877,6 +877,11 @@ impl Backend for SqlBackend {
         with_conn!(self, c => recon::audit_action(c, env.domain().as_str(), action, &details))
     }
 
+    async fn hold_cleared(&self, env: Env, username: &str, hold: &str) -> Res<()> {
+        let details = crate::backend::hold_details(username, hold).to_string();
+        with_conn!(self, c => recon::audit_hold(c, env.domain().as_str(), &details))
+    }
+
     async fn promotion_parties(&self, from: Env) -> Res<PromotionParties> {
         let Some(to) = crate::backend::next_env(from) else {
             return Ok(PromotionParties::default());

@@ -170,6 +170,7 @@ async fn paper_day(link: api::recon::DeskLink, backend: MemoryBackend) {
         blocked_by_your_orders: vec!["AAPL".into()],
         mismatch: true,
         unexpected: false,
+        holds: vec![],
     };
     link.publish(state.clone());
     let mut n = 0x7010_u128;
@@ -180,6 +181,7 @@ async fn paper_day(link: api::recon::DeskLink, backend: MemoryBackend) {
                 state.blocked_by_your_orders.retain(|s| *s != symbol)
             }
             Ask::Resume { .. } => state.mismatch = false,
+            Ask::ClearHold { trigger, .. } => state.holds.retain(|h| *h != trigger),
         }
         n += 1;
         let now = Utc::now();
@@ -198,6 +200,24 @@ async fn paper_day(link: api::recon::DeskLink, backend: MemoryBackend) {
             );
         }
         drop(m);
+        link.publish(state.clone());
+    }
+}
+
+/// A stand-in for Virtual's trading day, for the hold panel: the drawdown limit holds its bot until you clear it.
+async fn virtual_day(link: api::recon::DeskLink) {
+    use api::recon::{Ask, DeskState};
+    let mut asks = link.listen();
+    let mut state = DeskState {
+        running: true,
+        holds: vec!["DRAWDOWN".into()],
+        ..DeskState::default()
+    };
+    link.publish(state.clone());
+    while let Ok(ask) = asks.recv().await {
+        if let Ask::ClearHold { trigger, .. } = ask {
+            state.holds.retain(|h| *h != trigger);
+        }
         link.publish(state.clone());
     }
 }
@@ -836,6 +856,7 @@ async fn main() {
     tokio::spawn(api::backups::run_monitor(guarded.clone()));
     tokio::spawn(api::arming::run(guarded.clone(), api::arming::LOOK_EVERY));
     tokio::spawn(paper_day(guarded.desks.paper.clone(), backend.clone()));
+    tokio::spawn(virtual_day(guarded.desks.simulated.clone()));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),

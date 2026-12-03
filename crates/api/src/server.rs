@@ -10,6 +10,7 @@ use crate::backtests;
 use crate::calibration;
 use crate::cash_plan;
 use crate::halts;
+use crate::holds;
 use crate::problem::ApiError;
 use crate::promotions;
 use crate::recon;
@@ -72,7 +73,7 @@ pub struct Api<B> {
     pub halts: crate::halts::Halts,
     /// Live's arming (ENV-5): disarmed at every start, armed with the PIN and `ARM LIVE` until 5:00 PM.
     pub arming: crate::arming::LiveArming,
-    /// The reconciliation screens' links to the Paper and Live trading days.
+    /// Each environment's link to its trading day: the reconciliation screens' and the hold panel's.
     pub desks: crate::recon::Desks,
     /// Telegram: the chat, a connection waiting for its code, and what to send (Doc 10, 10.9).
     pub telegram: crate::telegram::Telegram,
@@ -366,6 +367,8 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             "/v1/env/{env}/reconciliation/resume",
             post(recon::resume::<B>),
         )
+        .route("/v1/env/{env}/holds", get(holds::get::<B>))
+        .route("/v1/env/{env}/holds/clear", post(holds::clear::<B>))
         .route("/v1/env/live/arming", get(arming::get::<B>))
         .route("/v1/env/live/arm", post(arming::arm::<B>))
         .route("/v1/env/live/disarm", post(arming::disarm_route::<B>))

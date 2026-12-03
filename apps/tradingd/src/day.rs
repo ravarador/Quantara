@@ -32,11 +32,13 @@ use crate::ai_calls::call_row;
 use crate::book::Books;
 use ai::budget::BudgetPolicy;
 use ai::request::CallSettings;
+use api::recon::{Ask, DeskLink, DeskState};
 use calendar::earnings::Release;
 use calendar::{Calendar, Session};
 use chrono::{DateTime, Duration as Span, NaiveDate, Utc};
 use domain::{AccountId, Bar, BotId, Symbol};
 use engine::bot::State;
+use engine::bot::Trigger;
 use engine::driver::{self, Input, Shown};
 use engine::engine::{Advisor, Answer, Call, CallRecord, DayReport, Engine, Failure, Restored};
 use engine::universe::{Approval, CorporateAction};
@@ -417,6 +419,8 @@ pub struct Deps<S, G, E, N> {
     pub taps: Taps,
     pub now: Now,
     pub settings: DaySettings,
+    /// Virtual's link to the dashboard's hold panel.
+    pub desk: DeskLink,
 }
 
 /// The engine's clock in the loop: the time it is given, and Tokio's monotonic clock.
@@ -652,6 +656,55 @@ enum Output {
 /// The session on `date`, if the exchange has one and the calendar covers the date.
 fn session_on(cal: &Calendar, date: NaiveDate) -> Option<Session> {
     cal.day(date).ok().and_then(|d| d.session().cloned())
+}
+
+/// The holds raised now that the dashboard's panel clears, by their codes, in the engine's order.
+pub fn holds(triggers: &BTreeSet<Trigger>) -> Vec<String> {
+    triggers
+        .iter()
+        .filter(|t| t.cleared_on_dashboard())
+        .map(|t| t.code().to_string())
+        .collect()
+}
+
+/// What the panel's clear asks of the engine: none for a code that isn't one of its holds, which the API has
+/// already refused.
+pub fn hold_input(code: &str, by: String) -> Option<Input> {
+    match Trigger::from_code(code) {
+        Some(t) if t.cleared_on_dashboard() => Some(Input::ClearHold(t, by)),
+        _ => {
+            warn!(event = "HOLD_UNKNOWN", hold = %code, "the hold panel asked to clear something that isn't one of its holds");
+            None
+        }
+    }
+}
+
+/// Passes on the hold panel's clears to the engine until the day stops. Virtual takes no other ask.
+async fn hold_asks(
+    mut asks: tokio::sync::broadcast::Receiver<Ask>,
+    inputs: mpsc::Sender<Input>,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        let ask = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return,
+            a = asks.recv() => match a {
+                Ok(a) => a,
+                // A clear that was missed is pressed again: the panel still shows the hold.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
+        };
+        if let Ask::ClearHold { trigger, by } = ask {
+            info!(event = "HOLD_CLEAR_ASKED", hold = %trigger, by = %by, "the hold panel asked Virtual to clear a hold");
+            if let Some(i) = hold_input(&trigger, by)
+                && inputs.send(i).await.is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// The session before `date`, within the last two weeks.
@@ -949,7 +1002,12 @@ where
     }
     let fan = Fan::to_all(in_tx.clone(), senders);
 
+    // The hold panel's asks. The panel counts the day as running from the first look on, and only while this
+    // listens, so it knows the day is over once the stop ends it.
+    let panel = tokio::spawn(hold_asks(deps.desk.listen(), in_tx.clone(), stop.clone()));
+
     let observer = {
+        let desk = deps.desk.clone();
         let out = out_tx.clone();
         let (mut calls, mut alerts, mut reports) = (0usize, 0usize, 0usize);
         let mut state = None;
@@ -969,6 +1027,11 @@ where
             if let Some(b) = &beat {
                 b();
             }
+            desk.publish(DeskState {
+                running: true,
+                holds: holds(e.bot().triggers()),
+                ..DeskState::default()
+            });
             if let Some((status, _)) = e.health_of(Check::Account(HealthEnv::Virtual)) {
                 let _ = account_tx.send(Some((status, Instant::now())));
             }
@@ -1083,11 +1146,11 @@ where
     );
     // The watchdog first, so the time the stop takes is never mistaken for a hang.
     drop(supervisor.lock().unwrap().take());
-    for t in [&poll, &jobs, &health] {
+    for t in [&poll, &jobs, &health, &panel] {
         t.abort();
     }
     let _ = tokio::time::timeout(STOP_GRACE, market).await;
-    let (_, _, _) = (poll.await, jobs.await, health.await);
+    let (_, _, _, _) = (poll.await, jobs.await, health.await, panel.await);
     // Every sender of the engine's inputs is gone now, so its loop ends and gives the engine back.
     let mut engine = match driver.await {
         Ok(e) => e,
