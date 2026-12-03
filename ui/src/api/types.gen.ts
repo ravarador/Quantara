@@ -391,6 +391,11 @@ ageMs: number | null, ttlMs: number, };
 export type CheckState = "healthy" | "degraded" | "down" | "missing" | "stale" | "fromTheFuture";
 
 /**
+ * `POST .../reconciliation/order-block/clear`: the order of yours is gone, so the stock's entries may start again.
+ */
+export type ClearOrderBlockRequest = { pin?: string, symbol: string, };
+
+/**
  * `trd.CorporateAction`.
  */
 export type CorporateAction = { actionId: string, stock: Stock, kind: ActionKind, exDate: string, payDate: string | null, 
@@ -668,6 +673,11 @@ export type LoginRequest = { username: string, password: string, };
 export type Looser = "higher" | "lower";
 
 /**
+ * `POST .../reconciliation/holdings`: `qty` shares of `symbol` are yours; zero says none any more.
+ */
+export type MarkHoldingRequest = { pin?: string, symbol: string, qty: string, note?: string, };
+
+/**
  * Who is signed in, and whether PIN actions are locked (Doc 4, 4.3).
  */
 export type Me = { username: string, pinLockedUntilUtc: string | null, };
@@ -793,9 +803,96 @@ export type Quote = { stock: Stock, available: boolean,
 reason: string | null, };
 
 /**
+ * The account a reconciliation screen is about.
+ */
+export type ReconAccount = { accountId: string, name: string, 
+/**
+ * IBKR's code for it.
+ */
+brokerCode: string | null, };
+
+/**
+ * One check of the account against IBKR (`trd.ReconciliationRun`).
+ */
+export type ReconCheck = { runId: string, 
+/**
+ * `STARTUP`, `RECONNECT`, `PERIODIC`, `EOD`, `RESUME` or `MANUAL`.
+ */
+trigger: string, startedUtc: string, finishedUtc: string | null, 
+/**
+ * `OK`, `MISMATCH` or `FAILED`.
+ */
+result: string | null, diffCount: number, };
+
+/**
+ * A difference nobody has resolved yet (`trd.ReconciliationDiff`).
+ */
+export type ReconDifference = { diffId: string, runId: string, trigger: string, foundUtc: string, 
+/**
+ * `POSITION`, `CASH`, `OPEN_ORDER`, `EXECUTION` or `PROTECTION`.
+ */
+kind: string, symbol: string | null, 
+/**
+ * What the books say.
+ */
+expected: string, 
+/**
+ * What IBKR says.
+ */
+actual: string, };
+
+/**
+ * Shares you hold yourself in the bot's account (`trd.ManualHolding`): the bot leaves them alone.
+ */
+export type ReconHolding = { symbol: string, qty: string, markedBy: string, note: string | null, markedUtc: string, };
+
+/**
+ * The body of an action that takes the PIN and nothing else: `.../reconciliation/cash` and `.../resume`.
+ */
+export type ReconPinRequest = { pin?: string, };
+
+/**
+ * `GET /api/v1/env/{env}/reconciliation`, and the answer of each of its actions.
+ */
+export type ReconciliationView = { env: Env, 
+/**
+ * `null` while the environment has no account.
+ */
+account: ReconAccount | null, 
+/**
+ * Whether the environment's trading day is running: without it nothing can be checked against IBKR.
+ */
+running: boolean, 
+/**
+ * Whether the account is suspended for a position or a fill no order of the bot explains.
+ */
+unexpected: boolean, 
+/**
+ * The stocks whose entries wait because IBKR holds an order of yours for them.
+ */
+blockedByYourOrders: Array<string>, 
+/**
+ * The open differences, oldest first.
+ */
+differences: Array<ReconDifference>, holdings: Array<ReconHolding>, 
+/**
+ * The last 20 checks, newest first.
+ */
+checks: Array<ReconCheck>, };
+
+/**
  * `DELETE /api/v1/secrets/{name}`, with the PIN.
  */
 export type RemoveSecret = { pin?: string, };
+
+/**
+ * `POST .../reconciliation/differences/{id}/resolve`.
+ */
+export type ResolveDifferenceRequest = { pin?: string, 
+/**
+ * What you found and did about it, kept with the difference.
+ */
+note: string, };
 
 /**
  * `POST /api/v1/halts/resume`: resumes a scope, with the PIN.

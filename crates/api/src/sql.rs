@@ -3,10 +3,10 @@
 use crate::backend::{
     ActionRecorded, ActionWrite, ApprovalWrite, Approved, ArmingWrite, Backend, BackendError,
     ChainCheck, Changed, Decided, Decision, EarningsChange, EarningsSnapshot, HaltRecord,
-    HaltWrite, IdKind, Judge, LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Promoted,
-    PromotionParties, PromotionWrite, Res, ShadowSnapshot, StockWrite, StoredDay, StoredSet,
-    StoredTrade, SuggestionSnapshot, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot,
-    UserRecord, WrittenSet,
+    HaltWrite, HoldingMarked, IdKind, Judge, LimitsSnapshot, LimitsWrite, ListChange, PriceBar,
+    Promoted, PromotionParties, PromotionWrite, ReconSnapshot, Res, ShadowSnapshot, StockWrite,
+    StoredDay, StoredSet, StoredTrade, SuggestionSnapshot, TelegramChat, TelegramStatus,
+    TradeQuery, UniverseSnapshot, UserRecord, WrittenSet,
 };
 use crate::types::{
     Account, ActionKind, AuditEntry, BotRef, CorporateAction, EarningsDate, EarningsTiming, Env,
@@ -14,8 +14,8 @@ use crate::types::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use store::{
-    Pool, StoreError, alerts, earnings, halts, journal, limits, promotion, scanner, shadow, stocks,
-    tables, views,
+    Pool, StoreError, alerts, earnings, halts, journal, limits, promotion, recon, scanner, shadow,
+    stocks, tables, views,
 };
 use uuid::Uuid;
 
@@ -814,6 +814,56 @@ impl Backend for SqlBackend {
             connected_utc: ch.connected_utc,
         });
         with_conn!(self, c => halts::set_telegram_chat(c, username, row.as_ref()))
+    }
+
+    async fn reconciliation(&self, env: Env, checks: i64) -> Res<Option<ReconSnapshot>> {
+        let mut conn = self.pool.get().await.map_err(|e| err(e.into()))?;
+        let c: &mut store::Client = &mut conn;
+        let db = env.domain().as_str();
+        let Some(account) = recon::screen_account(c, db).await.map_err(err)? else {
+            return Ok(None);
+        };
+        let id = account.account_id;
+        Ok(Some(ReconSnapshot {
+            runs: recon::recent_runs(c, id, db, checks).await.map_err(err)?,
+            open: recon::open_diffs(c, id, db).await.map_err(err)?,
+            holdings: recon::holdings(c, id).await.map_err(err)?,
+            account,
+        }))
+    }
+
+    async fn resolve_difference(
+        &self,
+        env: Env,
+        diff: Uuid,
+        resolution: &str,
+        username: &str,
+    ) -> Res<bool> {
+        with_conn!(self, c => recon::resolve(c, env.domain().as_str(), diff.as_u128(), resolution, username))
+    }
+
+    async fn mark_holding(
+        &self,
+        env: Env,
+        symbol: &str,
+        qty: rust_decimal::Decimal,
+        note: Option<&str>,
+        username: &str,
+    ) -> Res<HoldingMarked> {
+        let mut conn = self.pool.get().await.map_err(|e| err(e.into()))?;
+        let c: &mut store::Client = &mut conn;
+        let db = env.domain().as_str();
+        let Some(account) = recon::screen_account(c, db).await.map_err(err)? else {
+            return Ok(HoldingMarked::NoAccount);
+        };
+        let done = recon::mark_holding(c, account.account_id, db, symbol, qty, note, username)
+            .await
+            .map_err(err)?;
+        Ok(if done {
+            HoldingMarked::Done
+        } else {
+            HoldingMarked::NoStock
+        })
     }
 
     async fn promotion_parties(&self, from: Env) -> Res<PromotionParties> {

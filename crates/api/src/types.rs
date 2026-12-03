@@ -1933,3 +1933,134 @@ pub struct CalibrationView {
     pub arrival: CalibrationTuning,
     pub stop: CalibrationTuning,
 }
+
+// ---- The reconciliation screen (Doc 5, 5.3; Doc 8, 8.8) -------------------------------------------------------------
+
+/// The account a reconciliation screen is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ReconAccount {
+    pub account_id: Uuid,
+    pub name: String,
+    /// IBKR's code for it.
+    pub broker_code: Option<String>,
+}
+
+/// One check of the account against IBKR (`trd.ReconciliationRun`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ReconCheck {
+    pub run_id: Uuid,
+    /// `STARTUP`, `RECONNECT`, `PERIODIC`, `EOD`, `RESUME` or `MANUAL`.
+    pub trigger: String,
+    pub started_utc: DateTime<Utc>,
+    pub finished_utc: Option<DateTime<Utc>>,
+    /// `OK`, `MISMATCH` or `FAILED`.
+    pub result: Option<String>,
+    pub diff_count: i32,
+}
+
+/// A difference nobody has resolved yet (`trd.ReconciliationDiff`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ReconDifference {
+    pub diff_id: Uuid,
+    pub run_id: Uuid,
+    pub trigger: String,
+    pub found_utc: DateTime<Utc>,
+    /// `POSITION`, `CASH`, `OPEN_ORDER`, `EXECUTION` or `PROTECTION`.
+    pub kind: String,
+    pub symbol: Option<String>,
+    /// What the books say.
+    pub expected: String,
+    /// What IBKR says.
+    pub actual: String,
+}
+
+/// Shares you hold yourself in the bot's account (`trd.ManualHolding`): the bot leaves them alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ReconHolding {
+    pub symbol: String,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    pub marked_by: String,
+    pub note: Option<String>,
+    pub marked_utc: DateTime<Utc>,
+}
+
+/// `GET /api/v1/env/{env}/reconciliation`, and the answer of each of its actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ReconciliationView {
+    pub env: Env,
+    /// `null` while the environment has no account.
+    pub account: Option<ReconAccount>,
+    /// Whether the environment's trading day is running: without it nothing can be checked against IBKR.
+    pub running: bool,
+    /// Whether the account is suspended for a position or a fill no order of the bot explains.
+    pub unexpected: bool,
+    /// The stocks whose entries wait because IBKR holds an order of yours for them.
+    pub blocked_by_your_orders: Vec<String>,
+    /// The open differences, oldest first.
+    pub differences: Vec<ReconDifference>,
+    pub holdings: Vec<ReconHolding>,
+    /// The last 20 checks, newest first.
+    pub checks: Vec<ReconCheck>,
+}
+
+/// The body of an action that takes the PIN and nothing else: `.../reconciliation/cash` and `.../resume`.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ReconPinRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+/// `POST .../reconciliation/differences/{id}/resolve`.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ResolveDifferenceRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+    /// What you found and did about it, kept with the difference.
+    pub note: String,
+}
+
+/// `POST .../reconciliation/holdings`: `qty` shares of `symbol` are yours; zero says none any more.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct MarkHoldingRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+    pub symbol: String,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    #[serde(default)]
+    #[ts(optional)]
+    pub note: Option<String>,
+}
+
+/// `POST .../reconciliation/order-block/clear`: the order of yours is gone, so the stock's entries may start again.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ClearOrderBlockRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+    pub symbol: String,
+}
