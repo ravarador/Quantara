@@ -204,6 +204,10 @@ XACTOR = "crates/execution/src/actor.rs"
 PD_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "paper_desk"]
 XACTOR_TEST = ["cargo", "test", "-q", "-p", "execution", "--test", "actor"]
 PY_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "paper_day"]
+# A Paper account's books (the Paper desk stage, part 3): needs TRADING_TEST_SQL_LOGIN and its password.
+PB_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "paper_books", "--", "--include-ignored"]
+TBOOK = "apps/tradingd/src/book.rs"
+SBOOK = "crates/store/src/book.rs"
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
@@ -1856,6 +1860,30 @@ CASES = {
         case("RC13 an order placed by hand blocks nothing", [(EDESK, '                self.block(&symbol_of(symbol)?, Block::ForeignOrder);', '                let _ = symbol_of(symbol)?;')], PD_TEST),
         case("RC14 what the desk couldn't do is not reported", [(EDESK, '            if let Err(e) = self.apply(action, fills, cx).await {\n                failed.push(e);\n            }', '            let _ = self.apply(action, fills, cx).await;')], PD_TEST),
         case("RC15 a stop placed again is not reported", [(EDESK, '                if self.place_leg(s, Purpose::Stop, qty, stop).await {\n                    self.notes.push(Note::StopPlacedAgain {\n                        symbol: s.clone(),\n                        stop,\n                    });\n                }\n            }\n            Some(leg) if leg.qty < qty', '                self.place_leg(s, Purpose::Stop, qty, stop).await;\n            }\n            Some(leg) if leg.qty < qty')], PD_TEST),
+    ],
+    "paper-books": [
+        case("PB1 a broker desk counts its order ids from 1 at every start", [(EDESK, '            next_id: if V::BROKER { run_ids(epoch) } else { 0 },', '            next_id: 0,')], PD_TEST),
+        case("PB2 two runs a millisecond apart share their ids", [(EDESK, '    (ms << 80) | (0x7000 << 64) | (0x8000_0000_0000_0000)', '    ((ms >> 1) << 80) | (0x7000 << 64) | (0x8000_0000_0000_0000)')], PD_TEST),
+        case("PB3 a bracket's children don't name their entry", [(EDESK, '                i.parent = Some(entry);', '                let _ = entry;')], PB_TEST),
+        case("PB4 a Paper order is saved under an id made from the run", [(TBOOK, '        if self.broker {\n            return id;\n        }\n', '')], PB_TEST),
+        case("PB5 a Paper fill is saved under a simulator's reference", [(TBOOK, '        if self.broker {\n            return exec_id.to_string();\n        }\n', '')], PB_TEST),
+        case("PB6 IBKR's order events are saved as the simulator's", [(TBOOK, '                        } else if V::BROKER {', '                        } else if false {')], PB_TEST),
+        case("PB7 a commission that comes later is never saved", [(TBOOK, '            if V::BROKER && x.commission.is_zero() {\n                self.unpaid.insert(n);\n            }', '            let _ = n;')], PB_TEST),
+        case("PB8 a late commission is saved at every step", [(TBOOK, '            self.unpaid.remove(&i);\n', '')], PB_TEST),
+        case("PB9 a late commission doesn't save the trade again", [(TBOOK, '            let now = (t.executions.len(), t.closed.is_some(), t.fees_usd);', '            let now = (t.executions.len(), t.closed.is_some(), Decimal::ZERO);')], PB_TEST),
+        case("PB10 a late commission doesn't save the position again", [(TBOOK, '        if filled || !step.commissions.is_empty() {', '        if filled {')], PB_TEST),
+        case("PB11 a start forgets the fills still without a commission", [(TBOOK, '                .filter(|(_, x)| x.commission.is_zero())\n                .map(|(i, _)| i)\n                .collect();', '                .filter(|(_, x)| x.commission.is_zero())\n                .map(|(i, _)| i)\n                .take(0)\n                .collect();')], PB_TEST, same="every fill of the session has its commission by the time the next run starts, so the list is empty either way; a start with one still owed needs a restart mid-trade, which the next part's tests do"),
+        case("PB12 the replay gives a commission the wrong sign", [(TBOOK, '                    usd: -c.amount,', '                    usd: c.amount,')], PB_TEST),
+        case("PB13 the replay loses a balance taken from the broker", [(XLED, '                } => l.broker_sync(currency, amount, &note, at)?,', '                } => {\n                    let _ = (currency, amount, &note, at);\n                }')], PB_TEST),
+        case("PB14 the replay takes a commission twice without a word", [(XLED, '                    if !l.record_commission(&exec_id, usd, at)? {', '                    if false && !l.record_commission(&exec_id, usd, at)? {')], PB_TEST),
+        case("PB15 a Paper row is saved as Virtual", [(SBOOK, '            Env::Paper => "PAPER",', '            Env::Paper => "VIRTUAL",')], PB_TEST),
+        case("PB16 a Paper fill is saved as simulated", [(SBOOK, '            Env::Paper => ("BROKER", None),', '            Env::Paper => ("SIMULATED", Some(SIM_MODEL)),')], PB_TEST),
+        case("PB17 a Paper fill gets a zero commission row at once", [(SBOOK, "             IF @P13 = 'SIMULATED' OR @P11 > 0\n", "")], PB_TEST),
+        case("PB18 a late commission's row is not written", [(SBOOK, '        for k in &step.commissions {\n            commission(c, env, k).await?;\n        }\n', '')], PB_TEST),
+        case("PB19 a closed trade never takes its late commission", [(SBOOK, '             WHERE TradeId = @P1 AND (ClosedUtc IS NULL OR NetPnlNative <> @P5);",', '             WHERE TradeId = @P1 AND ClosedUtc IS NULL;",')], PB_TEST),
+        case("PB20 a late commission moves the trade's close time", [(SBOOK, '            "UPDATE trd.Trade SET ClosedUtc = ISNULL(ClosedUtc, @P2),', '            "UPDATE trd.Trade SET ClosedUtc = SYSUTCDATETIME(),')], PB_TEST),
+        case("PB21 a child's entry is not saved with it", [(SBOOK, "(SELECT StrategyId FROM ref.Strategy WHERE Code = @P12 AND Version = @P13), @P1, @P14, @P15;", "(SELECT StrategyId FROM ref.Strategy WHERE Code = @P12 AND Version = @P13), @P1, @P14, NULL;")], PB_TEST),
+        case("PB22 the reader of Paper books reads Virtual's", [(SBOOK, '    let since = env.sql(SINCE);', '    let since = SINCE.to_string();')], PB_TEST),
     ],
     "paper-day": [
         case("PY1 the engine never checks a broker account", [(EENG, '            self.broker_check().await;\n', '')], PY_TEST),

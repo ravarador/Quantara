@@ -15,6 +15,36 @@ use rust_decimal::Decimal;
 use tiberius::{Row, Uuid};
 
 pub const ENV: &str = "VIRTUAL";
+
+/// Whose books: the statements below are written for Virtual, and [`Env::sql`] makes them another account's.
+/// Live has no entry: nothing writes Live books until that is built and decided on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Env {
+    Virtual,
+    Paper,
+}
+
+impl Env {
+    pub fn name(self) -> &'static str {
+        match self {
+            Env::Virtual => "VIRTUAL",
+            Env::Paper => "PAPER",
+        }
+    }
+
+    /// A fill's source: the simulator's in Virtual, the broker's otherwise (CK_Execution_Source).
+    fn fills_from(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Env::Virtual => ("SIMULATED", Some(SIM_MODEL)),
+            Env::Paper => ("BROKER", None),
+        }
+    }
+
+    /// The statement for this environment. The name comes from the two above and nowhere else.
+    fn sql(self, statement: &str) -> String {
+        statement.replace("'VIRTUAL'", &format!("'{}'", self.name()))
+    }
+}
 /// `trd.Execution.SimModelVersion` for the fills of the built-in simulator.
 pub const SIM_MODEL: &str = "sim-1";
 
@@ -47,6 +77,8 @@ pub struct Intent {
     pub tif: &'static str,
     /// `ref.Strategy`'s code and version, when the strategy is listed there.
     pub strategy: Option<(String, i32)>,
+    /// A bracket's take-profit and stop name their entry (`ParentIntentId`).
+    pub parent: Option<u128>,
     pub at: DateTime<Utc>,
 }
 
@@ -180,6 +212,13 @@ pub struct Snapshot {
     pub calc_version: String,
 }
 
+/// `trd.Commission`, for an execution that is saved already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commission {
+    pub execution: u128,
+    pub amount: Decimal,
+}
+
 /// Everything one step of the engine added, in the order the tables need it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Step {
@@ -188,6 +227,8 @@ pub struct Step {
     /// Each after its intent, oldest first.
     pub events: Vec<OrderEvent>,
     pub executions: Vec<Execution>,
+    /// A broker's commission for a fill saved earlier without one: the report comes after its fill (Doc 8, 8.7).
+    pub commissions: Vec<Commission>,
     pub conversions: Vec<Fx>,
     pub cash: Vec<Cash>,
     pub trades: Vec<Trade>,
@@ -204,6 +245,7 @@ impl Step {
             && self.intents.is_empty()
             && self.events.is_empty()
             && self.executions.is_empty()
+            && self.commissions.is_empty()
             && self.conversions.is_empty()
             && self.cash.is_empty()
             && self.trades.is_empty()
@@ -289,42 +331,58 @@ pub async fn begin_run(
     .await
 }
 
-/// Saves one step, whole or not at all.
+/// Saves one step of the Virtual account, whole or not at all.
 pub async fn save(c: &mut Client, account: u128, bot: u128, step: &Step) -> Result<(), StoreError> {
+    save_in(c, Env::Virtual, account, bot, step).await
+}
+
+/// Saves one step of an account in `env`, whole or not at all.
+pub async fn save_in(
+    c: &mut Client,
+    env: Env,
+    account: u128,
+    bot: u128,
+    step: &Step,
+) -> Result<(), StoreError> {
     let (a, b) = (Uuid::from_u128(account), Uuid::from_u128(bot));
     in_transaction(c, async |c| {
         for r in &step.risks {
-            risk(c, a, b, r).await?;
+            risk(c, env, a, b, r).await?;
         }
         for i in &step.intents {
-            intent(c, a, b, i).await?;
+            intent(c, env, a, b, i).await?;
         }
         for e in &step.events {
-            order_event(c, e).await?;
+            order_event(c, env, e).await?;
         }
         for x in &step.executions {
-            execution(c, a, x).await?;
+            execution(c, env, a, x).await?;
+        }
+        for k in &step.commissions {
+            commission(c, env, k).await?;
         }
         for f in &step.conversions {
-            conversion(c, a, f).await?;
+            conversion(c, env, a, f).await?;
         }
         for e in &step.cash {
-            cash(c, a, e).await?;
+            cash(c, env, a, e).await?;
         }
         for t in &step.trades {
-            trade(c, a, b, t).await?;
+            trade(c, env, a, b, t).await?;
         }
         if let Some(p) = &step.positions {
-            positions(c, a, b, p).await?;
+            positions(c, env, a, b, p).await?;
         }
         for s in &step.snapshots {
-            snapshot(c, a, s).await?;
+            snapshot(c, env, a, s).await?;
         }
         if let Some(state) = &step.state {
             c.execute(
-                "MERGE trd.EngineState AS t USING (SELECT @P1 AS AccountId) AS s ON t.AccountId = s.AccountId
+                env.sql(
+                    "MERGE trd.EngineState AS t USING (SELECT @P1 AS AccountId) AS s ON t.AccountId = s.AccountId
                  WHEN MATCHED THEN UPDATE SET StateJson = @P2, UpdatedUtc = SYSUTCDATETIME()
                  WHEN NOT MATCHED THEN INSERT (AccountId, Env, StateJson) VALUES (@P1, 'VIRTUAL', @P2);",
+                ),
                 &[&a, state],
             )
             .await?;
@@ -334,7 +392,20 @@ pub async fn save(c: &mut Client, account: u128, bot: u128, step: &Step) -> Resu
     .await
 }
 
-async fn risk(c: &mut Client, a: Uuid, b: Uuid, r: &Risk) -> Result<(), StoreError> {
+/// A commission that came after its fill. One that is there already is left alone.
+async fn commission(c: &mut Client, env: Env, k: &Commission) -> Result<(), StoreError> {
+    c.execute(
+        env.sql(
+            "IF NOT EXISTS (SELECT 1 FROM trd.Commission WHERE ExecutionId = @P1)
+             INSERT trd.Commission (ExecutionId, Env, Amount, Currency) VALUES (@P1, 'VIRTUAL', @P2, 'USD');",
+        ),
+        &[&Uuid::from_u128(k.execution), &k.amount],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn risk(c: &mut Client, env: Env, a: Uuid, b: Uuid, r: &Risk) -> Result<(), StoreError> {
     let sql = format!(
         "IF NOT EXISTS (SELECT 1 FROM trd.RiskDecision WHERE RiskDecisionId = @P1)
          INSERT trd.RiskDecision (RiskDecisionId, AccountId, Env, BotId, InstrumentId, IsEntry, Outcome, RequestedQty,
@@ -352,7 +423,7 @@ async fn risk(c: &mut Client, a: Uuid, b: Uuid, r: &Risk) -> Result<(), StoreErr
         "REJECT"
     };
     c.execute(
-        sql,
+        env.sql(&sql),
         &[
             &Uuid::from_u128(r.id),
             &a,
@@ -372,13 +443,13 @@ async fn risk(c: &mut Client, a: Uuid, b: Uuid, r: &Risk) -> Result<(), StoreErr
     Ok(())
 }
 
-async fn intent(c: &mut Client, a: Uuid, b: Uuid, i: &Intent) -> Result<(), StoreError> {
+async fn intent(c: &mut Client, env: Env, a: Uuid, b: Uuid, i: &Intent) -> Result<(), StoreError> {
     let sql = format!(
         "IF NOT EXISTS (SELECT 1 FROM trd.OrderIntent WHERE IntentId = @P1)
          INSERT trd.OrderIntent (IntentId, AccountId, Env, BotId, InstrumentId, Purpose, Side, Qty, OrderType,
-             LimitPrice, StopPrice, TimeInForce, StrategyId, RiskDecisionId, CreatedUtc)
+             LimitPrice, StopPrice, TimeInForce, StrategyId, RiskDecisionId, CreatedUtc, ParentIntentId)
          SELECT @P1, @P2, 'VIRTUAL', @P3, {instrument}, @P5, @P6, @P7, @P8, @P9, @P10, @P11,
-             (SELECT StrategyId FROM ref.Strategy WHERE Code = @P12 AND Version = @P13), @P1, @P14;",
+             (SELECT StrategyId FROM ref.Strategy WHERE Code = @P12 AND Version = @P13), @P1, @P14, @P15;",
         instrument = instrument("@P4")
     );
     let (code, version) = match &i.strategy {
@@ -386,7 +457,7 @@ async fn intent(c: &mut Client, a: Uuid, b: Uuid, i: &Intent) -> Result<(), Stor
         None => (None, None),
     };
     c.execute(
-        sql,
+        env.sql(&sql),
         &[
             &Uuid::from_u128(i.id),
             &a,
@@ -402,6 +473,7 @@ async fn intent(c: &mut Client, a: Uuid, b: Uuid, i: &Intent) -> Result<(), Stor
             &code,
             &version,
             &i.at.naive_utc(),
+            &i.parent.map(Uuid::from_u128),
         ],
     )
     .await?;
@@ -409,7 +481,7 @@ async fn intent(c: &mut Client, a: Uuid, b: Uuid, i: &Intent) -> Result<(), Stor
 }
 
 /// The event, once, and the order's current state made to follow it. A request to cancel changes no status.
-async fn order_event(c: &mut Client, e: &OrderEvent) -> Result<(), StoreError> {
+async fn order_event(c: &mut Client, env: Env, e: &OrderEvent) -> Result<(), StoreError> {
     let status = match e.event_type {
         "SUBMIT_REQUESTED" => Some("PENDING_SUBMIT"),
         "ACKNOWLEDGED" => Some("WORKING"),
@@ -420,7 +492,7 @@ async fn order_event(c: &mut Client, e: &OrderEvent) -> Result<(), StoreError> {
         _ => None,
     };
     c.execute(
-        "IF NOT EXISTS (SELECT 1 FROM trd.OrderEvent WHERE OrderEventId = @P1)
+        env.sql("IF NOT EXISTS (SELECT 1 FROM trd.OrderEvent WHERE OrderEventId = @P1)
          BEGIN
              INSERT trd.OrderEvent (OrderEventId, IntentId, Env, EventType, Source, FilledQty, RemainingQty,
                  AvgFillPrice, Message, EventUtc)
@@ -435,7 +507,7 @@ async fn order_event(c: &mut Client, e: &OrderEvent) -> Result<(), StoreError> {
                  CurrentLimitPrice, CurrentStopPrice, FilledQty, AvgFillPrice, LastEventSeq, UpdatedUtc)
              VALUES (i.IntentId, i.Env, i.AccountId, i.InstrumentId, ISNULL(@P10, 'UNKNOWN'), i.Qty, i.LimitPrice,
                  i.StopPrice, @P5, @P7, @seq, @P9);
-         END;",
+         END;"),
         &[
             &Uuid::from_u128(e.id),
             &Uuid::from_u128(e.intent),
@@ -489,19 +561,23 @@ pub async fn end_orders(
     .await
 }
 
-async fn execution(c: &mut Client, a: Uuid, x: &Execution) -> Result<(), StoreError> {
+async fn execution(c: &mut Client, env: Env, a: Uuid, x: &Execution) -> Result<(), StoreError> {
+    // The simulator's commission comes with its fill, zero included. A broker's comes later, so a fill saved
+    // before it has no commission row yet, and gets one from the step that brings it.
     let sql = format!(
         "IF NOT EXISTS (SELECT 1 FROM trd.Execution WHERE ExecutionId = @P1)
          BEGIN
              INSERT trd.Execution (ExecutionId, IntentId, AccountId, Env, InstrumentId, Side, Qty, Price, Currency,
                  Source, ExecRef, ExecUtc, SimModelVersion, UsdCadRate)
-             SELECT @P1, @P2, @P3, 'VIRTUAL', {instrument}, @P5, @P6, @P7, 'USD', 'SIMULATED', @P8, @P9, @P10, @P12;
-             INSERT trd.Commission (ExecutionId, Env, Amount, Currency) VALUES (@P1, 'VIRTUAL', @P11, 'USD');
+             SELECT @P1, @P2, @P3, 'VIRTUAL', {instrument}, @P5, @P6, @P7, 'USD', @P13, @P8, @P9, @P10, @P12;
+             IF @P13 = 'SIMULATED' OR @P11 > 0
+                 INSERT trd.Commission (ExecutionId, Env, Amount, Currency) VALUES (@P1, 'VIRTUAL', @P11, 'USD');
          END;",
         instrument = instrument("@P4")
     );
+    let (source, model) = env.fills_from();
     c.execute(
-        sql,
+        env.sql(&sql),
         &[
             &Uuid::from_u128(x.id),
             &Uuid::from_u128(x.intent),
@@ -512,21 +588,22 @@ async fn execution(c: &mut Client, a: Uuid, x: &Execution) -> Result<(), StoreEr
             &x.price,
             &x.exec_ref,
             &x.at.naive_utc(),
-            &SIM_MODEL,
+            &model,
             &x.commission,
             &x.usd_cad,
+            &source,
         ],
     )
     .await?;
     Ok(())
 }
 
-async fn conversion(c: &mut Client, a: Uuid, f: &Fx) -> Result<(), StoreError> {
+async fn conversion(c: &mut Client, env: Env, a: Uuid, f: &Fx) -> Result<(), StoreError> {
     c.execute(
-        "IF NOT EXISTS (SELECT 1 FROM trd.FxConversion WHERE FxConversionId = @P1)
+        env.sql("IF NOT EXISTS (SELECT 1 FROM trd.FxConversion WHERE FxConversionId = @P1)
          INSERT trd.FxConversion (FxConversionId, AccountId, Env, FromCurrency, ToCurrency, FromAmount, ToAmount, Rate,
              RateSource, FeeAmount, FeeCurrency, Reason, IntentId, ConvertedUtc)
-         VALUES (@P1, @P2, 'VIRTUAL', @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12, @P13);",
+         VALUES (@P1, @P2, 'VIRTUAL', @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12, @P13);"),
         &[
             &Uuid::from_u128(f.id),
             &a,
@@ -547,12 +624,12 @@ async fn conversion(c: &mut Client, a: Uuid, f: &Fx) -> Result<(), StoreError> {
     Ok(())
 }
 
-async fn cash(c: &mut Client, a: Uuid, e: &Cash) -> Result<(), StoreError> {
+async fn cash(c: &mut Client, env: Env, a: Uuid, e: &Cash) -> Result<(), StoreError> {
     c.execute(
-        "IF NOT EXISTS (SELECT 1 FROM trd.CashLedger WHERE EntryId = @P1)
+        env.sql("IF NOT EXISTS (SELECT 1 FROM trd.CashLedger WHERE EntryId = @P1)
          INSERT trd.CashLedger (EntryId, AccountId, Env, Currency, Amount, EntryType, ExecutionId, FxConversionId,
              CorporateActionId, Note, EntryUtc)
-         VALUES (@P1, @P2, 'VIRTUAL', @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10);",
+         VALUES (@P1, @P2, 'VIRTUAL', @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10);"),
         &[
             &Uuid::from_u128(e.id),
             &a,
@@ -570,7 +647,7 @@ async fn cash(c: &mut Client, a: Uuid, e: &Cash) -> Result<(), StoreError> {
     Ok(())
 }
 
-async fn trade(c: &mut Client, a: Uuid, b: Uuid, t: &Trade) -> Result<(), StoreError> {
+async fn trade(c: &mut Client, env: Env, a: Uuid, b: Uuid, t: &Trade) -> Result<(), StoreError> {
     let id = Uuid::from_u128(t.id);
     let sql = format!(
         "IF NOT EXISTS (SELECT 1 FROM trd.Trade WHERE TradeId = @P1)
@@ -584,7 +661,7 @@ async fn trade(c: &mut Client, a: Uuid, b: Uuid, t: &Trade) -> Result<(), StoreE
         instrument = instrument("@P4")
     );
     c.execute(
-        sql,
+        env.sql(&sql),
         &[
             &id,
             &a,
@@ -601,18 +678,22 @@ async fn trade(c: &mut Client, a: Uuid, b: Uuid, t: &Trade) -> Result<(), StoreE
     .await?;
     for x in &t.executions {
         c.execute(
-            "IF NOT EXISTS (SELECT 1 FROM trd.TradeExecution WHERE ExecutionId = @P2)
+            env.sql(
+                "IF NOT EXISTS (SELECT 1 FROM trd.TradeExecution WHERE ExecutionId = @P2)
              INSERT trd.TradeExecution (TradeId, ExecutionId, Env) VALUES (@P1, @P2, 'VIRTUAL');",
+            ),
             &[&id, &Uuid::from_u128(*x)],
         )
         .await?;
     }
     if let Some(k) = &t.closed {
+        // Closed once. Only a commission that came after the close changes it again: the net result and what
+        // follows from it (Doc 8, 8.7).
         c.execute(
-            "UPDATE trd.Trade SET ClosedUtc = @P2, AvgExitPrice = @P3, GrossPnlNative = @P4, NetPnlNative = @P5,
+            "UPDATE trd.Trade SET ClosedUtc = ISNULL(ClosedUtc, @P2), AvgExitPrice = @P3, GrossPnlNative = @P4, NetPnlNative = @P5,
                  TradingPnlCad = @P6, FxRateAtClose = @P7, HoldingMinutes = @P8, HeldOvernight = @P9, ExitReason = @P10,
                  MaePct = @P11, MfePct = @P12
-             WHERE TradeId = @P1 AND ClosedUtc IS NULL;",
+             WHERE TradeId = @P1 AND (ClosedUtc IS NULL OR NetPnlNative <> @P5);",
             &[
                 &id,
                 &k.at.naive_utc(),
@@ -633,9 +714,15 @@ async fn trade(c: &mut Client, a: Uuid, b: Uuid, t: &Trade) -> Result<(), StoreE
     Ok(())
 }
 
-async fn positions(c: &mut Client, a: Uuid, b: Uuid, held: &[Position]) -> Result<(), StoreError> {
+async fn positions(
+    c: &mut Client,
+    env: Env,
+    a: Uuid,
+    b: Uuid,
+    held: &[Position],
+) -> Result<(), StoreError> {
     c.execute(
-        "DELETE trd.Position WHERE AccountId = @P1 AND Env = 'VIRTUAL';",
+        env.sql("DELETE trd.Position WHERE AccountId = @P1 AND Env = 'VIRTUAL';"),
         &[&a],
     )
     .await?;
@@ -645,6 +732,7 @@ async fn positions(c: &mut Client, a: Uuid, b: Uuid, held: &[Position]) -> Resul
          SELECT @P1, 'VIRTUAL', {instrument}, @P2, @P4, @P5, @P6, 'USD', @P7, @P8, @P9, @P10, SYSUTCDATETIME();",
         instrument = instrument("@P3")
     );
+    let sql = env.sql(&sql);
     for p in held {
         c.execute(
             sql.as_str(),
@@ -666,9 +754,9 @@ async fn positions(c: &mut Client, a: Uuid, b: Uuid, held: &[Position]) -> Resul
     Ok(())
 }
 
-async fn snapshot(c: &mut Client, a: Uuid, s: &Snapshot) -> Result<(), StoreError> {
+async fn snapshot(c: &mut Client, env: Env, a: Uuid, s: &Snapshot) -> Result<(), StoreError> {
     c.execute(
-        "MERGE trd.DailyAccountSnapshot AS t
+        env.sql("MERGE trd.DailyAccountSnapshot AS t
          USING (SELECT @P1 AS AccountId, @P2 AS AsOfDate) AS s ON t.AccountId = s.AccountId AND t.AsOfDate = s.AsOfDate
          WHEN MATCHED THEN UPDATE SET CashCad = @P3, CashUsd = @P4, MarketValueUsd = @P5, UsdCadRate = @P6,
              RateSource = @P7, EquityCad = @P8, RealizedTradingPnlCad = @P9, UnrealizedPnlCad = @P10, FxPnlCad = @P11,
@@ -678,7 +766,7 @@ async fn snapshot(c: &mut Client, a: Uuid, s: &Snapshot) -> Result<(), StoreErro
              RateSource, EquityCad, RealizedTradingPnlCad, UnrealizedPnlCad, FxPnlCad, FeesCad, HighWaterMarkCad,
              DrawdownPct, OpenPositions, TradesClosed, CalcVersion)
          VALUES (@P1, 'VIRTUAL', @P2, @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12, @P13, @P14, @P15, @P16,
-             @P17);",
+             @P17);"),
         &[
             &a,
             &s.as_of,
@@ -714,6 +802,7 @@ pub struct CashRow {
     pub execution: Option<u128>,
     pub fx: Option<u128>,
     pub corporate_action: Option<u128>,
+    pub note: Option<String>,
     pub at: DateTime<Utc>,
 }
 
@@ -820,17 +909,24 @@ fn time(r: &Row, i: usize, what: &'static str) -> Result<DateTime<Utc>, StoreErr
 const SINCE: &str = "l.AccountId = @P1 AND l.Env = 'VIRTUAL' AND l.Seq >
     (SELECT ISNULL(MAX(Seq), 0) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL' AND EntryType = 'RESET')";
 
-/// Reads the account's books back, in one transaction so they are of one moment.
+/// Reads the Virtual account's books back, in one transaction so they are of one moment.
 pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
+    load_in(c, Env::Virtual, account).await
+}
+
+/// Reads the books of an account in `env` back. A broker account never begins again, so its books are all of
+/// its rows.
+pub async fn load_in(c: &mut Client, env: Env, account: u128) -> Result<Saved, StoreError> {
     let a = Uuid::from_u128(account);
+    let since = env.sql(SINCE);
     in_transaction(c, async |c| {
         let mut out = Saved::default();
         let rows = c
             .query(
                 format!(
                     "SELECT l.Currency, l.Amount, l.EntryType, l.ExecutionId, l.FxConversionId, l.CorporateActionId,
-                            l.EntryUtc
-                     FROM trd.CashLedger l WHERE {SINCE} ORDER BY l.Seq;"
+                            l.EntryUtc, l.Note
+                     FROM trd.CashLedger l WHERE {since} ORDER BY l.Seq;"
                 ),
                 &[&a],
             )
@@ -845,6 +941,7 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
                 execution: opt_id(r, 3),
                 fx: opt_id(r, 4),
                 corporate_action: opt_id(r, 5),
+                note: r.get::<&str, _>(7).map(str::to_string),
                 at: time(r, 6, "EntryUtc")?,
             });
         }
@@ -857,7 +954,7 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
                      JOIN ref.Instrument i ON i.InstrumentId = x.InstrumentId
                      LEFT JOIN trd.Commission k ON k.ExecutionId = x.ExecutionId
                      LEFT JOIN trd.TradeExecution te ON te.ExecutionId = x.ExecutionId
-                     WHERE x.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {SINCE})
+                     WHERE x.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {since})
                      ORDER BY x.Seq;"
                 ),
                 &[&a],
@@ -886,7 +983,7 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
                     "SELECT f.FxConversionId, f.FromCurrency, f.ToCurrency, f.FromAmount, f.ToAmount, f.Rate,
                             f.RateSource, f.FeeAmount, f.FeeCurrency, f.Reason, f.IntentId, f.ConvertedUtc
                      FROM trd.FxConversion f
-                     WHERE f.FxConversionId IN (SELECT l.FxConversionId FROM trd.CashLedger l WHERE {SINCE})
+                     WHERE f.FxConversionId IN (SELECT l.FxConversionId FROM trd.CashLedger l WHERE {since})
                      ORDER BY f.Seq;"
                 ),
                 &[&a],
@@ -916,7 +1013,7 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
                     "SELECT t.TradeId, s.Code, t.RegimeAtEntry, t.EntryReason, t.ExitReason
                      FROM trd.Trade t LEFT JOIN ref.Strategy s ON s.StrategyId = t.EntryStrategyId
                      WHERE t.TradeId IN (SELECT te.TradeId FROM trd.TradeExecution te
-                         WHERE te.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {SINCE}));"
+                         WHERE te.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {since}));"
                 ),
                 &[&a],
             )
@@ -934,9 +1031,11 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
         }
         let rows = c
             .query(
-                "SELECT i.Symbol, p.Qty, p.AvgCost, p.AcbCad
+                env.sql(
+                    "SELECT i.Symbol, p.Qty, p.AvgCost, p.AcbCad
                  FROM trd.Position p JOIN ref.Instrument i ON i.InstrumentId = p.InstrumentId
                  WHERE p.AccountId = @P1 AND p.Env = 'VIRTUAL' ORDER BY i.Symbol;",
+                ),
                 &[&a],
             )
             .await?
@@ -952,8 +1051,10 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
         }
         let rows = c
             .query(
-                "SELECT Currency, SUM(Amount) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL'
+                env.sql(
+                    "SELECT Currency, SUM(Amount) FROM trd.CashLedger WHERE AccountId = @P1 AND Env = 'VIRTUAL'
                  GROUP BY Currency;",
+                ),
                 &[&a],
             )
             .await?
@@ -967,7 +1068,7 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
         }
         out.state = c
             .query(
-                "SELECT StateJson FROM trd.EngineState WHERE AccountId = @P1 AND Env = 'VIRTUAL';",
+                env.sql("SELECT StateJson FROM trd.EngineState WHERE AccountId = @P1 AND Env = 'VIRTUAL';"),
                 &[&a],
             )
             .await?

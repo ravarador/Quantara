@@ -39,6 +39,8 @@ tracing-subscriber = { workspace = true }
 windows-service = { workspace = true }
 
 [dev-dependencies]
+# The stand-in IBKR of the engine's tests speaks the adapter's seam, in ibapi's types (tests only).
+ibapi = "=5.8.0"
 testkit = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

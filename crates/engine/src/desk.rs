@@ -201,6 +201,8 @@ pub struct IntentRow<E: EnvKind = Virtual> {
     pub intent: OrderIntent<E>,
     /// The stock's strategy and its version then.
     pub strategy: Option<(&'static str, u32)>,
+    /// A bracket's take-profit and stop name their entry.
+    pub parent: Option<IntentId>,
     pub at: DateTime<Utc>,
 }
 
@@ -499,8 +501,17 @@ impl Desk<SimVenue> {
     }
 }
 
+/// Where a broker desk's order ids begin. An order's id is its reference at the broker, where an order can outlive
+/// the run that sent it (a stop is good till cancelled), so two runs must never make the same id. The id is laid
+/// out as a version 7 GUID: the milliseconds of the run's start first, then a count from 1 that has 62 bits.
+pub fn run_ids(started: DateTime<Utc>) -> u128 {
+    let ms = u128::from(started.timestamp_millis().max(0) as u64 & 0xFFFF_FFFF_FFFF);
+    (ms << 80) | (0x7000 << 64) | (0x8000_0000_0000_0000)
+}
+
 impl<V: Venue> Desk<V> {
-    /// A desk for `account` at `venue`, whose fills and statuses arrive on `events`.
+    /// A desk for `account` at `venue`, whose fills and statuses arrive on `events`. `epoch` is when the run
+    /// started: a broker desk's order ids are made from it ([`run_ids`]).
     pub fn on(
         venue: V,
         events: mpsc::Receiver<BrokerEvent>,
@@ -521,7 +532,7 @@ impl<V: Venue> Desk<V> {
             settings: risk::Settings::default(),
             stocks: BTreeMap::new(),
             orders: HashMap::new(),
-            next_id: 0,
+            next_id: if V::BROKER { run_ids(epoch) } else { 0 },
             // Never before the desk's own start: an order placed first reaches the simulator at 0, and the
             // simulator takes nothing dated before what it has had.
             fed_ms: 0,
@@ -1426,6 +1437,7 @@ impl<V: Venue> Desk<V> {
         self.booked.push(Booked::Intent(IntentRow {
             intent: intent.clone(),
             strategy: self.assignment(s),
+            parent: None,
             at: self.now,
         }));
         self.orders.insert(
@@ -1569,6 +1581,14 @@ impl<V: Venue> Desk<V> {
         for child in [target_id, stop_id] {
             if let Some(o) = self.orders.get_mut(&child) {
                 o.parent = Some(entry);
+            }
+        }
+        // Their rows were booked before the bracket was whole: they name their entry now.
+        for b in self.booked.iter_mut().rev().take(12) {
+            if let Booked::Intent(i) = b
+                && [target_id, stop_id].contains(&i.intent.id)
+            {
+                i.parent = Some(entry);
             }
         }
         let st = self.stocks.get_mut(s).expect("known");

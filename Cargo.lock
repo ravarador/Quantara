@@ -3185,6 +3185,7 @@ dependencies = [
  "engine",
  "execution",
  "fx",
+ "ibapi",
  "marketdata",
  "notify",
  "ops",
