@@ -931,6 +931,11 @@ impl<V: Venue> Desk<V> {
         self.venue.fills().await
     }
 
+    /// The start of the desk's own clock: the venue's times in milliseconds count from it.
+    pub fn epoch(&self) -> DateTime<Utc> {
+        self.epoch
+    }
+
     /// Where the desk's orders go.
     pub fn venue_mut(&mut self) -> &mut V {
         &mut self.venue

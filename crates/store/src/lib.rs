@@ -8,6 +8,7 @@ pub mod ai;
 pub mod alerts;
 pub mod backups;
 pub mod book;
+pub mod broker_order;
 pub mod conn;
 pub mod earnings;
 pub mod halts;

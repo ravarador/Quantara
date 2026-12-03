@@ -156,7 +156,17 @@ impl World {
         plan: Vec<(i64, Signal)>,
         venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
     ) -> World {
-        World::start(ibkr, plan, venue, None).await
+        World::start(ibkr, plan, venue, None, |_| {}).await
+    }
+
+    /// [`World::on`], with the adapter's options as `tune` leaves them: the order numbers saved before, say.
+    pub async fn on_with(
+        ibkr: Arc<Ibkr>,
+        plan: Vec<(i64, Signal)>,
+        venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
+        tune: impl FnOnce(&mut Options),
+    ) -> World {
+        World::start(ibkr, plan, venue, None, tune).await
     }
 
     /// The service stops and starts again: a new adapter and a new desk at the same IBKR, taking the account
@@ -172,9 +182,20 @@ impl World {
         books: Resume,
         venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
     ) -> World {
+        self.restarted_with(plan, books, venue, |_| {}).await
+    }
+
+    /// [`World::restarted_on`], with the new adapter's options as `tune` leaves them.
+    pub async fn restarted_with(
+        self,
+        plan: Vec<(i64, Signal)>,
+        books: Resume,
+        venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
+        tune: impl FnOnce(&mut Options),
+    ) -> World {
         let ibkr = self.ibkr.clone();
         drop(self);
-        World::start(ibkr, plan, venue, Some(books)).await
+        World::start(ibkr, plan, venue, Some(books), tune).await
     }
 
     /// What a start would read back from the database if every step so far was saved: the ledger as it is, the
@@ -193,12 +214,14 @@ impl World {
         plan: Vec<(i64, Signal)>,
         venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
         resume: Option<Resume>,
+        tune: impl FnOnce(&mut Options),
     ) -> World {
         let (utx, urx) = mpsc::channel(4096);
         let (etx, erx) = mpsc::channel(4096);
         ibkr.with(|b| b.stream = Some(utx));
         let mut o = Options::new(PAPER_ACCOUNT, None, Box::new(|_, _| Ok(())));
         o.clock_ms = Box::new(|| 1_000_000);
+        tune(&mut o);
         let (adapter, _pump) = Adapter::start(ibkr.clone(), o, urx, etx)
             .await
             .expect("the adapter starts");

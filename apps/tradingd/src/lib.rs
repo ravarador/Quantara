@@ -15,6 +15,7 @@
 
 pub mod ai_calls;
 pub mod book;
+pub mod broker_log;
 pub mod day;
 pub mod day_ibkr;
 pub mod day_sql;

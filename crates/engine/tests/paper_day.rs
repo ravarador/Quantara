@@ -153,7 +153,15 @@ impl World {
         self.sync().await;
         let (now, mono) = (self.now(), self.mono);
         self.engine.tick(now, mono).await;
-        self.engine.take_rounds()
+        let now = self.now();
+        self.engine
+            .take_rounds()
+            .into_iter()
+            .map(|c| {
+                assert_eq!(c.at, now, "a check is dated when it ran");
+                c.round
+            })
+            .collect()
     }
 
     /// A turn with every health report fresh.

@@ -257,7 +257,7 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     /// since they were last taken, and the shares you marked as yours.
     timetable: Timetable,
     reconciler: Reconciler,
-    rounds: Vec<Round>,
+    rounds: Vec<Checked>,
     yours: BTreeMap<Symbol, Decimal>,
     halted: bool,
     /// The service's halts, read at every entry, so a halt closes entries even while a step is still running.
@@ -434,6 +434,13 @@ impl<A: Advisor> Engine<A, SimVenue> {
         e.after_desk();
         Ok(e)
     }
+}
+
+/// One check of a broker account with its broker, and when it ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub at: DateTime<Utc>,
+    pub round: Round,
 }
 
 impl<A: Advisor, V: Venue> Engine<A, V> {
@@ -880,6 +887,11 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             // What IBKR has said since the last look, then the check with IBKR when one is due.
             self.desk.pump().await;
             self.after_desk();
+            for f in self.desk.venue_mut().take_faults() {
+                self.alerts.push(format!(
+                    "The shadow simulator couldn't follow an order: {f}"
+                ));
+            }
             self.broker_check().await;
         }
         // Every 5 minutes, and at once while a trigger waits for a clean reconciliation after an outage.
@@ -2170,7 +2182,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     }
 
     /// Each check with IBKR since this was last asked, oldest first, for `trd.ReconciliationRun`.
-    pub fn take_rounds(&mut self) -> Vec<Round> {
+    pub fn take_rounds(&mut self) -> Vec<Checked> {
         std::mem::take(&mut self.rounds)
     }
 
@@ -2308,7 +2320,16 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 }));
             self.record(e);
         }
-        self.rounds.push(round);
+        self.rounds.push(Checked {
+            at: self.now,
+            round,
+        });
+    }
+
+    /// The shadow simulator's comparison rows that are due (Doc 9, 9.10). Their times count from the desk's
+    /// epoch ([`Desk::epoch`]). With `all`, every ended order's row, for a shutdown. A Virtual account has none.
+    pub fn take_shadow(&mut self, all: bool) -> Vec<crate::shadow::Row> {
+        self.desk.venue_mut().take_shadow_rows(all)
     }
 
     /// Reconciles and reports the result to the monitor. The audit keeps the after-close run and any that differs.

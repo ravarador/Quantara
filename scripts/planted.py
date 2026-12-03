@@ -208,6 +208,8 @@ PY_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "paper_day"]
 PB_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "paper_books", "--", "--include-ignored"]
 TBOOK = "apps/tradingd/src/book.rs"
 SBOOK = "crates/store/src/book.rs"
+SBORD = "crates/store/src/broker_order.rs"
+TLOG = "apps/tradingd/src/broker_log.rs"
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
@@ -1861,6 +1863,28 @@ CASES = {
         case("RC14 what the desk couldn't do is not reported", [(EDESK, '            if let Err(e) = self.apply(action, fills, cx).await {\n                failed.push(e);\n            }', '            let _ = self.apply(action, fills, cx).await;')], PD_TEST),
         case("RC15 a stop placed again is not reported", [(EDESK, '                if self.place_leg(s, Purpose::Stop, qty, stop).await {\n                    self.notes.push(Note::StopPlacedAgain {\n                        symbol: s.clone(),\n                        stop,\n                    });\n                }\n            }\n            Some(leg) if leg.qty < qty', '                self.place_leg(s, Purpose::Stop, qty, stop).await;\n            }\n            Some(leg) if leg.qty < qty')], PD_TEST),
     ],
+    "paper-log": [
+        case("PL1 an intent takes a second order number without a word", [(SBORD, '        Some(1) => Ok(()),\n        _ => Err(SaveError::Taken),', '        _ => Ok(()),')], PB_TEST),
+        case("PL2 a number another intent has isn't looked for", [(SBORD, "               AND NOT EXISTS (SELECT 1 FROM trd.BrokerOrder\n                               WHERE Env = @P2 AND BrokerAccountCode = @P3 AND ClientId = @P4\n                                 AND BrokerOrderId = @P5);", "             ;")], PB_TEST),
+        case("PL3 the last number is taken from every client id", [(SBORD, "             WHERE Env = @P1 AND BrokerAccountCode = @P2 AND ClientId = @P3;", "             WHERE Env = @P1 AND BrokerAccountCode = @P2 AND @P3 = @P3;")], PB_TEST),
+        case("PL4 the last number is the smallest saved", [(SBORD, '"SELECT MAX(BrokerOrderId) FROM trd.BrokerOrder', '"SELECT MIN(BrokerOrderId) FROM trd.BrokerOrder')], PB_TEST),
+        case("PL5 an ended order still counts as one that may leave", [(SBORD, "                    OR s.Status IN ('PENDING_SUBMIT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED', 'UNKNOWN'))", "                    OR s.Status IS NOT NULL)")], PB_TEST),
+        case("PL6 an order with a number and no event isn't one that may leave", [(SBORD, "               AND (s.Status IS NULL\n                    OR s.Status IN (", "               AND (s.Status IN (")], PB_TEST),
+        case("PL7 the writer says saved and saves nothing", [(TLOG, '                    broker_order::save(c, &session, intent, order_id)\n                        .await\n                        .map_err(|e| e.to_string())', '                    let _ = (c, &session, intent, order_id);\n                    Ok(())')], PB_TEST),
+        case("PL8 an order goes out though its number wasn't saved", [(TLOG, '                let _ = answer.send(saved);', '                let _ = answer.send(Ok(()));')], PB_TEST),
+        case("PL9 an open difference is written again at every check", [(TLOG, '            if self.open.contains(&key) {\n                continue;\n            }', '            if false {\n                continue;\n            }')], PB_TEST),
+        case("PL10 a new difference is forgotten by the next check", [(TLOG, '            self.open.push(key);\n', '')], PB_TEST),
+        case("PL12 the open differences are not read at a start or after one is resolved", [(TLOG, '    pub fn seed(&mut self, open: &[OpenDiff]) {\n        self.open = open', '    pub fn seed(&mut self, open: &[OpenDiff]) {\n        let _unused: Vec<Key> = open')], PB_TEST),
+        case("PL13 every check of a run of the service has one id", [(TLOG, '        self.count += 1;\n', '')], PB_TEST),
+        case("PL14 a check is saved as a periodic one", [(TLOG, '            trigger: c.round.why.db_name().into(),', '            trigger: "PERIODIC".into(),')], PB_TEST),
+        case("PL15 a check with a difference is saved as clean", [(TLOG, '            result: c.round.outcome.db_name().into(),', '            result: "OK".into(),')], PB_TEST),
+        case("PL16 a check is saved at the service's start time", [(TLOG, '            started_utc: c.at,', '            started_utc: self.started,')], PB_TEST),
+        case("PL17 the simulator's times are counted in seconds", [(TLOG, '    let at = |ms: i64| epoch + TimeDelta::milliseconds(ms);', '    let at = |ms: i64| epoch + TimeDelta::seconds(ms);')], PB_TEST),
+        case("PL18 what IBKR did is left out of the simulator's row", [(TLOG, '            actual: r.actual.as_ref().map(filled),', '            actual: None,')], PB_TEST),
+        case("PL19 the simulator's row names another simulator version", [(TLOG, '            version: rows::SIM_MODEL.into(),', '            version: "other".into(),')], PB_TEST),
+        case("PL20 the simulator's prediction is left out of its row", [(TLOG, '                .map(|(p, b)| (filled(p), basis_name(b).to_string())),', '                .map(|(p, b)| (filled(p), basis_name(b).to_string()))\n                .filter(|_| false),')], PB_TEST),
+        case("PL21 a check is reported a second late", [(EENG, '        self.rounds.push(Checked {\n            at: self.now,', '        self.rounds.push(Checked {\n            at: self.now + chrono::TimeDelta::seconds(1),')], PY_TEST),
+    ],
     "paper-restart": [
         case("PR1 a single order is sent without being written down", [(EDESK, '        let placed = match self.commit().await {', '        let placed = match Ok::<(), String>(()) {')], PD_TEST),
         case("PR2 a bracket is sent without being written down", [(EDESK, '            [Some(e), Some(t), Some(p)] => match self.commit().await {', '            [Some(e), Some(t), Some(p)] => match Ok::<(), String>(()) {')], PD_TEST),
@@ -1927,7 +1951,7 @@ CASES = {
         case("PY17 a difference is not kept in the audit", [(EENG, '            || round.outcome != Outcome::Ok\n', '')], PY_TEST),
         case("PY18 the check after the close is not kept in the audit", [(EENG, '        if why == Why::Close\n            || round.outcome', '        if false\n            || round.outcome')], PY_TEST),
         case("PY19 every check is kept in the audit", [(EENG, '        if why == Why::Close\n            || round.outcome', '        if true\n            || round.outcome')], PY_TEST),
-        case("PY20 the rounds are not handed on", [(EENG, '        self.rounds.push(round);', '        drop(round);')], PY_TEST),
+        case("PY20 the rounds are not handed on", [(EENG, '        self.rounds.push(Checked {\n            at: self.now,\n            round,\n        });', '        drop(round);')], PY_TEST),
         case("PY21 a round is handed on again and again", [(EENG, '        std::mem::take(&mut self.rounds)', '        self.rounds.clone()')], PY_TEST),
         case("PY22 asking for a check does nothing", [(EENG, '        self.timetable.ask();', '')], PY_TEST),
         case("PY23 the day's close reports a broker account reconciled on its books alone", [(EENG, '        let differences = if V::BROKER {\n            self.reconcile().await', '        let differences = if false {\n            self.reconcile().await')], PY_TEST),
