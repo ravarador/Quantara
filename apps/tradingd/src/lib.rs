@@ -19,6 +19,7 @@ pub mod broker_log;
 pub mod day;
 pub mod day_ibkr;
 pub mod day_sql;
+pub mod paper;
 
 use ops::backoff::{Backoff, Jitter};
 use ops::secrets::{DpapiScope, Protector};

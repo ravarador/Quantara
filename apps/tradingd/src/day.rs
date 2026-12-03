@@ -474,6 +474,10 @@ impl<A: Advisor> Advisor for Beating<A> {
 }
 
 impl<A> Beating<A> {
+    pub(crate) fn new(inner: A, beat: Option<Arc<dyn Fn() + Send + Sync>>) -> Beating<A> {
+        Beating { inner, beat }
+    }
+
     pub fn inner(&self) -> &A {
         &self.inner
     }
@@ -493,14 +497,14 @@ pub struct AuditRow {
 
 /// What the engine and the AI did. What you did, such as approving a stock, is in `ops.AuditLog` already, written
 /// where you did it; the engine's chain notes it again each time it reads it, and that copy isn't saved.
-fn engines_own(r: &ops::audit::Row) -> bool {
+pub(crate) fn engines_own(r: &ops::audit::Row) -> bool {
     matches!(
         r.event.actor,
         ops::audit::Actor::System | ops::audit::Actor::Ai
     )
 }
 
-fn audit_row(r: &ops::audit::Row, started: DateTime<Utc>) -> AuditRow {
+pub(crate) fn audit_row(r: &ops::audit::Row, started: DateTime<Utc>) -> AuditRow {
     let mark = json!({
         "at": r.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "row": format!("{:x}-{}", started.timestamp_millis(), r.seq),
@@ -659,12 +663,12 @@ pub fn watched_hours(cal: &Calendar, times: &calendar::Schedule, now: DateTime<U
 }
 
 /// Resolves once a stop is asked for, or once nobody can ask any more.
-async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
 /// Waits `d`, or less if asked to stop. True when asked to stop.
-async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
+pub(crate) async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
     tokio::select! {
         biased;
         () = stopped(stop) => true,
@@ -674,10 +678,10 @@ async fn pause(stop: &mut watch::Receiver<bool>, d: Duration) -> bool {
 
 /// A log line for something that goes on, at most every [`LOG_AGAIN`].
 #[derive(Default)]
-struct Quiet(Option<Instant>);
+pub(crate) struct Quiet(Option<Instant>);
 
 impl Quiet {
-    fn due(&mut self) -> bool {
+    pub(crate) fn due(&mut self) -> bool {
         if self.0.is_none_or(|t| t.elapsed() >= LOG_AGAIN) {
             self.0 = Some(Instant::now());
             true
@@ -686,7 +690,7 @@ impl Quiet {
         }
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.0 = None;
     }
 }
@@ -1142,7 +1146,7 @@ pub fn missed_before(alert: &str, started: DateTime<Utc>) -> Option<String> {
 }
 
 /// The one alert for today's events missed before a start.
-fn started_late(started: DateTime<Utc>, missed: &[String]) -> String {
+pub(crate) fn started_late(started: DateTime<Utc>, missed: &[String]) -> String {
     let at = started.with_timezone(&chrono_tz::America::New_York);
     format!(
         "the engine started at {} New York time, after {} of today's events were due: {}",
@@ -1152,7 +1156,7 @@ fn started_late(started: DateTime<Utc>, missed: &[String]) -> String {
     )
 }
 
-fn uuid(id: u128) -> String {
+pub(crate) fn uuid(id: u128) -> String {
     uuid::Uuid::from_u128(id).to_string()
 }
 
