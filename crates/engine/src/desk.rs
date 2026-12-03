@@ -32,7 +32,7 @@ use ports::{BrokerEvent, BrokerStatus};
 use risk::Limits;
 use rust_decimal::{Decimal, RoundingStrategy};
 use sim::engine::{Input, Ms};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use strategy::indicators::{Daily, Session as Features};
 use tokio::sync::mpsc;
@@ -148,8 +148,45 @@ pub enum Note {
         symbol: Symbol,
         message: String,
     },
+    /// IBKR didn't confirm a position's stop within 10 seconds (ORD-5): the engine halts the account's entries
+    /// until you clear it. `action` is what the desk did once it asked IBKR: [`StopCheck`].
+    StopUnconfirmed {
+        symbol: Symbol,
+        waited_ms: ops::Millis,
+        action: StopCheck,
+    },
     /// Something the ledger or the simulator refused, which should never happen: the engine suspends the account.
     Fault(String),
+}
+
+/// What the desk did about a stop IBKR hadn't confirmed in time, once it asked IBKR what it holds (ORD-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopCheck {
+    /// IBKR holds it working: only its report was late.
+    AlreadyProtected,
+    /// It sold: the fill closes the position.
+    NothingToProtect,
+    /// IBKR has it cancelled or rejected, or doesn't know it: one new stop went.
+    NewStop,
+    /// As for a new stop, but another sell IBKR may still fill would have sold the shares twice: none went.
+    NewStopRefused,
+    /// The bid was already at or below the stop in regular hours: the position exits through the exit ladder.
+    Exit,
+    /// IBKR's answer couldn't be read: the stop is cancelled, and its replacement waits for IBKR to say it ended.
+    CancelThenWait,
+}
+
+impl StopCheck {
+    pub const fn code(self) -> &'static str {
+        match self {
+            StopCheck::AlreadyProtected => "ALREADY_PROTECTED",
+            StopCheck::NothingToProtect => "NOTHING_TO_PROTECT",
+            StopCheck::NewStop => "NEW_STOP",
+            StopCheck::NewStopRefused => "NEW_STOP_REFUSED",
+            StopCheck::Exit => "EXIT",
+            StopCheck::CancelThenWait => "CANCEL_THEN_WAIT",
+        }
+    }
 }
 
 /// What the engine knows that the desk needs for one decision.
@@ -444,6 +481,10 @@ pub struct Desk<V: Venue = SimVenue> {
     arming: Option<watch::Receiver<Arming>>,
     /// The first Live sessions' cap on positions and entries a day (Stage 5, B80), while it holds.
     first_sessions: bool,
+    /// Each position's stop until IBKR reports it working (ORD-5). Only a broker desk feeds it.
+    stop_watch: crate::protect::StopWatch,
+    /// The orders the desk asked to cancel: a stop among them is no longer waited for.
+    cancels: HashSet<IntentId>,
 }
 
 /// The first 10 Live sessions allow 2 positions and 3 entries a day (Stage 5; Doc 12, 12.8).
@@ -657,6 +698,8 @@ impl<V: Venue> Desk<V> {
             resumed: None,
             arming: None,
             first_sessions: false,
+            stop_watch: crate::protect::StopWatch::new(),
+            cancels: HashSet::new(),
         })
     }
 
@@ -1934,9 +1977,155 @@ impl<V: Venue> Desk<V> {
     }
 
     async fn cancel(&mut self, id: IntentId) {
+        self.cancels.insert(id);
         self.order_event(id, OrderEventKind::CancelRequested, None);
         if let Err(e) = self.venue.cancel(id).await {
             self.notes.push(Note::Fault(format!("cancel {id}: {e}")));
+        }
+    }
+
+    /// The desk's clock for the stop watch, in milliseconds.
+    fn watch_ms(&self) -> ops::Millis {
+        ops::Millis::try_from(self.ms(self.now)).unwrap_or(0)
+    }
+
+    /// What IBKR said of a stop, for the stop watch (ORD-5). A stop the desk cancelled itself is not waited for.
+    fn stop_heard(&mut self, intent: IntentId, status: BrokerStatus) {
+        if !V::BROKER
+            || self
+                .orders
+                .get(&intent)
+                .is_none_or(|o| o.purpose != Purpose::Stop)
+        {
+            return;
+        }
+        let key = intent.to_string();
+        match status {
+            BrokerStatus::Cancelled if self.cancels.contains(&intent) => {
+                self.stop_watch.forget(&key)
+            }
+            BrokerStatus::Working => self.stop_watch.status(&key, reconcile::Status::Working),
+            BrokerStatus::Filled => self.stop_watch.status(&key, reconcile::Status::Filled),
+            BrokerStatus::Cancelled => self.stop_watch.status(&key, reconcile::Status::Cancelled),
+            BrokerStatus::Unknown => self.stop_watch.status(&key, reconcile::Status::Unknown),
+        }
+    }
+
+    /// The stops IBKR hasn't confirmed within 10 seconds (ORD-5). For each, IBKR is asked what it holds before
+    /// anything else goes, and the desk acts on its answer ([`crate::protect::after_unconfirmed_stop`]); the note
+    /// it leaves has the engine halt the account's entries until you clear the hold. Only a broker desk has any.
+    pub async fn watch_stops(&mut self, cx: &Context) {
+        if !V::BROKER {
+            return;
+        }
+        self.now = self.now.max(cx.now);
+        let late = self.stop_watch.overdue(self.watch_ms());
+        if late.is_empty() {
+            return;
+        }
+        let snapshot = match self.venue.look().await {
+            Some(l) => l.seen.snapshot.ok(),
+            None => None,
+        };
+        let regular_hours = cx.now >= cx.open && cx.now < cx.close;
+        for o in late {
+            let (Ok(s), Ok(stop)) = (Symbol::new(&o.symbol), IntentId::parse(&o.stop)) else {
+                continue;
+            };
+            let action = self
+                .unconfirmed(&s, stop, snapshot.as_ref(), regular_hours, cx)
+                .await;
+            self.notes.push(Note::StopUnconfirmed {
+                symbol: s,
+                waited_ms: o.waited_ms,
+                action,
+            });
+        }
+        self.settle().await;
+    }
+
+    async fn unconfirmed(
+        &mut self,
+        s: &Symbol,
+        stop: IntentId,
+        snapshot: Option<&reconcile::Snapshot>,
+        regular_hours: bool,
+        cx: &Context,
+    ) -> StopCheck {
+        let key = stop.to_string();
+        let found = snapshot.and_then(|sn| {
+            sn.open
+                .iter()
+                .chain(sn.completed.iter())
+                .find(|b| b.order_ref == key)
+        });
+        let st = self.stocks.get(s);
+        let stop_price = st
+            .and_then(|st| st.stop.filter(|l| l.intent == stop).map(|l| l.price))
+            .or_else(|| st.and_then(|st| st.held.as_ref().map(|h| h.stop)))
+            .unwrap_or(Decimal::ZERO);
+        let bid = st
+            .and_then(|st| st.quote.as_ref().map(|q| q.bid))
+            .unwrap_or(Decimal::ZERO);
+        let facts = crate::protect::StopFacts {
+            snapshot_ok: snapshot.is_some(),
+            stop: found,
+            stop_price,
+            bid,
+            regular_hours,
+        };
+        match crate::protect::after_unconfirmed_stop(&facts) {
+            crate::protect::StopAction::AlreadyProtected => {
+                self.stop_watch.status(&key, reconcile::Status::Working);
+                StopCheck::AlreadyProtected
+            }
+            crate::protect::StopAction::NothingToProtect => StopCheck::NothingToProtect,
+            crate::protect::StopAction::PlaceNewStop => {
+                let held = self.ledger.position(s).map_or(Decimal::ZERO, |p| p.qty);
+                // Every sell IBKR may still fill but the position's own take-profit, which pairs with the stop.
+                let target = self
+                    .stocks
+                    .get(s)
+                    .and_then(|st| st.target)
+                    .map(|l| l.intent.to_string());
+                let others: Vec<reconcile::BrokerOrder> = snapshot
+                    .map(|sn| {
+                        sn.open
+                            .iter()
+                            .filter(|b| Some(&b.order_ref) != target.as_ref() && b.order_ref != key)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !crate::protect::may_sell(held, &others, s.as_str(), held) {
+                    return StopCheck::NewStopRefused;
+                }
+                // The old stop is over at IBKR: its place is free for the new one.
+                self.stop_watch.forget(&key);
+                self.on_status(stop, BrokerStatus::Cancelled).await;
+                self.cover(s).await;
+                StopCheck::NewStop
+            }
+            crate::protect::StopAction::ExitNow => {
+                self.stop_watch.forget(&key);
+                self.on_status(stop, BrokerStatus::Cancelled).await;
+                self.start_exit(s, ExitReason::Stop, Purpose::Exit, cx)
+                    .await;
+                StopCheck::Exit
+            }
+            crate::protect::StopAction::CancelThenWait => {
+                if let Some(leg) = self
+                    .stocks
+                    .get_mut(s)
+                    .and_then(|st| st.stop.as_mut())
+                    .filter(|l| l.intent == stop)
+                {
+                    leg.replace = Some((leg.qty, leg.price));
+                }
+                self.stop_watch.forget(&key);
+                self.cancel(stop).await;
+                StopCheck::CancelThenWait
+            }
         }
     }
 
@@ -1957,6 +2146,9 @@ impl<V: Venue> Desk<V> {
     /// One thing the venue said: the account's actor hears it first, then the desk acts on it.
     async fn take(&mut self, e: BrokerEvent) {
         self.venue.actor_mut().on_event(e.clone()).await;
+        if let BrokerEvent::Status { intent, status } = &e {
+            self.stop_heard(*intent, *status);
+        }
         match e {
             BrokerEvent::Fill(x) => self.on_fill(x).await,
             BrokerEvent::Status { intent, status } => self.on_status(intent, status).await,
@@ -2074,6 +2266,14 @@ impl<V: Venue> Desk<V> {
                 }
                 if st.held.is_none() {
                     st.held = pending;
+                }
+                // IBKR has 10 seconds from the first fill to report the bracket's stop working (ORD-5).
+                if V::BROKER
+                    && let Some(leg) = st.stop
+                {
+                    let at = self.watch_ms();
+                    self.stop_watch
+                        .entry_filled(&leg.intent.to_string(), s.as_str(), at);
                 }
             }
             Purpose::Stop | Purpose::Target | Purpose::Exit | Purpose::Flatten => {
@@ -2306,6 +2506,12 @@ impl<V: Venue> Desk<V> {
                 st.stop = leg;
                 if let Some(h) = &mut st.held {
                     h.stop = price;
+                }
+                // A stop placed for shares already held has its 10 seconds from now.
+                if V::BROKER && self.ledger.position(s).is_some() {
+                    let at = self.watch_ms();
+                    self.stop_watch
+                        .entry_filled(&id.to_string(), s.as_str(), at);
                 }
             } else {
                 st.target = leg;

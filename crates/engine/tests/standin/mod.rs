@@ -109,6 +109,12 @@ pub struct Book {
     /// [`Ibkr::send_late_commissions`]: at IBKR it can come seconds after its fill.
     pub hold_commissions: bool,
     pub late: Vec<CommissionReport>,
+    /// The next this many stops IBKR holds without a word: it lists them working, and says nothing.
+    pub quiet_stops: usize,
+    /// The next this many stops IBKR never gets: it says nothing and doesn't know them.
+    pub lost_stops: usize,
+    /// IBKR's lists of open and completed orders can't be read.
+    pub lists_fail: bool,
 }
 
 pub struct Ibkr {
@@ -554,6 +560,20 @@ impl Gateway for Ibkr {
                     .map(|(id, _)| *id)
                     .collect();
                 for id in go {
+                    if b.orders[&id].order.order_type == "STP" {
+                        if b.lost_stops > 0 {
+                            b.lost_stops -= 1;
+                            b.orders.remove(&id);
+                            continue;
+                        }
+                        if b.quiet_stops > 0 {
+                            b.quiet_stops -= 1;
+                            let o = b.orders.get_mut(&id).unwrap();
+                            o.transmitted = true;
+                            o.status = K::PreSubmitted;
+                            continue;
+                        }
+                    }
                     let o = b.orders.get_mut(&id).unwrap();
                     o.transmitted = true;
                     // IBKR shows a stop it holds as PreSubmitted.
@@ -591,6 +611,9 @@ impl Gateway for Ibkr {
     async fn open_orders(&self) -> Result<Vec<OrderData>, GatewayError> {
         self.with(|b| {
             b.down()?;
+            if b.lists_fail {
+                return Err(GatewayError("the open orders didn't come".into()));
+            }
             Ok(b.orders
                 .iter()
                 .filter(|(_, o)| o.transmitted && o.live())

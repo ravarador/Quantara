@@ -408,6 +408,13 @@ impl World {
         self.sync().await;
     }
 
+    /// The engine's look at the stops IBKR hasn't confirmed (ORD-5), as on each tick.
+    pub async fn watch_stops(&mut self) {
+        let cx = self.cx();
+        self.desk.watch_stops(&cx).await;
+        self.sync().await;
+    }
+
     /// The IBKR order ids of the first bracket: entry, take-profit, stop.
     pub fn bracket(&self) -> [i32; 3] {
         let ids: Vec<i32> = self.ibkr.with(|b| b.orders.keys().copied().collect());
