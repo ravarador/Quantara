@@ -563,19 +563,20 @@ async fn one_user_with_argon2id_hashes_and_every_change_audited() {
 }
 
 #[test]
-fn the_migration_scan_of_the_repository_finds_v001_and_v002() {
+fn the_migration_scan_of_the_repository_finds_v001_to_v003() {
     let m = migrate::scan(&repo_db()).unwrap();
     assert_eq!(
         m.iter()
             .map(|m| (m.version, m.name.as_str()))
             .collect::<Vec<_>>(),
-        [(1, "baseline"), (2, "engine_restore")]
+        [(1, "baseline"), (2, "engine_restore"), (3, "phase4_tables")]
     );
     assert!(matches!(
         migrate::compare(&m, &[])[..],
         [
             Problem::Pending { version: 1, .. },
-            Problem::Pending { version: 2, .. }
+            Problem::Pending { version: 2, .. },
+            Problem::Pending { version: 3, .. }
         ]
     ));
 }

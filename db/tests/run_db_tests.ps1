@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-Runs the database-level suites, T001 to T004 and T007, against the throw-away TradingTest database on this PC
+Runs the database-level suites, T001 to T004, T007 and T008, against the throw-away TradingTest database on this PC
 (Doc 13, 13.4; Stage 5, B09).
 
 .DESCRIPTION
 Recreates TradingTest, applies db\V###__name.sql in order, and runs T001 constraints, T002 plans and storage,
-T004 risk limits and T003 backup and restore. Then T007 checks what db\ops\service_login.sql gives the real
+T004 risk limits, T008 Phase 4 tables and T003 backup and restore. Then T007 checks what db\ops\service_login.sql gives the real
 NT SERVICE\tradingd login in TradingTest, and that the script refuses three wrong set-ups, shown with two stand-in
 logins that are disabled and that nobody can sign in with. They are dropped at the end, even after a failure.
 
@@ -200,6 +200,7 @@ function Invoke-Main {
     Invoke-Suite 'T001 constraints' 'T001__constraints.sql' -Db $Database -Extra @('-W', '-s', '|')
     Invoke-Suite 'T002 plans, storage' 'T002__plans_storage.sql' -Db $Database -Extra @('-W')
     Invoke-Suite 'T004 risk limits' 'T004__risk_limits.sql' -Db $Database -Extra @('-W', '-s', '|')
+    Invoke-Suite 'T008 Phase 4 tables (V003)' 'T008__phase4_tables.sql' -Db $Database -Extra @('-W', '-s', '|')
     Invoke-Suite 'T003 backup, restore' 'T003__backup_restore.sql' -Vars ([ordered]@{ DbName = $Database; BackupDir = $backup; DataDir = $data }) -Extra @('-W')
 
     Write-Section "T007 the service login gets app_engine and nothing more: $ServiceLogin"
@@ -247,5 +248,5 @@ if ($failure) {
     exit 1
 }
 Write-Host ''
-Write-Host ('All database-level suites passed in {0:N0} s: T001, T002, T004, T003, T007 and the 4 refusal checks' -f $clock.Elapsed.TotalSeconds) -ForegroundColor Green
+Write-Host ('All database-level suites passed in {0:N0} s: T001, T002, T004, T008, T003, T007 and the 4 refusal checks' -f $clock.Elapsed.TotalSeconds) -ForegroundColor Green
 exit 0
