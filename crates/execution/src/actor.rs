@@ -166,6 +166,27 @@ impl<E: EnvKind, A: ExecutionAdapter<E>> AccountActor<E, A> {
 }
 
 impl<E: EnvKind, A: ExecutionAdapter<E>, O: Outbox<E>, F: Faults> AccountActor<E, A, O, F> {
+    /// At a start, for an account whose books are kept elsewhere than in this actor's outbox: the shares the
+    /// books hold, the orders still open with what each has filled, and the ids of every execution the books
+    /// have. From then on a fill of one of those orders moves the position, and an execution the books have
+    /// already is not applied again when the broker reports it once more. Use it before the first order.
+    pub fn resume_with(
+        &mut self,
+        positions: BTreeMap<Symbol, Decimal>,
+        open: impl IntoIterator<Item = (OrderIntent<E>, Decimal)>,
+        applied: impl IntoIterator<Item = String>,
+    ) {
+        self.positions = positions;
+        self.positions.retain(|_, q| !q.is_zero());
+        for (intent, filled) in open {
+            if !filled.is_zero() {
+                self.filled.insert(intent.id, filled);
+            }
+            self.intents.insert(intent.id, (intent, IntentState::Sent));
+        }
+        self.applied.extend(applied);
+    }
+
     /// The same actor with another outbox. Use it before the first order.
     pub fn with_outbox<O2: Outbox<E>>(self, outbox: O2) -> AccountActor<E, A, O2, F> {
         AccountActor {

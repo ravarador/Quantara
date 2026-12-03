@@ -793,6 +793,73 @@ async fn snapshot(c: &mut Client, env: Env, a: Uuid, s: &Snapshot) -> Result<(),
 
 // ------------------------------------------------------------------ reading the books back at a start
 
+/// An order the books hold as not ended: written down, with no event yet or none that ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOrderRow {
+    pub id: u128,
+    pub symbol: String,
+    pub purpose: String,
+    pub qty: Decimal,
+    pub order_type: String,
+    pub limit: Option<Decimal>,
+    pub stop: Option<Decimal>,
+    pub tif: String,
+    pub parent: Option<u128>,
+    /// `trd.OrderState.Status`, or `None` for an order written down whose first event was never saved: the
+    /// service stopped between writing it down and sending it, or just after.
+    pub status: Option<String>,
+    pub filled: Decimal,
+    pub avg_fill: Option<Decimal>,
+    pub created: DateTime<Utc>,
+}
+
+/// The orders of an account in `env` that haven't ended, oldest first. A broker still has them after the service
+/// stops, so a start takes them back (the Paper desk stage, part 3).
+pub async fn open_orders(
+    c: &mut Client,
+    env: Env,
+    account: u128,
+) -> Result<Vec<OpenOrderRow>, StoreError> {
+    let rows = c
+        .query(
+            env.sql(
+                "SELECT i.IntentId, n.Symbol, i.Purpose, i.Qty, i.OrderType, i.LimitPrice, i.StopPrice,
+                        i.TimeInForce, i.ParentIntentId, s.Status, ISNULL(s.FilledQty, 0), s.AvgFillPrice,
+                        i.CreatedUtc
+                 FROM trd.OrderIntent i
+                 JOIN ref.Instrument n ON n.InstrumentId = i.InstrumentId
+                 LEFT JOIN trd.OrderState s ON s.IntentId = i.IntentId
+                 WHERE i.AccountId = @P1 AND i.Env = 'VIRTUAL'
+                   AND (s.Status IS NULL
+                        OR s.Status IN ('PENDING_SUBMIT', 'SUBMITTED', 'WORKING', 'PARTIALLY_FILLED', 'UNKNOWN'))
+                 ORDER BY i.Seq;",
+            ),
+            &[&Uuid::from_u128(account)],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(OpenOrderRow {
+                id: id(r, 0, "IntentId")?,
+                symbol: text(r, 1, "Symbol")?,
+                purpose: text(r, 2, "Purpose")?,
+                qty: dec(r, 3, "Qty")?,
+                order_type: text(r, 4, "OrderType")?,
+                limit: r.get::<Decimal, _>(5),
+                stop: r.get::<Decimal, _>(6),
+                tif: text(r, 7, "TimeInForce")?,
+                parent: opt_id(r, 8),
+                status: r.get::<&str, _>(9).map(str::to_string),
+                filled: dec(r, 10, "FilledQty")?,
+                avg_fill: r.get::<Decimal, _>(11),
+                created: time(r, 12, "CreatedUtc")?,
+            })
+        })
+        .collect()
+}
+
 /// One `trd.CashLedger` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CashRow {

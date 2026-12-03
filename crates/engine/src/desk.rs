@@ -503,6 +503,94 @@ impl Desk<SimVenue> {
     }
 }
 
+/// A position's own facts as the kept state holds them.
+fn held_json(h: &Held, params: Option<String>) -> serde_json::Value {
+    serde_json::json!({
+        "strategy": h.strategy,
+        "params": params,
+        "entry_session": h.entry_session.to_string(),
+        "sessions": h.sessions,
+        "stop": h.stop.to_string(),
+        "target": h.target.map(|t| t.to_string()),
+        "one_r": h.one_r.to_string(),
+        "ai_decision": h.ai_decision.map(|d| d.to_string()),
+        "entry_reason": h.entry_reason,
+    })
+}
+
+/// [`held_json`] read back, with the strategy's runner when its settings were kept. `name` is the stock, for
+/// the error's words.
+#[allow(clippy::type_complexity)]
+fn held_from_json(
+    name: &str,
+    h: &serde_json::Value,
+) -> Result<(Held, Option<Box<dyn Step>>), String> {
+    let text = |k: &str| -> Result<String, String> {
+        h.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("the kept state has no {k}"))
+    };
+    let dec = |k: &str| -> Result<Decimal, String> {
+        text(k)?
+            .parse::<Decimal>()
+            .map_err(|e| format!("the kept state's {k}: {e}"))
+    };
+    let code = text("strategy")?;
+    let catalogue = strategy::catalogue();
+    let info = catalogue
+        .iter()
+        .find(|i| i.code == code)
+        .ok_or_else(|| format!("{name} was entered by {code}, which is no longer a strategy"))?;
+    let runner = match h.get("params").and_then(|p| p.as_str()) {
+        Some(p) => Some(crate::runner::runner_from_json(info.code, p)?),
+        None => None,
+    };
+    let target = match h.get("target") {
+        Some(serde_json::Value::Null) | None => None,
+        Some(_) => Some(dec("target")?),
+    };
+    let ai_decision = match h.get("ai_decision").and_then(|d| d.as_str()) {
+        Some(d) => Some(d.parse::<u128>().map_err(|e| format!("{name}: {e}"))?),
+        None => None,
+    };
+    let sessions = h
+        .get("sessions")
+        .and_then(|n| n.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("{name}: the sessions held"))?;
+    let held = Held {
+        strategy: info.code,
+        version: info.version,
+        horizon: info.horizon,
+        entry_session: text("entry_session")?
+            .parse::<NaiveDate>()
+            .map_err(|e| format!("the kept state's entry_session: {e}"))?,
+        sessions,
+        stop: dec("stop")?,
+        target,
+        one_r: dec("one_r")?,
+        ai_decision,
+        // Kept for as long as the process runs: a handful of short texts at a start.
+        entry_reason: Box::leak(text("entry_reason")?.into_boxed_str()),
+    };
+    Ok((held, runner))
+}
+
+/// An order the account's books hold as not ended, for a broker desk's start ([`Desk::restore_broker`]).
+#[derive(Debug, Clone)]
+pub struct OpenOrder<E: EnvKind> {
+    pub intent: OrderIntent<E>,
+    /// A bracket child's entry.
+    pub parent: Option<IntentId>,
+    /// The broker said it has the order.
+    pub acked: bool,
+    pub filled: Decimal,
+    pub avg_fill: Option<Decimal>,
+    /// When it was written down.
+    pub saved: DateTime<Utc>,
+}
+
 /// Where a broker desk's order ids begin. An order's id is its reference at the broker, where an order can outlive
 /// the run that sent it (a stop is good till cancelled), so two runs must never make the same id. The id is laid
 /// out as a version 7 GUID: the milliseconds of the run's start first, then a count from 1 that has 62 bits.
@@ -571,20 +659,26 @@ impl<V: Venue> Desk<V> {
                     .as_ref()
                     .filter(|r| r.code() == h.strategy)
                     .map(|r| r.params_json());
-                Some((
-                    s.as_str().to_string(),
-                    serde_json::json!({
-                        "strategy": h.strategy,
-                        "params": params,
-                        "entry_session": h.entry_session.to_string(),
-                        "sessions": h.sessions,
-                        "stop": h.stop.to_string(),
-                        "target": h.target.map(|t| t.to_string()),
-                        "one_r": h.one_r.to_string(),
-                        "ai_decision": h.ai_decision.map(|d| d.to_string()),
-                        "entry_reason": h.entry_reason,
-                    }),
-                ))
+                Some((s.as_str().to_string(), held_json(h, params)))
+            })
+            .collect();
+        // At a broker an entry can still be working when the service stops, and fill while it is down: what its
+        // position would be is kept under the entry's id.
+        let pending: serde_json::Map<String, serde_json::Value> = self
+            .stocks
+            .iter()
+            .filter(|_| V::BROKER)
+            .filter_map(|(s, st)| {
+                let e = st.entry.as_ref()?;
+                let h = self.pending_held.get(&e.intent)?;
+                let params = st
+                    .runner
+                    .as_ref()
+                    .filter(|r| r.code() == h.strategy)
+                    .map(|r| r.params_json());
+                let mut v = held_json(h, params);
+                v["symbol"] = serde_json::Value::from(s.as_str());
+                Some((e.intent.to_string(), v))
             })
             .collect();
         let entered: Vec<&str> = self
@@ -598,12 +692,16 @@ impl<V: Venue> Desk<V> {
             Some((d, n, syms)) => (*d, *n, syms.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
             None => (self.session, self.entries_today, entered),
         };
-        serde_json::json!({
+        let mut kept = serde_json::json!({
             "session": session.to_string(),
             "entries_today": entries,
             "entered": entered,
             "held": held,
-        })
+        });
+        if V::BROKER {
+            kept["pending"] = serde_json::Value::Object(pending);
+        }
+        kept
     }
 
     /// A new desk made the desk of an account taken back at a start: its ledger is the account's books as they
@@ -611,19 +709,163 @@ impl<V: Venue> Desk<V> {
     /// stop last. A working entry isn't taken back: it ended with the run that sent it.
     pub async fn restore_on(self, kept: &serde_json::Value) -> Result<Desk<V>, String> {
         let mut desk = self;
-        let text = |v: &serde_json::Value, k: &str| -> Result<String, String> {
+        let protect = desk.restore_held(kept)?;
+        for (s, qty, stop, target) in protect {
+            desk.protect(&s, qty, stop, target).await;
+        }
+        Ok(desk)
+    }
+
+    /// A new desk made the desk of a broker account taken back at a start: its ledger is the account's books as
+    /// they were saved, `kept` what [`Desk::kept`] gave when they were, and `open` every order the books hold as
+    /// not ended. Unlike a simulator, the broker still has those orders, so none is placed again: each is known
+    /// to the desk as it was, a position's take-profit and stop in their places and a working entry with what
+    /// its position would be. The venue is told the shares and the orders. A position found without one of its
+    /// two orders gets it placed. An exit order of its own that was working is cancelled: the strategy asks
+    /// again if it still wants out, and the stop stays.
+    ///
+    /// What happened at the broker while the service was down is not known here. The first check with the
+    /// broker finds it: a fill is booked, an order that ended is settled, one never received is marked.
+    pub async fn restore_broker(
+        self,
+        kept: &serde_json::Value,
+        open: Vec<OpenOrder<V::Env>>,
+    ) -> Result<Desk<V>, String> {
+        let mut desk = self;
+        let protect = desk.restore_held(kept)?;
+        // The venue is told the shares below: none of them is a baseline it never saw.
+        desk.baseline.clear();
+        let pending = kept
+            .get("pending")
+            .and_then(|p| p.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let mut exits = Vec::new();
+        for o in &open {
+            let id = o.intent.id;
+            let s = o.intent.symbol.clone();
+            let spec = &o.intent.spec;
+            let purpose = spec.purpose();
+            desk.orders.insert(
+                id,
+                Order {
+                    symbol: s.clone(),
+                    purpose,
+                    exit_reason: match purpose {
+                        Purpose::Stop => ExitReason::Stop,
+                        Purpose::Target => ExitReason::Target,
+                        _ => ExitReason::Signal,
+                    },
+                    qty: spec.qty(),
+                    filled: o.filled,
+                    filled_value: o.filled * o.avg_fill.unwrap_or(Decimal::ZERO),
+                    ended: false,
+                    acked: o.acked,
+                    parent: o.parent,
+                    saved: o.saved,
+                    never_sent: false,
+                },
+            );
+            let held_qty = desk.ledger.position(&s).map(|p| p.qty);
+            let st = desk.stocks.entry(s.clone()).or_insert_with(Stock::new);
+            match purpose {
+                Purpose::Entry => {
+                    let from_pending = match pending.get(&id.to_string()) {
+                        Some(v) => Some(held_from_json(s.as_str(), v)?),
+                        None => None,
+                    };
+                    let (stop, target) = match (&from_pending, &st.held) {
+                        (Some((h, _)), _) => (h.stop, h.target),
+                        (None, Some(h)) => (h.stop, h.target),
+                        (None, None) => {
+                            desk.notes.push(Note::Fault(format!(
+                                "{s}: entry {id} was working at the last stop and nothing was kept about it"
+                            )));
+                            exits.push(id);
+                            continue;
+                        }
+                    };
+                    st.entry = Some(Entry {
+                        intent: id,
+                        sent: o.saved,
+                        stop,
+                        target,
+                        filled: o.filled,
+                        cancelling: false,
+                    });
+                    if let Some((h, runner)) = from_pending {
+                        if st.runner.is_none() {
+                            st.runner = runner;
+                        }
+                        desk.pending_held.insert(id, h);
+                    }
+                }
+                Purpose::Target | Purpose::Stop => {
+                    let order_type = spec.order_type();
+                    let own = match purpose {
+                        Purpose::Target => order_type.limit_price(),
+                        _ => order_type.stop_price(),
+                    };
+                    // A stop raised since it was sent is where the position's own stop says.
+                    let price = match (purpose, &st.held) {
+                        (Purpose::Stop, Some(h)) => own.map_or(h.stop, |p| p.max(h.stop)),
+                        (Purpose::Target, Some(h)) => h.target.or(own).unwrap_or_default(),
+                        _ => own.unwrap_or_default(),
+                    };
+                    let leg = Leg {
+                        intent: id,
+                        price,
+                        qty: held_qty.unwrap_or(spec.qty()),
+                        replace: None,
+                        bracket: o.parent.is_some(),
+                    };
+                    if purpose == Purpose::Target {
+                        st.target = Some(leg);
+                    } else {
+                        st.stop = Some(leg);
+                    }
+                }
+                Purpose::Exit | Purpose::Flatten => exits.push(id),
+            }
+        }
+        let positions = desk
+            .ledger
+            .positions()
+            .iter()
+            .map(|(s, p)| (s.clone(), p.qty))
+            .collect();
+        let applied = desk
+            .ledger
+            .executions()
+            .iter()
+            .map(|x| x.exec_id.clone())
+            .collect();
+        desk.venue.resume(
+            positions,
+            open.iter().map(|o| (o.intent.clone(), o.filled)).collect(),
+            applied,
+        );
+        for id in exits {
+            desk.cancel(id).await;
+        }
+        for (s, qty, stop, target) in protect {
+            desk.protect(&s, qty, stop, target).await;
+        }
+        Ok(desk)
+    }
+
+    /// The positions and the session's count of entries, from `kept`. Returns each position's stock, shares, stop
+    /// and target.
+    #[allow(clippy::type_complexity)]
+    fn restore_held(
+        &mut self,
+        kept: &serde_json::Value,
+    ) -> Result<Vec<(Symbol, Decimal, Decimal, Option<Decimal>)>, String> {
+        let desk = self;
+        let date = |v: &serde_json::Value, k: &str| -> Result<NaiveDate, String> {
             v.get(k)
                 .and_then(|x| x.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| format!("the kept state has no {k}"))
-        };
-        let dec = |v: &serde_json::Value, k: &str| -> Result<Decimal, String> {
-            text(v, k)?
-                .parse::<Decimal>()
-                .map_err(|e| format!("the kept state's {k}: {e}"))
-        };
-        let date = |v: &serde_json::Value, k: &str| -> Result<NaiveDate, String> {
-            text(v, k)?
+                .ok_or_else(|| format!("the kept state has no {k}"))?
                 .parse::<NaiveDate>()
                 .map_err(|e| format!("the kept state's {k}: {e}"))
         };
@@ -642,46 +884,13 @@ impl<V: Venue> Desk<V> {
                 "the books hold {positions:?} and the kept state knows {kept_for:?}"
             ));
         }
-        let catalogue = strategy::catalogue();
         let mut protect = Vec::new();
         for (name, h) in held {
             let s = symbol(name)?;
-            let code = text(h, "strategy")?;
-            let info = catalogue.iter().find(|i| i.code == code).ok_or_else(|| {
-                format!("{name} was entered by {code}, which is no longer a strategy")
-            })?;
-            let runner = match h.get("params").and_then(|p| p.as_str()) {
-                Some(p) => Some(crate::runner::runner_from_json(info.code, p)?),
-                None => None,
-            };
-            let target = match h.get("target") {
-                Some(serde_json::Value::Null) | None => None,
-                Some(_) => Some(dec(h, "target")?),
-            };
-            let ai_decision = match h.get("ai_decision").and_then(|d| d.as_str()) {
-                Some(d) => Some(d.parse::<u128>().map_err(|e| format!("{name}: {e}"))?),
-                None => None,
-            };
-            let stop = dec(h, "stop")?;
-            let sessions = h
-                .get("sessions")
-                .and_then(|n| n.as_u64())
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| format!("{name}: the sessions held"))?;
+            let (h, runner) = held_from_json(name, h)?;
+            let (stop, target, ai_decision) = (h.stop, h.target, h.ai_decision);
             let st = desk.stocks.entry(s.clone()).or_insert_with(Stock::new);
-            st.held = Some(Held {
-                strategy: info.code,
-                version: info.version,
-                horizon: info.horizon,
-                entry_session: date(h, "entry_session")?,
-                sessions,
-                stop,
-                target,
-                one_r: dec(h, "one_r")?,
-                ai_decision,
-                // Kept for as long as the process runs: a handful of short texts at a start.
-                entry_reason: Box::leak(text(h, "entry_reason")?.into_boxed_str()),
-            });
+            st.held = Some(h);
             st.runner = runner;
             st.ai_decision = ai_decision;
             let qty = desk.ledger.position(&s).map_or(Decimal::ZERO, |p| p.qty);
@@ -705,10 +914,7 @@ impl<V: Venue> Desk<V> {
             .and_then(|n| u32::try_from(n).ok())
             .ok_or("the kept state has no count of entries")?;
         desk.resumed = Some((date(kept, "session")?, entries, entered));
-        for (s, qty, stop, target) in protect {
-            desk.protect(&s, qty, stop, target).await;
-        }
-        Ok(desk)
+        Ok(protect)
     }
 
     /// The shares held when the desk took the account back, which this run's actor and simulator never saw bought.

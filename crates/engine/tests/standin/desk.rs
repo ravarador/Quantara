@@ -9,7 +9,7 @@ use domain::{
     AccountId, Bar, BotId, Currency, Horizon, IntentId, Paper, PositionView, PriceLabel, Quote,
     Signal, Symbol,
 };
-use engine::desk::{Booked, Context, Desk, Note, OrderEventKind};
+use engine::desk::{Booked, Context, Desk, Note, OpenOrder, OrderEventKind};
 use engine::reconciler::{self, Books, Reconciler, Round, Why};
 use engine::runner::Step;
 use engine::venue::BrokerVenue;
@@ -66,8 +66,11 @@ impl Step for Script {
     fn horizon(&self) -> Horizon {
         Horizon::Intraday
     }
+    /// ORB's own defaults: a position taken back at a start gets the real ORB from them.
     fn params_json(&self) -> String {
-        "{}".into()
+        engine::runner::runner("ORB", &BTreeMap::new())
+            .expect("ORB's defaults")
+            .params_json()
     }
     fn step(&mut self, bar: &Bar, _f: &domain::Features, _p: Option<&PositionView>) -> Vec<Signal> {
         let minute = (bar.start - at(0)).num_minutes();
@@ -92,6 +95,55 @@ pub struct World {
     pub reconciler: Reconciler,
 }
 
+/// What a start reads back from the database.
+pub struct Resume {
+    pub ledger: Ledger<Paper>,
+    pub kept: serde_json::Value,
+    pub open: Vec<OpenOrder<Paper>>,
+    pub now: DateTime<Utc>,
+}
+
+/// The orders the database would hold as not ended, from the rows a desk booked: an intent whose events so far
+/// don't end it. This is `store::book::open_orders` done in memory, and the service's tests check the two agree.
+pub fn open_orders(booked: &[Booked<Paper>]) -> Vec<OpenOrder<Paper>> {
+    let mut out = Vec::new();
+    for b in booked {
+        let Booked::Intent(i) = b else { continue };
+        let events: Vec<&engine::desk::OrderEventRow> = booked
+            .iter()
+            .filter_map(|b| match b {
+                Booked::Event(e) if e.intent == i.intent.id => Some(e),
+                _ => None,
+            })
+            .collect();
+        // The order's state follows its last event, except that a request to cancel changes no status.
+        let status = events
+            .iter()
+            .rev()
+            .map(|e| e.kind)
+            .find(|k| *k != OrderEventKind::CancelRequested);
+        if matches!(
+            status,
+            Some(OrderEventKind::Filled | OrderEventKind::Cancelled | OrderEventKind::Rejected)
+        ) {
+            continue;
+        }
+        let last = events.last();
+        out.push(OpenOrder {
+            intent: i.intent.clone(),
+            parent: i.parent,
+            acked: matches!(
+                status,
+                Some(OrderEventKind::Acknowledged | OrderEventKind::PartiallyFilled)
+            ),
+            filled: last.map_or(Decimal::ZERO, |e| e.filled),
+            avg_fill: last.and_then(|e| e.avg_fill_price),
+            saved: i.at,
+        });
+    }
+    out
+}
+
 impl World {
     /// A Paper account with 100,000 USD at IBKR and in its books, and AAPL's history seeded.
     pub async fn new(plan: Vec<(i64, Signal)>) -> World {
@@ -103,6 +155,44 @@ impl World {
         ibkr: Arc<Ibkr>,
         plan: Vec<(i64, Signal)>,
         venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
+    ) -> World {
+        World::start(ibkr, plan, venue, None).await
+    }
+
+    /// The service stops and starts again: a new adapter and a new desk at the same IBKR, taking the account
+    /// back from `books`, which is what the database held. Whatever IBKR said in between is lost.
+    pub async fn restarted(self, plan: Vec<(i64, Signal)>, books: Resume) -> World {
+        self.restarted_on(plan, books, |v| v).await
+    }
+
+    /// [`World::restarted`], with the new venue as `venue` makes it.
+    pub async fn restarted_on(
+        self,
+        plan: Vec<(i64, Signal)>,
+        books: Resume,
+        venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
+    ) -> World {
+        let ibkr = self.ibkr.clone();
+        drop(self);
+        World::start(ibkr, plan, venue, Some(books)).await
+    }
+
+    /// What a start would read back from the database if every step so far was saved: the ledger as it is, the
+    /// desk's notes and its open orders.
+    pub fn books(&self) -> Resume {
+        Resume {
+            ledger: self.desk.ledger().clone(),
+            kept: self.desk.kept(),
+            open: open_orders(self.desk.booked()),
+            now: self.now,
+        }
+    }
+
+    async fn start(
+        ibkr: Arc<Ibkr>,
+        plan: Vec<(i64, Signal)>,
+        venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
+        resume: Option<Resume>,
     ) -> World {
         let (utx, urx) = mpsc::channel(4096);
         let (etx, erx) = mpsc::channel(4096);
@@ -122,6 +212,10 @@ impl World {
                 at(-600),
             )
             .unwrap();
+        let (ledger, started) = match &resume {
+            Some(r) => (r.ledger.clone(), r.now),
+            None => (ledger, at(-600)),
+        };
         let mut desk = Desk::on(
             venue(BrokerVenue::new(account, adapter.clone())),
             erx,
@@ -129,7 +223,7 @@ impl World {
             BotId::from_u128(1),
             Limits::broker_defaults(Decimal::from(140_000)),
             ledger,
-            at(-600),
+            started,
         )
         .unwrap();
         desk.set_fx(d("1.4000"), d("1.4005"));
@@ -150,13 +244,21 @@ impl World {
             })
             .collect();
         desk.seed_history(&aapl(), daily, vec![vec![Decimal::from(10_000); 390]; 30]);
-        desk.open(at(0), session()).await;
+        let now = resume.as_ref().map_or(at(0), |r| r.now);
+        if let Some(r) = resume {
+            desk = desk
+                .restore_broker(&r.kept, r.open)
+                .await
+                .expect("the desk takes the account back");
+            desk.set_entry_cash(None);
+        }
+        desk.open(now, session()).await;
         desk.assign(&aapl(), Script::new(plan), Some(7));
         World {
             ibkr,
             adapter,
             desk,
-            now: at(0),
+            now,
             notes: Vec::new(),
             reconciler: Reconciler::new(),
         }

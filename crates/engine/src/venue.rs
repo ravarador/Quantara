@@ -159,6 +159,17 @@ pub trait Venue: Send + 'static {
         async { Ok(()) }
     }
 
+    /// At a start, what the account's books hold that this venue never saw happen: the shares, the orders still
+    /// open with what each has filled, and the executions already booked.
+    fn resume(
+        &mut self,
+        positions: BTreeMap<Symbol, Decimal>,
+        open: Vec<(OrderIntent<Self::Env>, Decimal)>,
+        applied: Vec<String>,
+    ) {
+        self.actor_mut().resume_with(positions, open, applied);
+    }
+
     /// A broker: it holds an entry's take-profit and stop itself, as a bracket, changes a working order in
     /// place, says with a status of its own that it has an order, and reports a fill's commission afterwards
     /// (Doc 8). The simulator's venue is none: it takes single orders, and the desk links them.
@@ -317,6 +328,9 @@ pub struct BrokerVenue<E: BrokerEnv, A: Broker<E>> {
     shadow: Shadow<E>,
     shadow_faults: Vec<String>,
     journal: Option<Box<dyn Journal<E>>>,
+    /// Orders an earlier run sent, taken back at this start. This run's shadow never saw them placed, so it
+    /// can't follow them and isn't asked to: they get no comparison row.
+    earlier: std::collections::HashSet<IntentId>,
 }
 
 /// Where a broker account's orders are written down before they are sent: the service gives one that saves to
@@ -341,6 +355,7 @@ impl<E: BrokerEnv, A: Broker<E>> BrokerVenue<E, A> {
             shadow: Shadow::new(shadow),
             shadow_faults: Vec::new(),
             journal: None,
+            earlier: std::collections::HashSet::new(),
         }
     }
 
@@ -390,6 +405,16 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
         Some(self.actor.adapter().standing())
     }
 
+    fn resume(
+        &mut self,
+        positions: BTreeMap<Symbol, Decimal>,
+        open: Vec<(OrderIntent<E>, Decimal)>,
+        applied: Vec<String>,
+    ) {
+        self.earlier.extend(open.iter().map(|(i, _)| i.id));
+        self.actor.resume_with(positions, open, applied);
+    }
+
     async fn commit(&mut self, rows: &[Booked<E>]) -> Result<(), String> {
         match &mut self.journal {
             Some(j) => j.commit(rows).await,
@@ -429,8 +454,10 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
 
     async fn cancel(&mut self, intent: IntentId) -> Result<(), AdapterError> {
         self.actor.adapter().cancel(intent).await?;
-        let r = self.shadow.cancel(intent);
-        self.shadowed("a cancel", r);
+        if !self.earlier.contains(&intent) {
+            let r = self.shadow.cancel(intent);
+            self.shadowed("a cancel", r);
+        }
         Ok(())
     }
 
@@ -471,15 +498,19 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
 
     async fn raise_stop(&mut self, intent: IntentId, to: Decimal) -> Result<(), AdapterError> {
         self.actor.adapter().raise_stop(intent, to).await?;
-        let r = self.shadow.modify(intent, to);
-        self.shadowed("a stop's new price", r);
+        if !self.earlier.contains(&intent) {
+            let r = self.shadow.modify(intent, to);
+            self.shadowed("a stop's new price", r);
+        }
         Ok(())
     }
 
     async fn reprice_target(&mut self, intent: IntentId, to: Decimal) -> Result<(), AdapterError> {
         self.actor.adapter().reprice_target(intent, to).await?;
-        let r = self.shadow.modify(intent, to);
-        self.shadowed("a take-profit's new price", r);
+        if !self.earlier.contains(&intent) {
+            let r = self.shadow.modify(intent, to);
+            self.shadowed("a take-profit's new price", r);
+        }
         Ok(())
     }
 

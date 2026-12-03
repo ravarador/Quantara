@@ -15,10 +15,14 @@
 
 use chrono::{DateTime, Utc};
 use chrono_tz::America::New_York;
-use domain::{BotId, BrokerEnv, Currency, EnvKind, IntentId, Side, Symbol, Virtual};
-use engine::desk::{Booked, Desk};
+use domain::{
+    AccountId, BotId, BrokerEnv, Currency, EnvKind, IntentId, OrderIntent, OrderSpec, OrderType,
+    Purpose, RiskDecisionId, Side, Symbol, TimeInForce, Virtual,
+};
+use engine::desk::{Booked, Desk, IntentRow, OpenOrder, RiskRow};
 use engine::engine::{Advisor, Engine};
 use engine::snapshot::CALC_VERSION;
+use engine::venue::Journal;
 use engine::venue::Venue;
 use execution::ledger::{
     BrokerPast, EntryContext, EntryKind, ExitReason, Fill, FxConversion, FxReason, Ledger, Link,
@@ -27,6 +31,8 @@ use execution::ledger::{
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use store::book as rows;
 
 /// How far the books have been read, and what was last saved of each trade.
@@ -214,17 +220,10 @@ impl Books {
 
         for b in &desk.booked()[self.booked..] {
             match b {
-                Booked::Risk(r) => step.risks.push(rows::Risk {
-                    id: self.intent(r.id),
-                    symbol: r.symbol.as_str().to_string(),
-                    is_entry: r.is_entry,
-                    requested: r.requested,
-                    approved: r.approved,
-                    failed_rule: r.failed_rule.map(str::to_string),
-                    checks_json: r.checks_json.clone(),
-                    engine_version: self.engine_version.clone(),
-                    at: r.at,
-                }),
+                Booked::Risk(r) => {
+                    step.risks
+                        .push(risk_row(r, self.intent(r.id), &self.engine_version))
+                }
                 Booked::Event(v) => {
                     self.events += 1;
                     step.events.push(rows::OrderEvent {
@@ -247,23 +246,11 @@ impl Books {
                 }
                 Booked::Intent(i) => {
                     self.sent.insert(i.intent.id.as_u128());
-                    let spec = &i.intent.spec;
-                    step.intents.push(rows::Intent {
-                        id: self.intent(i.intent.id.as_u128()),
-                        symbol: i.intent.symbol.as_str().to_string(),
-                        purpose: spec.purpose().as_str(),
-                        side: spec.side().as_str(),
-                        qty: spec.qty(),
-                        order_type: spec.order_type().code(),
-                        limit: spec.order_type().limit_price(),
-                        stop: spec.order_type().stop_price(),
-                        tif: spec.tif().as_str(),
-                        strategy: i
-                            .strategy
-                            .map(|(c, v)| (c.to_string(), i32::try_from(v).unwrap_or(i32::MAX))),
-                        parent: i.parent.map(|p| self.intent(p.as_u128())),
-                        at: i.at,
-                    });
+                    step.intents.push(intent_row(
+                        i,
+                        self.intent(i.intent.id.as_u128()),
+                        i.parent.map(|p| self.intent(p.as_u128())),
+                    ));
                 }
             }
         }
@@ -453,6 +440,136 @@ impl Books {
             }),
         }
     }
+}
+
+fn risk_row(r: &RiskRow, id: u128, engine_version: &str) -> rows::Risk {
+    rows::Risk {
+        id,
+        symbol: r.symbol.as_str().to_string(),
+        is_entry: r.is_entry,
+        requested: r.requested,
+        approved: r.approved,
+        failed_rule: r.failed_rule.map(str::to_string),
+        checks_json: r.checks_json.clone(),
+        engine_version: engine_version.to_string(),
+        at: r.at,
+    }
+}
+
+fn intent_row<E: EnvKind>(i: &IntentRow<E>, id: u128, parent: Option<u128>) -> rows::Intent {
+    let spec = &i.intent.spec;
+    rows::Intent {
+        id,
+        symbol: i.intent.symbol.as_str().to_string(),
+        purpose: spec.purpose().as_str(),
+        side: spec.side().as_str(),
+        qty: spec.qty(),
+        order_type: spec.order_type().code(),
+        limit: spec.order_type().limit_price(),
+        stop: spec.order_type().stop_price(),
+        tif: spec.tif().as_str(),
+        strategy: i
+            .strategy
+            .map(|(c, v)| (c.to_string(), i32::try_from(v).unwrap_or(i32::MAX))),
+        parent,
+        at: i.at,
+    }
+}
+
+/// What is written down before a broker account's order is sent: each order among `booked` with its risk
+/// decision, under the ids [`Books`] saves them by, so the step that follows finds them there and adds nothing.
+/// An order's events are not in it: the step saves those, in their order.
+pub fn before_sending<E: BrokerEnv>(booked: &[Booked<E>], engine_version: &str) -> rows::Step {
+    let mut step = rows::Step::default();
+    let version: String = engine_version.chars().take(32).collect();
+    for b in booked {
+        match b {
+            Booked::Risk(r) => step.risks.push(risk_row(r, r.id, &version)),
+            Booked::Intent(i) => step.intents.push(intent_row(
+                i,
+                i.intent.id.as_u128(),
+                i.parent.map(|p| p.as_u128()),
+            )),
+            Booked::Event(_) => {}
+        }
+    }
+    step
+}
+
+/// A broker account's orders written to the database before they are sent ([`engine::venue::Journal`]). The
+/// order waits for the commit: if the database is away it isn't sent.
+pub struct SqlJournal {
+    pub pool: store::Pool,
+    pub env: rows::Env,
+    pub account: u128,
+    pub bot: u128,
+    pub engine_version: String,
+}
+
+impl<E: BrokerEnv> Journal<E> for SqlJournal {
+    fn commit<'a>(
+        &'a mut self,
+        booked: &'a [Booked<E>],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let step = before_sending(booked, &self.engine_version);
+            if step.is_empty() {
+                return Ok(());
+            }
+            let mut c = self.pool.get().await.map_err(|e| e.to_string())?;
+            rows::save_in(&mut c, self.env, self.account, self.bot, &step)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// An order the database holds as not ended, as a broker desk takes it back at a start
+/// ([`engine::desk::Desk::restore_broker`]).
+pub fn open_order<E: BrokerEnv>(
+    r: &rows::OpenOrderRow,
+    account: AccountId<E>,
+    bot: u128,
+) -> Result<OpenOrder<E>, String> {
+    let bad = |what: &str, v: &str| format!("order {}: {what} {v}", uuid::Uuid::from_u128(r.id));
+    let purpose = [
+        Purpose::Entry,
+        Purpose::Stop,
+        Purpose::Target,
+        Purpose::Exit,
+        Purpose::Flatten,
+    ]
+    .into_iter()
+    .find(|p| p.as_str() == r.purpose)
+    .ok_or_else(|| bad("the purpose", &r.purpose))?;
+    let order_type = match (r.order_type.as_str(), r.limit, r.stop) {
+        ("MKT", _, _) => OrderType::Market,
+        ("LMT", Some(limit), _) => OrderType::Limit { limit },
+        ("STP", _, Some(stop)) => OrderType::Stop { stop },
+        ("STP_LMT", Some(limit), Some(stop)) => OrderType::StopLimit { stop, limit },
+        _ => return Err(bad("the order type", &r.order_type)),
+    };
+    let tif = [TimeInForce::Day, TimeInForce::Gtc]
+        .into_iter()
+        .find(|t| t.as_str() == r.tif)
+        .ok_or_else(|| bad("the time in force", &r.tif))?;
+    let spec = OrderSpec::new(purpose, r.qty, order_type, tif)
+        .map_err(|e| bad("the order itself", &format!("{e:?}")))?;
+    Ok(OpenOrder {
+        intent: OrderIntent {
+            id: IntentId::from_u128(r.id),
+            account,
+            bot: Some(BotId::from_u128(bot)),
+            symbol: Symbol::new(&r.symbol).map_err(|e| bad("the stock", &format!("{e:?}")))?,
+            spec,
+            risk_decision: RiskDecisionId::from_u128(r.id),
+        },
+        parent: r.parent.map(IntentId::from_u128),
+        acked: matches!(r.status.as_deref(), Some("WORKING" | "PARTIALLY_FILLED")),
+        filled: r.filled,
+        avg_fill: r.avg_fill,
+        saved: r.created,
+    })
 }
 
 /// A Virtual account's ledger made again from the database's rows.
