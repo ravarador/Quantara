@@ -521,6 +521,13 @@ impl Gateway for Ibkr {
         })
     }
 
+    async fn usd_cad_tick(&self) -> Result<f64, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(0.00005)
+        })
+    }
+
     async fn positions(&self) -> Result<Vec<Position>, GatewayError> {
         self.with(|b| {
             b.down()?;

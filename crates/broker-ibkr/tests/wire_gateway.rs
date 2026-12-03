@@ -171,6 +171,31 @@ struct PReqId {
     req_id: Option<i32>,
 }
 
+/// The request for a contract's details, and IBKR's answer: one row for each contract that matches.
+#[derive(Clone, PartialEq, Message)]
+struct PContractRequest {
+    #[prost(int32, optional, tag = "1")]
+    req_id: Option<i32>,
+    #[prost(message, optional, tag = "2")]
+    contract: Option<PContract>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PContractDetails {
+    #[prost(string, optional, tag = "2")]
+    min_tick: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PContractData {
+    #[prost(int32, optional, tag = "1")]
+    req_id: Option<i32>,
+    #[prost(message, optional, tag = "2")]
+    contract: Option<PContract>,
+    #[prost(message, optional, tag = "3")]
+    contract_details: Option<PContractDetails>,
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct PPosition {
     #[prost(string, optional, tag = "1")]
@@ -296,8 +321,10 @@ const IN_ORDER_STATUS: i32 = 3;
 const IN_ERROR: i32 = 4;
 const IN_OPEN_ORDER: i32 = 5;
 const IN_NEXT_VALID_ID: i32 = 9;
+const IN_CONTRACT_DATA: i32 = 10;
 const IN_EXECUTION: i32 = 11;
 const IN_MANAGED_ACCOUNTS: i32 = 15;
+const IN_CONTRACT_DATA_END: i32 = 52;
 const IN_OPEN_ORDER_END: i32 = 53;
 const IN_EXECUTION_END: i32 = 55;
 const IN_COMMISSION: i32 = 59;
@@ -313,6 +340,7 @@ const OUT_CANCEL_ORDER: i32 = 4;
 const OUT_OPEN_ORDERS: i32 = 5;
 const OUT_EXECUTIONS: i32 = 7;
 const OUT_IDS: i32 = 8;
+const OUT_CONTRACT_DATA: i32 = 9;
 const OUT_ALL_OPEN_ORDERS: i32 = 16;
 const OUT_MANAGED_ACCOUNTS: i32 = 17;
 const OUT_POSITIONS: i32 = 61;
@@ -358,6 +386,11 @@ struct Book {
     /// What each account summary request asked for: (group, tags).
     summary_asked: Vec<(String, String)>,
     summary_end: bool,
+    /// The price increments of the contracts IBKR finds for a details request, as it prints them.
+    ticks: Vec<String>,
+    /// The contracts details were asked for.
+    details_asked: Vec<PContract>,
+    details_end: bool,
 }
 
 fn paper_book() -> Book {
@@ -388,6 +421,9 @@ fn paper_book() -> Book {
         summary: vec![],
         summary_asked: vec![],
         summary_end: true,
+        ticks: vec![],
+        details_asked: vec![],
+        details_end: true,
     }
 }
 
@@ -587,6 +623,26 @@ async fn stand_in(book: Book) -> StandIn {
                         }
                     }
                     send(frame(IN_EXECUTION_END, &PReqId { req_id: req.req_id }));
+                }
+                OUT_CONTRACT_DATA => {
+                    let req = PContractRequest::decode(payload).unwrap();
+                    let asked = req.contract.unwrap_or_default();
+                    b.details_asked.push(asked.clone());
+                    for tick in &b.ticks {
+                        send(frame(
+                            IN_CONTRACT_DATA,
+                            &PContractData {
+                                req_id: req.req_id,
+                                contract: Some(asked.clone()),
+                                contract_details: Some(PContractDetails {
+                                    min_tick: Some(tick.clone()),
+                                }),
+                            },
+                        ));
+                    }
+                    if b.details_end {
+                        send(frame(IN_CONTRACT_DATA_END, &PReqId { req_id: req.req_id }));
+                    }
                 }
                 OUT_POSITIONS => {
                     for p in &b.positions {
@@ -1210,4 +1266,45 @@ async fn a_cash_reply_without_its_end_marker_is_not_a_figure() {
     let gw = gw.with_list_timeout(Duration::from_millis(500));
     let e = gw.ledger().await.unwrap_err();
     assert!(e.0.contains("end marker"), "{e}");
+}
+
+#[tokio::test]
+async fn the_usd_cad_tick_is_read_from_the_contract_details_on_the_wire() {
+    let mut b = paper_book();
+    b.ticks = vec!["0.00005".into()];
+    let s = stand_in(b).await;
+    let (a, _events) = adapter(&s).await.unwrap();
+    assert_eq!(a.fx_tick().await.unwrap(), d("0.00005"));
+    let b = s.book.lock().unwrap();
+    // The pair itself was asked for: USD.CAD as a currency pair on IDEALPRO.
+    assert_eq!(b.details_asked.len(), 1);
+    let c = &b.details_asked[0];
+    assert_eq!(
+        (
+            c.symbol.as_deref(),
+            c.sec_type.as_deref(),
+            c.currency.as_deref(),
+            c.exchange.as_deref()
+        ),
+        (Some("USD"), Some("CASH"), Some("CAD"), Some("IDEALPRO"))
+    );
+    // Asking for the tick never places or cancels anything.
+    assert!(b.placed.is_empty() && b.cancels.is_empty());
+}
+
+#[tokio::test]
+async fn a_details_reply_with_no_contract_or_no_end_is_not_a_tick() {
+    // IBKR knows no such pair: the reply ends with no row.
+    let s = stand_in(paper_book()).await;
+    let (gw, _u) = connect(&s).await;
+    let e = gw.usd_cad_tick().await.unwrap_err();
+    assert!(e.0.contains("no USD.CAD"), "{e}");
+    // A reply that never ends is not waited for.
+    let mut b = paper_book();
+    b.ticks = vec!["0.00005".into()];
+    b.details_end = false;
+    let s = stand_in(b).await;
+    let (gw, _u) = connect(&s).await;
+    let gw = gw.with_list_timeout(Duration::from_millis(500));
+    assert!(gw.usd_cad_tick().await.is_err());
 }

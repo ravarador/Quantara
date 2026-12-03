@@ -62,6 +62,8 @@ pub struct Script {
     /// How many times the hello and the settings were read.
     pub hellos: usize,
     pub configs: usize,
+    /// USD.CAD's tick as the contract details give it; half a pip when the test sets none.
+    pub fx_tick: Option<Result<f64, GatewayError>>,
 }
 
 pub struct ScriptedGateway {
@@ -189,6 +191,15 @@ impl Gateway for ScriptedGateway {
 
     async fn ledger(&self) -> Result<Vec<LedgerRow>, GatewayError> {
         self.list(|s| s.ledger.clone())
+    }
+
+    async fn usd_cad_tick(&self) -> Result<f64, GatewayError> {
+        self.s
+            .lock()
+            .unwrap()
+            .fx_tick
+            .clone()
+            .unwrap_or(Ok(0.00005))
     }
 }
 
