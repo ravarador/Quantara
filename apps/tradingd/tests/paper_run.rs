@@ -1940,4 +1940,13 @@ async fn what_you_do_on_the_reconciliation_screen_reaches_the_paper_engine() {
     // Once the day has stopped the screen is told that none runs, and nothing can be asked of it.
     assert_eq!(w.desk.state(), DeskState::default());
     assert!(!w.desk.ask(Ask::Check));
+
+    // The next start reads your shares with the books, so its first check agrees and nothing waits for you.
+    let before = checks(&w).len();
+    let run = w.start();
+    w.until(et(8, 28)).await;
+    assert_eq!(checks(&w)[before..], [check("STARTUP", "OK", 0)]);
+    assert_eq!(w.desk.state(), quiet);
+    let engine = w.stop(run).await.expect("the Paper day ran");
+    assert_eq!(engine.yours().get(&aapl()), Some(&d("50")));
 }
