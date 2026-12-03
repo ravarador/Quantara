@@ -184,6 +184,9 @@ GL = "crates/gates/src/lib.rs"
 
 # The engine (B29): its unit tests, the rule tests and the five synthetic days.
 ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine"]
+# B65: backtests on the engine, and the acceptance test against the service's loop.
+BT_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "backtest"]
+EBT = "crates/engine/src/backtest.rs"
 EBOT = "crates/engine/src/bot.rs"
 EMON = "crates/engine/src/monitor.rs"
 EENG = "crates/engine/src/engine.rs"
@@ -1665,6 +1668,22 @@ CASES = {
         case('G65 a comment added to ORB', [(SO, 'pub struct Orb;', '// A comment, which changes the code all the same.\npub struct Orb;')], STRAT_PIN, PINNED),
         case('G66 a comment added to the shared indicators', [(SI, '/// The mean of the last `n` values.', '/// The mean of the last `n` values, the plain average.')], STRAT_PIN, PINNED),
         case('G67 the hash leaves out the shared code', [(SL, 'for part in std::iter::once(own).chain(SHARED) {', 'for part in std::iter::once(own).chain(SHARED.into_iter().take(0)) {')], STRAT_PIN, PINNED),
+    ],
+    "backtest": [
+        # B65 (BT-1 to BT-3): the same trades as the Virtual replay, no look-ahead, AI off.
+        case("BT1 the clock's work before the minute's prices", [(EBT, "            let mono = mono_at(t);\n            while let Some(e) = events.peek() {", "            let mono = mono_at(t);\n            healthy(&mut engine, mono);\n            engine.tick(t, mono).await;\n            while let Some(e) = events.peek() {"), (EBT, "            healthy(&mut engine, mono);\n            engine.tick(t, mono).await;\n        }", "        }")], BT_TEST),
+        case("BT2 prices seen a minute early", [(EBT, "if at(e).is_some_and(|when| when > t) {", "if at(e).is_some_and(|when| when > t + Duration::minutes(1)) {")], BT_TEST),
+        case("BT3 the day's USD.CAD not set", [(EBT, "        engine.set_fx(day.fx.0, day.fx.1);\n", "")], BT_TEST),
+        case("BT4 a refused plan runs as if it traded nothing", [(EBT, 'find(|c| c.outcome != "OK")', 'find(|c| c.outcome == "NEVER")')], BT_TEST),
+        case("BT5 the script's answers cost money", [(EBT, "        Ok(Answer::new(answer.to_string(), Decimal::ZERO))", "        Ok(Answer::new(answer.to_string(), Decimal::new(1, 2)))")], BT_TEST),
+        case("BT6 a stock nobody named is traded", [(EBT, '"symbol": s, "strategy": "NO_TRADE", "params": [], "confidence": 1.0,', '"symbol": s, "strategy": "ORB_V1", "params": [], "confidence": 1.0,')], BT_TEST),
+        case("BT7 the stock's own spread ignored", [(EBT, "            .unwrap_or(default_half_spread)\n", "            .map_or(default_half_spread, |_| default_half_spread)\n")], BT_TEST),
+        case("BT8 a made-up quote at its bar's start", [(EBT, "            at: b.end(),", "            at: b.start,")], BT_TEST),
+        case("BT9 the earlier sessions not given to the strategies", [(EBT, "        engine.seed_history(symbol, h.daily.clone(), h.volumes.clone());\n", "        let _ = (symbol, h);\n")], BT_TEST),
+        case("BT10 sessions in any order", [(EBT, "        if pair[1].date <= pair[0].date {", "        if pair[1].date < pair[0].date - Duration::days(400) {")], BT_TEST),
+        case("BT11 a made-up quote one cent wide whatever the spread", [(EBT, "            ask: (b.close + half).max(bid),", "            ask: bid + cent,")], BT_TEST),
+        case("BT12 a made-up quote shows the whole bar's volume", [(EBT, "let size = (b.volume * QUOTE_SIZE_SHARE).floor().max(ROUND_LOT);", "let size = b.volume.floor().max(ROUND_LOT);")], BT_TEST),
+        case("BT13 the run stops at the close, before the after-close work", [(EBT, "const AFTER_CLOSE_MIN: i64 = 70;", "const AFTER_CLOSE_MIN: i64 = 0;")], BT_TEST),
     ],
     "engine": [
         # The bot's triggers (Doc 5, 5.3).

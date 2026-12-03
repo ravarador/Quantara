@@ -28,6 +28,8 @@ proptest = { workspace = true }
 marketdata = { workspace = true }
 sha2 = { workspace = true }
 testkit = { workspace = true }
+# Paused time, for the Virtual replay through the service's loop (tests/backtest.rs).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
