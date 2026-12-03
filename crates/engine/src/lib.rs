@@ -16,6 +16,7 @@ pub mod reconcile;
 pub mod reconciler;
 pub mod runner;
 pub mod schedule;
+pub mod shadow;
 pub mod snapshot;
 pub mod supervisor;
 pub mod universe;
