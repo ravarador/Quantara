@@ -1839,6 +1839,16 @@ CASES = {
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
     ],
     # A commission that arrives after its fill (the Paper desk stage, part 1).
+    "paper-shadow": [
+        case("PS1 a bracket isn't given to the shadow", [(EVENUE, '        let r = self.shadow.bracket(entry, target, stop);\n        self.shadowed("a bracket", r);\n', '')], PD_TEST),
+        case("PS2 the shadow isn't told of a fill", [(EVENUE, '        self.shadow.fill(intent, at_ms, qty, price);', '        let _ = (intent, at_ms, qty, price);')], PD_TEST),
+        case("PS3 the shadow isn't told an order ended", [(EVENUE, '        self.shadow.ended(intent);', '        let _ = intent;')], PD_TEST),
+        case("PS4 the shadow gets no market data", [(EVENUE, '        let r = self.shadow.market(symbol, input);', '        let r: Result<(), String> = Ok(());\n        let _ = (symbol, input);')], PD_TEST),
+        case("PS5 a moved take-profit stays where it was in the shadow", [(EVENUE, '        let r = self.shadow.modify(intent, to);\n        self.shadowed("a take-profit\'s new price", r);\n', '')], PD_TEST),
+        case("PS6 the desk tells its venue of no fill", [(EDESK, '                self.venue.filled(x.intent, at_ms, x.qty, x.price);\n', '                let _ = at_ms;\n')], PD_TEST),
+        case("PS7 the desk tells its venue of no order's end", [(EDESK, '        self.venue.ended(intent);\n', '')], PD_TEST),
+        case("PS8 what the shadow refuses is dropped unseen", [(EVENUE, '            self.shadow_faults.push(format!("{what}: {e}"));', '            let _ = (what, e);')], PD_TEST, same="the shadow refuses nothing in these sessions: it takes every order the desk sends"),
+    ],
     "paper-desk": [
         case('PD1 the entry goes to the broker alone', [(EDESK, "            Some(take) if V::BROKER => self.send_bracket(id, s, qty, limit, take, stop).await,\n", "")], PD_TEST),
         case('PD2 the far take-profit is 10 times the risk', [(EDESK, 'pub const FAR_TARGET_R: Decimal = Decimal::from_parts(20, 0, 0, false, 0);', 'pub const FAR_TARGET_R: Decimal = Decimal::from_parts(10, 0, 0, false, 0);')], PD_TEST),

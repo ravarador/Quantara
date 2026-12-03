@@ -3,6 +3,7 @@
 //! The desk is the same for every environment. What differs between them is here: who fills the orders, what a
 //! fill costs and when that is known, and how the money for an entry is set aside.
 
+use crate::shadow::{Row, Shadow};
 use chrono::{DateTime, Utc};
 use domain::{AccountId, BrokerEnv, Env, EnvKind, IntentId, OrderIntent, Side, Symbol, Virtual};
 use execution::ledger::{Budget, DEFAULT_FX_FEE_RATE, FxQuote, Ledger, LedgerError, Reservation};
@@ -10,7 +11,7 @@ use execution::{AccountActor, PlaceError, SimAdapter};
 use ports::{AdapterError, BracketAdapter, BrokerEvent, ExecutionAdapter};
 use rust_decimal::{Decimal, RoundingStrategy};
 use sim::costs::{Fixed, RegFees, Segment, reg_fees};
-use sim::engine::Input;
+use sim::engine::{Input, Ms, Params};
 use std::collections::HashMap;
 use std::future::Future;
 use tokio::sync::mpsc;
@@ -44,6 +45,28 @@ pub trait Venue: Send + 'static {
         fx: FxQuote,
         now: DateTime<Utc>,
     ) -> Result<(), LedgerError>;
+
+    /// One order, through the account's actor.
+    fn place(
+        &mut self,
+        intent: &OrderIntent<Self::Env>,
+    ) -> impl Future<Output = Result<(), PlaceError<Self::Env>>> + Send {
+        async move { self.actor_mut().place(intent).await.map(drop) }
+    }
+
+    /// Asks for an order's cancel. It is cancelled when its status says so.
+    fn cancel(
+        &mut self,
+        intent: IntentId,
+    ) -> impl Future<Output = Result<(), AdapterError>> + Send {
+        async move { self.actor().adapter().cancel(intent).await }
+    }
+
+    /// A fill the desk booked, at `at_ms` on the clock of the market inputs.
+    fn filled(&mut self, _intent: IntentId, _at_ms: Ms, _qty: Decimal, _price: Decimal) {}
+
+    /// The venue said the order has ended: filled whole or cancelled.
+    fn ended(&mut self, _intent: IntentId) {}
 
     /// A broker: it holds an entry's take-profit and stop itself, as a bracket, changes a working order in
     /// place, says with a status of its own that it has an order, and reports a fill's commission afterwards
@@ -171,15 +194,49 @@ impl Venue for SimVenue {
 
 /// IBKR, for Paper or Live: the account's actor on a broker adapter (Doc 8). The money for an entry must be in
 /// the account as USD already; nothing is converted on the way.
+///
+/// Every order that goes to the broker also goes to the account's shadow simulator, with the market the desk
+/// sees and each fill the broker reports (Doc 9, 9.10). The shadow decides nothing: what it refuses is kept in
+/// [`BrokerVenue::take_shadow_faults`] and trading goes on.
 pub struct BrokerVenue<E: BrokerEnv, A: BracketAdapter<E>> {
     actor: AccountActor<E, A>,
+    shadow: Shadow<E>,
+    shadow_faults: Vec<String>,
 }
 
 impl<E: BrokerEnv, A: BracketAdapter<E>> BrokerVenue<E, A> {
     /// `adapter` reports its fills, statuses and commissions on the channel the desk reads.
     pub fn new(account: AccountId<E>, adapter: A) -> Self {
+        Self::with_shadow(account, adapter, Params::default())
+    }
+
+    /// The same, with the shadow simulator's settings given.
+    pub fn with_shadow(account: AccountId<E>, adapter: A, shadow: Params) -> Self {
         BrokerVenue {
             actor: AccountActor::new(account, adapter),
+            shadow: Shadow::new(shadow),
+            shadow_faults: Vec::new(),
+        }
+    }
+
+    /// The shadow's rows that are due: one for each order the broker ended a while ago.
+    pub fn take_shadow(&mut self) -> Vec<Row> {
+        self.shadow.take()
+    }
+
+    /// Every ended order's row, due or not, for a shutdown.
+    pub fn take_all_shadow(&mut self) -> Vec<Row> {
+        self.shadow.take_all()
+    }
+
+    /// What the shadow couldn't follow since the last call, one line each.
+    pub fn take_shadow_faults(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.shadow_faults)
+    }
+
+    fn shadowed<T, X: std::fmt::Display>(&mut self, what: &str, r: Result<T, X>) {
+        if let Err(e) = r {
+            self.shadow_faults.push(format!("{what}: {e}"));
         }
     }
 }
@@ -198,8 +255,32 @@ impl<E: BrokerEnv, A: BracketAdapter<E>> Venue for BrokerVenue<E, A> {
         &mut self.actor
     }
 
-    async fn market(&mut self, _symbol: &Symbol, _input: Input) -> Result<(), String> {
+    async fn market(&mut self, symbol: &Symbol, input: Input) -> Result<(), String> {
+        let r = self.shadow.market(symbol, input);
+        self.shadowed("market data", r);
         Ok(())
+    }
+
+    async fn place(&mut self, intent: &OrderIntent<E>) -> Result<(), PlaceError<E>> {
+        self.actor.place(intent).await?;
+        let r = self.shadow.submit(intent);
+        self.shadowed("an order", r);
+        Ok(())
+    }
+
+    async fn cancel(&mut self, intent: IntentId) -> Result<(), AdapterError> {
+        self.actor.adapter().cancel(intent).await?;
+        let r = self.shadow.cancel(intent);
+        self.shadowed("a cancel", r);
+        Ok(())
+    }
+
+    fn filled(&mut self, intent: IntentId, at_ms: Ms, qty: Decimal, price: Decimal) {
+        self.shadow.fill(intent, at_ms, qty, price);
+    }
+
+    fn ended(&mut self, intent: IntentId) {
+        self.shadow.ended(intent);
     }
 
     fn cost(&mut self, _intent: IntentId, _side: Side, _qty: Decimal, _price: Decimal) -> Decimal {
@@ -223,18 +304,24 @@ impl<E: BrokerEnv, A: BracketAdapter<E>> Venue for BrokerVenue<E, A> {
         target: &OrderIntent<E>,
         stop: &OrderIntent<E>,
     ) -> Result<(), PlaceError<E>> {
-        self.actor
-            .place_bracket(entry, target, stop)
-            .await
-            .map(drop)
+        self.actor.place_bracket(entry, target, stop).await?;
+        let r = self.shadow.bracket(entry, target, stop);
+        self.shadowed("a bracket", r);
+        Ok(())
     }
 
     async fn raise_stop(&mut self, intent: IntentId, to: Decimal) -> Result<(), AdapterError> {
-        self.actor.adapter().raise_stop(intent, to).await
+        self.actor.adapter().raise_stop(intent, to).await?;
+        let r = self.shadow.modify(intent, to);
+        self.shadowed("a stop's new price", r);
+        Ok(())
     }
 
     async fn reprice_target(&mut self, intent: IntentId, to: Decimal) -> Result<(), AdapterError> {
-        self.actor.adapter().reprice_target(intent, to).await
+        self.actor.adapter().reprice_target(intent, to).await?;
+        let r = self.shadow.modify(intent, to);
+        self.shadowed("a take-profit's new price", r);
+        Ok(())
     }
 
     async fn resize(&mut self, intent: IntentId, qty: Decimal) -> Result<(), AdapterError> {

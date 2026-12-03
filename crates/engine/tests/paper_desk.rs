@@ -304,7 +304,7 @@ impl World {
     }
 
     /// What must hold at the end of every test. `faults` is how many fault notes the test expects.
-    fn finish(&self, faults: usize) {
+    fn finish(&mut self, faults: usize) {
         assert_eq!(self.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
         self.desk.ledger().check().unwrap();
         assert_eq!(
@@ -325,6 +325,11 @@ impl World {
             .filter(|n| matches!(n, Note::Fault(_)))
             .collect();
         assert_eq!(found.len(), faults, "{found:?}");
+        // The shadow simulator followed every order without a complaint.
+        assert_eq!(
+            self.desk.venue_mut().take_shadow_faults(),
+            Vec::<String>::new()
+        );
         // Every commission IBKR charged is in the books: a dollar a fill.
         let fills = self.ibkr.with(|b| b.executions.len());
         let fees: Decimal = self.desk.ledger().trades().iter().map(|t| t.fees_usd).sum();
@@ -719,7 +724,7 @@ async fn a_commission_that_isnt_in_usd_is_reported_and_not_booked() {
 
 #[tokio::test]
 async fn a_strategy_with_no_target_gets_a_take_profit_far_above() {
-    let (w, qty) = World::entered(None, vec![]).await;
+    let (mut w, qty) = World::entered(None, vec![]).await;
     let [_, target, stop] = w.bracket();
     // 20 times the entry's risk above the entry: 100.06 + 20 x 1.06.
     assert_eq!(
@@ -803,5 +808,52 @@ async fn a_bracket_ibkr_doesnt_take_leaves_no_entry_and_no_money_held() {
         })
         .collect();
     assert_eq!(purposes, [Purpose::Entry, Purpose::Target, Purpose::Stop]);
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn the_shadow_simulator_follows_each_order_and_keeps_what_ibkr_did_beside_its_own_fill() {
+    let exit = Signal::Exit { reason: "done" };
+    let (mut w, qty) = World::entered(Some("102"), vec![(2, exit)]).await;
+    let [entry, target, stop] = w.bracket();
+    let (entry_i, target_i, stop_i) = (w.intent(entry), w.intent(target), w.intent(stop));
+    // The entry has ended at IBKR, and its row is due 5 seconds of market time later, not before.
+    w.quote(d("99.99"), d("100.01"), 4).await;
+    assert!(w.desk.venue_mut().take_shadow().is_empty(), "not yet");
+    w.quote(d("99.99"), d("100.01"), 2).await;
+    let rows = w.desk.venue_mut().take_shadow();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!((row.intent, &row.symbol), (entry_i, &aapl()));
+    let actual = row.actual.expect("IBKR filled it");
+    assert_eq!((actual.qty, actual.avg_price), (qty, d("100.06")));
+    // The simulator had the same order and the same quotes: a buy limit over the ask fills there too.
+    let predicted = row.predicted.expect("the simulator filled it");
+    assert_eq!(predicted.qty, qty);
+    assert!(predicted.avg_price <= d("100.06"), "{predicted:?}");
+    assert!(
+        w.desk.venue_mut().take_shadow().is_empty(),
+        "handed back once"
+    );
+
+    // The exit moves the take-profit, in the shadow as at IBKR, and IBKR fills it at 100.
+    w.minute("100").await;
+    w.minute("100.50").await;
+    // A second on the simulator has the new price too, and a quote to sell into.
+    w.quote(d("100.49"), d("100.51"), 1).await;
+    w.fill(target, w.at_ibkr(target).3, Some(100.0)).await;
+    assert_eq!(w.held(), Decimal::ZERO);
+    let rows = w.desk.venue_mut().take_all_shadow();
+    let by_intent: BTreeMap<IntentId, _> = rows.iter().map(|r| (r.intent, r)).collect();
+    assert_eq!(by_intent.len(), 2, "the take-profit and the stop: {rows:?}");
+    let sold = by_intent[&target_i].actual.expect("IBKR sold it");
+    assert_eq!((sold.qty, sold.avg_price), (qty, d("100")));
+    // The simulator's take-profit moved to 100.43 with IBKR's and sold there, at the bid or better.
+    let predicted = by_intent[&target_i]
+        .predicted
+        .expect("the moved order fills in the simulator");
+    assert!(predicted.avg_price >= d("100.43"), "{predicted:?}");
+    // The stop was cancelled at IBKR with nothing sold.
+    assert_eq!(by_intent[&stop_i].actual, None);
     w.finish(0);
 }

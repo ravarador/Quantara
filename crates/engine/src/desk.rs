@@ -687,6 +687,11 @@ impl<V: Venue> Desk<V> {
         self.account
     }
 
+    /// Where the desk's orders go.
+    pub fn venue_mut(&mut self) -> &mut V {
+        &mut self.venue
+    }
+
     pub fn ledger(&self) -> &Ledger<V::Env> {
         &self.ledger
     }
@@ -1447,7 +1452,7 @@ impl<V: Venue> Desk<V> {
         let Some(intent) = self.prepare(id, s, purpose, qty, order_type, tif, exit_reason) else {
             return false;
         };
-        match self.venue.actor_mut().place(&intent).await {
+        match self.venue.place(&intent).await {
             Ok(_) => {
                 if !V::BROKER {
                     self.ack(id);
@@ -1576,7 +1581,7 @@ impl<V: Venue> Desk<V> {
 
     async fn cancel(&mut self, id: IntentId) {
         self.order_event(id, OrderEventKind::CancelRequested, None);
-        if let Err(e) = ports::ExecutionAdapter::cancel(self.venue.actor().adapter(), id).await {
+        if let Err(e) = self.venue.cancel(id).await {
             self.notes.push(Note::Fault(format!("cancel {id}: {e}")));
         }
     }
@@ -1671,7 +1676,10 @@ impl<V: Venue> Desk<V> {
             why,
         };
         match self.ledger.record_fill(fill) {
-            Ok(true) => {}
+            Ok(true) => {
+                let at_ms = self.fed_ms.max(self.ms(self.now));
+                self.venue.filled(x.intent, at_ms, x.qty, x.price);
+            }
             Ok(false) => return,
             Err(e) => {
                 self.notes.push(Note::Fault(format!(
@@ -1818,6 +1826,7 @@ impl<V: Venue> Desk<V> {
         if !matches!(status, BrokerStatus::Filled | BrokerStatus::Cancelled) {
             return;
         }
+        self.venue.ended(intent);
         let Some(o) = self.orders.get(&intent).cloned() else {
             return;
         };
