@@ -2042,6 +2042,32 @@ pub struct CashPlanRequest {
     pub pin: Option<String>,
 }
 
+/// `GET /api/v1/env/{env}/holds`, and the answer of `.../holds/clear`: the holds raised now that only you can clear
+/// and that have no screen of their own (Doc 5, 5.3). A reconciliation's are on its screen, a halt is on the halt
+/// bar, and a disarmed Live is armed on the Live page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct HoldsView {
+    pub env: Env,
+    /// Whether the environment's trading day is running: a hold is cleared in it, so none can be while it isn't.
+    pub running: bool,
+    /// By their codes: `DRAWDOWN`, `STOP_UNCONFIRMED` or `ACTOR_FAULT`.
+    pub holds: Vec<String>,
+}
+
+/// `POST /api/v1/env/{env}/holds/clear`: you looked into the hold, and the bot may run again.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct ClearHoldRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+    /// The hold's code, as [`HoldsView::holds`] gives it.
+    pub hold: String,
+}
+
 /// The body of an action that takes the PIN and nothing else: `.../reconciliation/cash` and `.../resume`.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -1,7 +1,8 @@
-// The first page of each environment: its accounts. Trading screens join it in B42.
+// The first page of each environment: the holds on its bot that only you can clear, then its accounts.
 import { useQuery } from '@tanstack/react-query'
 import type { Account, Env } from '../api/types.gen'
 import { useApi } from '../api/hooks'
+import { Holds } from '../components/Holds'
 import { ProblemNote } from '../components/Problem'
 import { ENV_MEANING, ENV_NAME } from '../env'
 import { money } from '../format'
@@ -26,6 +27,8 @@ export function Overview() {
     <section>
       <h1>{ENV_NAME[env]} overview</h1>
       <p className="quiet">{ENV_MEANING[env]}.</p>
+      {/* The key starts the panel afresh in each environment, so a PIN typed for one is never sent for another. */}
+      <Holds key={env} env={env} />
       <h2>Accounts</h2>
       {accounts.isPending ? (
         <p className="quiet">Loading…</p>

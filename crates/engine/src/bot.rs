@@ -154,6 +154,20 @@ impl Trigger {
                 | Trigger::DailyLoss
         )
     }
+
+    /// The triggers whose button is the dashboard's hold panel: the ones that need you and have no screen of their
+    /// own. A reconciliation's are cleared on its screen, a halt on the halt bar, and a disarmed Live by arming it.
+    pub const fn cleared_on_dashboard(self) -> bool {
+        matches!(
+            self,
+            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault
+        )
+    }
+
+    /// The trigger a code names, as [`Trigger::code`] writes it.
+    pub fn from_code(code: &str) -> Option<Trigger> {
+        Trigger::ALL.into_iter().find(|t| t.code() == code)
+    }
 }
 
 /// What you or the engine can ask of a bot.
@@ -394,6 +408,29 @@ impl Bot {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn each_code_names_its_trigger_and_the_panel_owns_three_that_need_you() {
+        for t in Trigger::ALL {
+            assert_eq!(Trigger::from_code(t.code()), Some(t));
+            if t.cleared_on_dashboard() {
+                assert!(!t.clears_by_itself(), "{t:?}");
+            }
+        }
+        assert_eq!(Trigger::from_code("drawdown"), None);
+        let owned: Vec<_> = Trigger::ALL
+            .into_iter()
+            .filter(|t| t.cleared_on_dashboard())
+            .collect();
+        assert_eq!(
+            owned,
+            [
+                Trigger::Drawdown,
+                Trigger::StopUnconfirmed,
+                Trigger::ActorFault
+            ]
+        );
+    }
 
     fn running() -> Bot {
         let mut b = Bot::new();

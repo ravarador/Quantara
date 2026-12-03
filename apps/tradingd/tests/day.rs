@@ -423,6 +423,8 @@ struct Rows {
     batches: usize,
     /// Failed writes: (what, when).
     refused: Vec<(&'static str, DateTime<Utc>)>,
+    /// The limits in Settings, when a test changes them; Virtual's defaults otherwise.
+    limits: Option<Limits>,
 }
 
 struct Memory {
@@ -470,8 +472,10 @@ impl DayStore for Memory {
     }
 
     async fn limits(&self, _account: u128) -> Result<Option<Limits>, String> {
-        drop(self.up("limits")?);
-        Ok(Some(Limits::virtual_defaults(Decimal::from(100_000))))
+        let rows = self.up("limits")?;
+        Ok(Some(rows.limits.clone().unwrap_or_else(|| {
+            Limits::virtual_defaults(Decimal::from(100_000))
+        })))
     }
 
     async fn earnings(
@@ -932,6 +936,7 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         })
     };
 
+    let desk = api::recon::DeskLink::default();
     let deps = Deps {
         store: memory.clone(),
         gateway: gateway.clone(),
@@ -941,12 +946,23 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         taps,
         now: now.clone(),
         settings: day::DaySettings::default(),
+        desk: desk.clone(),
     };
     let advisor = SlowClaude {
         log: calls.clone(),
         now: now.clone(),
     };
     let day = tokio::spawn(day::run(deps, advisor, stop));
+    // At 9:20 the hold panel shows the day running with nothing held, and a clear of a hold that isn't raised
+    // reaches the engine, which refuses it.
+    tokio::time::sleep((et(9, 20) - now()).to_std().unwrap()).await;
+    let panel = desk.state();
+    assert!(panel.running);
+    assert_eq!(panel.holds, Vec::<String>::new());
+    assert!(desk.ask(api::recon::Ask::ClearHold {
+        trigger: "ACTOR_FAULT".into(),
+        by: "ravni".into(),
+    }));
     tokio::time::sleep((et(17, 30) - now()).to_std().unwrap()).await;
     let asked_to_stop = now();
     stop_tx.send(true).unwrap();
@@ -954,6 +970,17 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     let stopped_in = now() - asked_to_stop;
     heartbeat.abort();
     approve.abort();
+    assert!(!desk.state().running, "the panel knows the day is over");
+    let refused: Vec<Value> = engine
+        .audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.action == "HOLD_CLEAR_REFUSED")
+        .map(|r| serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["trigger"], "ACTOR_FAULT");
+    assert_eq!(refused[0]["by"], "ravni");
 
     let rows = memory.rows.lock().unwrap();
     let events = board.events.lock().unwrap().clone();
@@ -1473,6 +1500,7 @@ async fn a_restart_with_a_position_open_carries_the_account_on_from_its_books() 
         taps: taps.clone(),
         now: now.clone(),
         settings: day::DaySettings::default(),
+        desk: api::recon::DeskLink::default(),
     };
     let advisor = || SlowClaude {
         log: Arc::new(Mutex::new(Vec::new())),
@@ -1678,6 +1706,7 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
         taps,
         now: now.clone(),
         settings: day::DaySettings::default(),
+        desk: api::recon::DeskLink::default(),
     };
     let advisor = SlowClaude {
         log: Arc::new(Mutex::new(Vec::new())),
@@ -1824,4 +1853,136 @@ async fn the_shared_inputs_reach_every_broker_day_beside_virtual() {
         }
     }
     assert_eq!(fan.dropped(), 0);
+}
+
+/// The hold panel shows only its own holds, in the engine's order, and passes on a clear only for one of them.
+#[test]
+fn the_panel_shows_and_clears_only_its_own_holds() {
+    use engine::bot::Trigger;
+    use engine::driver::Input;
+    let raised: BTreeSet<Trigger> = [
+        Trigger::Halt,
+        Trigger::ActorFault,
+        Trigger::Gateway,
+        Trigger::Drawdown,
+        Trigger::ReconMismatch,
+        Trigger::StopUnconfirmed,
+    ]
+    .into();
+    assert_eq!(
+        day::holds(&raised),
+        ["DRAWDOWN", "STOP_UNCONFIRMED", "ACTOR_FAULT"]
+    );
+    assert!(day::holds(&BTreeSet::new()).is_empty());
+    assert!(matches!(
+        day::hold_input("DRAWDOWN", "ravni".into()),
+        Some(Input::ClearHold(Trigger::Drawdown, by)) if by == "ravni"
+    ));
+    for code in ["HALT", "RECON_MISMATCH", "drawdown", ""] {
+        assert!(day::hold_input(code, "ravni".into()).is_none(), "{code}");
+    }
+}
+
+/// The hold panel on a Virtual day: a drawdown limit of 0% holds the bot at once, the panel shows it, and once the
+/// limit is back a clear from the panel runs the bot again and drops the hold from the panel.
+#[tokio::test(start_paused = true)]
+async fn the_hold_panel_clears_the_virtual_days_drawdown_hold() {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let script = Arc::new(script());
+    let never = (et(23, 0), et(23, 0));
+    let gateway = Arc::new(ScriptGateway {
+        script: script.clone(),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL"), standing("MSFT")],
+            daily: HashMap::from([
+                (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+            ]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let desk = api::recon::DeskLink::default();
+    let deps = Deps {
+        store: memory.clone(),
+        gateway: gateway.clone(),
+        earnings: Arc::new(Key),
+        notify: board.clone(),
+        halts,
+        taps,
+        now: now.clone(),
+        settings: day::DaySettings::default(),
+        desk: desk.clone(),
+    };
+    let advisor = SlowClaude {
+        log: Arc::new(Mutex::new(Vec::new())),
+        now: now.clone(),
+    };
+    let (stop_tx, stop) = watch::channel(false);
+    let day = tokio::spawn(day::run(deps, advisor, stop));
+    tokio::time::sleep((et(8, 30) - now()).to_std().unwrap()).await;
+    assert!(desk.state().running);
+    assert!(desk.state().holds.is_empty());
+
+    let defaults = Limits::virtual_defaults(Decimal::from(100_000));
+    let mut none_allowed = defaults.clone();
+    none_allowed.max_drawdown_pct = Decimal::ZERO;
+    memory.rows.lock().unwrap().limits = Some(none_allowed);
+    tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+    assert_eq!(desk.state().holds, ["DRAWDOWN"]);
+
+    // The limit is back as it was: the hold stays until you clear it.
+    memory.rows.lock().unwrap().limits = Some(defaults);
+    tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+    assert_eq!(desk.state().holds, ["DRAWDOWN"], "it waits for you");
+    assert!(desk.ask(api::recon::Ask::ClearHold {
+        trigger: "DRAWDOWN".into(),
+        by: "ravni".into(),
+    }));
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(desk.state().holds.is_empty(), "{:?}", desk.state());
+    stop_tx.send(true).unwrap();
+    let engine = day.await.unwrap().expect("the day ran");
+    heartbeat.abort();
+    assert!(!desk.state().running);
+    let actions: Vec<&str> = engine
+        .audit()
+        .rows()
+        .iter()
+        .map(|r| r.event.action.as_str())
+        .filter(|a| ["TRIGGER_RESOLVED", "DRAWDOWN_PERIOD_RESET", "RESUME"].contains(a))
+        .collect();
+    assert_eq!(
+        actions,
+        ["TRIGGER_RESOLVED", "DRAWDOWN_PERIOD_RESET", "RESUME"]
+    );
+    assert!(engine.audit().verify().is_whole());
 }

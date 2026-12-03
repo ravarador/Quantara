@@ -845,6 +845,123 @@ async fn resolving_the_drawdown_limit_starts_a_new_drawdown_period() {
     assert!(e.audit().verify().is_whole());
 }
 
+/// The dashboard's hold panel clears the drawdown limit in one step: resolved, a new period, Running. What has a
+/// screen of its own, or isn't raised, is refused with an audit row and an alert, and a halt still raised keeps the
+/// bot suspended.
+#[tokio::test]
+async fn the_hold_panel_clears_the_drawdown_limit_and_only_what_it_owns() {
+    let dates = sessions();
+    let t0 = et(dates[0], 7, 0);
+    let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
+    limits.max_drawdown_pct = d("0.1");
+    let mut e = started(limits, dates[0]);
+    let (mid, ask) = rate(0);
+    e.set_fx(mid, ask);
+    let first = [14_940_i64, 39_840, 11_950];
+    drive_day(
+        &mut e,
+        t0,
+        dates[0],
+        day_spec(dates[0], &first, 7),
+        (8, 0),
+        (11, 0),
+    )
+    .await;
+    assert!(e.bot().triggers().contains(&Trigger::Drawdown));
+    let t = et(dates[0], 11, 0);
+    let mono = (t - t0).num_milliseconds() as Millis;
+    let refused = |e: &Engine<Ai>| -> Vec<Value> {
+        e.audit()
+            .rows()
+            .iter()
+            .filter(|r| r.event.action == "HOLD_CLEAR_REFUSED")
+            .map(|r| serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap())
+            .collect()
+    };
+
+    // Not the panel's to clear, and not raised.
+    let alerts = e.alerts().len();
+    assert!(
+        e.clear_hold(Trigger::ReconMismatch, "ravni", t, mono)
+            .await
+            .is_err()
+    );
+    assert!(
+        e.clear_hold(Trigger::ActorFault, "ravni", t, mono)
+            .await
+            .unwrap_err()
+            .contains("not raised")
+    );
+    assert_eq!(e.bot().state(), State::Suspended);
+    let r = refused(&e);
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0]["trigger"], "RECON_MISMATCH");
+    assert_eq!(r[0]["by"], "ravni");
+    assert_eq!(r[1]["trigger"], "ACTOR_FAULT");
+    assert_eq!(e.alerts().len(), alerts + 2);
+
+    // With a halt raised too, the drawdown is cleared but the bot waits for the halt's own resume.
+    e.halt(Actor::User, t, mono).await;
+    e.clear_hold(Trigger::Drawdown, "ravni", t, mono)
+        .await
+        .unwrap();
+    assert!(!e.bot().triggers().contains(&Trigger::Drawdown));
+    assert_eq!(e.bot().state(), State::Suspended);
+    assert!(
+        e.clear_hold(Trigger::Halt, "ravni", t, mono).await.is_err(),
+        "a halt is resumed on the halt bar"
+    );
+    e.resolve(Trigger::Halt, t, mono).await.unwrap();
+    e.resume(t).unwrap();
+    assert_eq!(e.bot().state(), State::Running);
+    assert_eq!(e.figures().drawdown_pct, Decimal::ZERO);
+    assert!(e.audit().verify().is_whole());
+}
+
+/// The same, with nothing else raised: one press and the bot runs.
+#[tokio::test]
+async fn one_press_on_the_hold_panel_runs_the_bot_again() {
+    let dates = sessions();
+    let t0 = et(dates[0], 7, 0);
+    let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
+    limits.max_drawdown_pct = d("0.1");
+    let mut e = started(limits, dates[0]);
+    let (mid, ask) = rate(0);
+    e.set_fx(mid, ask);
+    let first = [14_940_i64, 39_840, 11_950];
+    drive_day(
+        &mut e,
+        t0,
+        dates[0],
+        day_spec(dates[0], &first, 7),
+        (8, 0),
+        (11, 0),
+    )
+    .await;
+    assert_eq!(e.bot().state(), State::Suspended);
+    let t = et(dates[0], 11, 0);
+    let mono = (t - t0).num_milliseconds() as Millis;
+    e.clear_hold(Trigger::Drawdown, "ravni", t, mono)
+        .await
+        .unwrap();
+    assert_eq!(e.bot().state(), State::Running);
+    let actions: Vec<&str> = e
+        .audit()
+        .rows()
+        .iter()
+        .map(|r| r.event.action.as_str())
+        .collect();
+    let i = actions
+        .iter()
+        .position(|a| *a == "TRIGGER_RESOLVED")
+        .unwrap();
+    assert_eq!(
+        &actions[i..i + 3],
+        ["TRIGGER_RESOLVED", "DRAWDOWN_PERIOD_RESET", "RESUME"]
+    );
+    assert_eq!(e.figures().drawdown_pct, Decimal::ZERO);
+}
+
 /// Doc 1's criterion 7 through the whole engine. Thanksgiving week 2026: the prices that trade on Wednesday
 /// 25 November are sent again on Thursday, the holiday, as if a feed sent them, and trade nothing; on Friday's early
 /// close (1:00 PM ET) the cutoff is 12:45, the hold-or-exit call 12:30 and the review 1:05.

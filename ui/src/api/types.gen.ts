@@ -402,6 +402,15 @@ ageMs: number | null, ttlMs: number, };
 export type CheckState = "healthy" | "degraded" | "down" | "missing" | "stale" | "fromTheFuture";
 
 /**
+ * `POST /api/v1/env/{env}/holds/clear`: you looked into the hold, and the bot may run again.
+ */
+export type ClearHoldRequest = { pin?: string, 
+/**
+ * The hold's code, as [`HoldsView::holds`] gives it.
+ */
+hold: string, };
+
+/**
  * `POST .../reconciliation/order-block/clear`: the order of yours is gone, so the stock's entries may start again.
  */
 export type ClearOrderBlockRequest = { pin?: string, symbol: string, };
@@ -582,6 +591,21 @@ answered: boolean,
  * What its last answer means, when it didn't.
  */
 problem: string | null, };
+
+/**
+ * `GET /api/v1/env/{env}/holds`, and the answer of `.../holds/clear`: the holds raised now that only you can clear
+ * and that have no screen of their own (Doc 5, 5.3). A reconciliation's are on its screen, a halt is on the halt
+ * bar, and a disarmed Live is armed on the Live page.
+ */
+export type HoldsView = { env: Env, 
+/**
+ * Whether the environment's trading day is running: a hold is cleared in it, so none can be while it isn't.
+ */
+running: boolean, 
+/**
+ * By their codes: `DRAWDOWN`, `STOP_UNCONFIRMED` or `ACTOR_FAULT`.
+ */
+holds: Array<string>, };
 
 /**
  * A chart's bar size (Doc 4: `interval=5s`, `1m` or `1d`).

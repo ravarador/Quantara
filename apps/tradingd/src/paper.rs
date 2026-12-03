@@ -873,6 +873,7 @@ fn desk_state<A: Advisor + 'static, G: Gateway, E: DayEnv>(e: &PaperEngine<A, G,
             .collect(),
         mismatch: triggers.contains(&Trigger::ReconMismatch),
         unexpected: triggers.contains(&Trigger::Unexpected),
+        holds: crate::day::holds(triggers),
     }
 }
 
@@ -926,6 +927,9 @@ async fn screen<E: DayEnv, P: PaperStore<E>>(
             Ask::Resume { by } => {
                 info!(event = %E::ev("RESUME_ASKED"), by = %by, "the reconciliation screen asked {} to run again", E::NAME);
                 vec![Input::ResumeReconciled]
+            }
+            Ask::ClearHold { trigger, by } => {
+                crate::day::hold_input(&trigger, by).into_iter().collect()
             }
         };
         for i in pass {

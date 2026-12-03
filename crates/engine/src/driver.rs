@@ -72,6 +72,8 @@ pub enum Input {
     /// You dealt with what a reconciliation found, a difference or a position the bot didn't open, so the bot
     /// may run again: the reconciliation screen's "Resume".
     ResumeReconciled,
+    /// You cleared a hold on the dashboard's panel, and who did: the trigger, then Running (Doc 5, 5.3).
+    ClearHold(Trigger, String),
 }
 
 /// The time, as the engine takes it: the wall clock and a monotonic one.
@@ -220,6 +222,9 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                         }
                         let _ = engine.resume(now);
                         engine.ask_for_check();
+                    }
+                    Input::ClearHold(t, by) => {
+                        let _ = engine.clear_hold(t, &by, now, mono).await;
                     }
                 }
             }

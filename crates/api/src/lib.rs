@@ -15,6 +15,7 @@ pub mod calibration;
 pub mod cash_plan;
 pub mod halts;
 pub mod heartbeat;
+pub mod holds;
 pub mod limits;
 pub mod problem;
 pub mod promotions;

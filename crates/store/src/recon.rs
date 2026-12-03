@@ -294,6 +294,18 @@ pub async fn audit_action(
     Ok(())
 }
 
+/// You cleared a hold on the dashboard's panel: `HOLD_CLEARED`, with the bot as its entity type.
+pub async fn audit_hold(c: &mut Client, env: &str, details_json: &str) -> Result<(), StoreError> {
+    c.execute(
+        "SET NOCOUNT ON; SET XACT_ABORT ON;
+         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'HOLD_CLEARED', @Env = @P1, @EntityType = 'Bot',
+             @DetailsJson = @P2;",
+        &[&env, &details_json],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Shares you hold yourself in a bot's account (`trd.vManualHolding`): the latest row of each stock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holding {
