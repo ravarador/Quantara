@@ -3042,3 +3042,244 @@ async fn reconciliation_runs_and_their_differences_as_the_service() {
     assert_eq!(count(&mut c, "SELECT @@TRANCOUNT").await, 0);
     db.drop_db().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn shadow_rows_and_the_times_to_acknowledge_as_the_service() {
+    use chrono::{Duration, TimeZone, Utc};
+    use rust_decimal::Decimal;
+    use store::shadow::{self, Compared, Filled, ShadowRow};
+    let db = TestDb::create("shadow").await;
+    let mut admin = db.admin().await;
+    store::migrate::run(&mut admin, &repo_db()).await.unwrap();
+    admin
+        .simple_query(PROMOTION_SEED)
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    // Five Paper orders (1 to 3 buys, 4 and 5 sells) and what was recorded of sending them:
+    //   1: requested 15:00:00.000, submitted .050, acknowledged .310 and again 1.000  -> 310 ms
+    //   2: submitted 15:01:00.000 (no request row), acknowledged .275                 -> 275 ms
+    //   3: requested 15:02:00.000, never acknowledged                                 -> left out
+    //   4: requested 15:03:00.000, an ACKNOWLEDGED the system wrote itself at .100,
+    //      IBKR's at .420                                                             -> 420 ms
+    //   5: requested 14:59:59.999, acknowledged 15:00:00.200                          -> 201 ms, before 15:00
+    // and one Virtual order of the seed with an acknowledgement, which is another environment's.
+    admin
+        .simple_query(
+            "SET NOCOUNT ON;
+DECLARE @ap UNIQUEIDENTIFIER = '00000000-0000-0000-0002-000000000002', @i1 UNIQUEIDENTIFIER = '00000000-0000-0000-0001-000000000001',
+        @l UNIQUEIDENTIFIER = '00000000-0000-0000-0005-000000000002';
+INSERT trd.RiskLimitSet (RiskLimitSetId, AccountId, Env, RiskPerTradePct, MaxPositionPct, MaxStrategySharePct, MaxOpenPositions,
+    MaxTradesPerDay, MaxOrdersPerMinute, MaxDailyLossPct, MaxDrawdownPct, MaxOvernightExposurePct, MaxOrderValueCad, MaxHoldingDays,
+    MinPrice, MaxSpreadBps, MaxParticipationPct, AllowWeekendHolds, HoldThroughEarnings, EntryCutoffMinutes, EffectiveFromUtc, CreatedBy)
+ VALUES (@l, @ap, 'PAPER', 1, 20, 50, 5, 20, 10, 2, 10, 50, 5000, 5, 5, 30, 5, 0, 0, 15, SYSUTCDATETIME(), N'test');
+DECLARE @n INT = 1;
+WHILE @n <= 5
+BEGIN
+    DECLARE @id UNIQUEIDENTIFIER = CONCAT('00000000-0000-0000-0087-00000000000', @n);
+    INSERT trd.RiskDecision (RiskDecisionId, AccountId, Env, BotId, InstrumentId, IsEntry, Outcome, RequestedQty, ApprovedQty, ChecksJson, RiskLimitSetId, EngineVersion)
+        VALUES (@id, @ap, 'PAPER', NULL, @i1, CASE WHEN @n <= 3 THEN 1 ELSE 0 END, 'APPROVE', 100, 100, N'[]', @l, 'risk-1.0.0');
+    INSERT trd.OrderIntent (IntentId, AccountId, Env, BotId, InstrumentId, Purpose, Side, Qty, OrderType, LimitPrice, TimeInForce, RiskDecisionId, CreatedUtc)
+        VALUES (@id, @ap, 'PAPER', NULL, @i1, CASE WHEN @n <= 3 THEN 'ENTRY' ELSE 'FLATTEN' END, CASE WHEN @n <= 3 THEN 'BUY' ELSE 'SELL' END, 100, 'LMT', 10, 'DAY', @id, '2026-12-02T15:00:00');
+    SET @n += 1;
+END;
+INSERT trd.OrderEvent (IntentId, Env, EventType, Source, EventUtc) VALUES
+ ('00000000-0000-0000-0087-000000000001', 'PAPER', 'SUBMIT_REQUESTED', 'SYSTEM', '2026-12-02T15:00:00.000'),
+ ('00000000-0000-0000-0087-000000000001', 'PAPER', 'SUBMITTED', 'SYSTEM', '2026-12-02T15:00:00.050'),
+ ('00000000-0000-0000-0087-000000000001', 'PAPER', 'ACKNOWLEDGED', 'BROKER', '2026-12-02T15:00:00.310'),
+ ('00000000-0000-0000-0087-000000000001', 'PAPER', 'ACKNOWLEDGED', 'BROKER', '2026-12-02T15:00:01.000'),
+ ('00000000-0000-0000-0087-000000000002', 'PAPER', 'SUBMITTED', 'SYSTEM', '2026-12-02T15:01:00.000'),
+ ('00000000-0000-0000-0087-000000000002', 'PAPER', 'ACKNOWLEDGED', 'BROKER', '2026-12-02T15:01:00.275'),
+ ('00000000-0000-0000-0087-000000000003', 'PAPER', 'SUBMIT_REQUESTED', 'SYSTEM', '2026-12-02T15:02:00.000'),
+ ('00000000-0000-0000-0087-000000000004', 'PAPER', 'SUBMIT_REQUESTED', 'SYSTEM', '2026-12-02T15:03:00.000'),
+ ('00000000-0000-0000-0087-000000000004', 'PAPER', 'ACKNOWLEDGED', 'SYSTEM', '2026-12-02T15:03:00.100'),
+ ('00000000-0000-0000-0087-000000000004', 'PAPER', 'ACKNOWLEDGED', 'BROKER', '2026-12-02T15:03:00.420'),
+ ('00000000-0000-0000-0087-000000000005', 'PAPER', 'SUBMIT_REQUESTED', 'SYSTEM', '2026-12-02T14:59:59.999'),
+ ('00000000-0000-0000-0087-000000000005', 'PAPER', 'ACKNOWLEDGED', 'BROKER', '2026-12-02T15:00:00.200');",
+        )
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut c = db.engine_client().await;
+    let intent = |n: u128| 0x0087_0000_0000_0000_u128 + n;
+    let at = |s: u32, ms: i64| {
+        Utc.with_ymd_and_hms(2026, 12, 2, 15, 0, s).unwrap() + Duration::milliseconds(ms)
+    };
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let (from, to) = (at(0, 0), at(0, 0) + Duration::days(7));
+
+    assert_eq!(
+        shadow::ack_ms(&mut c, "PAPER", from, to).await.unwrap(),
+        [310, 275, 420]
+    );
+    // From a second earlier, order 5 is in and comes first.
+    assert_eq!(
+        shadow::ack_ms(&mut c, "PAPER", from - Duration::seconds(1), to)
+            .await
+            .unwrap(),
+        [201, 310, 275, 420]
+    );
+    // The period's end is not in it: ending at order 4's send leaves order 4 out.
+    assert_eq!(
+        shadow::ack_ms(&mut c, "PAPER", from, at(0, 0) + Duration::minutes(3))
+            .await
+            .unwrap(),
+        [310, 275]
+    );
+    assert!(
+        shadow::ack_ms(&mut c, "LIVE", from, to)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(
+        shadow::compared(&mut c, "PAPER", from, to)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let both = ShadowRow {
+        intent: intent(1),
+        env: "PAPER".into(),
+        version: "sim-1".into(),
+        predicted: Some((
+            Filled {
+                first_fill_utc: at(0, 300),
+                qty: d("100"),
+                avg_price: d("10.004567"),
+            },
+            "Marketable".into(),
+        )),
+        actual: Some(Filled {
+            first_fill_utc: at(0, 451),
+            qty: d("100"),
+            avg_price: d("10.02"),
+        }),
+        ended_utc: at(1, 0),
+    };
+    let sim_only = ShadowRow {
+        intent: intent(4),
+        version: "sim-0".into(),
+        predicted: Some((
+            Filled {
+                first_fill_utc: at(20, 250),
+                qty: d("80"),
+                avg_price: d("9.5"),
+            },
+            "Stop".into(),
+        )),
+        actual: None,
+        ended_utc: at(30, 0),
+        ..both.clone()
+    };
+    let broker_only = ShadowRow {
+        intent: intent(2),
+        predicted: None,
+        actual: Some(Filled {
+            first_fill_utc: at(40, 0),
+            qty: d("60.5"),
+            avg_price: d("12"),
+        }),
+        ended_utc: at(45, 0),
+        ..both.clone()
+    };
+    let neither = ShadowRow {
+        intent: intent(3),
+        predicted: None,
+        actual: None,
+        ended_utc: at(50, 0),
+        ..both.clone()
+    };
+    // Saved out of order; read back by when the order ended.
+    for r in [&neither, &both, &broker_only, &sim_only] {
+        shadow::save(&mut c, r).await.unwrap();
+    }
+    // The same row again, and a different row for the same order: the first one stays.
+    shadow::save(&mut c, &both).await.unwrap();
+    shadow::save(
+        &mut c,
+        &ShadowRow {
+            actual: None,
+            version: "sim-9".into(),
+            ..both.clone()
+        },
+    )
+    .await
+    .unwrap();
+    let read = |r: &ShadowRow, buy: bool| Compared {
+        intent: r.intent,
+        version: r.version.clone(),
+        buy,
+        predicted: r.predicted.clone(),
+        actual: r.actual,
+    };
+    let got = shadow::compared(&mut c, "PAPER", from, to).await.unwrap();
+    assert_eq!(
+        got,
+        [
+            read(&both, true),
+            read(&sim_only, false),
+            read(&broker_only, true),
+            read(&neither, true),
+        ]
+    );
+    // The period is by when the order ended, start in and end out.
+    let got = shadow::compared(&mut c, "PAPER", at(30, 0), at(50, 0))
+        .await
+        .unwrap();
+    assert_eq!(got, [read(&sim_only, false), read(&broker_only, true)]);
+    assert!(
+        shadow::compared(&mut c, "LIVE", from, to)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A Virtual order gets no row: the table refuses it, and says so.
+    let virt: i32 = count(
+        &mut admin,
+        "SELECT COUNT(*) FROM trd.OrderIntent WHERE Env = 'VIRTUAL';",
+    )
+    .await;
+    assert!(virt > 0);
+    let rows = admin
+        .simple_query(
+            "SELECT TOP (1) IntentId FROM trd.OrderIntent WHERE Env = 'VIRTUAL' ORDER BY Seq;",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap();
+    let virt_id = rows[0].get::<tiberius::Uuid, _>(0).unwrap().as_u128();
+    let e = shadow::save(
+        &mut c,
+        &ShadowRow {
+            intent: virt_id,
+            env: "VIRTUAL".into(),
+            ..both.clone()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("CK_SimShadow_Env"), "{e}");
+    // And the service can't change a row once written.
+    assert!(
+        c.simple_query("UPDATE trd.SimShadow SET ActualQty = 1;")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count(&mut admin, "SELECT COUNT(*) FROM trd.SimShadow;").await,
+        4
+    );
+    drop(c);
+    drop(admin);
+    db.drop_db().await;
+}
