@@ -902,3 +902,19 @@ async fn flush<P: PaperStore, N: Notifier>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gateway_check_is_down_only_when_not_even_an_exit_can_go() {
+        let mut h = Health::connected(Vec::new());
+        assert_eq!(gateway_status(&h), Status::Healthy);
+        // Entries can't go, exits can: a warning, and the adapter itself refuses the entries.
+        h.order_bugs.push(110);
+        assert!(matches!(gateway_status(&h), Status::Degraded(m) if m.contains("malformed")));
+        h.link_up = false;
+        assert!(matches!(gateway_status(&h), Status::Down(m) if m.contains("not connected")));
+    }
+}

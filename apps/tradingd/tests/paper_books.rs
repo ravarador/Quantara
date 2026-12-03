@@ -1266,3 +1266,296 @@ async fn the_simulators_rows_are_saved_beside_what_ibkr_did() {
     drop(w);
     db.drop_it().await;
 }
+
+// ---- The Paper day's own store (part 4b) -----------------------------------------------------------------------------
+
+/// The Paper day's side of the database, as the service makes it: what a start reads and what the day saves,
+/// each in Paper's rows and none in Virtual's.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_paper_day_reads_and_writes_sql_server_as_the_service() {
+    use tradingd::day::{AuditRow, Reads};
+    use tradingd::paper::PaperStore;
+    use tradingd::paper_sql::SqlPaperStore;
+
+    let mut db = Db::new().await;
+    let (account, bot) = (db.account, db.bot);
+    let (a, b) = (guid(account), guid(bot));
+    let now = Utc.with_ymd_and_hms(2026, 3, 2, 14, 0, 0).unwrap();
+    let store_for =
+        |code: &str| SqlPaperStore::new(db.pool.clone(), db.engine.clone(), code.into(), 11);
+    let store = store_for("DU1234567");
+
+    // A second Paper account without a bot, and a code no account has: neither has anything to run.
+    let limits = risk::Limits::broker_defaults(Decimal::from(140_000));
+    store::accounts::create_paper(
+        &mut db.admin,
+        &store::accounts::NewPaper {
+            name: "Paper two",
+            broker_code: "DU7654321",
+            equity_cad: Decimal::from(140_000),
+            limits: &limits,
+            created_by: "test",
+        },
+    )
+    .await
+    .unwrap();
+    assert!(store_for("DU7654321").setup(now).await.unwrap().is_none());
+    assert!(store_for("DU0000001").setup(now).await.unwrap().is_none());
+
+    // The account with its bot: its own limits, and no capital of its own.
+    let setup = store
+        .setup(now)
+        .await
+        .unwrap()
+        .expect("the account has a bot");
+    assert_eq!((setup.account_id, setup.bot_id), (account, bot));
+    assert_eq!(setup.starting_cad, Decimal::ZERO);
+    assert_eq!(setup.limits, limits);
+    assert_eq!(setup.spent_this_month_usd, Decimal::ZERO);
+    assert_eq!(
+        Reads::limits(&store, account).await.unwrap(),
+        Some(limits.clone())
+    );
+
+    // Its approvals are Paper's: a Virtual bot's approval of the same stock isn't read.
+    let virt = store::accounts::create_virtual(
+        &mut db.admin,
+        &store::accounts::NewVirtual {
+            name: "Virtual",
+            starting_cad: Decimal::from(100_000),
+            bot_name: "Virtual bot",
+            limits: &risk::Limits::virtual_defaults(Decimal::from(100_000)),
+            created_by: "test",
+        },
+    )
+    .await
+    .unwrap();
+    batch(
+        &mut db.admin,
+        format!(
+            "INSERT ref.Instrument (Symbol, PrimaryExchange, Currency, Name) VALUES ('MSFT', 'NASDAQ', 'USD', N'Microsoft');
+             INSERT trd.UniverseEntry (BotId, Env, InstrumentId, Scope, TradingDate, CanMonitor, CanTrade, RevokedUtc)
+             SELECT '{}', 'VIRTUAL', InstrumentId, 'STANDING', NULL, 1, 1, NULL FROM ref.Instrument WHERE Symbol = 'MSFT';
+             INSERT trd.UniverseEntry (BotId, Env, InstrumentId, Scope, TradingDate, CanMonitor, CanTrade, RevokedUtc)
+             SELECT '{b}', 'PAPER', InstrumentId, 'STANDING', NULL, 1, 1, NULL FROM ref.Instrument WHERE Symbol = 'AAPL';",
+            guid(virt.bot_id)
+        ),
+    )
+    .await;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2).unwrap();
+    let watched = Reads::universe(&store, bot, day).await.unwrap();
+    assert_eq!(
+        watched
+            .iter()
+            .map(|w| w.approval.symbol.to_string())
+            .collect::<Vec<_>>(),
+        ["AAPL"]
+    );
+
+    // A start with nothing saved yet.
+    let empty = store.load(account).await.unwrap();
+    assert!(empty.saved.cash.is_empty() && empty.open.is_empty() && empty.diffs.is_empty());
+    assert_eq!(empty.numbers, Before::default());
+
+    // A trade's steps up to the entry's fill, saved by the day; the bracket's exits are still at IBKR.
+    let (w, _, steps) = session(bot).await;
+    let [entry, target, stop] = w.bracket();
+    for step in &steps[..3] {
+        store.save_book(account, bot, step).await.unwrap();
+        store.save_book(account, bot, step).await.unwrap();
+    }
+    // The order numbers, saved through the hook the adapter calls before an order leaves.
+    let save = store.order_ids();
+    for id in [entry, target, stop] {
+        save(w.intent(id), id).unwrap();
+        save(w.intent(id), id).unwrap();
+    }
+    assert!(
+        save(w.intent(entry), 999).is_err(),
+        "an intent keeps its number"
+    );
+    // A check that found a difference, and one order's comparison row.
+    let run = store::recon::RunRow {
+        run_id: 0x51,
+        account_id: account,
+        env: "PAPER".into(),
+        trigger: "PERIODIC".into(),
+        started_utc: now,
+        finished_utc: now + chrono::TimeDelta::seconds(1),
+        result: "MISMATCH".into(),
+        diffs: vec![store::recon::DiffRow {
+            diff_id: 0x52,
+            kind: "CASH".into(),
+            symbol: None,
+            expected: "100000 USD".into(),
+            actual: "99000 USD".into(),
+        }],
+    };
+    store.save_run(&run).await.unwrap();
+    store.save_run(&run).await.unwrap();
+    let shadow = store::shadow::ShadowRow {
+        intent: w.intent(entry).as_u128(),
+        env: "PAPER".into(),
+        version: "sim test".into(),
+        predicted: None,
+        actual: None,
+        ended_utc: now,
+    };
+    store.save_shadow(&shadow).await.unwrap();
+    store.save_shadow(&shadow).await.unwrap();
+
+    // What the next start reads: the books, the two exits not ended, the numbers and the open difference.
+    let loaded = store.load(account).await.unwrap();
+    assert_eq!(
+        loaded.saved,
+        store::book::load_in(&mut db.c, Env::Paper, account)
+            .await
+            .unwrap()
+    );
+    let rebuilt = rebuild_broker::<Paper>(&loaded.saved, bot).unwrap();
+    assert_eq!(
+        rebuilt.ledger.position(&aapl()).unwrap().qty,
+        dec(w.at_ibkr(entry).3)
+    );
+    let open: Vec<(u128, &str)> = loaded
+        .open
+        .iter()
+        .map(|o| (o.id, o.purpose.as_str()))
+        .collect();
+    assert_eq!(
+        open,
+        [
+            (w.intent(target).as_u128(), "TARGET"),
+            (w.intent(stop).as_u128(), "STOP")
+        ]
+    );
+    assert_eq!(loaded.numbers.last, Some(stop.max(target).max(entry)));
+    assert_eq!(
+        loaded.numbers.open,
+        [w.intent(target).as_u128(), w.intent(stop).as_u128()]
+    );
+    assert_eq!(loaded.diffs.len(), 1);
+    assert_eq!(
+        (loaded.diffs[0].diff_id, loaded.diffs[0].kind.as_str()),
+        (0x52, "CASH")
+    );
+    // The other account's start reads none of it.
+    let other = store_for("DU7654321").load(account + 1).await.unwrap();
+    assert!(other.saved.cash.is_empty() && other.open.is_empty() && other.numbers.last.is_none());
+
+    // The journal writes an order down in Paper's rows before it is sent.
+    let mut journal = store.journal(account, bot);
+    assert_eq!(
+        (journal.env, journal.account, journal.bot),
+        (Env::Paper, account, bot)
+    );
+    engine::venue::Journal::<Paper>::commit(&mut journal, &[])
+        .await
+        .unwrap();
+
+    // The engine's audit row, an AI call saved twice, an event and the bot's state.
+    let audit = |actor: &'static str| AuditRow {
+        actor,
+        action: if actor == "SYSTEM" {
+            "BROKER_SYNC"
+        } else {
+            "START"
+        }
+        .into(),
+        env: Some("PAPER"),
+        entity: Some(("Account".into(), account)),
+        details_json: "{\"usd\":\"100000\"}".into(),
+    };
+    store.save_audit(&audit("SYSTEM")).await.unwrap();
+    // A row the database refuses for itself is told apart from a database that is away: it isn't tried again.
+    assert!(matches!(
+        store.save_audit(&audit("NOBODY")).await,
+        Err(tradingd::day::BookError::Refused(_))
+    ));
+    let call = store::ai::CallRow {
+        call_id: 0xCA11,
+        bot_id: bot,
+        env: "PAPER".into(),
+        purpose: "MORNING".into(),
+        trigger_note: None,
+        model_requested: "claude-opus-5-5".into(),
+        model_returned: Some("claude-opus-5-5".into()),
+        effort: "medium".into(),
+        request_hash: [7u8; 32],
+        input_tokens: Some(2000),
+        output_tokens: Some(1500),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(0),
+        cost_usd: d("0.25"),
+        http_status: Some(200),
+        stop_reason: Some("end_turn".into()),
+        provider_request_id: Some("req_011CTestRequestId0001".into()),
+        outcome: "OK".into(),
+        request_json: Some("{\"model\":\"claude-opus-5-5\"}".into()),
+        response_json: Some("{\"id\":\"msg_01\"}".into()),
+        started_utc: now,
+        finished_utc: Some(now + chrono::TimeDelta::seconds(30)),
+    };
+    store.save_call(&call).await.unwrap();
+    store.save_call(&call).await.unwrap();
+    store
+        .record_event("PAPER_DAY_STARTED", "{\"account\":\"x\"}")
+        .await
+        .unwrap();
+    store.bot_status(bot, "SUSPENDED").await.unwrap();
+    let one = |sql: &str| sql.replace("{a}", &a).replace("{b}", &b);
+    assert_eq!(
+        text(
+            &mut db.admin,
+            &one("SELECT CONCAT(Action, ' ', Env, ' ', Actor) FROM ops.AuditLog WHERE Action = 'BROKER_SYNC'")
+        )
+        .await,
+        ["BROKER_SYNC PAPER SYSTEM"]
+    );
+    assert_eq!(
+        text(
+            &mut db.admin,
+            &one(
+                "SELECT CONCAT(Env, ' ', Purpose, ' ', CAST(COUNT(*) AS VARCHAR(9))) FROM ai.[Call]
+                  WHERE BotId = '{b}' GROUP BY Env, Purpose"
+            )
+        )
+        .await,
+        ["PAPER MORNING 1"]
+    );
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CONCAT(EventType, ' ', Env) FROM ops.SystemEvent WHERE EventType = 'PAPER_DAY_STARTED'"
+        )
+        .await,
+        ["PAPER_DAY_STARTED PAPER"]
+    );
+    assert_eq!(
+        text(
+            &mut db.admin,
+            &one("SELECT Status FROM trd.Bot WHERE BotId = '{b}'")
+        )
+        .await,
+        ["SUSPENDED"]
+    );
+    assert_eq!(
+        text(
+            &mut db.admin,
+            &one("SELECT CONCAT(r.Result, ' ', CAST(COUNT(d.DiffId) AS VARCHAR(9))) FROM trd.ReconciliationRun r
+                  LEFT JOIN trd.ReconciliationDiff d ON d.RunId = r.RunId WHERE r.AccountId = '{a}' GROUP BY r.Result")
+        )
+        .await,
+        ["MISMATCH 1"]
+    );
+    // This month's AI spend, as the next setup reads it: both bots' calls count against the one cap.
+    let again = store
+        .setup(now + chrono::TimeDelta::minutes(5))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.spent_this_month_usd, d("0.25"));
+    drop(store);
+    db.drop_it().await;
+}

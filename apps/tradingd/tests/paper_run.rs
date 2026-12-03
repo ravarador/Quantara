@@ -1492,6 +1492,66 @@ async fn the_service_halt_for_paper_stops_its_entries_and_virtuals_halt_doesnt()
     assert_eq!(w.ibkr.with(|b| b.arrived.len()), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn ib_gateway_losing_ibkr_is_reported_and_checked_when_it_is_back() {
+    let mut w = World::new();
+    let run = w.start();
+    // IB Gateway loses IBKR from 9:32 to 9:50, over the opening range's breakout.
+    w.until(et(9, 32)).await;
+    w.ibkr.code(1100, None);
+    w.ibkr.with(|b| b.link_up = false);
+    w.until(et(9, 50)).await;
+    let orders = w.ibkr.with(|b| b.arrived.len());
+    assert_eq!(orders, 0, "nothing is sent while the link is down");
+    w.ibkr.with(|b| b.link_up = true);
+    w.ibkr.code(1101, None);
+    w.until(et(9, 52)).await;
+    let engine = w.stop(run).await.expect("the Paper day ran");
+    drop(engine);
+    let gateway = w.board.of(Check::Gateway(HealthEnv::Paper));
+    let down: Vec<&(DateTime<Utc>, Status)> = gateway
+        .iter()
+        .filter(|(_, s)| matches!(s, Status::Down(_)))
+        .collect();
+    assert!(down.len() > 500, "{}", down.len());
+    assert!(
+        down.iter()
+            .all(|(t, _)| *t >= et(9, 32) && *t <= et(9, 50) + Span::seconds(3)),
+        "{:?} {:?}",
+        down.first(),
+        down.last()
+    );
+    assert!(matches!(&down[0].1, Status::Down(m) if m.contains("not connected to IBKR")));
+    assert_eq!(gateway.last().unwrap().1, Status::Healthy);
+    // The bot's entries were held meanwhile, which its state on the dashboard said.
+    let rows = w.rows.lock().unwrap();
+    assert!(
+        rows.statuses.iter().any(|s| s == "SUSPENDED"),
+        "{:?}",
+        rows.statuses
+    );
+    // Back: a check with IBKR at once, saved as the one after a reconnect.
+    let reconnect: Vec<&RunRow> = rows
+        .runs
+        .iter()
+        .filter(|r| r.trigger == "RECONNECT")
+        .collect();
+    assert_eq!(
+        reconnect.len(),
+        1,
+        "{:?}",
+        rows.runs.iter().map(|r| &r.trigger).collect::<Vec<_>>()
+    );
+    assert!(reconnect[0].started_utc >= et(9, 50) && reconnect[0].result == "OK");
+    assert!(
+        !rows
+            .runs
+            .iter()
+            .any(|r| r.started_utc > et(9, 33) && r.started_utc < et(9, 50)),
+        "no check runs while the link is down"
+    );
+}
+
 #[tokio::test]
 async fn the_shared_inputs_are_copied_to_paper_without_ever_holding_virtual_up() {
     use tradingd::day::Fan;

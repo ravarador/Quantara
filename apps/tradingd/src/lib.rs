@@ -953,6 +953,32 @@ mod tests {
     }
 
     #[test]
+    fn the_paper_day_is_wired_to_the_paper_gateways_order_session_when_it_is_enabled() {
+        let example = include_str!("../../../config/tradingd.example.toml");
+        let mut c = ops::config::parse(example, Path::new("tradingd.toml")).unwrap();
+        c.virtual_day.enabled = true;
+        let p = day_wiring(&c)
+            .unwrap()
+            .paper
+            .expect("the Paper Gateway is enabled");
+        let g = &c.ibkr.paper;
+        assert_eq!(p.address, format!("{}:{}", g.host, g.port));
+        assert_eq!(p.client_id, g.order_client_id);
+        assert_ne!(
+            Some(p.client_id),
+            g.data_client_id,
+            "orders have a session of their own"
+        );
+        assert_eq!(p.account, g.expected_account);
+        // Even with the prices coming from the live Gateway, Paper's orders go to the Paper one.
+        c.market_data.session = ops::config::Session::Live;
+        c.ibkr.live.data_client_id = Some(13);
+        assert_eq!(day_wiring(&c).unwrap().paper, Some(p));
+        c.ibkr.paper.enabled = false;
+        assert!(day_wiring(&c).unwrap().paper.is_none());
+    }
+
+    #[test]
     fn the_backups_are_watched_as_far_as_the_backup_section_goes() {
         let example = include_str!("../../../config/tradingd.example.toml");
         let parse = |extra: &str| {
