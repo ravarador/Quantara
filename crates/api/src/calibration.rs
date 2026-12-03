@@ -23,7 +23,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use sim::calibration::{self, MIN_SAMPLES, Report, Spread, Tuning, basis_name};
-use sim::engine::Params;
 use std::collections::HashMap;
 
 /// The days a report covers.
@@ -130,9 +129,11 @@ pub async fn report<B: Backend>(
     }
     let s = st.backend.shadow(env, to).await?;
     let (from, _, _) = week(s.to);
-    let current = store::book::SIM_MODEL;
-    let r = calibration::report(&s.samples, &s.acks_ms, current, &Params::default());
-    Ok(Json(view(env, from, s.to, s.today, current, &r)))
+    // The settings saved now: the report's suggestions start from them, and its current version is theirs.
+    let model = crate::simulator::current(&st).await?;
+    let current = model.version();
+    let r = calibration::report(&s.samples, &s.acks_ms, &current, &model.params);
+    Ok(Json(view(env, from, s.to, s.today, &current, &r)))
 }
 
 /// Today in New York, for a backend's default week.
@@ -144,6 +145,7 @@ pub fn today(now: DateTime<Utc>) -> NaiveDate {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use sim::engine::Params;
 
     #[test]
     fn the_week_is_seven_new_york_days_ending_on_the_day_asked() {

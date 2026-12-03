@@ -203,7 +203,12 @@ impl Books {
 
     /// What the engine added since the last call. Empty when nothing was.
     pub fn step<A: Advisor, V: Venue>(&mut self, e: &Engine<A, V>) -> rows::Step {
-        self.step_of(e.desk(), e.snapshots(), e.kept())
+        let mut step = self.step_of(e.desk(), e.snapshots(), e.kept());
+        // Virtual's fills are of the simulator in force; a broker's are IBKR's own.
+        if !V::BROKER && !step.executions.is_empty() {
+            step.sim_model = Some(e.sim_version());
+        }
+        step
     }
 
     /// [`Books::step`] from the engine's parts: its desk, the day snapshots it has taken and its notes for the

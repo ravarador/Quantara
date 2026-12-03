@@ -201,7 +201,7 @@ pub fn shadow_rows(env: rows::Env, epoch: DateTime<Utc>, taken: &[shadow::Row]) 
         .map(|r| ShadowRow {
             intent: r.intent.as_u128(),
             env: env.name().into(),
-            version: rows::SIM_MODEL.into(),
+            version: r.version.clone(),
             // The simulator names the rule of every fill it predicts, so the two come together.
             predicted: r
                 .predicted

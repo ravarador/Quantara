@@ -281,6 +281,10 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     /// A new drawdown period started today, when you resolved the drawdown limit (Doc 7): its starting peak, before
     /// today's flows. The next snapshot carries it on.
     peak_base: Option<Decimal>,
+    /// The simulator's settings in force (Doc 9, 9.10), and newer ones waiting for the next session's open, so a
+    /// session's fills are all of one version.
+    sim: sim::model::Model,
+    next_sim: Option<sim::model::Model>,
 }
 
 /// A Virtual account's books and the engine's own notes, read back and checked, ready for [`Engine::restore`].
@@ -592,6 +596,8 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             morning: cashplan::Morning::default(),
             last_cash: None,
             peak_base: None,
+            sim: sim::model::Model::default(),
+            next_sim: None,
         };
         e.record(Event::new(Actor::System, "START"));
         e.bot.apply(Command::Start).map_err(|r| r.to_string())?;
@@ -792,6 +798,67 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         self.settings.limits = limits.clone();
         self.desk.set_limits(limits);
         self.record(e);
+    }
+
+    /// The simulator's settings as they stand in Settings (Doc 9, 9.10). Outside a session, or before this run has
+    /// booked anything, they apply at once; otherwise from the next session's open, so a session's fills are of one
+    /// version. The same settings again change nothing.
+    pub fn set_sim_model(&mut self, m: sim::model::Model) {
+        if m == self.sim {
+            // The settings in force saved again: the ones waiting are dropped, and the audit says so.
+            if let Some(w) = self.next_sim.take() {
+                let e = Event::new(Actor::User, "SIM_MODEL_WAIT_DROPPED")
+                    .env(Self::HENV)
+                    .details(&json!({ "version": w.version(), "in_force": self.sim.version() }));
+                self.record(e);
+            }
+            return;
+        }
+        if self.next_sim.as_ref() == Some(&m) {
+            return;
+        }
+        // Outside a session the settings split none, and nor do they before this run has booked anything (a start
+        // takes the settings saved now): they are used at once. Otherwise they wait for the next open.
+        let in_session = self
+            .calendar
+            .day(self.calendar.exchange_date(self.now))
+            .ok()
+            .and_then(|d| d.session())
+            .is_some_and(|s| s.open <= self.now && self.now < s.close);
+        if !in_session || self.desk.booked().is_empty() {
+            self.next_sim = None;
+            let when = if in_session {
+                "nothing booked yet in this run"
+            } else {
+                "outside a session"
+            };
+            self.use_sim_model(m, when);
+            return;
+        }
+        let e = Event::new(Actor::User, "SIM_MODEL_WAITING")
+            .env(Self::HENV)
+            .details(&json!({ "version": m.version(), "in_force": self.sim.version() }));
+        self.record(e);
+        self.next_sim = Some(m);
+    }
+
+    fn use_sim_model(&mut self, m: sim::model::Model, when: &str) {
+        let e = Event::new(Actor::System, "SIM_MODEL_IN_FORCE")
+            .env(Self::HENV)
+            .details(&json!({ "version": m.version(), "was": self.sim.version(), "when": when }));
+        self.desk.venue_mut().set_model(&m);
+        self.sim = m;
+        self.record(e);
+    }
+
+    /// The simulator's settings in force: Virtual's fills, or a broker account's shadow predictions.
+    pub fn sim_model(&self) -> &sim::model::Model {
+        &self.sim
+    }
+
+    /// Their version, for `trd.Execution.SimModelVersion` and `trd.SimShadow`.
+    pub fn sim_version(&self) -> String {
+        self.sim.version()
     }
 
     /// Today's USD.CAD: the mid for valuing USD, and the ask the automatic conversion pays.
@@ -1655,6 +1722,9 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let Some(date) = self.today.as_ref().map(|t| t.session.date) else {
             return;
         };
+        if let Some(m) = self.next_sim.take() {
+            self.use_sim_model(m, "the session opened");
+        }
         self.dividends(date, at);
         self.desk.open(at, date).await;
         // The daily loss limit lifts on the next trading day, never the same day.

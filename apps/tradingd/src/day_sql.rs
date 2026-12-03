@@ -198,6 +198,11 @@ impl DayStore for SqlDayStore {
         Ok(effective(&s, account))
     }
 
+    async fn sim_model(&self) -> Result<sim::model::Model, String> {
+        let mut c = self.conn().await?;
+        store::simulator::model(&mut c).await.map_err(text)
+    }
+
     async fn earnings(
         &self,
         instruments: &[u128],

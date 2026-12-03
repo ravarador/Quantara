@@ -1196,6 +1196,11 @@ async fn the_simulators_rows_are_saved_beside_what_ibkr_did() {
     )
     .await;
     let mut books = Books::new(bot, at(-600), VERSION);
+    // Simulator settings you saved, with only the TAF changed, so the predictions are as before and the version
+    // is theirs.
+    let mut model = sim::model::Model::default();
+    model.reg.taf_per_share = d("0.000195");
+    engine::venue::Venue::set_model(w.desk.venue_mut(), &model);
     w.minute("100").await;
     let [entry, target, stop] = w.bracket();
     let qty = w.at_ibkr(entry).3;
@@ -1241,7 +1246,7 @@ async fn the_simulators_rows_are_saved_beside_what_ibkr_did() {
             (&read.version, &read.predicted, &read.actual),
             (&saved.version, &saved.predicted, &saved.actual)
         );
-        assert_eq!(read.version, store::book::SIM_MODEL);
+        assert_eq!(read.version, model.version());
         read.clone()
     };
     let bought = of(entry);
@@ -1285,6 +1290,21 @@ async fn the_paper_day_reads_and_writes_sql_server_as_the_service() {
     let store_for =
         |code: &str| SqlPaperStore::new(db.pool.clone(), db.engine.clone(), code.into(), 11);
     let store = store_for("DU1234567");
+
+    // Virtual's simulator settings, which the Paper day's shadow simulator uses too: read through the Paper store.
+    let mut model = sim::model::Model::default();
+    model.params.arrival_ms = 120;
+    assert_eq!(
+        tradingd::day::Reads::sim_model(&store).await.unwrap(),
+        sim::model::Model::default()
+    );
+    store::simulator::save(&mut db.admin, "ravni", &model)
+        .await
+        .unwrap();
+    assert_eq!(
+        tradingd::day::Reads::sim_model(&store).await.unwrap(),
+        model
+    );
 
     // A second Paper account without a bot, and a code no account has: neither has anything to run.
     let limits = risk::Limits::broker_defaults(Decimal::from(140_000));

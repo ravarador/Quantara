@@ -16,6 +16,7 @@ use crate::promotions;
 use crate::recon;
 use crate::routes;
 use crate::scanner;
+use crate::simulator;
 use crate::status::Monitor;
 use crate::stocks;
 use crate::telegram;
@@ -338,6 +339,10 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         .route("/v1/promotions", post(promotions::promote::<B>))
         .route("/v1/backtests", post(backtests::run::<B>))
         .route("/v1/backtests/strategies", get(backtests::choices))
+        .route(
+            "/v1/simulator",
+            get(simulator::get::<B>).put(simulator::put::<B>),
+        )
         .route(
             "/v1/env/{env}/cash-plan",
             get(cash_plan::get::<B>).put(cash_plan::put::<B>),

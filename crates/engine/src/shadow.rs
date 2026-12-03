@@ -57,6 +57,8 @@ pub struct Row {
     pub actual: Option<Seen>,
     /// When IBKR said the order had ended, on the market's clock.
     pub ended_ms: Ms,
+    /// The simulator's version in force when the order was given.
+    pub version: String,
 }
 
 pub use sim::calibration::basis_name;
@@ -128,11 +130,14 @@ struct Tracked {
     /// The simulator's own order is finished: filled, cancelled or refused.
     sim_done: bool,
     ended_ms: Option<Ms>,
+    /// The simulator's version in force when the order was given (`trd.SimShadow.SimModelVersion`).
+    version: String,
 }
 
 /// One account's shadow simulator.
 pub struct Shadow<E: BrokerEnv> {
     params: Params,
+    version: String,
     books: BTreeMap<Symbol, Sim>,
     now: Ms,
     open: bool,
@@ -147,6 +152,7 @@ impl<E: BrokerEnv> Shadow<E> {
     pub fn new(params: Params) -> Self {
         Shadow {
             params,
+            version: sim::model::DEFAULT_VERSION.to_string(),
             books: BTreeMap::new(),
             now: Ms::MIN,
             open: false,
@@ -155,6 +161,16 @@ impl<E: BrokerEnv> Shadow<E> {
             tracked: BTreeMap::new(),
             env: PhantomData,
         }
+    }
+
+    /// New settings from now on, so its predictions stay the ones Virtual would make (Doc 9, 9.10).
+    /// `version`: theirs ([`sim::model::Model::version`]), which the rows of the orders given from now on carry.
+    pub fn set_params(&mut self, params: Params, version: String) {
+        for s in self.books.values_mut() {
+            s.set_params(params.clone());
+        }
+        self.params = params;
+        self.version = version;
     }
 
     /// Orders being followed: given, and their row not yet taken.
@@ -256,6 +272,7 @@ impl<E: BrokerEnv> Shadow<E> {
                 actual: Tally::default(),
                 sim_done: false,
                 ended_ms: None,
+                version: self.version.clone(),
             },
         );
     }
@@ -430,6 +447,7 @@ impl<E: BrokerEnv> Shadow<E> {
                 basis: t.predicted.seen().and(t.basis),
                 actual: t.actual.seen(),
                 ended_ms,
+                version: t.version.clone(),
             });
             // The real order is gone, so the simulated one must not keep working: a later fill would move the
             // simulator's position for its bracket without a real counterpart.
@@ -582,11 +600,40 @@ mod tests {
                     avg_price: d("100.00"),
                 }),
                 ended_ms: 1_300,
+                version: "sim-1".into(),
             }]
         );
         // Handed back once; the children are still followed.
         assert!(s.take().is_empty());
         assert_eq!(s.following(), 2);
+    }
+
+    #[test]
+    fn each_row_carries_the_version_in_force_when_its_order_was_given() {
+        let mut s = open();
+        let a = sym("AAPL");
+        s.market(&a, Input::Clock { t: 1_000 }).unwrap();
+        bracket(&mut s, 10, "100");
+        // New settings while the first order works: only the orders given from now on are of them.
+        s.set_params(Params::top_of_book(), "sim-0000abcd".into());
+        bracket(&mut s, 20, "100");
+        for n in [10, 20] {
+            s.fill(id(n), 1_120, d("100"), d("100.00"));
+            s.ended(id(n));
+        }
+        s.market(
+            &a,
+            Input::Clock {
+                t: 1_120 + SETTLE_MS,
+            },
+        )
+        .unwrap();
+        let rows = s.take();
+        let by: Vec<(IntentId, &str)> = rows
+            .iter()
+            .map(|r| (r.intent, r.version.as_str()))
+            .collect();
+        assert_eq!(by, vec![(id(10), "sim-1"), (id(20), "sim-0000abcd")]);
     }
 
     #[test]

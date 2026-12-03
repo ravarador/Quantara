@@ -297,6 +297,9 @@ pub trait Venue: Send + 'static {
         Vec::new()
     }
 
+    /// The simulator's settings from now on (Doc 9, 9.10): Virtual's fills and costs, or a broker's shadow.
+    fn set_model(&mut self, model: &sim::model::Model);
+
     /// What the venue couldn't do beside the orders themselves since the last call, one line each.
     fn take_faults(&mut self) -> Vec<String> {
         Vec::new()
@@ -378,6 +381,14 @@ impl SimVenue {
             reg: RegFees::default(),
         }
     }
+
+    /// The simulator's settings in use: its fill model and its regulatory fee rates.
+    pub fn model(&self) -> sim::model::Model {
+        sim::model::Model {
+            params: self.actor.adapter().params(),
+            reg: self.reg.clone(),
+        }
+    }
 }
 
 impl Venue for SimVenue {
@@ -391,6 +402,11 @@ impl Venue for SimVenue {
 
     fn actor_mut(&mut self) -> &mut AccountActor<Virtual, SimAdapter> {
         &mut self.actor
+    }
+
+    fn set_model(&mut self, model: &sim::model::Model) {
+        self.reg = model.reg.clone();
+        self.actor.adapter().set_params(model.params.clone());
     }
 
     async fn market(&mut self, symbol: &Symbol, input: Input) -> Result<(), String> {
@@ -545,6 +561,11 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
     ) {
         self.earlier.extend(open.iter().map(|(i, _)| i.id));
         self.actor.resume_with(positions, open, applied);
+    }
+
+    fn set_model(&mut self, model: &sim::model::Model) {
+        self.shadow
+            .set_params(model.params.clone(), model.version());
     }
 
     fn take_shadow_rows(&mut self, all: bool) -> Vec<Row> {

@@ -425,6 +425,8 @@ struct Rows {
     refused: Vec<(&'static str, DateTime<Utc>)>,
     /// The limits in Settings, when a test changes them; Virtual's defaults otherwise.
     limits: Option<Limits>,
+    /// The simulator's settings, when a test saves some; the defaults otherwise.
+    sim: Option<sim::model::Model>,
 }
 
 struct Memory {
@@ -469,6 +471,14 @@ impl DayStore for Memory {
 
     async fn universe(&self, _bot: u128, _day: NaiveDate) -> Result<Vec<Watched>, String> {
         Ok(self.up("universe")?.universe.clone())
+    }
+
+    async fn sim_model(&self) -> Result<sim::model::Model, String> {
+        Ok(self
+            .up("simulator settings")?
+            .sim
+            .clone()
+            .unwrap_or_default())
     }
 
     async fn limits(&self, _account: u128) -> Result<Option<Limits>, String> {
@@ -963,6 +973,13 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         trigger: "ACTOR_FAULT".into(),
         by: "ravni".into(),
     }));
+    // At noon, with the session's orders booked, you save new simulator settings: they wait for the next open.
+    tokio::time::sleep((et(12, 0) - now()).to_std().unwrap()).await;
+    let saved = sim::model::Model {
+        params: sim::engine::Params::top_of_book(),
+        ..Default::default()
+    };
+    memory.rows.lock().unwrap().sim = Some(saved.clone());
     tokio::time::sleep((et(17, 30) - now()).to_std().unwrap()).await;
     let asked_to_stop = now();
     stop_tx.send(true).unwrap();
@@ -970,6 +987,38 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     let stopped_in = now() - asked_to_stop;
     heartbeat.abort();
     approve.abort();
+    // The day's fills are all of the version in force at the open, and the new settings wait.
+    assert_eq!(engine.sim_version(), "sim-1");
+    let waiting: Vec<Value> = engine
+        .audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.action.starts_with("SIM_MODEL_"))
+        .map(|r| {
+            json!([
+                r.event.action,
+                serde_json::from_str::<Value>(r.event.details_json.as_deref().unwrap()).unwrap()
+            ])
+        })
+        .collect();
+    assert_eq!(
+        waiting,
+        [json!(["SIM_MODEL_WAITING", { "version": saved.version(), "in_force": "sim-1" }])]
+    );
+    {
+        let rows = memory.rows.lock().unwrap();
+        let with_fills: Vec<_> = rows
+            .book
+            .iter()
+            .filter(|s| !s.executions.is_empty())
+            .collect();
+        assert!(!with_fills.is_empty());
+        assert!(
+            with_fills
+                .iter()
+                .all(|s| s.sim_model.as_deref() == Some("sim-1"))
+        );
+    }
     assert!(!desk.state().running, "the panel knows the day is over");
     let refused: Vec<Value> = engine
         .audit()
@@ -1983,6 +2032,108 @@ async fn the_hold_panel_clears_the_virtual_days_drawdown_hold() {
     assert_eq!(
         actions,
         ["TRIGGER_RESOLVED", "DRAWDOWN_PERIOD_RESET", "RESUME"]
+    );
+    assert!(engine.audit().verify().is_whole());
+}
+
+/// Simulator settings saved before the day starts are in force from its start: the first poll reads them, and
+/// the engine, outside a session, uses them at once. The day's fills are written down under their version.
+#[tokio::test(start_paused = true)]
+async fn the_simulator_settings_saved_before_the_start_are_in_force_all_day() {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let script = Arc::new(script());
+    let never = (et(23, 0), et(23, 0));
+    let gateway = Arc::new(ScriptGateway {
+        script: script.clone(),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut saved = sim::model::Model {
+        params: sim::engine::Params::top_of_book(),
+        ..Default::default()
+    };
+    saved.reg.taf_per_share = d("0.000195");
+    saved.reg.taf_max = Some(d("9.79"));
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL"), standing("MSFT")],
+            daily: HashMap::from([
+                (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+            ]),
+            sim: Some(saved.clone()),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let deps = Deps {
+        store: memory.clone(),
+        gateway: gateway.clone(),
+        earnings: Arc::new(Key),
+        notify: board.clone(),
+        halts,
+        taps,
+        now: now.clone(),
+        settings: day::DaySettings::default(),
+        desk: api::recon::DeskLink::default(),
+    };
+    let advisor = SlowClaude {
+        log: Arc::new(Mutex::new(Vec::new())),
+        now: now.clone(),
+    };
+    let (stop_tx, stop) = watch::channel(false);
+    let day = tokio::spawn(day::run(deps, advisor, stop));
+    tokio::time::sleep((et(17, 30) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let engine = day.await.unwrap().expect("the day ran");
+    heartbeat.abort();
+    assert_eq!(engine.sim_version(), saved.version());
+    let rows: Vec<Value> = engine
+        .audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.action.starts_with("SIM_MODEL_"))
+        .map(|r| serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [json!({ "version": saved.version(), "was": "sim-1", "when": "outside a session" })]
+    );
+    let rows = memory.rows.lock().unwrap();
+    let with_fills: Vec<_> = rows
+        .book
+        .iter()
+        .filter(|s| !s.executions.is_empty())
+        .collect();
+    assert!(!with_fills.is_empty(), "the day traded");
+    assert!(
+        with_fills
+            .iter()
+            .all(|s| s.sim_model.as_deref() == Some(saved.version().as_str()))
     );
     assert!(engine.audit().verify().is_whole());
 }

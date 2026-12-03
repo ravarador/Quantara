@@ -2180,6 +2180,52 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
             .is_err()
     );
 
+    // The simulator's settings (Doc 9, 9.10): the defaults, sim-1, until saved; then the saved ones, beside the
+    // scanner's part of Virtual's settings, which stays as it was.
+    use store::simulator;
+    let none = simulator::model(&mut e).await.unwrap();
+    assert_eq!(none.version(), "sim-1");
+    let mut m = sim::model::Model {
+        params: sim::engine::Params::top_of_book(),
+        ..Default::default()
+    };
+    m.reg.taf_per_share = "0.000195".parse().unwrap();
+    m.reg.taf_max = Some("9.79".parse().unwrap());
+    simulator::save(&mut e, "trader", &m).await.unwrap();
+    let back = simulator::model(&mut e).await.unwrap();
+    assert_eq!(back, m);
+    assert_eq!(back.version(), m.version());
+    assert_ne!(back.version(), "sim-1");
+    assert_eq!(
+        scanner::settings_part(&mut e, "VIRTUAL", "$.scanner")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(r#"{"minPriceUsd":"7"}"#)
+    );
+    assert_eq!(
+        db.admin()
+            .await
+            .simple_query(
+                "SELECT CONCAT(Actor, ' ', Env, ' ', EntityType, ' ', JSON_VALUE(DetailsJson, '$.to.tafMax'))
+                 FROM ops.AuditLog WHERE Action = 'SIM_SETTINGS_CHANGED';"
+            )
+            .await
+            .unwrap()
+            .into_first_result()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["USER VIRTUAL SettingsVersion 9.79"]
+    );
+    // Back to the defaults: sim-1 again.
+    simulator::save(&mut e, "trader", &sim::model::Model::default())
+        .await
+        .unwrap();
+    assert_eq!(simulator::model(&mut e).await.unwrap().version(), "sim-1");
+
     // A suggestion from yesterday, never decided, expires, and can't be approved then.
     let yesterday = today - Duration::days(1);
     scanner::write_suggestions(&mut e, "VIRTUAL", vbot, yesterday, &[sug(nvda, 1)])

@@ -12,6 +12,7 @@ import { resetHolds } from './holds'
 import { resetPromotions } from './promotions'
 import { resetReconciliation } from './reconciliation'
 import { server } from './server'
+import { resetSimulator } from './simulator'
 import { resetStocks } from './stocks'
 
 beforeAll(() => server.listen({ onUnhandledFrame: 'error' }))
@@ -28,5 +29,6 @@ afterEach(() => {
   resetCalibration()
   resetReconciliation()
   resetHolds()
+  resetSimulator()
 })
 afterAll(() => server.close())

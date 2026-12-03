@@ -96,6 +96,9 @@ impl<E: DayEnv> Reads for SqlPaperStore<E> {
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send {
         Reads::limits(&self.reads, account)
     }
+    fn sim_model(&self) -> impl Future<Output = Result<sim::model::Model, String>> + Send {
+        Reads::sim_model(&self.reads)
+    }
     fn earnings(
         &self,
         instruments: &[u128],
