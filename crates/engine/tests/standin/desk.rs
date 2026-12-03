@@ -95,7 +95,15 @@ pub struct World {
 impl World {
     /// A Paper account with 100,000 USD at IBKR and in its books, and AAPL's history seeded.
     pub async fn new(plan: Vec<(i64, Signal)>) -> World {
-        let ibkr = Ibkr::new();
+        World::on(Ibkr::new(), plan, |v| v).await
+    }
+
+    /// The same at a given IBKR, with the venue as `venue` makes it: with a journal, say.
+    pub async fn on(
+        ibkr: Arc<Ibkr>,
+        plan: Vec<(i64, Signal)>,
+        venue: impl FnOnce(BrokerVenue<Paper, Arc<Adapter>>) -> BrokerVenue<Paper, Arc<Adapter>>,
+    ) -> World {
         let (utx, urx) = mpsc::channel(4096);
         let (etx, erx) = mpsc::channel(4096);
         ibkr.with(|b| b.stream = Some(utx));
@@ -115,7 +123,7 @@ impl World {
             )
             .unwrap();
         let mut desk = Desk::on(
-            BrokerVenue::new(account, adapter.clone()),
+            venue(BrokerVenue::new(account, adapter.clone())),
             erx,
             account,
             BotId::from_u128(1),
@@ -125,6 +133,9 @@ impl World {
         )
         .unwrap();
         desk.set_fx(d("1.4000"), d("1.4005"));
+        // A broker desk spends nothing before its first check with IBKR. These sessions have no check of their
+        // own at the start, so the cap is lifted here; the tests of the cap set it themselves.
+        desk.set_entry_cash(None);
         let daily: Vec<Bar> = (0..30)
             .map(|i| Bar {
                 symbol: aapl(),

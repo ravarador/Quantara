@@ -432,6 +432,8 @@ pub struct Desk<V: Venue = SimVenue> {
     cash_moved: bool,
     /// The most USD an entry may spend, where a broker's own cash figure sets one (CAP-4).
     entry_cash: Option<Decimal>,
+    /// How many of `booked` the venue has written down ([`Desk::commit`]).
+    committed: usize,
     /// From the run before: the session it had opened, the entries it made in it and the stocks they were in.
     /// The same session opened again carries on from them.
     resumed: Option<(NaiveDate, u32, BTreeSet<Symbol>)>,
@@ -549,7 +551,9 @@ impl<V: Venue> Desk<V> {
             baseline: BTreeMap::new(),
             filled_since: BTreeSet::new(),
             cash_moved: false,
-            entry_cash: None,
+            // A broker account spends nothing before its first check with the broker (CAP-4).
+            entry_cash: V::BROKER.then_some(Decimal::ZERO),
+            committed: 0,
             resumed: None,
         })
     }
@@ -1479,6 +1483,19 @@ impl<V: Venue> Desk<V> {
         }
     }
 
+    /// Writes down, where the venue keeps such a record, every row booked since the last time: an order is on
+    /// record with its risk decision before the broker sees it (Doc 2). An order that can't be written down
+    /// isn't sent.
+    async fn commit(&mut self) -> Result<(), String> {
+        let rows = &self.booked[self.committed..];
+        self.venue
+            .commit(rows)
+            .await
+            .map_err(|e| format!("not sent, because it couldn't be saved first: {e}"))?;
+        self.committed = self.booked.len();
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send(
         &mut self,
@@ -1493,8 +1510,12 @@ impl<V: Venue> Desk<V> {
         let Some(intent) = self.prepare(id, s, purpose, qty, order_type, tif, exit_reason) else {
             return false;
         };
-        match self.venue.place(&intent).await {
-            Ok(_) => {
+        let placed = match self.commit().await {
+            Ok(()) => self.venue.place(&intent).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match placed {
+            Ok(()) => {
                 if !V::BROKER {
                     self.ack(id);
                 }
@@ -1563,10 +1584,21 @@ impl<V: Venue> Desk<V> {
                 signal,
             ),
         ];
+        // The children's rows were booked one by one: they name their entry before anything is written down.
+        for b in self.booked.iter_mut().rev().take(12) {
+            if let Booked::Intent(i) = b
+                && [target_id, stop_id].contains(&i.intent.id)
+            {
+                i.parent = Some(entry);
+            }
+        }
         let why = match &legs {
-            [Some(e), Some(t), Some(p)] => match self.venue.bracket(e, t, p).await {
-                Ok(()) => None,
-                Err(e) => Some(e.to_string()),
+            [Some(e), Some(t), Some(p)] => match self.commit().await {
+                Ok(()) => match self.venue.bracket(e, t, p).await {
+                    Ok(()) => None,
+                    Err(e) => Some(e.to_string()),
+                },
+                Err(e) => Some(e),
             },
             _ => Some("a leg of the bracket couldn't be built".to_string()),
         };
@@ -1581,14 +1613,6 @@ impl<V: Venue> Desk<V> {
         for child in [target_id, stop_id] {
             if let Some(o) = self.orders.get_mut(&child) {
                 o.parent = Some(entry);
-            }
-        }
-        // Their rows were booked before the bracket was whole: they name their entry now.
-        for b in self.booked.iter_mut().rev().take(12) {
-            if let Booked::Intent(i) = b
-                && [target_id, stop_id].contains(&i.intent.id)
-            {
-                i.parent = Some(entry);
             }
         }
         let st = self.stocks.get_mut(s).expect("known");

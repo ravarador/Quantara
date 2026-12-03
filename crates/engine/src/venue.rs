@@ -3,6 +3,7 @@
 //! The desk is the same for every environment. What differs between them is here: who fills the orders, what a
 //! fill costs and when that is known, and how the money for an entry is set aside.
 
+use crate::desk::Booked;
 use crate::reconciler::Seen;
 use crate::shadow::{Row, Shadow};
 use broker_ibkr::adapter::IbkrAdapter;
@@ -148,6 +149,15 @@ pub trait Venue: Send + 'static {
 
     /// The venue said the order has ended: filled whole or cancelled.
     fn ended(&mut self, _intent: IntentId) {}
+
+    /// Writes rows down before the orders among them are sent. A venue that keeps no such record takes them as
+    /// written.
+    fn commit(
+        &mut self,
+        _rows: &[Booked<Self::Env>],
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
 
     /// A broker: it holds an entry's take-profit and stop itself, as a bracket, changes a working order in
     /// place, says with a status of its own that it has an order, and reports a fill's commission afterwards
@@ -306,6 +316,16 @@ pub struct BrokerVenue<E: BrokerEnv, A: Broker<E>> {
     actor: AccountActor<E, A>,
     shadow: Shadow<E>,
     shadow_faults: Vec<String>,
+    journal: Option<Box<dyn Journal<E>>>,
+}
+
+/// Where a broker account's orders are written down before they are sent: the service gives one that saves to
+/// the database. `commit` returns once the rows are safe, or says why they aren't.
+pub trait Journal<E: EnvKind>: Send + Sync + 'static {
+    fn commit<'a>(
+        &'a mut self,
+        rows: &'a [Booked<E>],
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 impl<E: BrokerEnv, A: Broker<E>> BrokerVenue<E, A> {
@@ -320,7 +340,14 @@ impl<E: BrokerEnv, A: Broker<E>> BrokerVenue<E, A> {
             actor: AccountActor::new(account, adapter),
             shadow: Shadow::new(shadow),
             shadow_faults: Vec::new(),
+            journal: None,
         }
+    }
+
+    /// Every order is written to `journal` before it is sent.
+    pub fn with_journal(mut self, journal: impl Journal<E>) -> Self {
+        self.journal = Some(Box::new(journal));
+        self
     }
 
     /// The shadow's rows that are due: one for each order the broker ended a while ago.
@@ -361,6 +388,13 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
 
     fn standing(&self) -> Option<Standing> {
         Some(self.actor.adapter().standing())
+    }
+
+    async fn commit(&mut self, rows: &[Booked<E>]) -> Result<(), String> {
+        match &mut self.journal {
+            Some(j) => j.commit(rows).await,
+            None => Ok(()),
+        }
     }
 
     async fn look(&self) -> Option<Look> {

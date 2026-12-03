@@ -10,15 +10,20 @@
 mod standin;
 
 use chrono::TimeDelta;
+use domain::Paper;
 use domain::{IntentId, Purpose, Signal};
 use engine::desk::{Block, Booked, Note, OrderEventKind};
 use engine::reconciler::{Action, Outcome, Why};
+use engine::venue::Journal;
 use execution::ledger::ExitReason;
 use ibapi::orders::OrderStatusKind as K;
 use rust_decimal::Decimal;
-use standin::dec;
 use standin::desk::{World, aapl, at, d, enter};
+use standin::{Ibkr, dec};
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 #[tokio::test]
 async fn the_entry_goes_to_ibkr_as_a_bracket_and_its_commission_is_booked_when_it_comes() {
@@ -746,6 +751,137 @@ async fn a_runs_order_references_at_ibkr_are_never_those_of_another_run() {
     // A run that starts a millisecond later shares none of them.
     let later = engine::desk::run_ids(at(-600) + TimeDelta::milliseconds(1));
     assert!(later > engine::desk::run_ids(at(-600)) + (1 << 62));
+}
+
+/// A journal that notes what it was given and how many orders IBKR held at that moment, or refuses.
+struct Notes {
+    ibkr: Arc<Ibkr>,
+    seen: Arc<Mutex<Vec<(String, usize)>>>,
+    refuse: bool,
+}
+
+impl Journal<Paper> for Notes {
+    fn commit<'a>(
+        &'a mut self,
+        rows: &'a [Booked<Paper>],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.refuse {
+                return Err("the database is away".to_string());
+            }
+            let at_ibkr = self.ibkr.with(|b| b.orders.len());
+            let mut seen = self.seen.lock().unwrap();
+            for r in rows {
+                let what = match r {
+                    Booked::Risk(r) => {
+                        format!("risk {}", if r.is_entry { "entry" } else { "exit" })
+                    }
+                    Booked::Intent(i) => format!(
+                        "intent {} {}",
+                        i.intent.spec.purpose().as_str(),
+                        if i.parent.is_some() { "child" } else { "alone" }
+                    ),
+                    Booked::Event(e) => format!("event {}", e.kind.db_name()),
+                };
+                seen.push((what, at_ibkr));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn every_order_is_written_down_with_its_risk_decision_before_ibkr_sees_it() {
+    let ibkr = Ibkr::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let notes = Notes {
+        ibkr: ibkr.clone(),
+        seen: seen.clone(),
+        refuse: false,
+    };
+    let mut w = World::on(
+        ibkr,
+        vec![
+            (0, enter("99", Some("102"))),
+            (3, Signal::Exit { reason: "scripted" }),
+        ],
+        |v| v.with_journal(notes),
+    )
+    .await;
+    w.minute("100").await;
+    assert_eq!(w.ibkr.with(|b| b.orders.len()), 3);
+    // The whole bracket in one go, while IBKR held nothing: each order with its risk decision, the children
+    // naming their entry.
+    let first: Vec<(String, usize)> = seen.lock().unwrap().clone();
+    let rows = |what: &str| first.iter().filter(|(w, _)| w == what).count();
+    assert!(first.iter().all(|(_, at_ibkr)| *at_ibkr == 0), "{first:?}");
+    assert_eq!(rows("risk entry"), 1, "{first:?}");
+    assert_eq!(rows("risk exit"), 2, "{first:?}");
+    assert_eq!(rows("intent ENTRY alone"), 1, "{first:?}");
+    assert_eq!(rows("intent TARGET child"), 1, "{first:?}");
+    assert_eq!(rows("intent STOP child"), 1, "{first:?}");
+    // Nothing is written down twice: a later order brings only what was booked since. IBKR loses the stop, and
+    // the check has the desk place it again, as a single order.
+    let [entry, _, stop] = w.bracket();
+    let qty = w.at_ibkr(entry).3;
+    w.fill(entry, qty, None).await;
+    w.unheard(|ibkr| ibkr.with(|b| b.end(stop)));
+    w.sync().await;
+    let before = seen.lock().unwrap().len();
+    w.check(Why::Periodic).await;
+    assert_eq!(w.ibkr.with(|b| b.orders.len()), 4);
+    let later: Vec<(String, usize)> = seen.lock().unwrap()[before..].to_vec();
+    let orders: Vec<&(String, usize)> = later
+        .iter()
+        .filter(|(w, _)| w.starts_with("intent") || w.starts_with("risk"))
+        .collect();
+    // The new stop and its decision, while IBKR held the three of the bracket and not yet the new one.
+    assert_eq!(
+        orders,
+        [
+            &("risk exit".to_string(), 3),
+            &("intent STOP alone".to_string(), 3)
+        ],
+        "{later:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_order_that_cant_be_written_down_is_not_sent() {
+    let ibkr = Ibkr::new();
+    let notes = Notes {
+        ibkr: ibkr.clone(),
+        seen: Arc::new(Mutex::new(Vec::new())),
+        refuse: true,
+    };
+    let mut w = World::on(ibkr, vec![(0, enter("99", Some("102")))], |v| {
+        v.with_journal(notes)
+    })
+    .await;
+    w.minute("100").await;
+    assert!(w.ibkr.with(|b| b.orders.is_empty()), "nothing reached IBKR");
+    assert_eq!(w.ibkr.with(|b| b.place_calls), 0);
+    assert!(w.desk.ledger().reserved_usd().is_zero());
+    assert!(w.desk.open_intents().is_empty());
+    // Each of the three has its history: asked for, then refused with the reason.
+    let refused: Vec<String> = w
+        .desk
+        .booked()
+        .iter()
+        .filter_map(|b| match b {
+            Booked::Event(e) if e.kind == OrderEventKind::Rejected => e.message.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused.len(), 3, "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|m| m.contains("couldn't be saved first") && m.contains("the database is away")),
+        "{refused:?}"
+    );
+    assert!(!w.notes.iter().any(|n| matches!(n, Note::Entered { .. })));
+    w.finish(0);
 }
 
 #[tokio::test]
