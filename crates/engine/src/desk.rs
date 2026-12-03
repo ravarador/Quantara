@@ -61,6 +61,17 @@ pub(crate) fn five_bp(price: Decimal) -> Decimal {
     (price * Decimal::new(5, 4)).max(Decimal::new(1, 2))
 }
 
+/// What an exit asks on its `tries`-th try (Doc 5, 5.5): the bid less the larger of 1 cent and 5 basis points, and
+/// from the fourth try 1% below the bid. Never under a cent.
+fn exit_price(bid: Decimal, tries: u32) -> Decimal {
+    let price = if tries >= EXIT_LAST_TRY {
+        cent_down(bid * Decimal::new(99, 2))
+    } else {
+        cent_down(bid - five_bp(bid))
+    };
+    price.max(Decimal::new(1, 2))
+}
+
 /// A trigger for one stock only (Doc 5, 5.3): it blocks that stock's entries and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Block {
@@ -2122,11 +2133,7 @@ impl<V: Venue> Desk<V> {
             return;
         };
         w.tries += 1;
-        let price = if w.tries >= EXIT_LAST_TRY {
-            cent_down(q.bid * Decimal::new(99, 2))
-        } else {
-            cent_down(q.bid - five_bp(q.bid))
-        };
+        let price = exit_price(q.bid, w.tries);
         let (purpose, reason) = (w.purpose, w.reason);
         let id = IntentId::from_u128(self.id());
         let ok = self
@@ -2135,9 +2142,7 @@ impl<V: Venue> Desk<V> {
                 s,
                 purpose,
                 left,
-                OrderType::Limit {
-                    limit: price.max(Decimal::new(1, 2)),
-                },
+                OrderType::Limit { limit: price },
                 TimeInForce::Gtc,
                 reason,
             )
@@ -2164,12 +2169,7 @@ impl<V: Venue> Desk<V> {
             return;
         };
         let tries = w.tries + 1;
-        let price = if tries >= EXIT_LAST_TRY {
-            cent_down(q.bid * Decimal::new(99, 2))
-        } else {
-            cent_down(q.bid - five_bp(q.bid))
-        }
-        .max(Decimal::new(1, 2));
+        let price = exit_price(q.bid, tries);
         let moved = self.venue.reprice_target(leg.intent, price).await;
         let st = self.stocks.get_mut(s).expect("known");
         let Some(w) = st.exit.as_mut() else {
@@ -2251,13 +2251,13 @@ impl<V: Venue> Desk<V> {
         let st = self.stocks.get_mut(s).expect("known");
         if st.leftover_since.is_some_and(|t| now - t >= LEFTOVER_LEG) {
             st.leftover_since = None;
-            let legs: Vec<IntentId> = [st.stop, st.target]
+            let leftover: Vec<IntentId> = [st.target, st.stop]
                 .into_iter()
                 .flatten()
                 .map(|l| l.intent)
                 .collect();
             if st.held.is_none() {
-                for id in legs {
+                for id in leftover {
                     self.cancel(id).await;
                 }
                 self.settle().await;

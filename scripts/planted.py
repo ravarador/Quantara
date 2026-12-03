@@ -1781,7 +1781,7 @@ CASES = {
         case('E24 the exit sells while the target still works', [(EDESK, '        let legs: Vec<IntentId> = [st.stop, st.target]', '        let legs: Vec<IntentId> = [st.stop]')], ENGINE_TEST),
         case("E25 the exit sells once one leg is gone, not both", [(EDESK, '        if !legs.is_empty() {\n            if !w.legs_cancelled {', '        if !legs.is_empty() && !w.legs_cancelled {\n            if !w.legs_cancelled {')], ENGINE_TEST,
              same="the simulator confirms the second cancel before any fill can follow the first, so selling after one confirmation sells once here too (desk test an_exit_racing_a_target_fill_still_sells_once); the wait matters with a broker whose cancels can come late, Paper and Live"),
-        case('E26 the last exit try at the usual price', [(EDESK, '            cent_down(q.bid * Decimal::new(99, 2))', '            cent_down(q.bid - five_bp(q.bid))')], ENGINE_TEST),
+        case('E26 the last exit try at the usual price', [(EDESK, '        cent_down(bid * Decimal::new(99, 2))', '        cent_down(bid - five_bp(bid))')], ENGINE_TEST),
         case('E27 the last exit try one try later', [(EDESK, 'pub const EXIT_LAST_TRY: u32 = 4;', 'pub const EXIT_LAST_TRY: u32 = 5;')], ENGINE_TEST),
         case('E28 an entry works for two minutes', [(EDESK, 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(60);', 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(120);')], ENGINE_TEST),
         case('E29 a stop moved down', [(EDESK, '        if to <= leg.price {', '        if to == leg.price {')], ENGINE_TEST),
