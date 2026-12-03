@@ -196,6 +196,13 @@ pub trait DayStore: Send + Sync + 'static {
         account: u128,
         at: DateTime<Utc>,
     ) -> impl Future<Output = Result<bool, String>> + Send;
+    /// At a start, before the run's first [`DayStore::save_book`]: the orders an earlier run left working are
+    /// closed off in the books (`store::book::end_orders`). Returns how many.
+    fn end_orders(
+        &self,
+        account: u128,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<u64, String>> + Send;
     /// Saves what one of the engine's steps added to the account's books, whole or not at all. Saving the same
     /// step again changes nothing.
     fn save_book(
@@ -795,6 +802,7 @@ where
             bot: setup.bot_id,
             started,
             book_begun,
+            orders_ended: false,
             refusal_told: false,
         },
         out_rx,
@@ -1019,6 +1027,8 @@ struct Ids {
     bot: u128,
     started: DateTime<Utc>,
     book_begun: bool,
+    /// The orders an earlier run left working have been closed off in the books.
+    orders_ended: bool,
     /// The alert about a refused step went out; one a run is enough.
     refusal_told: bool,
 }
@@ -1163,9 +1173,24 @@ async fn flush<S: Store, N: Notifier>(
                 }
             },
             Output::Book(step) => {
-                let begun = match ids.book_begun {
+                // First, once: what an earlier run left working ended with it.
+                let ended = match ids.orders_ended {
                     true => Ok(()),
-                    false => store
+                    false => store.end_orders(ids.account, ids.started).await.map(|n| {
+                        ids.orders_ended = true;
+                        if n > 0 {
+                            info!(
+                                event = "VIRTUAL_ORDERS_ENDED",
+                                orders = n,
+                                "orders an earlier run left working are closed off in the books"
+                            );
+                        }
+                    }),
+                };
+                let begun = match (ended, ids.book_begun) {
+                    (Err(e), _) => Err(e),
+                    (Ok(()), true) => Ok(()),
+                    (Ok(()), false) => store
                         .begin_book(ids.account, ids.started)
                         .await
                         .map(|earlier| {

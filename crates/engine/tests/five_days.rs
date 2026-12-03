@@ -1459,7 +1459,7 @@ async fn an_account_taken_back_at_a_start_carries_on_as_if_it_had_never_stopped(
                 i.intent.spec.order_type().limit_price(),
                 i.intent.spec.order_type().stop_price(),
             )),
-            Booked::Risk(_) => None,
+            Booked::Risk(_) | Booked::Event(_) => None,
         })
         .collect();
     assert_eq!(
@@ -1533,5 +1533,76 @@ async fn an_account_taken_back_at_a_start_carries_on_as_if_it_had_never_stopped(
         e3.reconcile().await.is_empty(),
         "{:?}",
         e3.reconcile().await
+    );
+}
+
+/// Stage 5, B54: every order's history, as `trd.OrderEvent` will hold it. Each order is requested, then accepted
+/// or refused; nothing follows its end; and its fills are the ledger's.
+#[tokio::test]
+async fn every_order_has_a_whole_history_that_agrees_with_the_ledger() {
+    use engine::desk::OrderEventKind as K;
+    use std::collections::BTreeMap;
+    let r = run(Vec::new()).await;
+    let desk = r.engine.desk();
+    let mut sent = Vec::new();
+    let mut history: BTreeMap<u128, Vec<&engine::desk::OrderEventRow>> = BTreeMap::new();
+    for b in desk.booked() {
+        match b {
+            Booked::Intent(i) => {
+                sent.push((i.intent.id.as_u128(), i.intent.spec.qty()));
+                history.insert(i.intent.id.as_u128(), Vec::new());
+            }
+            Booked::Event(e) => history
+                .get_mut(&e.intent.as_u128())
+                .expect("an event comes after its intent")
+                .push(e),
+            Booked::Risk(_) => {}
+        }
+    }
+    assert!(sent.len() >= 15, "{} orders", sent.len());
+    let mut filled_by_order: BTreeMap<u128, Decimal> = BTreeMap::new();
+    for x in desk.ledger().executions() {
+        *filled_by_order
+            .entry(x.intent.unwrap().as_u128())
+            .or_default() += x.qty;
+    }
+    let (mut cancelled, mut filled) = (0, 0);
+    for (id, qty) in &sent {
+        let h = &history[id];
+        let kinds: Vec<K> = h.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds[0], K::SubmitRequested, "{kinds:?}");
+        assert!(
+            matches!(kinds[1], K::Acknowledged | K::Rejected),
+            "{kinds:?}"
+        );
+        let ends = |k: &K| matches!(k, K::Filled | K::Cancelled | K::Rejected);
+        assert!(
+            kinds[..kinds.len() - 1].iter().all(|k| !ends(k)),
+            "{kinds:?}"
+        );
+        assert!(
+            h.windows(2)
+                .all(|w| w[0].at <= w[1].at && w[0].filled <= w[1].filled)
+        );
+        let last = h.last().unwrap();
+        assert_eq!(last.filled + last.remaining, *qty);
+        assert_eq!(
+            last.filled,
+            filled_by_order.get(id).copied().unwrap_or_default(),
+            "{kinds:?}"
+        );
+        match last.kind {
+            K::Filled => {
+                filled += 1;
+                assert!(last.remaining.is_zero() && last.avg_fill_price.is_some());
+            }
+            K::Cancelled => cancelled += 1,
+            // After the last close nothing is left working but a held position's legs, and nothing is held.
+            other => panic!("order {id} was left at {other:?}: {kinds:?}"),
+        }
+    }
+    assert!(
+        filled >= 8 && cancelled >= 4,
+        "{filled} filled, {cancelled} cancelled"
     );
 }

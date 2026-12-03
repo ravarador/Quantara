@@ -415,6 +415,7 @@ struct Rows {
     events: Vec<(DateTime<Utc>, String, String)>,
     statuses: Vec<(DateTime<Utc>, String)>,
     books_begun: usize,
+    orders_ended: usize,
     book: Vec<store::book::Step>,
     audit: Vec<day::AuditRow>,
     suggestions: Vec<(u128, NaiveDate, Pick)>,
@@ -637,6 +638,12 @@ impl DayStore for Memory {
         let mut rows = self.up("begin book")?;
         rows.books_begun += 1;
         Ok(false)
+    }
+
+    async fn end_orders(&self, _account: u128, _at: DateTime<Utc>) -> Result<u64, String> {
+        let mut rows = self.up("end orders")?;
+        rows.orders_ended += 1;
+        Ok(0)
     }
 
     async fn save_book(
@@ -1324,6 +1331,49 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         refs.iter().all(|r| r.starts_with("SIM-") && r.len() == 23),
         "{refs:?}"
     );
+    // Each order's history: the entry and the stop filled, the target cancelled when the stop closed the trade,
+    // every event after its intent, and earlier runs' orders closed off once, before the first step.
+    assert_eq!(rows.orders_ended, 1);
+    let mut seen = BTreeSet::new();
+    let mut last_event: HashMap<u128, &str> = HashMap::new();
+    for step in book {
+        seen.extend(step.intents.iter().map(|i| i.id));
+        for e in &step.events {
+            assert!(seen.contains(&e.intent), "an event before its intent");
+            last_event.insert(e.intent, e.event_type);
+        }
+    }
+    let purpose: HashMap<u128, &str> = book
+        .iter()
+        .flat_map(|s| &s.intents)
+        .map(|i| (i.id, i.purpose))
+        .collect();
+    let mut ends: Vec<(&str, &str)> = last_event.iter().map(|(i, e)| (purpose[i], *e)).collect();
+    ends.sort();
+    assert_eq!(
+        ends,
+        [
+            ("ENTRY", "FILLED"),
+            ("STOP", "FILLED"),
+            ("TARGET", "CANCELLED")
+        ]
+    );
+    let events: Vec<&store::book::OrderEvent> = book.iter().flat_map(|s| &s.events).collect();
+    assert_eq!(
+        events.iter().map(|e| e.id).collect::<BTreeSet<_>>().len(),
+        events.len()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "CANCEL_REQUESTED" && e.source == "SYSTEM")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == "ACKNOWLEDGED" && e.source == "SIMULATED")
+    );
+
     // The trade is saved open with its position and stop, then closed by the stop with no position left.
     let trades: Vec<&store::book::Trade> = book.iter().flat_map(|s| &s.trades).collect();
     assert!(trades.len() >= 2 && trades.iter().all(|t| t.id == trades[0].id));

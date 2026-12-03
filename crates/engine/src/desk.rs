@@ -183,11 +183,63 @@ pub struct IntentRow {
     pub at: DateTime<Utc>,
 }
 
-/// What the desk decided and sent, in order, for the database: a risk decision always comes before its intent.
+/// What happened to an order: `trd.OrderEvent.EventType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderEventKind {
+    /// The desk hands the order to the account's actor.
+    SubmitRequested,
+    /// The simulator has it.
+    Acknowledged,
+    Rejected,
+    PartiallyFilled,
+    Filled,
+    CancelRequested,
+    /// Cancelled, or a Day order that ended with its session.
+    Cancelled,
+}
+
+impl OrderEventKind {
+    pub const fn db_name(self) -> &'static str {
+        match self {
+            OrderEventKind::SubmitRequested => "SUBMIT_REQUESTED",
+            OrderEventKind::Acknowledged => "ACKNOWLEDGED",
+            OrderEventKind::Rejected => "REJECTED",
+            OrderEventKind::PartiallyFilled => "PARTIALLY_FILLED",
+            OrderEventKind::Filled => "FILLED",
+            OrderEventKind::CancelRequested => "CANCEL_REQUESTED",
+            OrderEventKind::Cancelled => "CANCELLED",
+        }
+    }
+
+    /// The desk's own step, as against what the simulator said (`trd.OrderEvent.Source`).
+    pub const fn from_desk(self) -> bool {
+        matches!(
+            self,
+            OrderEventKind::SubmitRequested | OrderEventKind::CancelRequested
+        )
+    }
+}
+
+/// One `trd.OrderEvent` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderEventRow {
+    pub intent: IntentId,
+    pub kind: OrderEventKind,
+    /// Shares filled so far, what is left of the order, and the average price of the fills so far.
+    pub filled: Decimal,
+    pub remaining: Decimal,
+    pub avg_fill_price: Option<Decimal>,
+    pub message: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// What the desk decided and sent, and what became of each order, in order, for the database: a risk decision
+/// always comes before its intent, and an intent before its events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Booked {
     Risk(RiskRow),
     Intent(IntentRow),
+    Event(OrderEventRow),
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +247,12 @@ struct Order {
     symbol: Symbol,
     purpose: Purpose,
     exit_reason: ExitReason,
+    qty: Decimal,
+    filled: Decimal,
+    /// What the fills so far were worth, for their average price.
+    filled_value: Decimal,
+    /// Filled whole, cancelled or refused: nothing more happens to it.
+    ended: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1308,8 +1366,13 @@ impl Desk {
                 symbol: s.clone(),
                 purpose,
                 exit_reason,
+                qty,
+                filled: Decimal::ZERO,
+                filled_value: Decimal::ZERO,
+                ended: false,
             },
         );
+        self.order_event(id, OrderEventKind::SubmitRequested, None);
         while self
             .sent
             .front()
@@ -1319,8 +1382,12 @@ impl Desk {
         }
         self.sent.push_back(self.now);
         match self.actor.place(&intent).await {
-            Ok(_) => true,
+            Ok(_) => {
+                self.order_event(id, OrderEventKind::Acknowledged, None);
+                true
+            }
             Err(e) => {
+                self.order_event(id, OrderEventKind::Rejected, Some(e.to_string()));
                 self.orders.remove(&id);
                 if purpose == Purpose::Stop {
                     self.notes.push(Note::StopFailed {
@@ -1335,7 +1402,34 @@ impl Desk {
         }
     }
 
+    /// One more row of an order's history. Nothing is written for an order that has ended already, so a cancel
+    /// that crosses a fill leaves no row after the last one.
+    fn order_event(&mut self, id: IntentId, kind: OrderEventKind, message: Option<String>) {
+        let Some(o) = self.orders.get_mut(&id) else {
+            return;
+        };
+        if o.ended {
+            return;
+        }
+        o.ended = matches!(
+            kind,
+            OrderEventKind::Filled | OrderEventKind::Cancelled | OrderEventKind::Rejected
+        );
+        let row = OrderEventRow {
+            intent: id,
+            kind,
+            filled: o.filled,
+            remaining: o.qty - o.filled,
+            avg_fill_price: (o.filled > Decimal::ZERO)
+                .then(|| (o.filled_value / o.filled).round_dp(6)),
+            message: message.map(|m| m.chars().take(1000).collect()),
+            at: self.now,
+        };
+        self.booked.push(Booked::Event(row));
+    }
+
     async fn cancel(&mut self, id: IntentId) {
+        self.order_event(id, OrderEventKind::CancelRequested, None);
         if let Err(e) = ports::ExecutionAdapter::cancel(self.actor.adapter(), id).await {
             self.notes.push(Note::Fault(format!("cancel {id}: {e}")));
         }
@@ -1415,6 +1509,19 @@ impl Desk {
                 return;
             }
         }
+        let kind = match self.orders.get_mut(&x.intent) {
+            Some(order) => {
+                order.filled += x.qty;
+                order.filled_value += x.qty * x.price;
+                if order.filled >= order.qty {
+                    OrderEventKind::Filled
+                } else {
+                    OrderEventKind::PartiallyFilled
+                }
+            }
+            None => OrderEventKind::PartiallyFilled,
+        };
+        self.order_event(x.intent, kind, None);
         let s = o.symbol.clone();
         let left = self.ledger.position(&s).map_or(Decimal::ZERO, |p| p.qty);
         match o.purpose {
@@ -1492,6 +1599,9 @@ impl Desk {
         let Some(o) = self.orders.get(&intent).cloned() else {
             return;
         };
+        if status == BrokerStatus::Cancelled {
+            self.order_event(intent, OrderEventKind::Cancelled, None);
+        }
         let s = o.symbol.clone();
         match o.purpose {
             Purpose::Entry => {
