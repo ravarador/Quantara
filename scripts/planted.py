@@ -198,6 +198,7 @@ EBOT = "crates/engine/src/bot.rs"
 EMON = "crates/engine/src/monitor.rs"
 EENG = "crates/engine/src/engine.rs"
 EDESK = "crates/engine/src/desk.rs"
+EENTRY = "crates/engine/src/entry.rs"
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
@@ -1787,7 +1788,7 @@ CASES = {
         case('E30 a strategy panic takes the desk down', [(EDESK, '        let result = catch_unwind(AssertUnwindSafe(|| runner.step(bar, &f, view.as_ref())));', '        let result = catch_unwind(AssertUnwindSafe(|| ()))\n            .map(|()| runner.step(bar, &f, view.as_ref()));')], ENGINE_TEST),
         case('E31 a signal acts on a quote from before the bar', [(EDESK, '            .is_some_and(|q| t - q.at <= age && q.at - t <= age)', '            .is_some_and(|q| q.at - t <= age)')], ENGINE_TEST),
         case("E32 the morning check doesn't place missing stops", [(EDESK, '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none())', '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none() && false)')], ENGINE_TEST),
-        case('E33 an entry sent with entries closed', [(EDESK, '        if !cx.entries_open {\n            // The risk check saw', '        if false {\n            // The risk check saw')], ENGINE_TEST,
+        case('E33 an entry sent with entries closed', [(EENTRY, '    if !cx.entries_open {\n        // The risk check saw', '    if false {\n        // The risk check saw')], ENGINE_TEST,
              same="the risk check refuses first whenever entries are closed (R01 health, R03 the halt and the bot's status, R04 and R05 the latched limits), so the desk's own guard is defence in depth"),
         case('E34 the entry pays up to 1% over the close', [(EDESK, 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(25, 0, 0, false, 2);', 'pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(100, 0, 0, false, 2);')], ENGINE_TEST),
         # The day's schedule, the snapshot and the watchdog.
@@ -1834,6 +1835,15 @@ CASES = {
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
     ],
     # A commission that arrives after its fill (the Paper desk stage, part 1).
+    "entry": [
+        case('EN1 the entry limit ignores the close', [(EENTRY, '        (quote.ask + five_bp(quote.ask))\n            .min(bar_close * (Decimal::ONE + MAX_ENTRY_SLIPPAGE_PCT / Decimal::ONE_HUNDRED)),', '        quote.ask + five_bp(quote.ask),')], ENGINE_TEST),
+        case('EN2 the stop is not rounded down to the cent', [(EENTRY, '    let stop = cent_down(a.stop);', '    let stop = a.stop;')], ENGINE_TEST),
+        case('EN3 the liquidity cap is a hundred times too wide', [(EENTRY, '        liquidity_cap_shares: (a.limits.max_participation_pct / Decimal::ONE_HUNDRED\n', '        liquidity_cap_shares: (a.limits.max_participation_pct\n')], ENGINE_TEST),
+        case("EN4 the entry cutoff is the limits' own, not the day's", [(EENTRY, '    limits.entry_cutoff_minutes =\n        u32::try_from((cx.close - cx.entry_cutoff).num_minutes()).unwrap_or(15);\n', '    let _ = &mut limits;\n')], ENGINE_TEST),
+        case('EN5 the target is not rounded down to the cent', [(EENTRY, '        target: a.target.map(cent_down),', '        target: a.target,')], ENGINE_TEST),
+        case('EN6 a refusal by the risk check sends the entry', [(EENTRY, '            return Outcome::Refused {\n                rule,\n                requested,\n                checks_json,\n            };', '            let _ = rule;\n            requested')], ENGINE_TEST),
+        case('EN7 sizing refusals are sent at one share', [(EENTRY, "        Sizing::Reject { rule, .. } => return Outcome::Unsized { rule },", "        Sizing::Reject { .. } => Decimal::ONE,")], ENGINE_TEST),
+    ],
     "resize": [
         case('RZ1 a buy can be resized', [(IBORD, '    if current.action != Action::Sell {\n        return Err(OrderError::NotASell);\n    }\n    let wire = shares(new_qty)?;', '    let wire = shares(new_qty)?;')], RZ_TEST),
         case('RZ2 a child can be made larger', [(IBORD, '    if new_qty > old {\n        return Err(OrderError::QuantityUp', '    if false {\n        return Err(OrderError::QuantityUp')], RZ_TEST),

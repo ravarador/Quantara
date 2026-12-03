@@ -8,6 +8,7 @@ pub mod claude;
 pub mod desk;
 pub mod driver;
 pub mod engine;
+pub mod entry;
 pub mod live;
 pub mod monitor;
 pub mod prompt;
