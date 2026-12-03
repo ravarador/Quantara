@@ -78,6 +78,15 @@ struct World {
 impl World {
     /// A Paper account with 100,000 USD at IBKR and books that hold nothing yet.
     async fn new() -> World {
+        // No answer from the AI in these days: a call that is made fails, which the engine takes in its stride.
+        World::with(Box::new(|_: &Call| {
+            Err(Failure::timeout("no AI in this test"))
+        }))
+        .await
+    }
+
+    /// The same account with `ai` answering the engine's calls.
+    async fn with(ai: Ai) -> World {
         let ibkr = Ibkr::new();
         let (utx, urx) = mpsc::channel(4096);
         let (etx, erx) = mpsc::channel(4096);
@@ -101,8 +110,6 @@ impl World {
             t0(),
         )
         .unwrap();
-        // No answer from the AI in these days: a call that is made fails, which the engine takes in its stride.
-        let ai: Ai = Box::new(|_: &Call| Err(Failure::timeout("no AI in this test")));
         let engine = Engine::on(s, ai, t0(), 0, desk).unwrap();
         let mut w = World {
             ibkr,
@@ -133,6 +140,9 @@ impl World {
     /// Lets the adapter take everything IBKR pushed so far. The two farm codes change nothing about orders: when
     /// the second one shows, all before it was taken.
     async fn sync(&mut self) {
+        if !self.ibkr.with(|b| b.hearing) {
+            return;
+        }
         let mut h = self.adapter.health();
         for (code, up) in [(2103, false), (2104, true)] {
             self.ibkr.code(code, None);
@@ -403,4 +413,618 @@ async fn the_days_close_does_not_report_the_account_reconciled_over_a_difference
         "{before:?} then {:?}",
         w.reconciled()
     );
+}
+
+// ---- In the service's loop (RISK-4) -------------------------------------------------------------------------------
+
+/// The loop's clock: the wall clock the test moves, and the milliseconds since the start as the monotonic time.
+#[derive(Clone)]
+struct LoopClock(Arc<std::sync::atomic::AtomicI64>);
+
+impl engine::driver::Clock for LoopClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc.timestamp_millis_opt(self.0.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap()
+    }
+    fn mono(&self) -> Millis {
+        (self.now() - t0()).num_milliseconds() as Millis
+    }
+}
+
+#[tokio::test]
+async fn the_loop_follows_papers_halts_only_and_hands_each_check_to_the_service() {
+    use engine::driver::{self, Input, Shown};
+    use ops::audit::Actor;
+    use ops::halts::{Action, Halt, HaltSet, Scope};
+    use tokio::sync::watch;
+
+    let mut w = World::new().await;
+    // The first check, so the account may trade.
+    assert_eq!(whys(&w.turn(1_000).await), vec![Why::Startup]);
+    assert_eq!(w.engine.bot().state(), State::Running);
+    // The reconciliation screen's button, pressed before the loop's first turn.
+    w.engine.ask_for_check();
+    let asked = w.now();
+    let World {
+        ibkr,
+        engine,
+        clock,
+        ..
+    } = w;
+    let (halts, line) = watch::channel(HaltSet::new());
+    let (inputs, rx) = mpsc::channel(64);
+    let (out, mut shown) = watch::channel(Shown {
+        entries_open: false,
+        halted: false,
+        state: State::Created,
+    });
+    type Seen = Arc<std::sync::Mutex<Vec<(DateTime<Utc>, Why)>>>;
+    let seen: Seen = Arc::default();
+    let s2 = seen.clone();
+    let task = tokio::spawn(driver::run_observed(
+        engine,
+        line,
+        rx,
+        LoopClock(clock.clone()),
+        out,
+        move |e: &mut Engine<Ai, Venue>| {
+            let rounds = e.take_rounds();
+            s2.lock()
+                .unwrap()
+                .extend(rounds.iter().map(|c| (c.at, c.round.why)));
+            assert!(e.take_shadow(false).is_empty(), "no order was sent");
+        },
+    ));
+    let healthy = || {
+        vec![
+            Input::Report(Check::Database, Status::Healthy),
+            Input::Report(Check::MarketData, Status::Healthy),
+            Input::Report(Check::Gateway(HealthEnv::Paper), Status::Healthy),
+            Input::Skew(0),
+            Input::Disk(Decimal::from(50)),
+        ]
+    };
+    for i in healthy() {
+        inputs.send(i).await.unwrap();
+    }
+    let until = |shown: &mut watch::Receiver<Shown>, want: bool| {
+        let mut shown = shown.clone();
+        async move {
+            *tokio::time::timeout(
+                Duration::from_secs(5),
+                shown.wait_for(|s| s.entries_open == want),
+            )
+            .await
+            .expect("in time")
+            .unwrap()
+        }
+    };
+    until(&mut shown, true).await;
+    let halt = |scope| {
+        let mut s = HaltSet::new();
+        s.apply(
+            scope,
+            Action::Halt,
+            Halt {
+                actor: Actor::Telegram,
+                reason: "test".into(),
+                since_utc: Utc::now(),
+            },
+        );
+        s
+    };
+
+    // Virtual's halt is not Paper's.
+    halts.send_replace(halt(Scope::Env(HealthEnv::Virtual)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(shown.borrow().entries_open);
+    // Paper's is.
+    halts.send_replace(halt(Scope::Env(HealthEnv::Paper)));
+    let s = until(&mut shown, false).await;
+    assert!(s.halted);
+    halts.send_replace(HaltSet::new());
+    for i in healthy() {
+        inputs.send(i).await.unwrap();
+    }
+    let s = until(&mut shown, true).await;
+    assert_eq!((s.state, s.halted), (State::Running, false));
+
+    drop(inputs);
+    let e = task.await.unwrap();
+    // The check you asked for ran in the loop, dated by the loop's clock, and the service got it once.
+    assert_eq!(*seen.lock().unwrap(), [(asked, Why::Manual)]);
+    let rows: Vec<(String, Actor)> = e
+        .audit()
+        .rows()
+        .iter()
+        .map(|r| (r.event.action.clone(), r.event.actor))
+        .filter(|(a, _)| a == "HALT" || a == "RESUME")
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("HALT".to_string(), Actor::Telegram),
+            ("RESUME".to_string(), Actor::User)
+        ]
+    );
+    assert_eq!(ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+}
+
+// ---- A traded day (Doc 5, 5.5) ------------------------------------------------------------------------------------
+
+/// The AI for a traded day: the morning call gives every stock the opening-range strategy, and nothing else changes.
+fn orb_every_morning() -> Ai {
+    use serde_json::{Value, json};
+    Box::new(|call: &Call| {
+        let stocks = engine::prompt::symbols_in(&call.user, "stocks");
+        let held = engine::prompt::symbols_in(&call.user, "positions");
+        let mut answer = json!({ "summary": "Scripted answer." });
+        match call.purpose.db_name() {
+            "MORNING" => {
+                let a: Vec<Value> = stocks
+                    .iter()
+                    .map(|s| {
+                        json!({"symbol": s, "strategy": "ORB_V1", "params": [
+                            {"name": "range_minutes", "value": 5}, {"name": "rel_volume", "value": 1.0},
+                            {"name": "deadline_minute", "value": 270}, {"name": "max_stop_pct", "value": 3.0}],
+                            "confidence": 0.7, "explanation": "opening range on volume"})
+                    })
+                    .collect();
+                if !stocks.is_empty() {
+                    answer["assignments"] = Value::Array(a);
+                }
+                if !held.is_empty() {
+                    answer["positions"] = json!([]);
+                }
+            }
+            "HOURLY" | "EVENT" => {
+                if !stocks.is_empty() {
+                    answer["assignments"] = json!([]);
+                }
+                if !held.is_empty() {
+                    answer["positions"] = json!([]);
+                }
+            }
+            "HOLD_EXIT" => {
+                let p: Vec<Value> = held
+                    .iter()
+                    .map(|s| json!({"symbol": s, "action": "HOLD", "confidence": 0.6, "explanation": "fine"}))
+                    .collect();
+                answer["positions"] = Value::Array(p);
+            }
+            _ => {
+                answer = json!({"summary": "A scripted review.", "strategy_notes": [], "suggestions": []});
+            }
+        }
+        Ok(Answer::new(answer.to_string(), d("0.02")))
+    })
+}
+
+/// What the market does to the orders IBKR holds, at the quote `bid`/`ask`: a buy limit at or over the ask fills, a
+/// sell limit at or under the bid fills, and a stop at or over the bid sells there.
+fn market(ibkr: &Ibkr, bid: Decimal, ask: Decimal) -> usize {
+    use ibapi::orders::Action;
+    /// (order id, buy, limit, stop, shares left)
+    type Live = (i32, bool, Option<f64>, Option<f64>, f64);
+    let live: Vec<Live> = ibkr.with(|b| {
+        b.orders
+            .iter()
+            .filter(|(_, o)| o.transmitted && o.live())
+            .map(|(id, o)| {
+                (
+                    *id,
+                    o.order.action == Action::Buy,
+                    o.order.limit_price,
+                    o.order.aux_price,
+                    o.left(),
+                )
+            })
+            .collect()
+    });
+    let mut fills = 0;
+    for (id, buy, limit, stop, left) in live {
+        let hit = match (buy, limit, stop) {
+            (true, Some(l), _) => standin::dec(l) >= ask,
+            (false, Some(l), _) => standin::dec(l) <= bid,
+            (false, None, Some(s)) => standin::dec(s) >= bid,
+            _ => false,
+        };
+        if hit && ibkr.fill_at(id, left, None).is_some() {
+            fills += 1;
+        }
+    }
+    fills
+}
+
+/// 1 December 2026 at `h`:`m` in New York.
+fn et(h: u32, m: u32) -> DateTime<Utc> {
+    New_York
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2026, 12, 1)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+/// A Paper account's session with AAPL approved, driven a minute at a time: the engine's turn with its health
+/// reports, the minute's bars and quotes, the market acting on what IBKR holds, and a turn that hears of it. On
+/// these prices the opening-range strategy buys 133 shares at 9:44 and its stop sells them at 10:21.
+struct Day {
+    w: World,
+    events: Vec<domain::MarketEvent>,
+    next: usize,
+    t: DateTime<Utc>,
+    /// Each check with IBKR, with the minute it ran in.
+    rounds: Vec<(String, Round)>,
+    /// Orders the market filled at IBKR.
+    fills: usize,
+    /// Nobody trades against the orders IBKR holds.
+    quiet: bool,
+}
+
+impl Day {
+    async fn start() -> Day {
+        use domain::{Bar, PriceLabel};
+        use testkit::{DaySpec, SymbolSpec};
+        let mut w = World::with(orb_every_morning()).await;
+        let daily: Vec<Bar> = (0..60)
+            .map(|i| {
+                let close = d("150") * (Decimal::ONE - Decimal::new(60 - i, 3));
+                Bar {
+                    symbol: aapl(),
+                    start: et(9, 30) - TimeDelta::days(90 - i),
+                    seconds: 23_400,
+                    open: close - d("0.20"),
+                    high: close + d("0.50"),
+                    low: close - d("1.00"),
+                    close,
+                    volume: Decimal::from(3_900_000),
+                    label: PriceLabel::Historical,
+                }
+            })
+            .collect();
+        w.engine
+            .seed_history(&aapl(), daily, vec![vec![Decimal::from(10_000); 390]; 60]);
+        w.engine.approve(&[aapl()], t0());
+        w.engine.set_fx(d("1.4000"), d("1.4005"));
+        let mut spec = SymbolSpec::new("AAPL", 14_940);
+        spec.volatility_bp = 12;
+        let built = DaySpec {
+            open: et(9, 30),
+            close: et(16, 0),
+            bar_seconds: 60,
+            seed: 7,
+            symbols: vec![spec],
+        }
+        .build();
+        Day {
+            w,
+            events: built.events,
+            next: 0,
+            t: t0(),
+            rounds: Vec::new(),
+            fills: 0,
+            quiet: false,
+        }
+    }
+
+    fn hm(&self) -> String {
+        self.t.with_timezone(&New_York).format("%H:%M").to_string()
+    }
+
+    /// The engine's turn `ms` after the last one, between two minutes.
+    async fn turn(&mut self, ms: Millis) {
+        let hm = self.hm();
+        for r in self.w.turn(ms).await {
+            self.rounds.push((hm.clone(), r));
+        }
+    }
+
+    /// The minute at `self.t`, and on to the next.
+    async fn minute(&mut self) {
+        use domain::{MarketEvent, PriceLabel};
+        let t = self.t;
+        // Nothing if a test took turns of its own past the minute.
+        let step = (t - self.w.now()).num_milliseconds().max(0) as Millis;
+        self.turn(step).await;
+        while let Some(ev) = self.events.get(self.next) {
+            let at = match ev {
+                MarketEvent::Bar(b) => b.end(),
+                MarketEvent::Quote(q) => q.at,
+                _ => t,
+            };
+            if at > t {
+                break;
+            }
+            self.next += 1;
+            let mono = self.w.mono;
+            match ev {
+                MarketEvent::Bar(b) => {
+                    let mut b = b.clone();
+                    b.label = PriceLabel::Live;
+                    self.w.engine.bar(&b, t, mono).await;
+                }
+                MarketEvent::Quote(q) => {
+                    let mut q = q.clone();
+                    q.label = PriceLabel::Live;
+                    self.w.engine.quote(&q, t, mono).await;
+                    // The market acts on what IBKR holds, and the engine hears of it at its next turn.
+                    if !self.quiet {
+                        self.fills += market(&self.w.ibkr, q.bid, q.ask);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hm = self.hm();
+        for r in self.w.tick(0).await {
+            self.rounds.push((hm.clone(), r));
+        }
+        self.t += TimeDelta::minutes(1);
+    }
+
+    /// Every minute up to and with `h`:`m`.
+    async fn through(&mut self, h: u32, m: u32) {
+        while self.t <= et(h, m) {
+            self.minute().await;
+        }
+    }
+
+    fn held(&self) -> Decimal {
+        self.w
+            .engine
+            .desk()
+            .ledger()
+            .position(&aapl())
+            .map_or(Decimal::ZERO, |p| p.qty)
+    }
+
+    /// Checks that found a difference.
+    fn differing(&self) -> Vec<&(String, Round)> {
+        self.rounds
+            .iter()
+            .filter(|(_, r)| r.outcome != Outcome::Ok || !r.differences.is_empty())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_paper_day_is_traded_through_ibkr_and_every_check_agrees_with_the_books() {
+    use engine::desk::Note;
+    let mut day = Day::start().await;
+    day.through(16, 30).await;
+    let Day {
+        mut w,
+        rounds,
+        fills,
+        ..
+    } = day;
+
+    let e = &mut w.engine;
+    let entered = e
+        .journal()
+        .iter()
+        .filter(|n| matches!(n, Note::Entered { .. }))
+        .count();
+    assert!(entered >= 1, "{:?}", e.journal());
+    assert!(fills >= 2, "an entry and its exit filled at IBKR: {fills}");
+    let ledger = e.desk().ledger();
+    assert!(!ledger.trades().is_empty());
+    assert!(
+        ledger.trades().iter().all(|t| t.closed.is_some()),
+        "an intraday strategy is flat at the close: {:?}",
+        ledger.trades()
+    );
+    ledger.check().unwrap();
+    // The books and IBKR hold the same cash to the cent, commissions and all.
+    assert_eq!(ledger.cash(Currency::Usd), w.ibkr.with(|b| b.usd));
+    // One entry, stopped out: IBKR sold the stop and cancelled the take-profit.
+    let stopped = ledger.trades()[0].closed.as_ref().unwrap();
+    assert_eq!(stopped.reason, execution::ledger::ExitReason::Stop);
+    assert_eq!(
+        w.ibkr.with(|b| b
+            .orders
+            .values()
+            .map(|o| (o.order.order_type.clone(), o.live(), o.filled))
+            .collect::<Vec<_>>()),
+        [
+            ("LMT".to_string(), false, 133.0),
+            ("LMT".to_string(), false, 0.0),
+            ("STP".to_string(), false, 133.0)
+        ]
+    );
+
+    // The checks: one at the start, one every 5 minutes through the fills, and one for the close, at the close.
+    // None found a difference or had anything to put right, and none was told to you.
+    let named = |why: Why| -> Vec<&str> {
+        rounds
+            .iter()
+            .filter(|(_, r)| r.why == why)
+            .map(|(hm, _)| hm.as_str())
+            .collect()
+    };
+    assert_eq!(named(Why::Startup), ["08:00"]);
+    assert_eq!(named(Why::Close), ["16:00"]);
+    assert_eq!(named(Why::Periodic).len(), 8 * 12 + 6 - 1);
+    for (hm, r) in &rounds {
+        assert_eq!(
+            (
+                &r.outcome,
+                r.differences.len(),
+                r.actions.len(),
+                r.alerts.len()
+            ),
+            (&Outcome::Ok, 0, 0, 0),
+            "{hm}: {r:?}"
+        );
+    }
+    assert_eq!(
+        e.health_of(Check::Reconciled(HealthEnv::Paper))
+            .map(|(s, _)| s),
+        Some(Status::Healthy)
+    );
+    assert_eq!(e.alerts(), Vec::<String>::new().as_slice());
+    assert_eq!(e.bot().state(), State::Running);
+
+    // The simulator followed all three orders: its rows are handed on once, with what IBKR did beside its own.
+    let rows = e.take_shadow(true);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let filled: Vec<(bool, bool)> = rows
+        .iter()
+        .map(|r| (r.predicted.is_some(), r.actual.is_some()))
+        .collect();
+    assert_eq!(filled, [(true, true), (false, false), (true, true)]);
+    assert_eq!(rows[0].actual.unwrap().qty, Decimal::from(133));
+    assert!(e.take_shadow(true).is_empty());
+    assert_eq!(w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_figure_from_ibkr_that_a_fill_explains_is_not_a_difference() {
+    let mut day = Day::start().await;
+    day.through(9, 43).await;
+    // Ten shares more at IBKR than the books hold, seen by a check a moment before the entry fills: a first look.
+    day.w.ibkr.with(|b| b.shares += 10.0);
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    assert_eq!(day.held(), Decimal::from(133), "the entry filled at 9:44");
+    let first = &day.rounds.last().unwrap().1;
+    assert_eq!((first.why, first.look_again), (Why::Manual, true));
+    // The second look comes after the fill. The stock traded in between, so the two looks say nothing yet.
+    day.minute().await;
+    let second = &day.rounds.last().unwrap().1;
+    assert_eq!(
+        (
+            second.report.as_ref().map(|r| r.position_mismatches.len()),
+            second.differences.len()
+        ),
+        (Some(1), 0),
+        "{second:?}"
+    );
+    day.w.ibkr.with(|b| b.shares -= 10.0);
+    day.through(10, 15).await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    let before = day.rounds.len();
+
+    // IBKR's cash figure is 500 USD off at a check at 10:20 and still at one at 10:22, and the stop sold in
+    // between: cash moved, so the two figures are not compared.
+    day.through(10, 19).await;
+    day.w.ibkr.with(|b| b.usd += Decimal::from(500));
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    assert_eq!(day.held(), Decimal::from(133));
+    day.minute().await;
+    assert_eq!(day.held(), Decimal::ZERO, "the stop sold at 10:21");
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    let checks: Vec<(&str, Why)> = day.rounds[before..]
+        .iter()
+        .map(|(hm, r)| (hm.as_str(), r.why))
+        .filter(|(hm, _)| *hm >= "10:20")
+        .collect();
+    assert_eq!(checks, [("10:20", Why::Manual), ("10:22", Why::Manual)]);
+    day.w.ibkr.with(|b| b.usd -= Decimal::from(500));
+    day.through(10, 40).await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    assert!(
+        day.rounds[before..]
+            .iter()
+            .all(|(_, r)| r.actions.is_empty() && r.alerts.is_empty()),
+        "{:?}",
+        &day.rounds[before..]
+    );
+    let e = &day.w.engine;
+    assert_eq!(e.bot().state(), State::Running);
+    assert_eq!(e.bot().triggers().len(), 0, "{:?}", e.bot().triggers());
+    assert_eq!(
+        e.health_of(Check::Reconciled(HealthEnv::Paper))
+            .map(|(s, _)| s),
+        Some(Status::Healthy)
+    );
+    // The same figure at two checks with nothing traded between them is a difference.
+    day.w.ibkr.with(|b| b.usd += Decimal::from(500));
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    let differing = day.differing();
+    assert_eq!(differing.len(), 1, "{differing:?}");
+    assert_eq!(
+        differing[0].1.differences[0].kind,
+        engine::reconciler::Kind::Cash
+    );
+}
+
+#[tokio::test]
+async fn an_order_sent_a_moment_ago_is_left_for_the_next_check_while_the_session_is_open() {
+    let mut day = Day::start().await;
+    day.through(9, 43).await;
+    // The entry's bracket is sent at 9:44. IBKR's word that it has the orders is lost on the way, and for a while
+    // IBKR doesn't list them either. Nobody sells to the entry yet.
+    day.quiet = true;
+    day.w.ibkr.with(|b| b.hearing = false);
+    day.minute().await;
+    day.w.ibkr.with(|b| b.hearing = true);
+    let sent = day.w.ibkr.with(|b| std::mem::take(&mut b.orders));
+    assert_eq!(sent.len(), 3);
+    let unconfirmed = |day: &Day| {
+        day.w
+            .engine
+            .desk()
+            .open_intents()
+            .iter()
+            .filter(|i| i.state == engine::reconcile::Saved::Unconfirmed)
+            .count()
+    };
+    assert_eq!(unconfirmed(&day), 3);
+    // A check half a minute on: the session is open and the orders are that fresh, so they may be on their way.
+    // Nothing is decided about them.
+    day.w.engine.ask_for_check();
+    day.turn(30_000).await;
+    let (_, half) = day.rounds.last().unwrap();
+    assert_eq!(
+        (
+            half.why,
+            &half.outcome,
+            half.actions.len(),
+            half.alerts.len()
+        ),
+        (Why::Manual, &Outcome::Ok, 0, 0),
+        "{half:?}"
+    );
+    assert_eq!(unconfirmed(&day), 3);
+    // By the next check IBKR lists them: they did arrive.
+    day.w.ibkr.with(|b| b.orders = sent);
+    day.w.engine.ask_for_check();
+    day.turn(30_001).await;
+    let (_, full) = day.rounds.last().unwrap();
+    assert_eq!(
+        full.actions
+            .iter()
+            .filter(|a| matches!(a, engine::reconciler::Action::Confirm { .. }))
+            .count(),
+        3,
+        "{full:?}"
+    );
+    assert_eq!((&full.outcome, full.differences.len()), (&Outcome::Ok, 0));
+    assert_eq!(unconfirmed(&day), 0);
+    // Nobody sold to the entry in its 60 seconds, so the desk cancels it, with its stop and take-profit.
+    day.quiet = false;
+    day.through(10, 0).await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    assert_eq!(
+        day.w.ibkr.with(|b| b
+            .orders
+            .values()
+            .map(|o| (o.live(), o.filled))
+            .collect::<Vec<_>>()),
+        [(false, 0.0); 3]
+    );
+    assert_eq!(day.held(), Decimal::ZERO);
+    assert!(day.w.engine.desk().open_intents().is_empty());
+    assert_eq!(day.w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
 }

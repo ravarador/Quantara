@@ -730,7 +730,7 @@ where
         let notify = deps.notify.clone();
         let mut reconciled_at = None;
         let mut audited = 0usize;
-        move |e: &Engine<Beating<A>>| {
+        move |e: &mut Engine<Beating<A>>| {
             for r in e.audit().rows()[audited..]
                 .iter()
                 .filter(|r| engines_own(r))
