@@ -123,6 +123,7 @@ fn days() -> Vec<DayData> {
             }
             let mid = d(rates[i]);
             DayData {
+                history: BTreeMap::new(),
                 date: *date,
                 fx: (mid, mid + d("0.0005")),
                 events: built.events,
@@ -488,4 +489,48 @@ async fn a_stock_without_a_strategy_is_not_traded_and_bad_plans_are_refused() {
         .unwrap_err();
     assert!(e.contains("in order"), "{e}");
     assert!(backtest::run(&plan, &history, &[]).await.is_err());
+}
+
+/// The service reads a stock's earlier sessions again each morning, so a day can bring its own.
+#[tokio::test]
+async fn a_days_own_history_is_what_its_session_trades_on() {
+    let all = days();
+    let h = history(dates()[0]);
+    let base = backtest::run(&plan(), &h, &all).await.unwrap();
+    assert!(!base.trades.is_empty());
+    // Given with the first day instead of with the run: the same thing.
+    let mut with_day = all.clone();
+    with_day[0].history = h.clone();
+    let same = backtest::run(&plan(), &BTreeMap::new(), &with_day)
+        .await
+        .unwrap();
+    assert_eq!(same, base);
+    // From the third day on the stocks' earlier sessions are gone: the first two days trade as before, and the
+    // strategies, with nothing to look back on, open nothing new after them.
+    let mut cut = all.clone();
+    let none: BTreeMap<Symbol, History> =
+        h.keys().map(|s| (s.clone(), History::default())).collect();
+    cut[2].history = none;
+    let got = backtest::run(&plan(), &h, &cut).await.unwrap();
+    let third = dates()[2];
+    let early = |o: &backtest::Outcome| -> Vec<String> {
+        o.trades
+            .iter()
+            .filter(|t| t.opened_session < third)
+            .map(|t| format!("{} {}", t.symbol, t.opened_at))
+            .collect()
+    };
+    assert_eq!(early(&got), early(&base));
+    assert!(
+        base.trades.iter().any(|t| t.opened_session >= third),
+        "the base run must trade late for this to show"
+    );
+    assert!(
+        got.trades.iter().all(|t| t.opened_session < third),
+        "{:?}",
+        got.trades
+            .iter()
+            .map(|t| t.opened_session)
+            .collect::<Vec<_>>()
+    );
 }

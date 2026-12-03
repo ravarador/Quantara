@@ -135,6 +135,80 @@ firstBadSeq: number | null, rowsChecked: number,
 lastHash: string | null, checkedUtc: string, };
 
 /**
+ * BT-4: one strategy version's results in this backtest, and in the Virtual and Paper journals (every closed trade
+ * of that version there, whatever its dates).
+ */
+export type BacktestComparison = { strategy: string, version: number, backtest: BacktestSide, virtual: BacktestSide, paper: BacktestSide, };
+
+/**
+ * The account after one session of a backtest.
+ */
+export type BacktestDay = { date: string, equityCad: string, tradingPnlCad: string, openPositions: number, };
+
+/**
+ * `POST /api/v1/backtests`: run the stored 1-minute bars of `from` to `to` (dates, both included) through the
+ * engine with AI off (BT-1 to BT-3).
+ */
+export type BacktestRequest = { from: string, to: string, startingCapitalCad: string, 
+/**
+ * One USD.CAD rate for every session: no rate history is stored.
+ */
+usdCad: string, 
+/**
+ * Half the bid-ask spread of the made-up quotes, in USD; 0.01 when left out.
+ */
+halfSpread?: string, stocks: Array<BacktestStockRequest>, };
+
+/**
+ * A backtest's result. Nothing is stored: the same request over the same stored bars gives the same result.
+ */
+export type BacktestResult = { from: string, to: string, sessions: number, startingCapitalCad: string, endingEquityCad: string, usdCad: string, halfSpread: string, stocks: Array<BacktestStock>, 
+/**
+ * The closed trades, in the journal's order and shape.
+ */
+trades: Array<TradeRow>, 
+/**
+ * Trades still open after the last session: they are in the ending equity at the last close, not in `trades`.
+ */
+openTrades: number, stats: Stats, days: Array<BacktestDay>, comparison: Array<BacktestComparison>, 
+/**
+ * What to keep in mind reading the result: AI off, the made-up quotes, survivorship, missing data.
+ */
+notes: Array<string>, 
+/**
+ * What the engine alerted on during the run, the first 50.
+ */
+alerts: Array<string>, };
+
+/**
+ * One side of the comparison: the figures of its closed trades, and the sessions they closed in.
+ */
+export type BacktestSide = { stats: Stats, first: string | null, last: string | null, };
+
+/**
+ * What a backtest had to work with for one stock.
+ */
+export type BacktestStock = { symbol: string, strategy: string, strategyVersion: number, 
+/**
+ * 1-minute bars in the sessions run.
+ */
+bars: number, 
+/**
+ * Daily bars before the first session, of the 60 the strategies look back on.
+ */
+dailyBars: number, 
+/**
+ * Sessions with no 1-minute bar at all: the stock could not trade on them.
+ */
+missingSessions: string[], };
+
+/**
+ * One stock of a backtest: its symbol, the strategy's code (`ORB`, `VWAP_RECLAIM`…) and the parameters that differ
+ * from the strategy's defaults.
+ */
+export type BacktestStockRequest = { symbol: string, strategy: string, params?: Record<string, string>, };
+
+/**
  * The backup copy's status file as tradingd last read it (Doc 11, 11.10).
  */
 export type BackupCopyView = { 

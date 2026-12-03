@@ -9,6 +9,7 @@ pub mod alerts;
 pub mod arming;
 pub mod auth;
 pub mod backend;
+pub mod backtests;
 pub mod backups;
 pub mod halts;
 pub mod heartbeat;

@@ -14,6 +14,8 @@ chrono = { workspace = true, features = ["serde"] }
 chrono-tz = { workspace = true }
 domain = { workspace = true }
 # The promotion gate check (Doc 12, 12.9): the API feeds it the evidence and serves its verdict.
+# Backtests run the engine itself, with AI off (BT-1; Stage 5, B65).
+engine = { workspace = true }
 gates = { workspace = true }
 marketdata = { workspace = true }
 notify = { workspace = true }
@@ -23,6 +25,7 @@ rust_decimal = { workspace = true, features = ["serde-with-str"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 store = { workspace = true }
+strategy = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
@@ -32,8 +35,6 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ai = { workspace = true }
-engine = { workspace = true }
-execution = { workspace = true }
 futures-util = { workspace = true }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }

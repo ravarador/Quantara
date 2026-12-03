@@ -207,7 +207,8 @@ const PRESENT: &[(&str, &str, &str)] = &[
     ("B29", "engine", "execution"),
     ("B29", "engine", "risk"),
     ("B29", "engine", "strategy"),
-    // ("B40", "api", "engine"),
+    // Doc 14 expected this edge at B40; the first use is the backtest route.
+    ("B65", "api", "engine"),
     ("B46", "tradingctl", "backupfiles"),
     ("B46", "tradingtask", "backupfiles"),
     ("B40", "tradingd", "api"),

@@ -57,6 +57,9 @@ pub struct DayData {
     pub fx: (Decimal, Decimal),
     /// Bars and quotes in the order a feed sends them.
     pub events: Vec<MarketEvent>,
+    /// The earlier sessions as they stand this morning, for the stocks that have them: the service reads them
+    /// again before every session, so a run of many days must too. A stock not named keeps what it had.
+    pub history: BTreeMap<Symbol, History>,
 }
 
 /// A stock's earlier sessions: daily bars, oldest first, and each session's 1-minute volumes.
@@ -221,6 +224,9 @@ pub async fn run(
     let symbols: Vec<Symbol> = plan.assignments.keys().cloned().collect();
     engine.approve(&symbols, t0);
     for day in days {
+        for (symbol, h) in &day.history {
+            engine.seed_history(symbol, h.daily.clone(), h.volumes.clone());
+        }
         engine.set_fx(day.fx.0, day.fx.1);
         let mut events = day.events.iter().peekable();
         for t in minutes(&cal, day.date)? {
@@ -260,6 +266,38 @@ pub async fn run(
         alerts: engine.alerts().to_vec(),
         scripted_calls: engine.calls().len(),
     })
+}
+
+/// Each session's 1-minute volumes from its open until the first missing minute, by the exchange's date: what the
+/// relative-volume check compares a minute with. `bars` are (start, volume) of 1-minute bars in any order.
+pub fn session_volumes(
+    cal: &calendar::Calendar,
+    bars: impl IntoIterator<Item = (DateTime<Utc>, Decimal)>,
+) -> BTreeMap<NaiveDate, Vec<Decimal>> {
+    let mut by_day: BTreeMap<NaiveDate, BTreeMap<DateTime<Utc>, Decimal>> = BTreeMap::new();
+    for (start, volume) in bars {
+        by_day
+            .entry(cal.exchange_date(start))
+            .or_default()
+            .insert(start, volume);
+    }
+    let mut out = BTreeMap::new();
+    for (date, day) in by_day {
+        let Ok(s) = session(cal, date) else { continue };
+        let mut v = Vec::new();
+        let mut next = s.open;
+        for (start, volume) in day.range(s.open..s.close) {
+            if *start != next {
+                break;
+            }
+            v.push(*volume);
+            next += Duration::minutes(1);
+        }
+        if !v.is_empty() {
+            out.insert(date, v);
+        }
+    }
+    out
 }
 
 /// Every check an entry needs, reported up.
@@ -430,6 +468,33 @@ mod tests {
     }
 
     #[test]
+    fn session_volumes_are_each_sessions_minutes_from_its_open_until_one_is_missing() {
+        let cal = calendar::Calendar::nyse();
+        let open = "2026-12-01T14:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        let at = |day: i64, minute: i64| open + Duration::days(day) + Duration::minutes(minute);
+        let bars = vec![
+            // Tuesday: given out of order, with a bar before the open and one at the close, which are not its.
+            (at(0, 2), d("30")),
+            (at(0, 0), d("10")),
+            (at(0, 1), d("20")),
+            (at(0, -5), d("999")),
+            (at(0, 390), d("999")),
+            // Wednesday: minute 2 is missing, so minute 3 is not counted.
+            (at(1, 0), d("1")),
+            (at(1, 1), d("2")),
+            (at(1, 3), d("4")),
+            // Thursday starts late: nothing from its open, so no session. Saturday is no session at all.
+            (at(2, 1), d("5")),
+            (at(4, 0), d("6")),
+        ];
+        let v = session_volumes(&cal, bars);
+        let day = |n: u32| NaiveDate::from_ymd_opt(2026, 12, n).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[&day(1)], vec![d("10"), d("20"), d("30")]);
+        assert_eq!(v[&day(2)], vec![d("1"), d("2")]);
+    }
+
+    #[test]
     fn a_run_needs_sessions_in_order_on_trading_days() {
         let cal = calendar::Calendar::nyse();
         assert!(
@@ -438,6 +503,7 @@ mod tests {
                 .contains("at least one session")
         );
         let saturday = DayData {
+            history: BTreeMap::new(),
             date: NaiveDate::from_ymd_opt(2026, 12, 5).unwrap(),
             fx: (d("1.40"), d("1.4005")),
             events: Vec::new(),

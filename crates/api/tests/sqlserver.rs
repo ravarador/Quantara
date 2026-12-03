@@ -2623,3 +2623,177 @@ async fn the_promotion_check_and_its_record_on_real_rows_as_the_service() {
     assert_eq!(a.json["allowed"], false);
     db.drop_db().await;
 }
+
+/// The test market's AAPL and MSFT bars as rows of `md.Bar1m` and `md.BarDaily`, a thousand rows a statement.
+fn market_rows(m: &common::market::Market) -> Vec<String> {
+    let id = |s: &str| match s {
+        "AAPL" => "00000000-0000-0000-0001-000000000001",
+        _ => "00000000-0000-0000-0001-000000000003",
+    };
+    let (mut minutes, mut daily) = (Vec::new(), Vec::new());
+    for s in ["AAPL", "MSFT"] {
+        for b in &m.minutes[s] {
+            minutes.push(format!(
+                "('{}', '{}', {}, {}, {}, {}, {}, 'IBKR_HIST', 'HISTORICAL')",
+                id(s),
+                b.start.format("%Y-%m-%dT%H:%M:%S"),
+                b.open,
+                b.high,
+                b.low,
+                b.close,
+                b.volume
+            ));
+        }
+        for (date, b) in &m.daily[s] {
+            daily.push(format!(
+                "('{}', '{date}', {}, {}, {}, {}, {}, 'IBKR_HIST')",
+                id(s),
+                b.open,
+                b.high,
+                b.low,
+                b.close,
+                b.volume
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    for chunk in minutes.chunks(1000) {
+        out.push(format!(
+            "INSERT md.Bar1m (InstrumentId, BarStartUtc, [Open], High, Low, [Close], Volume, Source, PriceLabel) VALUES {};",
+            chunk.join(",")
+        ));
+    }
+    for chunk in daily.chunks(1000) {
+        out.push(format!(
+            "INSERT md.BarDaily (InstrumentId, TradingDate, [Open], High, Low, [Close], Volume, Source) VALUES {};",
+            chunk.join(",")
+        ));
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn a_backtest_on_real_rows_is_the_same_as_in_memory_and_writes_nothing() {
+    use common::market;
+    let db = TestDb::create("backtest").await;
+    let (trades, days) = (journal_trades(), journal_days());
+    let m = market::market();
+    let mut admin = db.admin().await;
+    batch(&mut admin, FIXTURES).await;
+    batch(&mut admin, &journal_fixtures(&trades, &days)).await;
+    for sql in market_rows(&m) {
+        batch(&mut admin, &sql).await;
+    }
+    drop(admin);
+    let (p, n) = hashes();
+    store::tables::create_user(&mut db.admin().await, USER, p, n)
+        .await
+        .unwrap();
+    let sql = api::Api::new(SqlBackend::new(db.engine_pool().await), config());
+    let sql_app = api::router(sql.clone(), true);
+    let sql_cookie = signed_in(&sql_app).await;
+    let (memory, b) = setup();
+    market::store(&b, &m);
+    b.0.lock().unwrap().trades = trades.clone();
+    let memory_app = app(&memory);
+    let memory_cookie = signed_in(&memory_app).await;
+
+    let rows =
+        "SELECT (SELECT COUNT(*) FROM trd.Trade) + (SELECT COUNT(*) FROM trd.OrderIntent) * 1000
+        + (SELECT COUNT(*) FROM md.Bar1m) * 10000";
+    let audit = "SELECT COUNT(*) FROM ops.AuditLog";
+    let (rows_before, audit_before) = (count(&db, rows).await, count(&db, audit).await);
+
+    let run_days = market::run_dates();
+    let body = market::request(&["AAPL", "MSFT"], run_days[0], run_days[4]).to_string();
+    let on_sql = send(
+        &sql_app,
+        browser("POST", "/api/v1/backtests", Some(&sql_cookie), &body),
+    )
+    .await;
+    assert_eq!(on_sql.status, StatusCode::OK, "{}", on_sql.text);
+    let in_memory = send(
+        &memory_app,
+        browser("POST", "/api/v1/backtests", Some(&memory_cookie), &body),
+    )
+    .await;
+    assert_eq!(in_memory.status, StatusCode::OK, "{}", in_memory.text);
+    assert_eq!(on_sql.json, in_memory.json);
+    // It traded, read every bar, and found the journals' trades of the same strategy versions.
+    assert!(!on_sql.json["trades"].as_array().unwrap().is_empty());
+    for s in on_sql.json["stocks"].as_array().unwrap() {
+        assert_eq!(
+            (&s["bars"], &s["dailyBars"]),
+            (&serde_json::json!(1950), &serde_json::json!(60)),
+            "{s}"
+        );
+    }
+    let orb = &on_sql.json["comparison"][0];
+    assert_eq!(orb["strategy"], "ORB");
+    let journal_orb = |env: api::types::Env| {
+        trades
+            .iter()
+            .filter(|t| {
+                t.env == env
+                    && t.strategy.as_deref() == Some("ORB")
+                    && t.strategy_version == Some(1)
+            })
+            .count()
+    };
+    assert_eq!(
+        orb["virtual"]["stats"]["totals"]["trades"],
+        serde_json::json!(journal_orb(api::types::Env::Virtual))
+    );
+    assert_eq!(
+        orb["paper"]["stats"]["totals"]["trades"],
+        serde_json::json!(journal_orb(api::types::Env::Paper))
+    );
+    assert!(
+        journal_orb(api::types::Env::Virtual) > 0,
+        "the fixtures must have some"
+    );
+    // Nothing written but the sign-in's own audit row, which was there before the run.
+    assert_eq!(count(&db, rows).await, rows_before);
+    assert_eq!(count(&db, audit).await, audit_before);
+
+    // A stock that isn't in ref.Instrument is refused; so is a range with no stored bars.
+    let mut other = market::request(&["AAPL"], run_days[0], run_days[4]);
+    other["stocks"][0]["symbol"] = serde_json::json!("TSLA");
+    let a = send(
+        &sql_app,
+        browser(
+            "POST",
+            "/api/v1/backtests",
+            Some(&sql_cookie),
+            &other.to_string(),
+        ),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    let empty = market::request(
+        &["AAPL"],
+        chrono::NaiveDate::from_ymd_opt(2026, 9, 14).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 9, 18).unwrap(),
+    );
+    let a = send(
+        &sql_app,
+        browser(
+            "POST",
+            "/api/v1/backtests",
+            Some(&sql_cookie),
+            &empty.to_string(),
+        ),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION"),
+        "{}",
+        a.text
+    );
+    db.drop_db().await;
+}
