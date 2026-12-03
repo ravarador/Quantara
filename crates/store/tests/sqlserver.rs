@@ -2860,3 +2860,185 @@ async fn a_promotions_evidence_and_its_record_as_the_service() {
     drop(admin);
     db.drop_db().await;
 }
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn reconciliation_runs_and_their_differences_as_the_service() {
+    use chrono::{TimeZone, Utc};
+    use store::recon::{self, DiffRow, RunRow};
+    let db = TestDb::create("recon").await;
+    let mut admin = db.admin().await;
+    store::migrate::run(&mut admin, &repo_db()).await.unwrap();
+    admin
+        .simple_query(PROMOTION_SEED)
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut c = db.engine_client().await;
+    let (av, ap, bv) = (
+        0x0002_0000_0000_0001_u128,
+        0x0002_0000_0000_0002_u128,
+        0x0003_0000_0000_0001_u128,
+    );
+    let at = |s: u32| Utc.with_ymd_and_hms(2026, 12, 2, 15, 0, s).unwrap();
+    let before = recon::open_diffs(&mut c, ap, "PAPER").await.unwrap();
+    assert_eq!(before.len(), 1, "the seed's open Paper difference");
+
+    // A clean run: a row, and nothing open because of it.
+    let ok = RunRow {
+        run_id: 0xA1,
+        account_id: ap,
+        env: "PAPER".into(),
+        trigger: "STARTUP".into(),
+        started_utc: at(0),
+        finished_utc: at(1),
+        result: "OK".into(),
+        diffs: vec![],
+    };
+    recon::save_run(&mut c, &ok).await.unwrap();
+    assert_eq!(
+        recon::open_diffs(&mut c, ap, "PAPER").await.unwrap(),
+        before
+    );
+
+    let long = "x".repeat(450);
+    let bad = RunRow {
+        run_id: 0xA2,
+        trigger: "PERIODIC".into(),
+        started_utc: at(10),
+        finished_utc: at(16),
+        result: "MISMATCH".into(),
+        diffs: vec![
+            DiffRow {
+                diff_id: 0xD1,
+                kind: "POSITION".into(),
+                symbol: Some("AAPL".into()),
+                expected: "10 shares".into(),
+                actual: "8 shares".into(),
+            },
+            DiffRow {
+                diff_id: 0xD2,
+                kind: "CASH".into(),
+                symbol: None,
+                expected: "USD 1000".into(),
+                actual: long.clone(),
+            },
+            // A stock the database doesn't hold: saved, without a stock.
+            DiffRow {
+                diff_id: 0xD3,
+                kind: "OPEN_ORDER".into(),
+                symbol: Some("ZZZZ".into()),
+                expected: "nothing".into(),
+                actual: "an order".into(),
+            },
+        ],
+        ..ok.clone()
+    };
+    recon::save_run(&mut c, &bad).await.unwrap();
+    // The same run again, after a lost answer: nothing doubles.
+    recon::save_run(&mut c, &bad).await.unwrap();
+    let open = recon::open_diffs(&mut c, ap, "PAPER").await.unwrap();
+    assert_eq!(open.len(), before.len() + 3);
+    let mine: Vec<_> = open.iter().filter(|d| d.run_id == 0xA2).collect();
+    assert_eq!(
+        mine.iter()
+            .map(|d| (d.diff_id, d.kind.as_str(), d.symbol.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (0xD2, "CASH", None),
+            (0xD3, "OPEN_ORDER", None),
+            (0xD1, "POSITION", Some("AAPL")),
+        ]
+    );
+    assert_eq!(mine[2].expected, "10 shares");
+    assert_eq!(mine[2].actual, "8 shares");
+    assert_eq!(mine[2].trigger, "PERIODIC");
+    assert_eq!(mine[2].found_utc, at(10));
+    assert_eq!(
+        mine[0].actual,
+        "x".repeat(400),
+        "cut to the column, not refused"
+    );
+    assert_eq!(
+        count(
+            &mut admin,
+            "SELECT COUNT(*) FROM trd.ReconciliationRun WHERE RunId IN ('00000000-0000-0000-0000-0000000000A1', '00000000-0000-0000-0000-0000000000A2') AND DiffCount IN (0, 3) AND FinishedUtc IS NOT NULL"
+        )
+        .await,
+        2
+    );
+
+    // Another account's differences are its own, and the promotion check counts the new ones (Doc 12, 12.9).
+    assert_eq!(
+        recon::open_diffs(&mut c, av, "VIRTUAL")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let virt = RunRow {
+        run_id: 0xA3,
+        account_id: av,
+        env: "VIRTUAL".into(),
+        diffs: vec![bad.diffs[0].clone()]
+            .into_iter()
+            .map(|mut d| {
+                d.diff_id = 0xD4;
+                d
+            })
+            .collect(),
+        ..bad.clone()
+    };
+    recon::save_run(&mut c, &virt).await.unwrap();
+    let f = store::promotion::facts(&mut c, "VIRTUAL", bv, av)
+        .await
+        .unwrap();
+    assert_eq!(f.open_recon_diffs, 2);
+    // Resolved on the screen (here by hand): no longer open.
+    admin
+        .simple_query("UPDATE trd.ReconciliationDiff SET Resolution = N'checked', ResolvedUtc = SYSUTCDATETIME() WHERE DiffId = '00000000-0000-0000-0000-0000000000D1'")
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    assert_eq!(
+        recon::open_diffs(&mut c, ap, "PAPER").await.unwrap().len(),
+        before.len() + 2
+    );
+
+    // A run with a name the table doesn't allow saves nothing, its differences included.
+    let wrong = RunRow {
+        run_id: 0xA4,
+        trigger: "WHENEVER".into(),
+        diffs: vec![DiffRow {
+            diff_id: 0xD5,
+            ..bad.diffs[0].clone()
+        }],
+        ..bad.clone()
+    };
+    assert!(recon::save_run(&mut c, &wrong).await.is_err());
+    let odd_kind = RunRow {
+        run_id: 0xA5,
+        diffs: vec![DiffRow {
+            diff_id: 0xD6,
+            kind: "OTHER".into(),
+            ..bad.diffs[0].clone()
+        }],
+        ..bad.clone()
+    };
+    assert!(recon::save_run(&mut c, &odd_kind).await.is_err());
+    assert_eq!(
+        count(
+            &mut admin,
+            "SELECT (SELECT COUNT(*) FROM trd.ReconciliationRun WHERE RunId IN ('00000000-0000-0000-0000-0000000000A4', '00000000-0000-0000-0000-0000000000A5')) + (SELECT COUNT(*) FROM trd.ReconciliationDiff WHERE DiffId IN ('00000000-0000-0000-0000-0000000000D5', '00000000-0000-0000-0000-0000000000D6'))"
+        )
+        .await,
+        0
+    );
+    // The connection is still usable, with no transaction left open.
+    assert_eq!(count(&mut c, "SELECT @@TRANCOUNT").await, 0);
+    db.drop_db().await;
+}

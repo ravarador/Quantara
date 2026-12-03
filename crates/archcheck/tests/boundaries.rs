@@ -220,8 +220,8 @@ const PRESENT: &[(&str, &str, &str)] = &[
     ("B54", "tradingd", "broker-ibkr"),
     ("B54", "tradingd", "marketdata"),
     ("B54", "tradingd", "execution"),
-    // ("B62", "api", "broker-ibkr"),
-    // ("B62", "tradingd", "ibapi"),
+    ("B62", "api", "broker-ibkr"),
+    ("B62", "tradingd", "ibapi"),
 ];
 
 /// The same for Windows-only dependencies, which must also be absent for Linux.

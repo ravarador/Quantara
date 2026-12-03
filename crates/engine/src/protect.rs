@@ -8,8 +8,9 @@
 //! it holds, and a new sell goes only when IBKR says the old stop is finished.
 
 use crate::reconcile::{BrokerOrder, Side, Status};
+use ops::Millis;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopAction {
@@ -94,11 +95,176 @@ pub fn may_sell(
         && sell_shares_still_live(open_orders, symbol) + new_shares <= bot_shares
 }
 
+/// IBKR must confirm a position's stop within this long of the entry's first fill (ORD-5).
+pub const STOP_CONFIRM_MS: Millis = 10_000;
+
+/// A stop IBKR hasn't confirmed in time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overdue {
+    pub symbol: String,
+    /// The stop's intent id, which is its `orderRef` at IBKR.
+    pub stop: String,
+    pub waited_ms: Millis,
+}
+
+/// Watches every position's stop from its entry's first fill until IBKR confirms it (ORD-5). Times are
+/// milliseconds on the monotonic clock.
+#[derive(Debug, Clone, Default)]
+pub struct StopWatch {
+    /// Stop intent id to (symbol, when the entry first filled).
+    waiting: HashMap<String, (String, Millis)>,
+    confirmed: HashSet<String>,
+}
+
+impl StopWatch {
+    pub fn new() -> StopWatch {
+        StopWatch::default()
+    }
+
+    /// An entry filled, in part or in full. Only the first fill starts the clock, and a stop IBKR has already
+    /// confirmed starts none.
+    pub fn entry_filled(&mut self, stop: &str, symbol: &str, now: Millis) {
+        if !self.confirmed.contains(stop) {
+            self.waiting
+                .entry(stop.to_string())
+                .or_insert((symbol.to_string(), now));
+        }
+    }
+
+    /// IBKR reported the stop's status. Working confirms it, and so does Filled, because a stop that sold was
+    /// there. Anything else leaves the clock running: a cancelled or rejected stop protects nothing.
+    pub fn status(&mut self, stop: &str, status: Status) {
+        if matches!(status, Status::Working | Status::Filled) {
+            self.waiting.remove(stop);
+            self.confirmed.insert(stop.to_string());
+        } else {
+            // A stop that was working and no longer is must be confirmed again.
+            self.confirmed.remove(stop);
+        }
+    }
+
+    /// The position is closed, or its stop was replaced by another: nothing to wait for.
+    pub fn forget(&mut self, stop: &str) {
+        self.waiting.remove(stop);
+        self.confirmed.remove(stop);
+    }
+
+    /// Stops whose 10 seconds are up, oldest first. Each is reported once: the caller asks IBKR what it holds
+    /// and acts on [`after_unconfirmed_stop`], and raises the stop trigger so entries stop until you resume.
+    pub fn overdue(&mut self, now: Millis) -> Vec<Overdue> {
+        let mut late: Vec<Overdue> = self
+            .waiting
+            .iter()
+            .filter(|(_, (_, since))| now.saturating_sub(*since) >= STOP_CONFIRM_MS)
+            .map(|(stop, (symbol, since))| Overdue {
+                symbol: symbol.clone(),
+                stop: stop.clone(),
+                waited_ms: now.saturating_sub(*since),
+            })
+            .collect();
+        late.sort_by(|a, b| b.waited_ms.cmp(&a.waited_ms).then(a.stop.cmp(&b.stop)));
+        for o in &late {
+            self.waiting.remove(&o.stop);
+        }
+        late
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_confirmed_within_ten_seconds_is_never_overdue() {
+        let mut w = StopWatch::new();
+        w.entry_filled("s1", "AAPL", 1_000);
+        assert!(w.overdue(10_999).is_empty());
+        w.status("s1", Status::Working);
+        assert!(w.overdue(60_000).is_empty());
+        assert_eq!(w.waiting(), 0);
+    }
+
+    #[test]
+    fn a_stop_not_confirmed_is_overdue_at_ten_seconds_and_reported_once() {
+        let mut w = StopWatch::new();
+        w.entry_filled("s1", "AAPL", 1_000);
+        assert!(w.overdue(10_999).is_empty());
+        assert_eq!(
+            w.overdue(11_000),
+            vec![Overdue {
+                symbol: "AAPL".into(),
+                stop: "s1".into(),
+                waited_ms: 10_000
+            }]
+        );
+        assert!(w.overdue(20_000).is_empty());
+    }
+
+    #[test]
+    fn the_clock_runs_from_the_first_fill_not_a_later_one() {
+        let mut w = StopWatch::new();
+        w.entry_filled("s1", "AAPL", 1_000);
+        w.entry_filled("s1", "AAPL", 9_000);
+        assert_eq!(w.overdue(11_000).len(), 1);
+    }
+
+    #[test]
+    fn a_stop_confirmed_before_the_fill_starts_no_clock() {
+        // IBKR lists a bracket's stop as soon as the entry is sent, so it is usually confirmed first.
+        let mut w = StopWatch::new();
+        w.status("s1", Status::Working);
+        w.entry_filled("s1", "AAPL", 1_000);
+        assert!(w.overdue(60_000).is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_rejected_or_unreadable_stop_is_not_confirmed() {
+        for bad in [Status::Cancelled, Status::Inactive, Status::Unknown] {
+            let mut w = StopWatch::new();
+            w.entry_filled("s1", "AAPL", 0);
+            w.status("s1", bad);
+            assert_eq!(w.overdue(10_000).len(), 1, "{bad:?}");
+            // One that was working and then isn't needs confirming again at the next fill.
+            let mut w = StopWatch::new();
+            w.status("s1", Status::Working);
+            w.status("s1", bad);
+            w.entry_filled("s1", "AAPL", 0);
+            assert_eq!(w.overdue(10_000).len(), 1, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_that_filled_was_there() {
+        let mut w = StopWatch::new();
+        w.entry_filled("s1", "AAPL", 0);
+        w.status("s1", Status::Filled);
+        assert!(w.overdue(60_000).is_empty());
+    }
+
+    #[test]
+    fn a_closed_position_is_forgotten_and_the_oldest_wait_comes_first() {
+        let mut w = StopWatch::new();
+        w.entry_filled("s2", "MSFT", 2_000);
+        w.entry_filled("s1", "AAPL", 1_000);
+        w.entry_filled("s3", "NVDA", 1_500);
+        w.forget("s3");
+        let late = w.overdue(12_000);
+        assert_eq!(
+            late.iter().map(|o| o.stop.as_str()).collect::<Vec<_>>(),
+            vec!["s1", "s2"]
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::reconcile::{List, status_of};
-    use ibapi::orders::OrderStatusKind;
+    use broker_ibkr::snapshot::OrderStatusKind;
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {

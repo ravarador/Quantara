@@ -719,11 +719,13 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "ai",
+ "broker-ibkr",
  "calendar",
  "chrono",
  "chrono-tz",
  "domain",
  "execution",
+ "ibapi",
  "marketdata",
  "ops",
  "ports",

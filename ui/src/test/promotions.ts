@@ -22,7 +22,7 @@ export const GOOD_ITEMS: GateItem[] = [
   pass('C3', 'No Critical alert is open.'),
   pass('C4', 'Cash and positions match.'),
   pass('C5', 'Log backup 4 minutes old, full backup 5 hours old, restore drill passed 1 day ago.'),
-  pass('C6', 'Standard Edition (64-bit).'),
+  pass('C6', 'Developer Edition (64-bit).'),
   pass('V1', '10 sessions and 20 round trips.'),
   pass('F1', '20 round trips, 15 wins, 0 held overnight, 5 exits at the stop.', false),
   { id: 'F2', hard: false, passed: false, detail: 'Net 147.50 CAD, profit factor 4.69, one cent worse 143.50 CAD: short of the bar for Live.' },

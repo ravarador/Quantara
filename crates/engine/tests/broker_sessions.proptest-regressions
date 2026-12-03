@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 3cb1a19ad055819446b033a4a8972446ae6de35e0adb691bfdfa893da816ecca # shrinks to steps = [PlaceFails(2, true), Bracket, Reprice(0)], restart = false
+cc d223809bf51ce0b83b86853bdb0fb3541432bc529a2c013b27a3ae5bf0ed5847 # shrinks to steps = [Bracket, Bracket, Bracket, Deaf, Bracket, Fill(0, Entry, 1), Restart], restart = false

@@ -22,7 +22,7 @@ export const ITEM_ASKS: Record<string, string> = {
   C3: 'No Critical alert is open',
   C4: 'Cash and positions match the ledger and the executions',
   C5: 'Log backup at most 35 minutes old, full backup at most 26 hours old, restore drill passed within 8 days',
-  C6: "SQL Server's edition isn't Developer",
+  C6: "SQL Server's edition can be read",
   V1: 'At least 10 sessions running and 20 round trips in Virtual',
   L1: "Each of the 21 Paper tests passed in its latest run, and the latest runs span at least 14 days",
   L2: 'At least 50 Paper entries, every one with a confirmed stop at the broker within 10 seconds',

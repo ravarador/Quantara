@@ -8,6 +8,8 @@ description = "The trading day (Doc 5): the schedule, the bot's states, the heal
 
 [dependencies]
 ai = { workspace = true }
+# The snapshot the reconciliation judges, and the adapter it asks (B62).
+broker-ibkr = { workspace = true }
 calendar = { workspace = true }
 chrono = { workspace = true }
 # The time in the AI's context block is New York's (Doc 6, 6.3).
@@ -24,6 +26,8 @@ strategy = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+# The stand-in IBKR of the broker sessions speaks the adapter's seam, in ibapi's types (tests only).
+ibapi = "=5.8.0"
 proptest = { workspace = true }
 marketdata = { workspace = true }
 sha2 = { workspace = true }

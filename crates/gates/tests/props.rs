@@ -29,7 +29,8 @@ fn ops() -> impl Strategy<Value = Ops> {
             6 => Just("Standard Edition (64-bit)".to_string()),
             1 => Just("Standard Developer Edition (64-bit)".to_string()),
             1 => Just("Enterprise Developer Edition (64-bit)".to_string()),
-            1 => Just(String::new()),
+            2 => Just(String::new()),
+            2 => " {1,4}",
             1 => "[ -~]{0,30}",
             1 => any::<String>(),
         ],
@@ -188,7 +189,7 @@ fn model(
     th: &Thresholds,
 ) -> Vec<(&'static str, bool)> {
     let le = |v: Option<u32>, max: u32| v.is_some_and(|n| n <= max);
-    let edition = o.sql_edition.to_lowercase();
+    let edition = &o.sql_edition;
     let mut out = vec![
         (
             "C1",
@@ -203,10 +204,7 @@ fn model(
                 && le(o.full_backup_hours_ago, 26)
                 && le(o.drill_ok_days_ago, 8),
         ),
-        (
-            "C6",
-            !edition.contains("developer") && !edition.trim().is_empty(),
-        ),
+        ("C6", !edition.trim().is_empty()),
     ];
     let n = e.trips.len() as u64;
     let net: i128 = e.trips.iter().map(|t| i128::from(t.net_cad_cents)).sum();

@@ -7,9 +7,10 @@
 
 use crate::connect::Hello;
 use crate::env::IbkrEnv;
-use crate::gateway::{Gateway, GatewayError, Update};
+use crate::gateway::{Gateway, GatewayError, LedgerRow, Update};
 use futures_util::StreamExt;
-use ibapi::accounts::{Position, PositionUpdate};
+use ibapi::accounts::types::AccountGroup;
+use ibapi::accounts::{AccountSummaryResult, Position, PositionUpdate};
 use ibapi::config::Config;
 use ibapi::contracts::Contract;
 use ibapi::orders::{
@@ -26,6 +27,8 @@ use tokio::sync::mpsc;
 /// Gateway shares one limiter, made by [`rate_limiter`].
 pub const MESSAGES_PER_SECOND: u32 = 40;
 
+/// The cash rows the adapter reads (8.8).
+const LEDGER_TAGS: &[&str] = &["$LEDGER:USD", "$LEDGER:CAD"];
 /// How long a request that returns a list may take, end marker included.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -270,6 +273,38 @@ impl Gateway for IbapiGateway {
             .filter_map(|p| match p {
                 PositionUpdate::Position(p) => Some(p),
                 PositionUpdate::PositionEnd => None,
+            })
+            .collect())
+    }
+
+    async fn ledger(&self) -> Result<Vec<LedgerRow>, GatewayError> {
+        // The rows stream on after the first reply, so the reply ends at its end marker; one without the
+        // marker is incomplete and is not used. Dropping the subscription cancels it.
+        let mut s = self
+            .client
+            .account_summary(&AccountGroup("All".into()), LEDGER_TAGS)
+            .await
+            .map_err(gw)?;
+        let items = s
+            .collect_until(self.list_timeout, |rows| {
+                matches!(rows.last(), Some(AccountSummaryResult::End))
+            })
+            .await;
+        if !matches!(items.last(), Some(AccountSummaryResult::End)) {
+            return Err(GatewayError(
+                "account summary: no end marker in time".into(),
+            ));
+        }
+        Ok(items
+            .into_iter()
+            .filter_map(|r| match r {
+                AccountSummaryResult::Summary(a) => Some(LedgerRow {
+                    account: a.account,
+                    tag: a.tag,
+                    currency: a.currency,
+                    value: a.value,
+                }),
+                AccountSummaryResult::End => None,
             })
             .collect())
     }

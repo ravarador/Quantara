@@ -66,7 +66,8 @@ fn good() -> Facts {
         open_recon_diffs: 0,
         open_critical_alerts: 0,
         ledger_mismatches: 0,
-        sql_edition: "Standard Edition (64-bit)".into(),
+        // The edition on your PC: it passes, by your decision of 2 Dec 2026.
+        sql_edition: "Developer Edition (64-bit)".into(),
         drill_ok_utc: Some(Utc::now() - Duration::days(1)),
         trips: (0..20)
             .map(|i| {
@@ -327,7 +328,7 @@ async fn a_blocked_promotion_lists_every_reason_at_once() {
         f.open_recon_diffs = 1;
         f.open_critical_alerts = 2;
         f.ledger_mismatches = 1;
-        f.sql_edition = "Developer Edition (64-bit)".into();
+        f.sql_edition = "  ".into();
         f.drill_ok_utc = Some(Utc::now() - Duration::days(9));
         f.trips.truncate(3);
     });

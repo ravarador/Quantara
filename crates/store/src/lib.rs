@@ -16,6 +16,7 @@ pub mod limits;
 pub mod md;
 pub mod migrate;
 pub mod promotion;
+pub mod recon;
 pub mod scanner;
 pub mod stocks;
 pub mod tables;
