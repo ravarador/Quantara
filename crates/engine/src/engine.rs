@@ -14,6 +14,7 @@ use crate::bot::{Bot, Command, State, Trigger};
 use crate::desk::{Context, Desk, Held, Note};
 use crate::monitor::{Monitor, check_name, why_text};
 use crate::prompt;
+use crate::reconciler::{Books, Facts, Outcome, Reconciler, Round, Timetable, Why};
 use crate::runner;
 use crate::schedule::{DayEvent, DaySchedule, Due};
 use crate::snapshot::{self, Snapshot};
@@ -252,6 +253,12 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     now: DateTime<Utc>,
     mono: Millis,
     last_reconcile: Option<Millis>,
+    /// At a broker: when the next check with IBKR is due, what carries over between checks, each check's result
+    /// since they were last taken, and the shares you marked as yours.
+    timetable: Timetable,
+    reconciler: Reconciler,
+    rounds: Vec<Round>,
+    yours: BTreeMap<Symbol, Decimal>,
     halted: bool,
     /// The service's halts, read at every entry, so a halt closes entries even while a step is still running.
     halt_line: Option<tokio::sync::watch::Receiver<ops::halts::HaltSet>>,
@@ -501,6 +508,10 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             now,
             mono,
             last_reconcile: None,
+            timetable: Timetable::new(),
+            reconciler: Reconciler::new(),
+            rounds: Vec::new(),
+            yours: BTreeMap::new(),
             halted: false,
             halt_line: None,
             ready_once: false,
@@ -865,6 +876,12 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     pub async fn tick(&mut self, now: DateTime<Utc>, mono: Millis) {
         self.clock(now, mono);
         self.ensure_today();
+        if V::BROKER {
+            // What IBKR has said since the last look, then the check with IBKR when one is due.
+            self.desk.pump().await;
+            self.after_desk();
+            self.broker_check().await;
+        }
         // Every 5 minutes, and at once while a trigger waits for a clean reconciliation after an outage.
         let waiting = [
             Trigger::Database,
@@ -874,10 +891,11 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         ]
         .iter()
         .any(|t| self.bot.triggers().contains(t));
-        if waiting
-            || self
-                .last_reconcile
-                .is_none_or(|t| self.mono.saturating_sub(t) >= RECONCILE_EVERY_MS)
+        if !V::BROKER
+            && (waiting
+                || self
+                    .last_reconcile
+                    .is_none_or(|t| self.mono.saturating_sub(t) >= RECONCILE_EVERY_MS))
         {
             self.reconcile_and_report(false).await;
         }
@@ -2143,6 +2161,148 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             ));
         }
         out
+    }
+
+    /// Each check with IBKR since this was last asked, oldest first, for `trd.ReconciliationRun`.
+    pub fn take_rounds(&mut self) -> Vec<Round> {
+        std::mem::take(&mut self.rounds)
+    }
+
+    /// You asked for a check from the reconciliation screen: it runs at the next tick.
+    pub fn ask_for_check(&mut self) {
+        self.timetable.ask();
+    }
+
+    /// The shares you hold yourself in the account, which IBKR reports together with the bot's.
+    pub fn set_yours(&mut self, yours: BTreeMap<Symbol, Decimal>) {
+        self.yours = yours;
+    }
+
+    /// The reconciliation with IBKR, when its timetable says one is due (Doc 8, 8.8; PORT-2): at startup, after
+    /// a reconnect, when the database is back, at the close, when you ask, and every 5 minutes. IBKR is read and
+    /// judged against the desk's books, the desk carries out what the check asks, and the result goes to the
+    /// health board, where a difference suspends this account's entries until you resolve it.
+    async fn broker_check(&mut self) {
+        let Some(standing) = self.desk.venue_standing() else {
+            return;
+        };
+        let database_ok = matches!(
+            self.monitor.last(Check::Database),
+            Some((Status::Healthy, _))
+        );
+        let plan = self.today.as_ref().map(|t| t.schedule.plan().clone());
+        let closed_session = match (&self.today, &plan) {
+            (Some(t), Some(p)) if self.now >= p.close => Some(t.session.date),
+            _ => self.last_session,
+        };
+        let facts = Facts {
+            link_up: standing.link_up,
+            reconcile_requests: standing.reconcile_requests,
+            database_ok,
+            closed_session,
+        };
+        let Some(why) = self.timetable.due(self.mono, &facts) else {
+            return;
+        };
+        let Some(look) = self.desk.venue_look().await else {
+            return;
+        };
+        // An account whose books are empty starts from IBKR's own balance.
+        if let Some(cash) = look.seen.cash {
+            match self.desk.open_cash(cash.usd) {
+                Ok(true) => {
+                    let e = Event::new(Actor::System, "BROKER_SYNC")
+                        .env(Self::HENV)
+                        .details(&json!({ "usd": cash.usd.to_string() }));
+                    self.record(e);
+                }
+                Ok(false) => {}
+                Err(e) => self
+                    .alerts
+                    .push(format!("IBKR's balance couldn't be booked: {e}")),
+            }
+        }
+        let trading = plan
+            .as_ref()
+            .is_some_and(|p| self.now >= p.open && self.now < p.close);
+        let intents = self.desk.open_intents();
+        let ledger = self.desk.reconcile_ledger(&self.yours);
+        let (filled, cash_moved) = self.desk.take_moved();
+        let filled_since: std::collections::HashSet<String> =
+            filled.iter().map(|s| s.as_str().to_string()).collect();
+        let round = self.reconciler.judge(
+            why,
+            trading,
+            &Books {
+                intents: &intents,
+                ledger: &ledger,
+                ledger_usd: self.desk.ledger().cash(domain::Currency::Usd),
+                reserved_usd: self.desk.ledger().reserved_usd(),
+                filled_since: &filled_since,
+                cash_moved_since: cash_moved,
+            },
+            &look.seen,
+            self.now.timestamp_millis(),
+        );
+        if matches!(round.outcome, Outcome::Failed(_)) {
+            self.timetable.failed(self.mono);
+        } else {
+            self.timetable.done(self.mono, &facts, &round);
+        }
+        self.desk
+            .set_entry_cash(Some(round.cash.for_entries.unwrap_or(Decimal::ZERO)));
+        let cx = self.context();
+        let failed = self
+            .desk
+            .apply_all(&round.actions, &look.fills, &look.commissions, &cx)
+            .await;
+        self.after_desk();
+        self.alerts.extend(round.alerts.iter().cloned());
+        self.alerts.extend(
+            failed.iter().map(|f| {
+                format!("The reconciliation asked for something the desk couldn't do: {f}")
+            }),
+        );
+        // The account's own books must add up too.
+        let own = self.reconcile().await;
+        self.last_reconcile = Some(self.mono);
+        if let Some(status) = round.status() {
+            let status = match (status, own.is_empty()) {
+                (s, true) => s,
+                (Status::Down(d), false) => Status::Down(format!("{d}; {}", own.join("; "))),
+                (_, false) => Status::Down(own.join("; ")),
+            };
+            self.monitor
+                .report(Check::Reconciled(Self::HENV), status, self.mono);
+        }
+        if round.unexpected().is_some() && !self.bot.triggers().contains(&Trigger::Unexpected) {
+            self.bot.raise(Trigger::Unexpected);
+            let e = Event::new(Actor::System, "TRIGGER_RAISED")
+                .env(Self::HENV)
+                .details(&json!({ "trigger": Trigger::Unexpected.code() }));
+            self.record(e);
+        }
+        if why == Why::Close
+            || round.outcome != Outcome::Ok
+            || !own.is_empty()
+            || !failed.is_empty()
+        {
+            let differences: Vec<String> = round
+                .differences
+                .iter()
+                .map(|d| d.line())
+                .chain(own.iter().cloned())
+                .collect();
+            let e = Event::new(Actor::System, "RECONCILED")
+                .env(Self::HENV)
+                .details(&json!({
+                    "why": why.db_name(),
+                    "outcome": round.outcome.db_name(),
+                    "differences": differences,
+                }));
+            self.record(e);
+        }
+        self.rounds.push(round);
     }
 
     /// Reconciles and reports the result to the monitor. The audit keeps the after-close run and any that differs.

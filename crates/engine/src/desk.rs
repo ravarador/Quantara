@@ -425,6 +425,11 @@ pub struct Desk<V: Venue = SimVenue> {
     /// The shares the account already held when this desk took it back at a start: the actor and the simulator
     /// of this run never saw them bought.
     baseline: BTreeMap<Symbol, Decimal>,
+    /// Stocks with a fill booked since the last reconciliation asked, and whether cash moved since.
+    filled_since: BTreeSet<Symbol>,
+    cash_moved: bool,
+    /// The most USD an entry may spend, where a broker's own cash figure sets one (CAP-4).
+    entry_cash: Option<Decimal>,
     /// From the run before: the session it had opened, the entries it made in it and the stocks they were in.
     /// The same session opened again carries on from them.
     resumed: Option<(NaiveDate, u32, BTreeSet<Symbol>)>,
@@ -531,6 +536,9 @@ impl<V: Venue> Desk<V> {
             notes: Vec::new(),
             pending_held: HashMap::new(),
             baseline: BTreeMap::new(),
+            filled_since: BTreeSet::new(),
+            cash_moved: false,
+            entry_cash: None,
             resumed: None,
         })
     }
@@ -1162,11 +1170,14 @@ impl<V: Venue> Desk<V> {
                     .as_ref()
                     .is_some_and(|h| h.horizon == Horizon::MultiDay)
             }),
-            available_usd: self.ledger.available_usd(
-                Some(self.bot),
-                budget,
-                Some((self.fx_quote(), DEFAULT_FX_FEE_RATE)),
-            ),
+            available_usd: {
+                let own = self.ledger.available_usd(
+                    Some(self.bot),
+                    budget,
+                    Some((self.fx_quote(), DEFAULT_FX_FEE_RATE)),
+                );
+                self.entry_cash.map_or(own, |cap| own.min(cap))
+            },
             usd_cad: self.usd_cad,
         }
     }
@@ -1705,6 +1716,8 @@ impl<V: Venue> Desk<V> {
         };
         match self.ledger.record_fill(fill) {
             Ok(true) => {
+                self.filled_since.insert(o.symbol.clone());
+                self.cash_moved = true;
                 let at_ms = self.fed_ms.max(self.ms(self.now));
                 self.venue.filled(x.intent, at_ms, x.qty, x.price);
             }
@@ -2018,6 +2031,41 @@ impl<V: Venue> Desk<V> {
     }
 
     // ------------------------------------------------------------------ the reconciliation's side (Doc 8, 8.8)
+
+    /// Where the venue's link stands ([`Venue::standing`]).
+    pub fn venue_standing(&self) -> Option<crate::venue::Standing> {
+        self.venue.standing()
+    }
+
+    /// Reads the venue for one reconciliation ([`Venue::look`]).
+    pub async fn venue_look(&self) -> Option<crate::venue::Look> {
+        self.venue.look().await
+    }
+
+    /// The stocks with a fill booked since this was last asked, and whether cash moved since: a check doesn't
+    /// count a difference a fill in between explains.
+    pub fn take_moved(&mut self) -> (BTreeSet<Symbol>, bool) {
+        (
+            std::mem::take(&mut self.filled_since),
+            std::mem::take(&mut self.cash_moved),
+        )
+    }
+
+    /// The most USD an entry may spend from now on, as the last reconciliation found it: the lower of the ledger
+    /// and the broker's own figure, or nothing while the broker's figure is missing or old (CAP-4; Doc 7, R20).
+    pub fn set_entry_cash(&mut self, usd: Option<Decimal>) {
+        self.entry_cash = usd;
+    }
+
+    /// A broker account whose books hold no cash yet starts from the broker's own USD balance. True if the
+    /// balance was booked now.
+    pub fn open_cash(&mut self, usd: Decimal) -> Result<bool, LedgerError> {
+        if !self.ledger.entries().is_empty() {
+            return Ok(false);
+        }
+        V::opening_cash(&mut self.ledger, usd, self.now)?;
+        Ok(!self.ledger.entries().is_empty())
+    }
 
     /// The orders the desk has open, as the reconciliation's rules take them: not yet confirmed by the venue,
     /// working, or found never sent by an earlier check. In order of their ids.
