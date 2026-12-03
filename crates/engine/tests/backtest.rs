@@ -293,7 +293,7 @@ async fn virtual_replay(
         rx,
         clock.clone(),
         out,
-        move |_: &Engine<Ai>| {
+        move |_: &mut Engine<Ai>| {
             seen.fetch_add(1, Ordering::SeqCst);
         },
     ));

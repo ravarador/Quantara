@@ -445,7 +445,7 @@ pub struct Checked {
 
 impl<A: Advisor, V: Venue> Engine<A, V> {
     /// The health board's name for this engine's environment.
-    const HENV: HealthEnv = match V::ENV {
+    pub const HENV: HealthEnv = match V::ENV {
         Env::Virtual => HealthEnv::Virtual,
         Env::Paper => HealthEnv::Paper,
         Env::Live => HealthEnv::Live,
@@ -2211,7 +2211,9 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let plan = self.today.as_ref().map(|t| t.schedule.plan().clone());
         let closed_session = match (&self.today, &plan) {
             (Some(t), Some(p)) if self.now >= p.close => Some(t.session.date),
-            _ => self.last_session,
+            // Today's session has opened and not closed: the last one that closed is an earlier one.
+            (Some(t), _) => self.last_session.filter(|d| *d < t.session.date),
+            (None, _) => self.last_session,
         };
         let facts = Facts {
             link_up: standing.link_up,

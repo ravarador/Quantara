@@ -5,7 +5,7 @@
 //!   before anything else whenever more than one is ready. The engine also reads the halts itself at every entry
 //!   ([`Engine::follow_halts`]), so a halt that arrives in the middle of a long step (an AI call) closes entries the
 //!   moment it applies; the loop's [`Engine::halt`] then cancels the entries working and writes the rows.
-//! * **A resume is yours.** When the halt that covered Virtual is lifted (from the dashboard, with the PIN), the loop
+//! * **A resume is yours.** When the halt that covered the engine's environment is lifted (from the dashboard, with the PIN), the loop
 //!   resolves the engine's halt and resumes it, so entries open again once every check allows them.
 //! * **What it shows.** After every step the loop publishes [`Shown`]: whether entries are open, and the bot's state.
 //!   An observer ([`run_observed`]) also sees the whole engine after every step, so the service can save what the
@@ -16,11 +16,12 @@
 use crate::bot::{State, Trigger};
 use crate::engine::{Advisor, Engine};
 use crate::universe::{Approval, CorporateAction};
+use crate::venue::Venue;
 use calendar::earnings::Release;
 use chrono::{DateTime, Utc};
 use ops::Millis;
 use ops::halts::HaltSet;
-use ops::health::{Check, Env as HealthEnv, Status};
+use ops::health::{Check, Status};
 use risk::Limits;
 use rust_decimal::Decimal;
 use std::time::Duration;
@@ -102,7 +103,7 @@ pub struct Shown {
     pub state: State,
 }
 
-fn shown<A: Advisor>(e: &Engine<A>) -> Shown {
+fn shown<A: Advisor, V: Venue>(e: &Engine<A, V>) -> Shown {
     Shown {
         entries_open: e.entries_open(),
         halted: e.halted(),
@@ -110,10 +111,10 @@ fn shown<A: Advisor>(e: &Engine<A>) -> Shown {
     }
 }
 
-/// Makes the engine match the halts: halted while one covers Virtual, resumed once none does.
-async fn follow<A: Advisor, C: Clock>(e: &mut Engine<A>, set: &HaltSet, clock: &C) {
+/// Makes the engine match the halts: halted while one covers its environment, resumed once none does.
+async fn follow<A: Advisor, V: Venue, C: Clock>(e: &mut Engine<A, V>, set: &HaltSet, clock: &C) {
     let raised = e.bot().triggers().contains(&Trigger::Halt);
-    match set.why(HealthEnv::Virtual) {
+    match set.why(Engine::<A, V>::HENV) {
         Some((_, h)) if !raised => {
             e.halt(h.actor, clock.now(), clock.mono()).await;
         }
@@ -131,31 +132,31 @@ async fn follow<A: Advisor, C: Clock>(e: &mut Engine<A>, set: &HaltSet, clock: &
 
 /// Runs `engine` until `inputs` closes, and gives it back. `halts` is the service's halts; `out` hears what the
 /// engine shows after every step.
-pub async fn run<A: Advisor, C: Clock>(
-    engine: Engine<A>,
+pub async fn run<A: Advisor, V: Venue, C: Clock>(
+    engine: Engine<A, V>,
     halts: watch::Receiver<HaltSet>,
     inputs: mpsc::Receiver<Input>,
     clock: C,
     out: watch::Sender<Shown>,
-) -> Engine<A> {
-    run_observed(engine, halts, inputs, clock, out, |_: &Engine<A>| {}).await
+) -> Engine<A, V> {
+    run_observed(engine, halts, inputs, clock, out, |_: &mut Engine<A, V>| {}).await
 }
 
 /// [`run`], with `observe` called after every step with the engine as the step left it.
-pub async fn run_observed<A: Advisor, C: Clock, O: FnMut(&Engine<A>) + Send>(
-    mut engine: Engine<A>,
+pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A, V>) + Send>(
+    mut engine: Engine<A, V>,
     mut halts: watch::Receiver<HaltSet>,
     mut inputs: mpsc::Receiver<Input>,
     clock: C,
     out: watch::Sender<Shown>,
     mut observe: O,
-) -> Engine<A> {
+) -> Engine<A, V> {
     engine.follow_halts(halts.clone());
     // A halt from before the start (the database's rows) applies before anything else.
     let first = halts.borrow_and_update().clone();
     follow(&mut engine, &first, &clock).await;
     out.send_replace(shown(&engine));
-    observe(&engine);
+    observe(&mut engine);
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut halts_open = true;
@@ -199,7 +200,7 @@ pub async fn run_observed<A: Advisor, C: Clock, O: FnMut(&Engine<A>) + Send>(
             *s = now;
             changed
         });
-        observe(&engine);
+        observe(&mut engine);
     }
     engine
 }

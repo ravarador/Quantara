@@ -255,7 +255,7 @@ async fn the_database_s_inputs_reach_the_engine_and_the_observer_sees_every_step
         rx,
         TestClock::default(),
         out,
-        move |_: &Engine<Ai>| {
+        move |_: &mut Engine<Ai>| {
             s2.fetch_add(1, Ordering::SeqCst);
         },
     ));
