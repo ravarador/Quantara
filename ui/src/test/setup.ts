@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll } from 'vitest'
 import { cleanup } from '@testing-library/react'
 import { resetAlerts } from './alerts'
 import { resetArming } from './arming'
+import { resetBacktests } from './backtests'
 import { resetFixtures } from './fixtures'
 import { resetHalts } from './halts'
 import { resetPromotions } from './promotions'
@@ -20,5 +21,6 @@ afterEach(() => {
   resetHalts()
   resetArming()
   resetPromotions()
+  resetBacktests()
 })
 afterAll(() => server.close())

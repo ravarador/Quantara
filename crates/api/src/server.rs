@@ -328,6 +328,7 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         .route("/v1/promotions/check", get(promotions::check::<B>))
         .route("/v1/promotions", post(promotions::promote::<B>))
         .route("/v1/backtests", post(backtests::run::<B>))
+        .route("/v1/backtests/strategies", get(backtests::choices))
         .route("/v1/env/live/arming", get(arming::get::<B>))
         .route("/v1/env/live/arm", post(arming::arm::<B>))
         .route("/v1/env/live/disarm", post(arming::disarm_route::<B>))

@@ -135,6 +135,11 @@ firstBadSeq: number | null, rowsChecked: number,
 lastHash: string | null, checkedUtc: string, };
 
 /**
+ * `GET /api/v1/backtests/strategies`: the strategies that trade, and the most a backtest runs.
+ */
+export type BacktestChoices = { strategies: Array<StrategyChoice>, maxStocks: number, maxSessions: number, defaultHalfSpread: string, };
+
+/**
  * BT-4: one strategy version's results in this backtest, and in the Virtual and Paper journals (every closed trade
  * of that version there, whatever its dates).
  */
@@ -853,6 +858,24 @@ more: boolean, };
  * `PUT /api/v1/secrets/{name}`: the value, sent once and encrypted at once, with the PIN.
  */
 export type StoreSecret = { value: string, pin?: string, };
+
+/**
+ * One strategy a backtest can run: this build's version of it.
+ */
+export type StrategyChoice = { code: string, version: number, 
+/**
+ * `INTRADAY` or `MULTIDAY`.
+ */
+horizon: string, description: string, params: Array<StrategyParam>, };
+
+/**
+ * One parameter of a strategy, with the range a value must be in and on whose steps.
+ */
+export type StrategyParam = { name: string, min: string, max: string, step: string, default: string, 
+/**
+ * 0 is allowed too, and turns the feature off.
+ */
+zeroMeansOff: boolean, };
 
 /**
  * One of the scanner's suggestions (UNI-4): a stock it found for one bot on one New York trading day, waiting for

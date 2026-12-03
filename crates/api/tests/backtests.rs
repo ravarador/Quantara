@@ -134,7 +134,6 @@ fn dec(v: &Value) -> Decimal {
         .unwrap_or_else(|| panic!("not a decimal string: {v}")))
 }
 
-// The route runs the engine on a blocking thread and waits for it, which needs the threaded runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backtest_gives_the_engines_trades_for_the_stored_bars() {
     let w = world().await;
@@ -263,7 +262,7 @@ async fn each_session_sees_the_sessions_before_it_and_never_a_later_one() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn the_half_spread_is_the_requests_and_costs_what_it_should() {
     let w = world().await;
     let days = run_dates();
@@ -444,6 +443,7 @@ async fn the_result_says_what_a_backtest_cannot_know() {
         "made-up",
         "Survivorship: only stocks in today's stock list",
         "One USD.CAD rate, 1.4,",
+        "automatic CAD to USD conversions",
         "NVDA has no 1-minute bars on 1 of the 5 sessions",
         "MSFT has 20 of the 60 daily bars",
     ] {
@@ -744,4 +744,61 @@ async fn a_backtest_needs_a_session_and_the_browsers_own_page_and_changes_nothin
         (m.trades.len(), m.bars.len(), m.audit.len())
     };
     assert_eq!(before, after, "a backtest reads and writes nothing");
+}
+
+#[tokio::test]
+async fn the_choices_are_the_strategies_that_trade_with_their_ranges() {
+    let w = world().await;
+    let a = send(
+        &w.app,
+        browser("GET", "/api/v1/backtests/strategies", None, ""),
+    )
+    .await;
+    assert!(
+        a.is(StatusCode::UNAUTHORIZED, "AUTH_REQUIRED"),
+        "{}",
+        a.text
+    );
+    let a = send(
+        &w.app,
+        browser("GET", "/api/v1/backtests/strategies", Some(&w.cookie), ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let list = a.json["strategies"].as_array().unwrap();
+    let codes: Vec<&str> = list.iter().map(|s| s["code"].as_str().unwrap()).collect();
+    assert_eq!(
+        codes,
+        ["ORB", "VWAP_RECLAIM", "TREND_PULLBACK", "BREAKOUT_SWING"],
+        "NO_TRADE trades nothing"
+    );
+    assert_eq!(
+        (
+            &a.json["maxStocks"],
+            &a.json["maxSessions"],
+            &a.json["defaultHalfSpread"]
+        ),
+        (&json!(10), &json!(60), &json!("0.01"))
+    );
+    // Every range is the catalogue's own, and a value the list allows is one the run accepts.
+    let catalogue = strategy::catalogue();
+    for s in list {
+        let info = catalogue.iter().find(|i| i.code == s["code"]).unwrap();
+        assert_eq!(s["version"], json!(info.version));
+        let params = s["params"].as_array().unwrap();
+        assert_eq!(params.len(), info.envelope.len());
+        for (p, range) in params.iter().zip(&info.envelope) {
+            assert_eq!(p["name"], json!(range.name));
+            assert_eq!(
+                (
+                    dec(&p["min"]),
+                    dec(&p["max"]),
+                    dec(&p["step"]),
+                    dec(&p["default"])
+                ),
+                (range.min, range.max, range.step, range.default)
+            );
+            assert_eq!(p["zeroMeansOff"], json!(range.zero_means_off));
+        }
+    }
 }

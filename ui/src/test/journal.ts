@@ -133,7 +133,7 @@ function roundDiv(a: bigint, b: bigint): bigint {
   return neg ? -q : q
 }
 
-function statsOf(rows: TradeRow[]): Stats {
+export function statsOf(rows: TradeRow[]): Stats {
   const totals = totalsOf(rows)
   const cents = rows.flatMap((t) => (t.netCad === null ? [] : [toCents(t.netCad)]))
   const gw = cents.filter((c) => c > 0n).reduce((a, c) => a + c, 0n)

@@ -58,6 +58,7 @@ function EnvShell({ env }: { env: Env }) {
             <NavLink to={`/${env}/journal`}>Journal</NavLink>
             <NavLink to={`/${env}/review`}>Review</NavLink>
             <NavLink to={`/${env}/promote`}>Promote</NavLink>
+            <NavLink to={`/${env}/backtest`}>Backtest</NavLink>
             <NavLink to={`/${env}/health`}>Health</NavLink>
             <NavLink to={`/${env}/audit`}>Audit</NavLink>
             <NavLink to={`/${env}/settings`}>Settings</NavLink>

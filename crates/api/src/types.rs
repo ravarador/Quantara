@@ -1786,3 +1786,51 @@ pub struct BacktestResult {
     /// What the engine alerted on during the run, the first 50.
     pub alerts: Vec<String>,
 }
+
+/// One parameter of a strategy, with the range a value must be in and on whose steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StrategyParam {
+    pub name: String,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub step: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub default: Decimal,
+    /// 0 is allowed too, and turns the feature off.
+    pub zero_means_off: bool,
+}
+
+/// One strategy a backtest can run: this build's version of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StrategyChoice {
+    pub code: String,
+    pub version: u32,
+    /// `INTRADAY` or `MULTIDAY`.
+    pub horizon: String,
+    pub description: String,
+    pub params: Vec<StrategyParam>,
+}
+
+/// `GET /api/v1/backtests/strategies`: the strategies that trade, and the most a backtest runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestChoices {
+    pub strategies: Vec<StrategyChoice>,
+    pub max_stocks: u32,
+    pub max_sessions: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub default_half_spread: Decimal,
+}

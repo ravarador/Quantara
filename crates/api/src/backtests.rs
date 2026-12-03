@@ -16,8 +16,8 @@ use crate::review;
 use crate::routes::{Authed, Body};
 use crate::server::Api;
 use crate::types::{
-    BacktestComparison, BacktestDay, BacktestRequest, BacktestResult, BacktestSide, BacktestStock,
-    Env, Interval, TradeRow,
+    BacktestChoices, BacktestComparison, BacktestDay, BacktestRequest, BacktestResult,
+    BacktestSide, BacktestStock, Env, Interval, StrategyChoice, StrategyParam, TradeRow,
 };
 use axum::Json;
 use axum::extract::State;
@@ -525,6 +525,7 @@ pub fn notes_of(checked: &Checked, stocks: &[BacktestStock], open: u32) -> Vec<S
             "One USD.CAD rate, {}, is used for every session: no rate history is stored.",
             checked.usd_cad.normalize()
         ),
+        "The account's change counts what the automatic CAD to USD conversions cost and any trade still open at the end, so it can differ from the closed trades' net.".to_string(),
     ];
     for s in stocks {
         if s.bars == 0 {
@@ -555,6 +556,38 @@ pub fn notes_of(checked: &Checked, stocks: &[BacktestStock], open: u32) -> Vec<S
         ));
     }
     notes
+}
+
+/// `GET /api/v1/backtests/strategies`: what a backtest can be asked for, so the page offers only that.
+pub async fn choices(_a: Authed) -> Json<BacktestChoices> {
+    let strategies = strategy::catalogue()
+        .into_iter()
+        .filter(|i| !i.envelope.is_empty())
+        .map(|i| StrategyChoice {
+            code: i.code.to_string(),
+            version: i.version,
+            horizon: i.horizon_db().to_string(),
+            description: i.description.to_string(),
+            params: i
+                .envelope
+                .iter()
+                .map(|p| StrategyParam {
+                    name: p.name.to_string(),
+                    min: p.min.normalize(),
+                    max: p.max.normalize(),
+                    step: p.step.normalize(),
+                    default: p.default.normalize(),
+                    zero_means_off: p.zero_means_off,
+                })
+                .collect(),
+        })
+        .collect();
+    Json(BacktestChoices {
+        strategies,
+        max_stocks: u32::try_from(MAX_STOCKS).unwrap_or(u32::MAX),
+        max_sessions: u32::try_from(MAX_SESSIONS).unwrap_or(u32::MAX),
+        default_half_spread: DEFAULT_HALF_SPREAD,
+    })
 }
 
 /// `POST /api/v1/backtests`: runs the request and gives back the result. It reads stored bars and journals and

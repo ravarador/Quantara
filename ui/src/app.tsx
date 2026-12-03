@@ -3,6 +3,7 @@ import { Navigate, type RouteObject } from 'react-router'
 import { NoSuchPage, Shell } from './components/Shell'
 import { Alerts } from './pages/Alerts'
 import { Audit } from './pages/Audit'
+import { Backtest } from './pages/Backtest'
 import { Health } from './pages/Health'
 import { Journal } from './pages/Journal'
 import { Overview } from './pages/Overview'
@@ -28,6 +29,7 @@ export const routes: RouteObject[] = [
       { path: 'journal', element: <Journal /> },
       { path: 'review', element: <Review /> },
       { path: 'promote', element: <Promote /> },
+      { path: 'backtest', element: <Backtest /> },
       { path: 'health', element: <Health /> },
       { path: 'audit', element: <Audit /> },
       { path: 'settings', element: <Settings /> },
