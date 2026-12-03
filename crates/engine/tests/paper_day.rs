@@ -193,6 +193,8 @@ async fn the_first_check_books_ibkrs_balance_and_reports_the_account_reconciled(
     let mut w = World::new().await;
     assert!(w.engine.desk().ledger().entries().is_empty());
     assert_eq!(w.reconciled(), None);
+    // Before the first check with IBKR nothing may be spent.
+    assert_eq!(w.engine.desk().entry_cash(), Some(Decimal::ZERO));
     let rounds = w.turn(1_000).await;
     assert_eq!(whys(&rounds), vec![Why::Startup]);
     assert_eq!(rounds[0].outcome, Outcome::Ok, "{:?}", rounds[0]);

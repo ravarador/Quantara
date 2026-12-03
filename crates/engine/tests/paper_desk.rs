@@ -10,15 +10,20 @@
 mod standin;
 
 use chrono::TimeDelta;
+use domain::Paper;
 use domain::{IntentId, Purpose, Signal};
 use engine::desk::{Block, Booked, Note, OrderEventKind};
 use engine::reconciler::{Action, Outcome, Why};
+use engine::venue::Journal;
 use execution::ledger::ExitReason;
 use ibapi::orders::OrderStatusKind as K;
 use rust_decimal::Decimal;
-use standin::dec;
 use standin::desk::{World, aapl, at, d, enter};
+use standin::{Ibkr, dec};
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 #[tokio::test]
 async fn the_entry_goes_to_ibkr_as_a_bracket_and_its_commission_is_booked_when_it_comes() {
@@ -748,6 +753,137 @@ async fn a_runs_order_references_at_ibkr_are_never_those_of_another_run() {
     assert!(later > engine::desk::run_ids(at(-600)) + (1 << 62));
 }
 
+/// A journal that notes what it was given and how many orders IBKR held at that moment, or refuses.
+struct Notes {
+    ibkr: Arc<Ibkr>,
+    seen: Arc<Mutex<Vec<(String, usize)>>>,
+    refuse: bool,
+}
+
+impl Journal<Paper> for Notes {
+    fn commit<'a>(
+        &'a mut self,
+        rows: &'a [Booked<Paper>],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.refuse {
+                return Err("the database is away".to_string());
+            }
+            let at_ibkr = self.ibkr.with(|b| b.orders.len());
+            let mut seen = self.seen.lock().unwrap();
+            for r in rows {
+                let what = match r {
+                    Booked::Risk(r) => {
+                        format!("risk {}", if r.is_entry { "entry" } else { "exit" })
+                    }
+                    Booked::Intent(i) => format!(
+                        "intent {} {}",
+                        i.intent.spec.purpose().as_str(),
+                        if i.parent.is_some() { "child" } else { "alone" }
+                    ),
+                    Booked::Event(e) => format!("event {}", e.kind.db_name()),
+                };
+                seen.push((what, at_ibkr));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn every_order_is_written_down_with_its_risk_decision_before_ibkr_sees_it() {
+    let ibkr = Ibkr::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let notes = Notes {
+        ibkr: ibkr.clone(),
+        seen: seen.clone(),
+        refuse: false,
+    };
+    let mut w = World::on(
+        ibkr,
+        vec![
+            (0, enter("99", Some("102"))),
+            (3, Signal::Exit { reason: "scripted" }),
+        ],
+        |v| v.with_journal(notes),
+    )
+    .await;
+    w.minute("100").await;
+    assert_eq!(w.ibkr.with(|b| b.orders.len()), 3);
+    // The whole bracket in one go, while IBKR held nothing: each order with its risk decision, the children
+    // naming their entry.
+    let first: Vec<(String, usize)> = seen.lock().unwrap().clone();
+    let rows = |what: &str| first.iter().filter(|(w, _)| w == what).count();
+    assert!(first.iter().all(|(_, at_ibkr)| *at_ibkr == 0), "{first:?}");
+    assert_eq!(rows("risk entry"), 1, "{first:?}");
+    assert_eq!(rows("risk exit"), 2, "{first:?}");
+    assert_eq!(rows("intent ENTRY alone"), 1, "{first:?}");
+    assert_eq!(rows("intent TARGET child"), 1, "{first:?}");
+    assert_eq!(rows("intent STOP child"), 1, "{first:?}");
+    // Nothing is written down twice: a later order brings only what was booked since. IBKR loses the stop, and
+    // the check has the desk place it again, as a single order.
+    let [entry, _, stop] = w.bracket();
+    let qty = w.at_ibkr(entry).3;
+    w.fill(entry, qty, None).await;
+    w.unheard(|ibkr| ibkr.with(|b| b.end(stop)));
+    w.sync().await;
+    let before = seen.lock().unwrap().len();
+    w.check(Why::Periodic).await;
+    assert_eq!(w.ibkr.with(|b| b.orders.len()), 4);
+    let later: Vec<(String, usize)> = seen.lock().unwrap()[before..].to_vec();
+    let orders: Vec<&(String, usize)> = later
+        .iter()
+        .filter(|(w, _)| w.starts_with("intent") || w.starts_with("risk"))
+        .collect();
+    // The new stop and its decision, while IBKR held the three of the bracket and not yet the new one.
+    assert_eq!(
+        orders,
+        [
+            &("risk exit".to_string(), 3),
+            &("intent STOP alone".to_string(), 3)
+        ],
+        "{later:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_order_that_cant_be_written_down_is_not_sent() {
+    let ibkr = Ibkr::new();
+    let notes = Notes {
+        ibkr: ibkr.clone(),
+        seen: Arc::new(Mutex::new(Vec::new())),
+        refuse: true,
+    };
+    let mut w = World::on(ibkr, vec![(0, enter("99", Some("102")))], |v| {
+        v.with_journal(notes)
+    })
+    .await;
+    w.minute("100").await;
+    assert!(w.ibkr.with(|b| b.orders.is_empty()), "nothing reached IBKR");
+    assert_eq!(w.ibkr.with(|b| b.place_calls), 0);
+    assert!(w.desk.ledger().reserved_usd().is_zero());
+    assert!(w.desk.open_intents().is_empty());
+    // Each of the three has its history: asked for, then refused with the reason.
+    let refused: Vec<String> = w
+        .desk
+        .booked()
+        .iter()
+        .filter_map(|b| match b {
+            Booked::Event(e) if e.kind == OrderEventKind::Rejected => e.message.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused.len(), 3, "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|m| m.contains("couldn't be saved first") && m.contains("the database is away")),
+        "{refused:?}"
+    );
+    assert!(!w.notes.iter().any(|n| matches!(n, Note::Entered { .. })));
+    w.finish(0);
+}
+
 #[tokio::test]
 async fn an_entry_spends_no_more_than_the_cash_the_last_check_allowed() {
     let mut w = World::new(vec![
@@ -819,5 +955,154 @@ async fn what_the_desk_cant_do_for_a_check_comes_back_as_a_line_for_you() {
         "{failed:?}"
     );
     w.sync().await;
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn a_restart_takes_the_position_and_its_two_orders_back_and_places_none() {
+    let (w, _) = World::entered(Some("102"), vec![]).await;
+    let [_, target, stop] = w.bracket();
+    let (t, s) = (w.intent(target), w.intent(stop));
+    let calls = w.ibkr.with(|b| b.place_calls);
+    let books = w.books();
+    assert_eq!(books.open.len(), 2, "{:?}", books.open);
+    let mut w = w.restarted(vec![], books).await;
+    // IBKR still has the take-profit and the stop: nothing is sent again.
+    assert_eq!(w.ibkr.with(|b| b.place_calls), calls);
+    assert_eq!(w.ibkr.with(|b| b.orders.len()), 3);
+    let open: Vec<(String, bool)> = w
+        .desk
+        .open_intents()
+        .iter()
+        .map(|i| (i.intent_id.clone(), i.protective_stop))
+        .collect();
+    let mut want = vec![(t.to_string(), false), (s.to_string(), true)];
+    want.sort();
+    assert_eq!(open, want);
+    let held = w.desk.held();
+    assert_eq!(
+        (held[&aapl()].stop, held[&aapl()].target),
+        (d("99"), Some(d("102")))
+    );
+    // The first check with IBKR finds everything as the books have it.
+    let (round, failed) = w.check(Why::Startup).await;
+    assert_eq!(round.outcome, Outcome::Ok, "{round:?}");
+    assert_eq!(round.actions, vec![]);
+    assert_eq!(failed, Vec::<String>::new());
+    // The take-profit sells: the new run books it as the old one would have, and IBKR cancels the stop.
+    w.fill(target, 1e9, None).await;
+    w.sync().await;
+    assert_eq!(w.held(), Decimal::ZERO);
+    let trade = w.desk.ledger().trades().last().unwrap().clone();
+    assert_eq!(trade.closed.unwrap().reason, ExitReason::Target);
+    assert_eq!(w.at_ibkr(stop).4, K::Cancelled);
+    assert!(w.desk.open_intents().is_empty());
+    assert_eq!(w.ibkr.with(|b| b.place_calls), calls);
+    // The stop was the bracket's own child still: IBKR cancelled it, and the desk asked for no cancel.
+    assert!(w.ibkr.with(|b| b.cancel_calls.is_empty()));
+    // The venue was told the shares, so none of them is a baseline it never saw.
+    assert!(w.desk.baseline().is_empty());
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn a_stop_that_sold_while_the_service_was_down_is_booked_by_the_first_check() {
+    let (w, qty) = World::entered(Some("102"), vec![]).await;
+    let [_, target, stop] = w.bracket();
+    let books = w.books();
+    // The service is down: IBKR sells the stop, cancels the take-profit, and no one hears.
+    w.ibkr.with(|b| b.hearing = false);
+    w.ibkr
+        .fill_at(stop, 1e9, Some(98.9))
+        .expect("the stop sells");
+    let mut w = w.restarted(vec![], books).await;
+    w.ibkr.with(|b| b.hearing = true);
+    w.sync().await;
+    assert_eq!(w.held(), qty, "the books still hold the shares");
+    let (round, failed) = w.check(Why::Startup).await;
+    assert_eq!(failed, Vec::<String>::new(), "{round:?}");
+    assert!(
+        round
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::RecordFill { .. })),
+        "{:?}",
+        round.actions
+    );
+    assert_eq!(w.held(), Decimal::ZERO);
+    let closed = w.desk.ledger().trades().last().unwrap().closed.clone();
+    assert_eq!(closed.unwrap().reason, ExitReason::Stop);
+    assert_eq!(w.at_ibkr(target).4, K::Cancelled);
+    assert!(
+        w.desk.open_intents().is_empty(),
+        "{:?}",
+        w.desk.open_intents()
+    );
+    // Nothing more to do at the next check.
+    let (round, _) = w.check(Why::Periodic).await;
+    assert_eq!(round.actions, vec![]);
+    assert_eq!(round.outcome, Outcome::Ok, "{round:?}");
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn an_entry_working_at_a_restart_fills_into_the_position_it_was_sent_for() {
+    let mut w = World::new(vec![(0, enter("99", Some("102")))]).await;
+    w.minute("100").await;
+    let [entry, target, stop] = w.bracket();
+    let qty = w.at_ibkr(entry).3;
+    let books = w.books();
+    assert_eq!(books.open.len(), 3);
+    assert!(
+        books.kept["pending"].as_object().unwrap().len() == 1,
+        "{}",
+        books.kept
+    );
+    let mut w = w.restarted(vec![], books).await;
+    w.fill(entry, qty, None).await;
+    assert_eq!(w.held(), dec(qty));
+    // The position has the stop and target the entry was sent with, and its two orders are the bracket's own.
+    let held = w.desk.held();
+    assert_eq!(
+        (
+            held[&aapl()].stop,
+            held[&aapl()].target,
+            held[&aapl()].strategy
+        ),
+        (d("99"), Some(d("102")), "ORB")
+    );
+    assert_eq!(
+        w.ibkr.with(|b| b.orders.len()),
+        3,
+        "no order was placed again"
+    );
+    assert_eq!(w.at_ibkr(stop).3, qty);
+    assert_eq!(w.at_ibkr(target).3, qty);
+    let trade = w.desk.ledger().trades().last().unwrap().clone();
+    assert_eq!(trade.context.strategy.as_deref(), Some("ORB"));
+    let (round, failed) = w.check(Why::Startup).await;
+    assert_eq!(
+        (round.actions.clone(), failed),
+        (vec![], Vec::<String>::new()),
+        "{round:?}"
+    );
+    w.finish(0);
+}
+
+#[tokio::test]
+async fn a_position_whose_stop_the_books_dont_hold_gets_one_at_the_restart() {
+    let (w, qty) = World::entered(Some("102"), vec![]).await;
+    let [_, _, stop] = w.bracket();
+    let s = w.intent(stop);
+    let mut books = w.books();
+    // IBKR and the books both lost the stop: cancelled, and the cancel was saved.
+    w.ibkr.with(|b| b.end(stop));
+    books.open.retain(|o| o.intent.id != s);
+    let mut w = w.restarted(vec![], books).await;
+    w.sync().await;
+    let ids: Vec<i32> = w.ibkr.with(|b| b.orders.keys().copied().collect());
+    assert_eq!(ids.len(), 4, "a new stop");
+    let (kind, _, at, size, _) = w.at_ibkr(ids[3]);
+    assert_eq!((kind.as_str(), at, dec(size)), ("STP", Some(99.0), qty));
     w.finish(0);
 }
