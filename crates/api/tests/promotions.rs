@@ -539,7 +539,15 @@ async fn a_name_and_a_target_can_be_chosen() {
         a.json["problems"],
         json!(["Paper has more than one account: choose which one the bot goes to."])
     );
-    // A Virtual account is no target.
+    // A Virtual account is no target, and the check alone says so.
+    let c = w
+        .check(&format!("?from=virtual&toAccountId={}", Uuid::from_u128(V)))
+        .await;
+    assert_eq!(c.json["allowed"], false, "{}", c.text);
+    assert_eq!(
+        c.json["problems"],
+        json!(["That account isn't an active Paper account."])
+    );
     let a = w
         .promote(json!({ "from": "virtual", "pin": PIN, "toAccountId": Uuid::from_u128(V) }))
         .await;
@@ -807,4 +815,34 @@ async fn paper_to_live_reads_the_test_runs_the_entries_and_your_answers() {
     assert_eq!(a.json["allowed"], true);
     w.facts(|f| f.loss_halts.push("2026-11-24T16:00:00Z".parse().unwrap()));
     assert_eq!(failing(&w.check("?from=paper").await), ["L10"]);
+}
+
+#[tokio::test]
+async fn a_broken_audit_chain_blocks_and_a_suspended_account_is_no_target() {
+    let w = World::new().await;
+    // Something to break: the sign-in wrote the chain's first rows.
+    assert_eq!(item(&w.check("?from=virtual").await, "C1")["passed"], true);
+    w.b.tamper_audit(1);
+    let a = w.check("?from=virtual").await;
+    assert_eq!(a.json["allowed"], false, "{}", a.text);
+    assert_eq!(item(&a, "C1")["passed"], false, "{}", a.text);
+    let p = w.promote(json!({ "from": "virtual", "pin": PIN })).await;
+    assert_eq!(p.status, StatusCode::CONFLICT, "{}", p.text);
+    assert_eq!(w.written(), 0);
+
+    let w = World::new().await;
+    w.b.0
+        .lock()
+        .unwrap()
+        .accounts
+        .get_mut(&Uuid::from_u128(P))
+        .unwrap()
+        .status = "SUSPENDED".into();
+    let a = w.check("?from=virtual").await;
+    assert_eq!(a.json["allowed"], false, "{}", a.text);
+    assert_eq!(a.json["targets"], json!([]));
+    assert_eq!(
+        a.json["problems"],
+        json!(["There is no Paper account yet: run tradingctl account add-paper first."])
+    );
 }

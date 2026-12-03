@@ -2544,6 +2544,10 @@ INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson,
  (@bv, 'VIRTUAL', @i1, @s, N'{\"or_minutes\":5}', 'USER'), (@bv, 'VIRTUAL', @i2, @s, N'{\"or_minutes\":15}', 'DEFAULT');
 INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES (@bv, 'VIRTUAL', @i1, @s, N'{\"or_minutes\":10}', 'USER');
 INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES (@bv, 'VIRTUAL', @i3, NULL, NULL, 'USER');
+-- MSFT's newest assignment is the AI's. Its decision row isn't needed here, so the link's rule is off for this one row.
+ALTER TABLE trd.StrategyAssignment NOCHECK CONSTRAINT CK_Assignment_AiLink;
+INSERT trd.StrategyAssignment (BotId, Env, InstrumentId, StrategyId, ParamsJson, Source) VALUES (@bv, 'VIRTUAL', @i2, @s, N'{\"or_minutes\":20}', 'AI');
+ALTER TABLE trd.StrategyAssignment CHECK CONSTRAINT CK_Assignment_AiLink;
 INSERT trd.UniverseEntry (BotId, Env, InstrumentId, Scope, TradingDate, CanMonitor, CanTrade, RevokedUtc) VALUES
  (@bv, 'VIRTUAL', @i1, 'STANDING', NULL, 1, 1, NULL), (@bv, 'VIRTUAL', @i2, 'STANDING', NULL, 1, 0, NULL),
  (@bv, 'VIRTUAL', @i3, 'STANDING', NULL, 1, 1, '2026-11-15T00:00:00'), (@bv, 'VIRTUAL', @i3, 'DAY', '2026-11-12', 1, 1, NULL),
@@ -2743,6 +2747,31 @@ async fn a_promotions_evidence_and_its_record_as_the_service() {
     let e = promotion::write(&mut c, &wrong).await.unwrap_err();
     assert_eq!(e.code(), Some(promotion::NO_TARGET_ACCOUNT), "{e}");
     promotion::rollback(&mut c).await.unwrap();
+    // A suspended account is no target either.
+    for (status, refused) in [("SUSPENDED", true), ("ACTIVE", false)] {
+        admin
+            .simple_query(format!(
+                "UPDATE trd.Account SET Status = '{status}' WHERE Env = 'PAPER';"
+            ))
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap();
+        if refused {
+            promotion::begin(&mut c).await.unwrap();
+            let e = promotion::write(&mut c, &n).await.unwrap_err();
+            assert_eq!(e.code(), Some(promotion::NO_TARGET_ACCOUNT), "{e}");
+            promotion::rollback(&mut c).await.unwrap();
+            assert!(
+                promotion::accounts(&mut c, "PAPER")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|a| a.status == "SUSPENDED")
+            );
+        }
+    }
 
     promotion::begin(&mut c).await.unwrap();
     let w = promotion::write(&mut c, &n).await.unwrap();
@@ -2760,12 +2789,13 @@ async fn a_promotions_evidence_and_its_record_as_the_service() {
         ),
         (w.bot_id, "Paper bot", "CREATED", ap, Some(bv))
     );
-    // The assignments in force, with AAPL's latest parameters; the revoked entry and the past day stay behind.
+    // The assignments in force, with AAPL's latest parameters and the AI's choice for MSFT copied as yours; the
+    // revoked entry and the past day stay behind.
     assert_eq!(
         count(&mut c, "SELECT COUNT(*) FROM trd.vCurrentAssignment AS a JOIN trd.Bot AS b ON b.BotId = a.BotId
                        WHERE b.Env = 'PAPER' AND a.Env = 'PAPER'
                          AND ((a.InstrumentId = '00000000-0000-0000-0001-000000000001' AND a.ParamsJson = N'{\"or_minutes\":10}' AND a.Source = 'USER')
-                           OR (a.InstrumentId = '00000000-0000-0000-0001-000000000002' AND a.Source = 'DEFAULT')
+                           OR (a.InstrumentId = '00000000-0000-0000-0001-000000000002' AND a.ParamsJson = N'{\"or_minutes\":20}' AND a.Source = 'USER' AND a.AiDecisionId IS NULL)
                            OR (a.InstrumentId = '00000000-0000-0000-0001-000000000003' AND a.StrategyId IS NULL));").await,
         3
     );

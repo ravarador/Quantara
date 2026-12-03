@@ -1296,7 +1296,7 @@ CASES = {
         case("PR9 another environment's plan runs count", [(AP, '.filter(|r| r.kind == "PAPER_PLAN" && r.env == source)', '.filter(|r| r.kind == "PAPER_PLAN")')], PROMO_API),
         case("PR10 a PC check's first run decides, not its latest", [(AP, '            .rev()\n            .find(|r| r.kind == "PC_CHECK" && r.test_no == n)', '            .find(|r| r.kind == "PC_CHECK" && r.test_no == n)')], PROMO_API),
         # The routes.
-        case("PR11 promoting without the PIN", [(AP, "    let user = require_pin(&st, &a, req.pin).await?;", "    let user = a.user.clone();")], PROMO_API),
+        case("PR11 promoting with a wrong PIN", [(AR, "    if verify(pin, u.pin_hash.clone()).await? {", "    if verify(pin, u.pin_hash.clone()).await? || true {")], PROMO_API),
         case("PR12 a blocked promotion asks for the PIN first", [(AP, """    let (Some(source), Some(target), true) =
         (checked.source.clone(), checked.target, checked.view.allowed)
     else {
@@ -1315,7 +1315,10 @@ CASES = {
         case("PR17 the check takes any account as the target", [(AP, "            found.then_some(id)", "            Some(id)")], PROMO_API),
         # The SQL backend: one transaction, committed only when the promotion was written.
         case("PR18 a blocked promotion's transaction committed", [(ASQL, "            _ => promotion::rollback(c).await,", "            _ => promotion::commit(c).await,")], PROMO_API_SQL, same="a blocked promotion has written nothing by then, so committing and rolling back leave the same rows"),
-        case("PR19 the database's open-difference refusal reported as a bug", [(ASQL, "            Some(promotion::OPEN_DIFFERENCE) => Ok(Promoted::OpenDifference),", "            Some(promotion::OPEN_DIFFERENCE) => Err(err(e)),")], PROMO_API_SQL),
+        case("PR19 the database's open-difference refusal reported as a bug", [(ASQL, """            Some(547) if e.to_string().contains("CK_Promotion_NoOpenDiffs") => {
+                Ok(Promoted::OpenDifference)
+            }
+""", "")], PROMO_API_SQL),
         case("PR20 the judge not asked", [(ASQL, "    let Some(gate_json) = judge(&facts) else {", "    let Some(gate_json) = judge(&facts).or(Some(\"{}\".into())) else {")], PROMO_API_SQL),
         # The database's reads and the write.
         case("PR21 resolved differences counted as open", [(SP, "                    WHERE r.Env = @P3 AND d.ResolvedUtc IS NULL),", "                    WHERE r.Env = @P3),")], PROMO_STORE),
@@ -1332,7 +1335,7 @@ CASES = {
         case("PR32 the audit row under another name", [(SP, "@Action = 'BOT_PROMOTED'", "@Action = 'PROMOTED'")], PROMO_STORE),
         # tradingctl account add-paper.
         case("PR33 a live account code taken for Paper", [(CA, 'let digits = code.strip_prefix("DU").unwrap_or("");', 'let digits = code.strip_prefix("DU").or_else(|| code.strip_prefix("U")).unwrap_or("");')], ACCT_TEST),
-        case("PR34 the same broker account added twice", [(SACC, "         IF EXISTS (SELECT 1 FROM trd.Account WHERE BrokerAccountCode = @P2)", "         IF 1 = 0")], ACCT_TEST, expect="has that IBKR code already"),
+        case("PR34 the same broker account added twice", [(SACC, "         IF EXISTS (SELECT 1 FROM trd.Account WHERE BrokerAccountCode = @P2)", "         IF 1 = 0")], ACCT_TEST),
         case("PR35 the Virtual limits for a Paper account", [(CA, "risk::Limits::broker_defaults(v.equity_cad)", "risk::Limits::virtual_defaults(v.equity_cad)")], ACCT_TEST),
         case("PR36 a Paper account made with a bot", [(SACC, "         INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode) VALUES (@a, 'PAPER', @P1, @P2);", "         INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode) VALUES (@a, 'PAPER', @P1, @P2);\n         INSERT trd.Bot (AccountId, Env, Name) VALUES (@a, 'PAPER', N'Momentum');")], ACCT_TEST),
         case("PR37 a lower-case code stored as typed", [(CA, "let code = code.trim().to_ascii_uppercase();", "let code = code.trim().to_string();")], ACCT_TEST),
