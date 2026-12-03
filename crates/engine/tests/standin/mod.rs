@@ -30,6 +30,9 @@ use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use support::{PAPER_ACCOUNT, commission, exec_data, good_config, position, status};
+
+/// A live account's code: `U` and digits (Doc 8, 8.3).
+pub const LIVE_ACCOUNT: &str = "U4200001";
 use tokio::sync::mpsc;
 
 pub fn dec(f: f64) -> Decimal {
@@ -63,6 +66,11 @@ impl Held {
 
 #[derive(Default)]
 pub struct Book {
+    /// The IBKR account logged in, and the Gateway's port and Master API client id: the paper account's by
+    /// default, a live one's with [`Ibkr::live`].
+    pub account: String,
+    pub port: i32,
+    pub master: i32,
     pub orders: BTreeMap<i32, Held>,
     pub executions: Vec<ExecutionData>,
     pub commissions: Vec<CommissionReport>,
@@ -114,9 +122,23 @@ impl Ibkr {
                 link_up: true,
                 hearing: true,
                 usd: START_USD,
+                account: PAPER_ACCOUNT.to_string(),
+                port: 4002,
+                master: 11,
                 ..Book::default()
             }),
         })
+    }
+
+    /// The same, logged in to a live account on the live Gateway (Doc 8, 8.2).
+    pub fn live() -> Arc<Self> {
+        let i = Ibkr::new();
+        i.with(|b| {
+            b.account = LIVE_ACCOUNT.to_string();
+            b.port = 4001;
+            b.master = 21;
+        });
+        i
     }
 
     pub fn with<T>(&self, f: impl FnOnce(&mut Book) -> T) -> T {
@@ -161,7 +183,7 @@ impl Ibkr {
             let price = price.or(o.order.limit_price).or(o.order.aux_price).unwrap();
             let e = exec_data(
                 &exec_id,
-                PAPER_ACCOUNT,
+                &b.account,
                 &o.order.order_ref,
                 "AAPL",
                 if buy {
@@ -234,7 +256,7 @@ impl Ibkr {
             let rate = rate.or(o.order.limit_price).unwrap();
             let mut e = exec_data(
                 &exec_id,
-                PAPER_ACCOUNT,
+                &b.account,
                 &o.order.order_ref,
                 "USD",
                 ExecutionSide::Bought,
@@ -344,7 +366,7 @@ impl Book {
             order_type: "LMT".into(),
             total_quantity: shares,
             limit_price: Some(limit),
-            account: PAPER_ACCOUNT.to_string(),
+            account: self.account.clone(),
             transmit: true,
             ..Order::default()
         };
@@ -425,13 +447,13 @@ impl Gateway for Ibkr {
     async fn hello(&self) -> Hello {
         self.with(|b| Hello {
             server_version: 222,
-            accounts: vec![PAPER_ACCOUNT.to_string()],
+            accounts: vec![b.account.clone()],
             next_order_id: b.orders.keys().max().map_or(1, |m| m + 1),
         })
     }
 
     async fn config(&self) -> Result<Config, GatewayError> {
-        Ok(good_config(4002, 11))
+        self.with(|b| Ok(good_config(b.port, b.master)))
     }
 
     async fn place(
@@ -460,7 +482,7 @@ impl Gateway for Ibkr {
                     Ok(())
                 }
             };
-            if order.account != PAPER_ACCOUNT {
+            if order.account != b.account {
                 b.broken
                     .push(format!("order {order_id} for {}", order.account));
             }
@@ -613,8 +635,8 @@ impl Gateway for Ibkr {
         self.with(|b| {
             b.down()?;
             Ok(vec![
-                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "USD", &b.usd.to_string()),
-                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "CAD", &b.cad.to_string()),
+                support::ledger_row(&b.account, "CashBalance", "USD", &b.usd.to_string()),
+                support::ledger_row(&b.account, "CashBalance", "CAD", &b.cad.to_string()),
             ])
         })
     }
@@ -630,10 +652,10 @@ impl Gateway for Ibkr {
     async fn positions(&self) -> Result<Vec<Position>, GatewayError> {
         self.with(|b| {
             b.down()?;
-            let mut all = vec![position(PAPER_ACCOUNT, "AAPL", b.shares)];
+            let mut all = vec![position(&b.account, "AAPL", b.shares)];
             if b.fx_bought != 0.0 {
                 // IBKR shows what a conversion bought as a position in the pair.
-                let mut p = position(PAPER_ACCOUNT, "USD", b.fx_bought);
+                let mut p = position(&b.account, "USD", b.fx_bought);
                 p.contract = Contract::forex("USD", "CAD").build();
                 all.push(p);
             }

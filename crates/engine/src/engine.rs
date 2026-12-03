@@ -751,6 +751,31 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         self.desk.seed_history(s, daily, volumes);
     }
 
+    /// Live's arming (ENV-5), which the desk reads at every entry. A Live engine without it never enters.
+    pub fn set_arming(&mut self, arming: tokio::sync::watch::Receiver<ops::arming::Arming>) {
+        self.desk.set_arming(arming);
+    }
+
+    /// How many Live sessions are behind the account, for the first sessions' cap (Stage 5, B80). Said in the
+    /// audit chain when the cap holds.
+    pub fn set_sessions_behind(&mut self, sessions: u32, now: DateTime<Utc>) {
+        self.now = self.now.max(now);
+        let was = self.desk.first_sessions();
+        self.desk.set_first_sessions(sessions);
+        if self.desk.first_sessions() && !was {
+            let l = self.desk.limits_in_force();
+            let e = Event::new(Actor::System, "FIRST_SESSIONS_CAP")
+                .env(Self::HENV)
+                .details(&json!({
+                    "sessions_behind": sessions,
+                    "of": crate::desk::FIRST_SESSIONS,
+                    "max_open_positions": l.max_open_positions,
+                    "max_trades_per_day": l.max_trades_per_day,
+                }));
+            self.record(e);
+        }
+    }
+
     /// The limits in effect from now on: a change you made in Settings, once its time has come (Doc 7, 7.7). The
     /// change is in the audit chain, with what it was before.
     pub fn set_limits(&mut self, limits: Limits, now: DateTime<Utc>) {
@@ -2187,11 +2212,11 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 })
             })
             .collect();
-        let limits = &self.settings.limits;
+        let limits = self.desk.limits_in_force();
         prompt::user_message(&prompt::Facts {
             purpose: purpose.db_name(),
             now: self.now,
-            environment: "VIRTUAL",
+            environment: V::ENV.as_str(),
             max_positions: limits.max_open_positions,
             entries_left_today: limits
                 .max_trades_per_day
