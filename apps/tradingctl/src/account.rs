@@ -4,7 +4,7 @@
 //!
 //! Nothing else makes them: the dashboard and the API only read accounts. The Virtual account starts with the
 //! capital you give, in CAD, and Doc 7, 7.2's Virtual defaults, which you can change on the dashboard's Settings
-//! page. The Paper account takes IBKR's paper code (DU and digits) and the broker defaults, with the order cap
+//! page. The Paper account takes IBKR's paper code (DU, an optional letter, digits) and the broker defaults, with the order cap
 //! worked out from the equity you give; it gets no bot, because a Paper bot comes only from a promotion. The Live
 //! account is the same with IBKR's live code (U and digits) and the same limits, so Paper rehearsed them.
 
@@ -101,11 +101,16 @@ pub fn check_paper(name: &str, code: &str, equity: &str) -> Result<Paper> {
         bail!("the account name must be 1 to 100 characters, with no control characters");
     }
     let code = code.trim().to_ascii_uppercase();
-    let digits = code.strip_prefix("DU").unwrap_or("");
+    // DU, then at most one capital letter, then digits: DU1234567, or DUR406999 as newer paper accounts are
+    // numbered. The same rule as the IBKR adapter's (broker-ibkr's env.rs), which checks the Gateway's login.
+    let rest = code.strip_prefix("DU").unwrap_or("");
+    let digits = rest
+        .strip_prefix(|c: char| c.is_ascii_uppercase())
+        .unwrap_or(rest);
     if digits.is_empty() || code.len() > 16 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         bail!(
-            "--code must be IBKR's paper account code, DU and digits such as DU1234567, not {code:?}. A code \
-             that starts with U is a live account, and this command never adds one"
+            "--code must be IBKR's paper account code, DU and digits such as DU1234567 or DUR406999, not \
+             {code:?}. A code that starts with U is a live account, and this command never adds one"
         );
     }
     let cad = cad_amount("--equity", "100000", equity)?;
@@ -182,4 +187,32 @@ pub async fn add_live(c: &mut Client, v: &Paper, created_by: &str) -> Result<u12
     )
     .await?;
     Ok(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paper_codes_take_an_optional_letter_after_du() {
+        for good in ["DU1234567", "DUR406999", " dur406999 "] {
+            let p = check_paper("Paper", good, "100000").expect(good);
+            assert_eq!(p.broker_code, good.trim().to_ascii_uppercase());
+        }
+        for bad in [
+            "DU",
+            "DUR",
+            "DURR406999",
+            "DUR40699X",
+            "DU12a4",
+            "U1234567",
+            "DF1234567",
+            "DU12345678901234567",
+        ] {
+            let e = check_paper("Paper", bad, "100000")
+                .expect_err(bad)
+                .to_string();
+            assert!(e.contains("IBKR's paper account code"), "{bad}: {e}");
+        }
+    }
 }

@@ -211,7 +211,8 @@ pub fn mask_accounts(text: &str) -> String {
     let flush = |word: &mut String, out: &mut String| {
         let letters = word.chars().take_while(char::is_ascii_uppercase).count();
         let digits = word.len() - letters;
-        let is_code = (letters == 1 || letters == 2)
+        // U1234567, DU1234567, and DUR406999 as newer paper accounts are numbered.
+        let is_code = (1..=3).contains(&letters)
             && word.starts_with(['U', 'D', 'F'])
             && (5..=9).contains(&digits)
             && word[letters..].chars().all(|c| c.is_ascii_digit());
@@ -873,6 +874,11 @@ mod tests {
             "Gateway (Paper) logged in to DU****567, not U****321."
         );
         assert_eq!(mask_accounts("USD 15% DU12 AAPL"), "USD 15% DU12 AAPL");
+        // Newer paper accounts carry a letter after DU.
+        assert_eq!(
+            mask_accounts("logged in to DUR406999."),
+            "logged in to DUR****999."
+        );
     }
 
     #[test]

@@ -455,6 +455,33 @@ async fn add_paper_makes_the_account_and_its_limits_but_no_bot_once_per_code() {
             .len(),
         1
     );
+    // A newer paper account's code, with a letter after DU, is a second account, and the database takes it.
+    let lettered = tradingctl(&[
+        "account",
+        "add-paper",
+        "--code",
+        "DUR406999",
+        "--equity",
+        "100000",
+        "--name",
+        "Paper 2",
+        "--db",
+        &target,
+    ]);
+    let text = out(&lettered);
+    assert!(lettered.status.success(), "{text}");
+    assert!(
+        text.contains("Made the Paper account \"Paper 2\" for IBKR's DUR406999"),
+        "{text}"
+    );
+    let codes: Vec<_> = store::views::accounts(&mut c, "PAPER")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.broker_account_code)
+        .collect();
+    assert_eq!(codes.len(), 2);
+    assert!(codes.contains(&Some("DUR406999".into())), "{codes:?}");
     // The Virtual account is untouched by any of it.
     assert!(
         store::views::accounts(&mut c, "VIRTUAL")
