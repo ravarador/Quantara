@@ -13,14 +13,18 @@ mod standin;
 use chrono::{TimeZone, Utc};
 use domain::AccountId;
 use domain::{Currency, Paper};
+use engine::engine::Checked;
+use engine::reconciler::{Outcome, Round, Why};
 use rust_decimal::Decimal;
-use standin::Ibkr;
 use standin::desk::{Resume, World, aapl, at, d, enter, open_orders};
+use standin::{Ibkr, dec};
 use std::path::Path;
 use store::book::{Env, Step};
+use store::broker_order::{self, Before, SaveError, Session};
 use store::{Login, Settings};
 use tradingd::book::{Books, rebuild_broker};
 use tradingd::book::{SqlJournal, open_order};
+use tradingd::broker_log::{RunLog, order_id_saver, shadow_rows};
 
 const VERSION: &str = "tradingd test";
 
@@ -292,6 +296,8 @@ struct Db {
     /// The service's own connection: app_engine and nothing more.
     c: store::Client,
     pool: store::Pool,
+    /// How the service connects.
+    engine: Settings,
     account: u128,
     bot: u128,
 }
@@ -351,7 +357,8 @@ impl Db {
         let c = store::connect(&settings(&name, login.clone()))
             .await
             .unwrap();
-        let pool = store::pool(settings(&name, login), 2);
+        let engine = settings(&name, login);
+        let pool = store::pool(engine.clone(), 2);
 
         // The Paper account as `tradingctl account add-paper` makes it, and a bot as a promotion would.
         let limits = risk::Limits::broker_defaults(Decimal::from(140_000));
@@ -384,6 +391,7 @@ impl Db {
             admin,
             c,
             pool,
+            engine,
             account,
             bot,
         }
@@ -858,6 +866,403 @@ async fn an_order_written_down_whose_run_died_before_its_first_event_is_known_at
             .is_empty()
     );
     w.finish(1);
+    drop(w);
+    db.drop_it().await;
+}
+
+// ---- Beside the books: IBKR's order numbers, the checks and the simulator's rows (part 3c) -----------------------
+
+fn ibkr_session() -> Session {
+    Session {
+        env: Env::Paper,
+        account_code: standin::support::PAPER_ACCOUNT.into(),
+        client_id: 11,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn ibkrs_order_numbers_are_saved_before_the_orders_leave_and_a_start_goes_on_after_them() {
+    let mut db = Db::new().await;
+    let s = ibkr_session();
+    assert_eq!(
+        broker_order::before(&mut db.c, &s).await.unwrap(),
+        Before::default()
+    );
+    let saver = order_id_saver(db.engine.clone(), s.clone());
+    let j = journal(&db);
+    let mut w = World::on_with(
+        Ibkr::new(),
+        vec![(0, enter("99", Some("102")))],
+        |v| v.with_journal(j),
+        |o| o.save_order_id = saver,
+    )
+    .await;
+    w.minute("100").await;
+    let [entry, target, stop] = w.bracket();
+    let pairs: Vec<(u128, i32)> = [entry, target, stop]
+        .iter()
+        .map(|id| (w.intent(*id).as_u128(), *id))
+        .collect();
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CONCAT(LOWER(CAST(IntentId AS CHAR(36))), ' ', Env, ' ', BrokerAccountCode, ' ',
+                 CAST(ClientId AS VARCHAR(9)), ' ', CAST(BrokerOrderId AS VARCHAR(9)))
+             FROM trd.BrokerOrder ORDER BY Seq"
+        )
+        .await,
+        pairs
+            .iter()
+            .map(|(i, id)| format!("{} PAPER DU4200002 11 {id}", guid(*i)))
+            .collect::<Vec<_>>()
+    );
+    let before = broker_order::before(&mut db.c, &s).await.unwrap();
+    assert_eq!(
+        before,
+        Before {
+            last: Some(stop.max(target).max(entry)),
+            open: pairs.iter().map(|p| p.0).collect(),
+        }
+    );
+    // Another client id of the same account counts its own numbers.
+    let other = Session {
+        client_id: 12,
+        ..s.clone()
+    };
+    assert_eq!(
+        broker_order::before(&mut db.c, &other).await.unwrap().last,
+        None
+    );
+
+    // The same pair again, after an answer that was lost, changes nothing.
+    broker_order::save(&mut db.c, &s, pairs[0].0, pairs[0].1)
+        .await
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM trd.BrokerOrder"
+        )
+        .await,
+        ["3"]
+    );
+
+    // The entry fills and its step is saved: an ended order is no longer one that may still leave.
+    let mut books = Books::new(db.bot, at(-600), VERSION);
+    let qty = w.at_ibkr(entry).3;
+    w.fill(entry, qty, None).await;
+    let step = books.step_of(&w.desk, &[], w.desk.kept().to_string());
+    store::book::save_in(&mut db.c, Env::Paper, db.account, db.bot, &step)
+        .await
+        .unwrap();
+    let before = broker_order::before(&mut db.c, &s).await.unwrap();
+    assert_eq!(before.open, [pairs[1].0, pairs[2].0]);
+
+    // IBKR forgets its orders overnight and counts from 1 again. The start goes on after the saved numbers: the
+    // protection it puts back for the shares gets new ones.
+    let (mut resume, _) = read_back(&mut db, at(5)).await;
+    resume.open.clear();
+    let kept = w.ibkr.with(|b| {
+        let n = b.orders.len();
+        b.orders.clear();
+        n
+    });
+    assert_eq!(kept, 3);
+    let saver = order_id_saver(db.engine.clone(), s.clone());
+    let j = journal(&db);
+    let last = before.last;
+    let mut w = w
+        .restarted_with(
+            vec![],
+            resume,
+            |v| v.with_journal(j),
+            |o| {
+                o.save_order_id = saver;
+                o.last_saved_order_id = last;
+            },
+        )
+        .await;
+    w.sync().await;
+    let new: Vec<i32> = w.ibkr.with(|b| b.orders.keys().copied().collect());
+    assert_eq!(new.first(), Some(&(last.unwrap() + 1)), "{:?}", w.notes);
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CONCAT(CAST(COUNT(*) AS VARCHAR(9)), ' ', CAST(MAX(BrokerOrderId) AS VARCHAR(9)))
+             FROM trd.BrokerOrder"
+        )
+        .await,
+        [format!("{} {}", 3 + new.len(), new.last().unwrap())]
+    );
+    drop(w);
+    db.drop_it().await;
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn an_order_whose_number_cant_be_saved_is_not_sent() {
+    let db = Db::new().await;
+    // The writer's database is away.
+    let mut away = db.engine.clone();
+    away.database = format!("{}_gone", db.name);
+    let saver = order_id_saver(away, ibkr_session());
+    let j = journal(&db);
+    let mut w = World::on_with(
+        Ibkr::new(),
+        vec![(0, enter("99", Some("102")))],
+        |v| v.with_journal(j),
+        |o| o.save_order_id = saver,
+    )
+    .await;
+    w.minute("100").await;
+    assert_eq!(w.ibkr.with(|b| (b.orders.len(), b.place_calls)), (0, 0));
+    assert_eq!(w.held(), Decimal::ZERO);
+    assert!(
+        w.notes
+            .iter()
+            .any(|n| format!("{n:?}").contains("database")),
+        "{:?}",
+        w.notes
+    );
+
+    // The orders were written down and have no number. Each takes one number and keeps it, and no two share one.
+    let mut db = db;
+    let s = ibkr_session();
+    let ids: Vec<u128> = store::book::open_orders(&mut db.c, Env::Paper, db.account)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    broker_order::save(&mut db.c, &s, ids[0], 41).await.unwrap();
+    broker_order::save(&mut db.c, &s, ids[0], 41).await.unwrap();
+    assert!(matches!(
+        broker_order::save(&mut db.c, &s, ids[0], 42).await,
+        Err(SaveError::Taken)
+    ));
+    assert!(matches!(
+        broker_order::save(&mut db.c, &s, ids[1], 41).await,
+        Err(SaveError::Taken)
+    ));
+    // The same number under another client id is another number.
+    let other = Session {
+        client_id: 12,
+        ..s.clone()
+    };
+    broker_order::save(&mut db.c, &other, ids[1], 41)
+        .await
+        .unwrap();
+    // An intent that was never written down has no row to point at.
+    assert!(matches!(
+        broker_order::save(&mut db.c, &s, 77, 43).await,
+        Err(SaveError::Store(_))
+    ));
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CONCAT(CAST(ClientId AS VARCHAR(9)), ' ', CAST(BrokerOrderId AS VARCHAR(9)))
+             FROM trd.BrokerOrder ORDER BY Seq"
+        )
+        .await,
+        ["11 41", "12 41"]
+    );
+    drop(w);
+    db.drop_it().await;
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn every_check_is_saved_and_a_difference_once_until_it_is_resolved() {
+    let mut db = Db::new().await;
+    let j = journal(&db);
+    let mut w = World::on(Ibkr::new(), vec![], |v| v.with_journal(j)).await;
+    let started = Utc.with_ymd_and_hms(2026, 3, 2, 14, 0, 0).unwrap();
+    let open = store::recon::open_diffs(&mut db.c, db.account, "PAPER")
+        .await
+        .unwrap();
+    let mut log = RunLog::new(db.account, Env::Paper, started, &open);
+    let mut n = 0;
+    let mut checked = |round: Round| {
+        n += 1;
+        Checked { at: at(n), round }
+    };
+
+    // A clean check, then IBKR's cash is 1,000 USD short at two checks running: a difference.
+    let clean = checked(w.check(Why::Startup).await.0);
+    assert_eq!(clean.round.outcome, Outcome::Ok, "{clean:?}");
+    w.ibkr.with(|b| b.usd -= Decimal::from(1_000));
+    let first = checked(w.check(Why::Periodic).await.0);
+    let second = checked(w.check(Why::Periodic).await.0);
+    let third = checked(w.check(Why::Close).await.0);
+    assert_eq!(
+        (
+            second.round.differences.len(),
+            third.round.differences.len()
+        ),
+        (1, 1),
+        "{first:?} {second:?}"
+    );
+    let rows = log.rows(&[clean, first.clone(), second.clone(), third.clone()]);
+    for r in &rows {
+        store::recon::save_run(&mut db.c, r).await.unwrap();
+        // Saved again after a lost answer: nothing changes.
+        store::recon::save_run(&mut db.c, r).await.unwrap();
+    }
+    let runs = "SELECT CONCAT(TriggerType, ' ', Result, ' ', CAST(DiffCount AS VARCHAR(9)), ' ',
+                    CONVERT(VARCHAR(19), StartedUtc, 120))
+                FROM trd.ReconciliationRun ORDER BY StartedUtc";
+    let stamp = |m: i64| at(m).format("%Y-%m-%d %H:%M:%S").to_string();
+    let new_with_first = first.round.differences.len();
+    assert_eq!(
+        text(&mut db.admin, runs).await,
+        [
+            format!("STARTUP OK 0 {}", stamp(1)),
+            format!(
+                "PERIODIC {} {new_with_first} {}",
+                first.round.outcome.db_name(),
+                stamp(2)
+            ),
+            format!("PERIODIC MISMATCH {} {}", 1 - new_with_first, stamp(3)),
+            format!("EOD MISMATCH 0 {}", stamp(4)),
+        ]
+    );
+    let open = store::recon::open_diffs(&mut db.c, db.account, "PAPER")
+        .await
+        .unwrap();
+    let d = &second.round.differences[0];
+    assert_eq!(
+        open.iter()
+            .map(|o| (o.kind.as_str(), &o.symbol, &o.expected, &o.actual))
+            .collect::<Vec<_>>(),
+        [("CASH", &None, &d.expected, &d.actual)]
+    );
+
+    // A start after a stop reads what is open: the difference the next check finds again isn't written twice.
+    let mut log = RunLog::new(
+        db.account,
+        Env::Paper,
+        started + chrono::TimeDelta::hours(1),
+        &open,
+    );
+    let again = checked(w.check(Why::Startup).await.0);
+    assert_eq!(again.round.differences.len(), 1);
+    let rows = log.rows(std::slice::from_ref(&again));
+    assert!(rows[0].diffs.is_empty(), "{rows:?}");
+    store::recon::save_run(&mut db.c, &rows[0]).await.unwrap();
+
+    // You resolve it, and it is told so. If the next check still finds it, it is a new difference.
+    batch(
+        &mut db.admin,
+        "UPDATE trd.ReconciliationDiff SET Resolution = N'looked at it', ResolvedUtc = SYSUTCDATETIME();"
+            .into(),
+    )
+    .await;
+    let open = store::recon::open_diffs(&mut db.c, db.account, "PAPER")
+        .await
+        .unwrap();
+    assert!(open.is_empty());
+    log.seed(&open);
+    let after = checked(w.check(Why::Manual).await.0);
+    let rows = log.rows(std::slice::from_ref(&after));
+    assert_eq!(rows[0].diffs.len(), 1, "{rows:?}");
+    store::recon::save_run(&mut db.c, &rows[0]).await.unwrap();
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CONCAT(CAST(COUNT(*) AS VARCHAR(9)), ' ', CAST(COUNT(ResolvedUtc) AS VARCHAR(9)), ' ',
+                 CAST((SELECT COUNT(*) FROM trd.ReconciliationRun) AS VARCHAR(9)))
+             FROM trd.ReconciliationDiff"
+        )
+        .await,
+        ["2 1 6"]
+    );
+    drop(w);
+    db.drop_it().await;
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn the_simulators_rows_are_saved_beside_what_ibkr_did() {
+    let mut db = Db::new().await;
+    let (account, bot) = (db.account, db.bot);
+    let j = journal(&db);
+    let exit = domain::Signal::Exit { reason: "done" };
+    let mut w = World::on(
+        Ibkr::new(),
+        vec![(0, enter("99", Some("102"))), (2, exit)],
+        |v| v.with_journal(j),
+    )
+    .await;
+    let mut books = Books::new(bot, at(-600), VERSION);
+    w.minute("100").await;
+    let [entry, target, stop] = w.bracket();
+    let qty = w.at_ibkr(entry).3;
+    w.fill(entry, qty, None).await;
+    w.quote(d("99.99"), d("100.01"), 6).await;
+    let epoch = w.desk.epoch();
+    let due = w.desk.venue_mut().take_shadow();
+    assert_eq!(due.len(), 1);
+    let first = shadow_rows(Env::Paper, epoch, &due);
+    // The order's own rows are saved with its step, before the comparison row that points at it.
+    let step = books.step_of(&w.desk, &[], w.desk.kept().to_string());
+    store::book::save_in(&mut db.c, Env::Paper, account, bot, &step)
+        .await
+        .unwrap();
+    for r in &first {
+        store::shadow::save(&mut db.c, r).await.unwrap();
+        store::shadow::save(&mut db.c, r).await.unwrap();
+    }
+
+    w.minute("100").await;
+    w.minute("100.50").await;
+    w.quote(d("100.49"), d("100.51"), 1).await;
+    w.fill(target, w.at_ibkr(target).3, Some(100.0)).await;
+    let rest = shadow_rows(Env::Paper, epoch, &w.desk.venue_mut().take_all_shadow());
+    assert_eq!(rest.len(), 2);
+    for r in &rest {
+        store::shadow::save(&mut db.c, r).await.unwrap();
+    }
+
+    let read = store::shadow::compared(&mut db.c, "PAPER", at(-600), at(600))
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 3);
+    let of = |order: i32| {
+        let intent = w.intent(order).as_u128();
+        let saved = first
+            .iter()
+            .chain(&rest)
+            .find(|r| r.intent == intent)
+            .expect("a row for the order");
+        let read = read.iter().find(|r| r.intent == intent).expect("read back");
+        assert_eq!(
+            (&read.version, &read.predicted, &read.actual),
+            (&saved.version, &saved.predicted, &saved.actual)
+        );
+        assert_eq!(read.version, store::book::SIM_MODEL);
+        read.clone()
+    };
+    let bought = of(entry);
+    assert!(bought.buy);
+    let actual = bought.actual.expect("IBKR filled it");
+    assert_eq!((actual.qty, actual.avg_price), (dec(qty), d("100.06")));
+    // IBKR's fill came in the minute the order was sent, on the wall clock the desk's times count from.
+    assert_eq!(actual.first_fill_utc, at(1));
+    let (predicted, basis) = bought.predicted.expect("the simulator filled it");
+    assert_eq!((predicted.qty, basis.as_str()), (dec(qty), "Marketable"));
+    let sold = of(target);
+    assert_eq!(sold.actual.map(|a| a.avg_price), Some(d("100")));
+    assert_eq!(of(stop).actual, None);
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CONCAT(CAST(COUNT(*) AS VARCHAR(9)), ' ', MIN(Env), ' ', MAX(Env)) FROM trd.SimShadow"
+        )
+        .await,
+        ["3 PAPER PAPER"]
+    );
     drop(w);
     db.drop_it().await;
 }

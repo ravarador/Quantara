@@ -170,6 +170,17 @@ pub trait Venue: Send + 'static {
         self.actor_mut().resume_with(positions, open, applied);
     }
 
+    /// The shadow simulator's rows that are due, or every ended order's row at a shutdown. A venue with no
+    /// shadow has none.
+    fn take_shadow_rows(&mut self, _all: bool) -> Vec<Row> {
+        Vec::new()
+    }
+
+    /// What the venue couldn't do beside the orders themselves since the last call, one line each.
+    fn take_faults(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A broker: it holds an entry's take-profit and stop itself, as a bracket, changes a working order in
     /// place, says with a status of its own that it has an order, and reports a fill's commission afterwards
     /// (Doc 8). The simulator's venue is none: it takes single orders, and the desk links them.
@@ -413,6 +424,18 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
     ) {
         self.earlier.extend(open.iter().map(|(i, _)| i.id));
         self.actor.resume_with(positions, open, applied);
+    }
+
+    fn take_shadow_rows(&mut self, all: bool) -> Vec<Row> {
+        if all {
+            self.shadow.take_all()
+        } else {
+            self.shadow.take()
+        }
+    }
+
+    fn take_faults(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.shadow_faults)
     }
 
     async fn commit(&mut self, rows: &[Booked<E>]) -> Result<(), String> {
