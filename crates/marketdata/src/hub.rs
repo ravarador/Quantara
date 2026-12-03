@@ -441,7 +441,21 @@ impl Hub {
             .values()
             .filter(|st| !st.stale)
             .all(|st| st.bar_since_outage);
-        bars && self.gaps.range(o.first_gap..).next().is_none()
+        bars && self.outage_gaps(o) == 0
+    }
+
+    /// The outage's gaps still to backfill that hold the whole feed. A stock on allowed delayed prices doesn't wait
+    /// for its gaps, as [`Instrument::blocked`] says, so its gaps don't hold the feed either: IBKR's history runs
+    /// about 15 minutes behind without a subscription, and every outage would keep the feed Down that long.
+    fn outage_gaps(&self, o: Outage) -> usize {
+        self.gaps
+            .range(o.first_gap..)
+            .filter(|(_, g)| {
+                self.instruments
+                    .get(&g.symbol)
+                    .is_none_or(|st| !st.on_delayed)
+            })
+            .count()
     }
 
     /// The MarketData check: `Down` while nothing is subscribed or the whole feed is out or catching up; `Degraded`
@@ -455,7 +469,7 @@ impl Hub {
                 return Status::Down("every instrument is stale: no prices from IB Gateway".into());
             }
             Some(o) => {
-                let gaps = self.gaps.range(o.first_gap..).count();
+                let gaps = self.outage_gaps(o);
                 let waiting = self
                     .instruments
                     .values()
@@ -977,6 +991,57 @@ mod tests {
         );
         h.backfilled(keys[1], true, T0 + 184_000);
         assert_eq!(health(&h.on_clock(T0 + 185_000, true)), Status::Healthy);
+    }
+
+    #[test]
+    fn after_an_outage_on_allowed_delayed_prices_the_gaps_do_not_hold_the_feed() {
+        // What Ravni's PC saw on 3 Dec: prices back on delayed data, every stock with its first bar, and the feed
+        // held Down for "6 gaps to be backfilled", which IBKR's delayed history can't give for about 15 minutes.
+        let mut h = Hub::new(Settings {
+            allow_delayed: true,
+            ..Settings::default()
+        });
+        for s in ["AAPL", "MSFT"] {
+            h.subscribe(&sym(s), T0).unwrap();
+            h.on_event(quote(s, PriceLabel::Delayed), T0);
+        }
+        for s in ["AAPL", "MSFT"] {
+            h.on_event(
+                MarketEvent::Stale {
+                    symbol: sym(s),
+                    since: t0(),
+                },
+                T0 + 2_000,
+            );
+        }
+        assert!(matches!(
+            health(&h.on_clock(T0 + 3_000, true)),
+            Status::Down(_)
+        ));
+        let mut keys = Vec::new();
+        for s in ["AAPL", "MSFT"] {
+            h.on_event(quote(s, PriceLabel::Delayed), T0 + 60_000);
+            for o in h.on_event(gap(s, 0, 2), T0 + 120_000) {
+                if let Out::Backfill(b) = o {
+                    keys.push(b.key);
+                }
+            }
+            h.on_event(bar(s, 2, 60, PriceLabel::Delayed), T0 + 180_000);
+        }
+        assert_eq!(keys.len(), 2);
+        // Bars are back and both gaps still wait: the feed is up, on delayed prices, and nothing is blocked.
+        let s = health(&h.on_clock(T0 + 181_000, true));
+        assert!(
+            matches!(&s, Status::Degraded(m) if m.contains("DELAYED") && !m.contains("waiting for a backfill")),
+            "{s:?}"
+        );
+        assert!(!h.blocked(&sym("AAPL")));
+        // The backfills are still tried until they work.
+        assert_eq!(h.open_gaps(), 2);
+        for k in keys {
+            h.backfilled(k, true, T0 + 1_000_000);
+        }
+        assert_eq!(h.open_gaps(), 0);
     }
 
     #[test]
