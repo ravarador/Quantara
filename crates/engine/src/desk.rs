@@ -2336,6 +2336,27 @@ impl<V: Venue> Desk<V> {
         Ok(!self.ledger.entries().is_empty())
     }
 
+    /// The venue, for what only reads it or goes past the desk's own orders (the cash plan's conversion).
+    pub fn venue(&self) -> &V {
+        &self.venue
+    }
+
+    /// Books the cash plan's conversion once its order has ended (Doc 8, 8.10). Cash moved, so the next check
+    /// with the broker doesn't count a difference the conversion explains.
+    pub fn book_conversion(
+        &mut self,
+        c: execution::ledger::BrokerConversion,
+    ) -> Result<u64, LedgerError> {
+        let id = V::book_conversion(&mut self.ledger, c)?;
+        self.cash_moved = true;
+        Ok(id)
+    }
+
+    /// A conversion is on its way at the broker and not in the books yet: the two cash figures can't agree.
+    pub fn cash_in_flight(&mut self) {
+        self.cash_moved = true;
+    }
+
     /// A broker account's books take the broker's own USD balance: the gap is booked as one more BROKER_SYNC
     /// row. A Virtual account has no broker, so nothing is booked.
     pub fn sync_cash(&mut self, change_usd: Decimal) -> Result<(), LedgerError> {

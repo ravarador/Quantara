@@ -12,6 +12,9 @@ use rust_decimal::Decimal;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrokerCash {
     pub usd: Decimal,
+    /// CAD cash from the `$LEDGER:CAD` rows, for the cash plan's conversion (Doc 8, 8.10). `None` when IBKR
+    /// sent no CAD row.
+    pub cad: Option<Decimal>,
     /// When that row last arrived, in milliseconds. The adapter keeps the raw subscription,
     /// whose rows arrive on every change and periodically, so this stays fresh even when the
     /// figure doesn't change.
@@ -67,7 +70,11 @@ mod tests {
     const TEN_MIN: i64 = 600_000;
 
     fn ibkr(usd: &str, at_ms: i64) -> Option<BrokerCash> {
-        Some(BrokerCash { usd: d(usd), at_ms })
+        Some(BrokerCash {
+            usd: d(usd),
+            cad: None,
+            at_ms,
+        })
     }
 
     #[test]
