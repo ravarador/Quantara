@@ -909,6 +909,80 @@ mod tests {
     }
 
     #[test]
+    fn the_basis_is_the_rule_of_the_first_predicted_fill() {
+        let mut s = open();
+        let a = sym("AAPL");
+        // 800 shares at 100.00 against 500 displayed: 500 are taken at once, and the other 300 rest until a trade
+        // prints through the price.
+        s.submit(&intent(10, "AAPL", Purpose::Entry, "800", limit("100.00")))
+            .unwrap();
+        s.market(&a, Input::Clock { t: 400 }).unwrap();
+        s.market(&a, trade(500, "99.99", "300", "1000")).unwrap();
+        s.market(&a, Input::Clock { t: 1_000 }).unwrap();
+        s.ended(id(10));
+        let row = s.take_all().remove(0);
+        assert_eq!(
+            row.predicted,
+            Some(Seen {
+                first_fill_ms: 300,
+                qty: d("800"),
+                avg_price: d("100.00"),
+            })
+        );
+        assert_eq!(row.basis, Some(Basis::Marketable));
+    }
+
+    #[test]
+    fn once_an_entrys_row_is_taken_its_simulated_order_stops_working() {
+        assert_eq!(SETTLE_MS, 5_000);
+        let mut s = open();
+        let a = sym("AAPL");
+        // An entry resting below the market, with its bracket. IBKR cancels the entry at 1,000 ms and its
+        // children 4 seconds later.
+        s.bracket(
+            &intent(10, "AAPL", Purpose::Entry, "100", limit("99.50")),
+            &intent(11, "AAPL", Purpose::Target, "100", limit("101.00")),
+            &intent(
+                12,
+                "AAPL",
+                Purpose::Stop,
+                "100",
+                OrderType::Stop { stop: d("99.00") },
+            ),
+        )
+        .unwrap();
+        s.market(&a, Input::Clock { t: 1_000 }).unwrap();
+        s.ended(id(10));
+        s.market(&a, Input::Clock { t: 5_000 }).unwrap();
+        s.ended(id(11));
+        s.ended(id(12));
+        // 5 seconds after the entry's end its row is taken: nothing predicted, nothing filled.
+        s.market(&a, Input::Clock { t: 5_999 }).unwrap();
+        assert!(s.take().is_empty());
+        s.market(&a, Input::Clock { t: 6_000 }).unwrap();
+        let rows = s.take();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].intent, rows[0].predicted, rows[0].actual),
+            (id(10), None, None)
+        );
+        // Then the market falls through the entry's price and on through the stop's. Had the simulated entry
+        // kept working it would fill now, and its stop after it, with no real order behind either.
+        s.market(&a, quote(7_000, "99.40", "99.45", "500")).unwrap();
+        s.market(&a, trade(7_100, "98.90", "100", "2000")).unwrap();
+        s.market(&a, quote(7_200, "98.85", "98.90", "500")).unwrap();
+        s.market(&a, Input::Clock { t: 10_000 }).unwrap();
+        let rows = s.take();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.intent, r.predicted, r.actual))
+                .collect::<Vec<_>>(),
+            vec![(id(11), None, None), (id(12), None, None)]
+        );
+        assert_eq!(s.following(), 0);
+    }
+
+    #[test]
     fn the_names_the_table_keeps() {
         let all = [
             Basis::Marketable,
