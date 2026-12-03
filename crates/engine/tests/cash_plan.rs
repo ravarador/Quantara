@@ -464,6 +464,11 @@ async fn the_usd_counted_is_the_lower_of_the_books_and_ibkrs() {
     w.ibkr.with(|b| b.usd = d("1180"));
     w.sent().await;
     assert_eq!(w.fx()[0].1, 28_820.0);
+    // IBKR shows USD 20 more than the books: USD not booked yet is not counted, so the gap is from the books.
+    let mut w = World::morning_with("1200", "100000", "30000").await;
+    w.ibkr.with(|b| b.usd = d("1220"));
+    w.sent().await;
+    assert_eq!(w.fx()[0].1, 28_800.0);
 }
 
 #[tokio::test]
