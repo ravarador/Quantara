@@ -123,6 +123,9 @@ XOUT = "crates/execution/src/outbox.rs"
 XFLT = "crates/execution/src/fault.rs"
 PORTS = "crates/ports/src/lib.rs"
 XLED = "crates/execution/src/ledger.rs"
+IBORD = "crates/broker-ibkr/src/orders.rs"
+IBADP = "crates/broker-ibkr/src/adapter.rs"
+RZ_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "adapter"]
 LC_TEST = ["cargo", "test", "-q", "-p", "execution", "--lib", "ledger"]
 # The ledger's own tests: its unit tests, worked examples, the ledger property and the five synthetic days.
 XLED_TEST = EXEC_TEST + ["--lib", "--test", "ledger", "--test", "ledger_props", "--test", "ledger_days"]
@@ -1831,6 +1834,15 @@ CASES = {
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
     ],
     # A commission that arrives after its fill (the Paper desk stage, part 1).
+    "resize": [
+        case('RZ1 a buy can be resized', [(IBORD, '    if current.action != Action::Sell {\n        return Err(OrderError::NotASell);\n    }\n    let wire = shares(new_qty)?;', '    let wire = shares(new_qty)?;')], RZ_TEST),
+        case('RZ2 a child can be made larger', [(IBORD, '    if new_qty > old {\n        return Err(OrderError::QuantityUp', '    if false {\n        return Err(OrderError::QuantityUp')], RZ_TEST),
+        case('RZ3 the same size is refused', [(IBORD, '    if new_qty > old {\n        return Err(OrderError::QuantityUp', '    if new_qty >= old {\n        return Err(OrderError::QuantityUp')], RZ_TEST),
+        case('RZ4 the size is not changed', [(IBORD, '    o.total_quantity = wire;\n', '')], RZ_TEST),
+        case('RZ5 the resized order is held back', [(IBORD, '    o.total_quantity = wire;\n    o.transmit = true;', '    o.total_quantity = wire;\n    o.transmit = false;')], RZ_TEST),
+        case('RZ6 the adapter sends a resize as a new stop price', [(IBADP, 'self.change(intent, |o| orders::resize(o, new_qty)).await', 'self.change(intent, |o| orders::raise_stop(o, new_qty)).await')], RZ_TEST),
+        case('RZ7 a change is not remembered for the next one', [(IBADP, '        self.book\n            .lock()\n            .unwrap()\n            .standing\n            .insert(id, (contract, order));\n        Ok(())', '        let _ = (contract, order);\n        Ok(())')], RZ_TEST),
+    ],
     "late-commission": [
         case('LC1 a late commission counted twice', [(XLED, '        if self.executions[i].commission > Decimal::ZERO || commission.is_zero() {', '        if commission.is_zero() {')], LC_TEST),
         case('LC2 a zero commission writes a row', [(XLED, '        if self.executions[i].commission > Decimal::ZERO || commission.is_zero() {', '        if self.executions[i].commission > Decimal::ZERO {')], LC_TEST),
