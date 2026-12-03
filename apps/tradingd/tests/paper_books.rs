@@ -935,23 +935,10 @@ async fn ibkrs_order_numbers_are_saved_before_the_orders_leave_and_a_start_goes_
         None
     );
 
-    // The same pair again changes nothing. Another number for the intent, or the number for another intent, is
-    // refused, and so is an intent that was never written down.
+    // The same pair again, after an answer that was lost, changes nothing.
     broker_order::save(&mut db.c, &s, pairs[0].0, pairs[0].1)
         .await
         .unwrap();
-    assert!(matches!(
-        broker_order::save(&mut db.c, &s, pairs[0].0, 900).await,
-        Err(SaveError::Taken)
-    ));
-    assert!(matches!(
-        broker_order::save(&mut db.c, &s, pairs[1].0, pairs[0].1).await,
-        Err(SaveError::Taken)
-    ));
-    assert!(matches!(
-        broker_order::save(&mut db.c, &s, 77, 901).await,
-        Err(SaveError::Store(_))
-    ));
     assert_eq!(
         text(
             &mut db.admin,
@@ -1037,6 +1024,49 @@ async fn an_order_whose_number_cant_be_saved_is_not_sent() {
             .any(|n| format!("{n:?}").contains("database")),
         "{:?}",
         w.notes
+    );
+
+    // The orders were written down and have no number. Each takes one number and keeps it, and no two share one.
+    let mut db = db;
+    let s = ibkr_session();
+    let ids: Vec<u128> = store::book::open_orders(&mut db.c, Env::Paper, db.account)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    broker_order::save(&mut db.c, &s, ids[0], 41).await.unwrap();
+    broker_order::save(&mut db.c, &s, ids[0], 41).await.unwrap();
+    assert!(matches!(
+        broker_order::save(&mut db.c, &s, ids[0], 42).await,
+        Err(SaveError::Taken)
+    ));
+    assert!(matches!(
+        broker_order::save(&mut db.c, &s, ids[1], 41).await,
+        Err(SaveError::Taken)
+    ));
+    // The same number under another client id is another number.
+    let other = Session {
+        client_id: 12,
+        ..s.clone()
+    };
+    broker_order::save(&mut db.c, &other, ids[1], 41)
+        .await
+        .unwrap();
+    // An intent that was never written down has no row to point at.
+    assert!(matches!(
+        broker_order::save(&mut db.c, &s, 77, 43).await,
+        Err(SaveError::Store(_))
+    ));
+    assert_eq!(
+        text(
+            &mut db.admin,
+            "SELECT CONCAT(CAST(ClientId AS VARCHAR(9)), ' ', CAST(BrokerOrderId AS VARCHAR(9)))
+             FROM trd.BrokerOrder ORDER BY Seq"
+        )
+        .await,
+        ["11 41", "12 41"]
     );
     drop(w);
     db.drop_it().await;
