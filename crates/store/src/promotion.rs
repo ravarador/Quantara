@@ -82,7 +82,6 @@ pub struct Facts {
     /// version.
     pub counted_from: DateTime<Utc>,
     pub open_recon_diffs: i32,
-    pub open_critical_alerts: i32,
     /// Stocks whose position differs from the executions' net shares, plus executions with no cash row.
     pub ledger_mismatches: i32,
     /// `SERVERPROPERTY('Edition')`.
@@ -188,7 +187,6 @@ pub async fn facts(
                 (SELECT COUNT(*) FROM trd.ReconciliationDiff AS d
                     JOIN trd.ReconciliationRun AS r ON r.RunId = d.RunId
                     WHERE r.Env = @P3 AND d.ResolvedUtc IS NULL),
-                (SELECT COUNT(*) FROM ops.AlertLog WHERE Severity = 'CRITICAL' AND AcknowledgedUtc IS NULL),
                 (SELECT COUNT(*) FROM
                     (SELECT InstrumentId, Qty FROM trd.Position WHERE AccountId = @P2) AS p
                     FULL JOIN (SELECT InstrumentId, SUM(CASE Side WHEN 'BUY' THEN Qty ELSE -Qty END) AS Qty
@@ -209,11 +207,10 @@ pub async fn facts(
     let counted_from = time(&row, 0, "the bot's creation")?;
     let from = counted_from.naive_utc();
     let open_recon_diffs = int(&row, 1, "open differences")?;
-    let open_critical_alerts = int(&row, 2, "open Critical alerts")?;
-    let ledger_mismatches = int(&row, 3, "ledger mismatches")?;
-    let sql_edition = text(&row, 4, "the edition")?;
+    let ledger_mismatches = int(&row, 2, "ledger mismatches")?;
+    let sql_edition = text(&row, 3, "the edition")?;
     let drill_ok_utc = row
-        .get::<chrono::NaiveDateTime, _>(5)
+        .get::<chrono::NaiveDateTime, _>(4)
         .map(|t| DateTime::from_naive_utc_and_offset(t, Utc));
 
     let rows = c
@@ -347,7 +344,6 @@ pub async fn facts(
     Ok(Facts {
         counted_from,
         open_recon_diffs,
-        open_critical_alerts,
         ledger_mismatches,
         sql_edition,
         drill_ok_utc,
