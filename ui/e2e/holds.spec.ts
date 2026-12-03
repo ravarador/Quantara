@@ -4,6 +4,18 @@
 import { expect, test } from '@playwright/test'
 import { DASH, PIN, signIn, watchForErrors } from './helpers'
 
+// One server serves every browser in a run (check.ps1 runs Chrome, then Edge), so each test starts from the stand-in
+// days as seeded: Virtual held by the drawdown limit, Paper's bot waiting over the NVDA difference.
+const CONTROL = 'http://127.0.0.1:18760'
+
+async function resetDesks(): Promise<void> {
+  const r = await fetch(`${CONTROL}/desks/reset`, { method: 'POST' })
+  expect(r.status).toBe(204)
+}
+
+test.beforeEach(resetDesks)
+test.afterEach(resetDesks)
+
 test('Virtual’s drawdown hold is cleared from the overview with the PIN', async ({ page }) => {
   await signIn(page)
   const errors = watchForErrors(page)
