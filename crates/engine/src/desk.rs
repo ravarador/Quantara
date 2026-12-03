@@ -13,6 +13,8 @@
 //! and from the fourth try 1% below the bid.
 
 use crate::entry::Outcome;
+use crate::reconcile;
+use crate::reconciler::Action;
 use crate::runner::Step;
 use crate::venue::{SimVenue, Venue};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
@@ -79,6 +81,8 @@ pub enum Block {
     Stale,
     /// Its strategy panicked; clears at the next session, or when you clear it.
     Fault,
+    /// IBKR has an open order for it that the bot didn't place (Doc 8, 8.8). Clears only when you clear it.
+    ForeignOrder,
     /// It opened more than 30% from its last close with no corporate action recorded: it may be a split nobody
     /// entered (Doc 9, 9.7). Clears only when you confirm.
     Gap,
@@ -272,6 +276,12 @@ struct Order {
     ended: bool,
     /// The venue has said it has the order.
     acked: bool,
+    /// For a bracket's take-profit and stop: their entry.
+    parent: Option<IntentId>,
+    /// When the desk booked it.
+    saved: DateTime<Utc>,
+    /// A reconciliation found the broker never received it. It stays known, in case it turns up later.
+    never_sent: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -415,6 +425,11 @@ pub struct Desk<V: Venue = SimVenue> {
     /// The shares the account already held when this desk took it back at a start: the actor and the simulator
     /// of this run never saw them bought.
     baseline: BTreeMap<Symbol, Decimal>,
+    /// Stocks with a fill booked since the last reconciliation asked, and whether cash moved since.
+    filled_since: BTreeSet<Symbol>,
+    cash_moved: bool,
+    /// The most USD an entry may spend, where a broker's own cash figure sets one (CAP-4).
+    entry_cash: Option<Decimal>,
     /// From the run before: the session it had opened, the entries it made in it and the stocks they were in.
     /// The same session opened again carries on from them.
     resumed: Option<(NaiveDate, u32, BTreeSet<Symbol>)>,
@@ -521,6 +536,9 @@ impl<V: Venue> Desk<V> {
             notes: Vec::new(),
             pending_held: HashMap::new(),
             baseline: BTreeMap::new(),
+            filled_since: BTreeSet::new(),
+            cash_moved: false,
+            entry_cash: None,
             resumed: None,
         })
     }
@@ -685,6 +703,11 @@ impl<V: Venue> Desk<V> {
 
     pub fn account(&self) -> AccountId<V::Env> {
         self.account
+    }
+
+    /// The venue's own record of its fills, for the check against the ledger ([`Venue::fills`]).
+    pub async fn venue_fills(&self) -> Option<(BTreeMap<Symbol, Decimal>, Vec<String>)> {
+        self.venue.fills().await
     }
 
     /// Where the desk's orders go.
@@ -1147,11 +1170,14 @@ impl<V: Venue> Desk<V> {
                     .as_ref()
                     .is_some_and(|h| h.horizon == Horizon::MultiDay)
             }),
-            available_usd: self.ledger.available_usd(
-                Some(self.bot),
-                budget,
-                Some((self.fx_quote(), DEFAULT_FX_FEE_RATE)),
-            ),
+            available_usd: {
+                let own = self.ledger.available_usd(
+                    Some(self.bot),
+                    budget,
+                    Some((self.fx_quote(), DEFAULT_FX_FEE_RATE)),
+                );
+                self.entry_cash.map_or(own, |cap| own.min(cap))
+            },
             usd_cad: self.usd_cad,
         }
     }
@@ -1413,6 +1439,9 @@ impl<V: Venue> Desk<V> {
                 filled_value: Decimal::ZERO,
                 ended: false,
                 acked: false,
+                parent: None,
+                saved: self.now,
+                never_sent: false,
             },
         );
         self.order_event(id, OrderEventKind::SubmitRequested, None);
@@ -1537,6 +1566,11 @@ impl<V: Venue> Desk<V> {
             self.ignore(s, format!("ENTRY refused: {why}"));
             return false;
         }
+        for child in [target_id, stop_id] {
+            if let Some(o) = self.orders.get_mut(&child) {
+                o.parent = Some(entry);
+            }
+        }
         let st = self.stocks.get_mut(s).expect("known");
         let leg = |intent, price| {
             Some(Leg {
@@ -1592,17 +1626,22 @@ impl<V: Venue> Desk<V> {
             let mut any = false;
             while let Ok(e) = self.events.try_recv() {
                 any = true;
-                self.venue.actor_mut().on_event(e.clone()).await;
-                match e {
-                    BrokerEvent::Fill(x) => self.on_fill(x).await,
-                    BrokerEvent::Status { intent, status } => self.on_status(intent, status).await,
-                    // The simulator charges its costs with the fill; a broker reports them after it.
-                    BrokerEvent::Commission(c) => self.on_commission(c),
-                }
+                self.take(e).await;
             }
             if !any {
                 break;
             }
+        }
+    }
+
+    /// One thing the venue said: the account's actor hears it first, then the desk acts on it.
+    async fn take(&mut self, e: BrokerEvent) {
+        self.venue.actor_mut().on_event(e.clone()).await;
+        match e {
+            BrokerEvent::Fill(x) => self.on_fill(x).await,
+            BrokerEvent::Status { intent, status } => self.on_status(intent, status).await,
+            // The simulator charges its costs with the fill; a broker reports them after it.
+            BrokerEvent::Commission(c) => self.on_commission(c),
         }
     }
 
@@ -1677,6 +1716,8 @@ impl<V: Venue> Desk<V> {
         };
         match self.ledger.record_fill(fill) {
             Ok(true) => {
+                self.filled_since.insert(o.symbol.clone());
+                self.cash_moved = true;
                 let at_ms = self.fed_ms.max(self.ms(self.now));
                 self.venue.filled(x.intent, at_ms, x.qty, x.price);
             }
@@ -1986,6 +2027,288 @@ impl<V: Venue> Desk<V> {
                 no_walk: false,
             });
             self.next_exit(s).await;
+        }
+    }
+
+    // ------------------------------------------------------------------ the reconciliation's side (Doc 8, 8.8)
+
+    /// Where the venue's link stands ([`Venue::standing`]).
+    pub fn venue_standing(&self) -> Option<crate::venue::Standing> {
+        self.venue.standing()
+    }
+
+    /// Reads the venue for one reconciliation ([`Venue::look`]).
+    pub async fn venue_look(&self) -> Option<crate::venue::Look> {
+        self.venue.look().await
+    }
+
+    /// The stocks with a fill booked since this was last asked, and whether cash moved since: a check doesn't
+    /// count a difference a fill in between explains.
+    pub fn take_moved(&mut self) -> (BTreeSet<Symbol>, bool) {
+        (
+            std::mem::take(&mut self.filled_since),
+            std::mem::take(&mut self.cash_moved),
+        )
+    }
+
+    /// The most USD an entry may spend from now on, as the last reconciliation found it: the lower of the ledger
+    /// and the broker's own figure, or nothing while the broker's figure is missing or old (CAP-4; Doc 7, R20).
+    pub fn set_entry_cash(&mut self, usd: Option<Decimal>) {
+        self.entry_cash = usd;
+    }
+
+    /// The cap [`set_entry_cash`](Self::set_entry_cash) holds, or `None` before any reconciliation set one.
+    pub fn entry_cash(&self) -> Option<Decimal> {
+        self.entry_cash
+    }
+
+    /// A broker account whose books hold no cash yet starts from the broker's own USD balance. True if the
+    /// balance was booked now.
+    pub fn open_cash(&mut self, usd: Decimal) -> Result<bool, LedgerError> {
+        if !self.ledger.entries().is_empty() {
+            return Ok(false);
+        }
+        V::opening_cash(&mut self.ledger, usd, self.now)?;
+        Ok(!self.ledger.entries().is_empty())
+    }
+
+    /// The orders the desk has open, as the reconciliation's rules take them: not yet confirmed by the venue,
+    /// working, or found never sent by an earlier check. In order of their ids.
+    pub fn open_intents(&self) -> Vec<reconcile::Intent> {
+        let mut ids: Vec<&IntentId> = self
+            .orders
+            .iter()
+            .filter(|(_, o)| !o.ended || o.never_sent)
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .map(|id| {
+                let o = &self.orders[id];
+                reconcile::Intent {
+                    intent_id: id.to_string(),
+                    symbol: o.symbol.as_str().to_string(),
+                    side: match o.purpose.side() {
+                        Side::Buy => reconcile::Side::Buy,
+                        Side::Sell => reconcile::Side::Sell,
+                    },
+                    qty: o.qty,
+                    state: if o.never_sent {
+                        reconcile::Saved::NeverSent
+                    } else if o.acked {
+                        reconcile::Saved::Working
+                    } else {
+                        reconcile::Saved::Unconfirmed
+                    },
+                    protective_stop: o.purpose == Purpose::Stop,
+                    parent: o.parent.map(|p| p.to_string()),
+                    saved_ms: o.saved.timestamp_millis(),
+                }
+            })
+            .collect()
+    }
+
+    /// The ledger's executions and positions, as the reconciliation's rules take them. `yours` are shares you
+    /// hold yourself in the account and marked as yours.
+    pub fn reconcile_ledger(&self, yours: &BTreeMap<Symbol, Decimal>) -> reconcile::Ledger {
+        reconcile::Ledger {
+            executions: self
+                .ledger
+                .executions()
+                .iter()
+                .map(|f| {
+                    let signed = if f.side == Side::Buy { f.qty } else { -f.qty };
+                    (f.exec_id.clone(), (f.symbol.as_str().to_string(), signed))
+                })
+                .collect(),
+            positions: self
+                .ledger
+                .positions()
+                .iter()
+                .map(|(s, p)| (s.as_str().to_string(), p.qty))
+                .collect(),
+            yours: yours
+                .iter()
+                .map(|(s, q)| (s.as_str().to_string(), *q))
+                .collect(),
+        }
+    }
+
+    /// Carries out one thing a reconciliation asks of the desk ([`Action`]). `fills` are the day's executions as
+    /// the broker lists them, for a fill the desk never heard of. An `Err` is something the desk couldn't do,
+    /// for you to be told.
+    pub async fn apply(
+        &mut self,
+        action: &Action,
+        fills: &[ports::Execution],
+        cx: &Context,
+    ) -> Result<(), String> {
+        self.now = cx.now;
+        let intent_of = |text: &str| {
+            IntentId::parse(text).map_err(|_| format!("{text} is not one of the desk's order ids"))
+        };
+        let symbol_of =
+            |text: &str| Symbol::new(text).map_err(|e| format!("{text} is not a stock: {e:?}"));
+        match action {
+            Action::RecordFill { exec_id } => {
+                let x = fills
+                    .iter()
+                    .find(|x| &x.exec_id == exec_id)
+                    .ok_or_else(|| format!("IBKR no longer lists the fill {exec_id}"))?;
+                if !self.orders.contains_key(&x.intent) {
+                    return Err(format!(
+                        "the fill {exec_id} is for an order the desk doesn't know ({})",
+                        x.intent
+                    ));
+                }
+                self.take(BrokerEvent::Fill(x.clone())).await;
+            }
+            Action::ReplaceFill { old, new } => {
+                return Err(format!(
+                    "IBKR corrected the fill {old} to {new}. The ledger keeps the first one: a correction isn't \
+                     booked yet"
+                ));
+            }
+            Action::MarkNeverSent { intent } => {
+                let id = intent_of(intent)?;
+                let o = self
+                    .orders
+                    .get_mut(&id)
+                    .ok_or_else(|| format!("the desk doesn't know the order {id}"))?;
+                o.never_sent = true;
+                self.order_event(
+                    id,
+                    OrderEventKind::Rejected,
+                    Some("IBKR never received it. It is not sent again.".into()),
+                );
+                // What follows is what follows a cancel: an entry's money is released, a leg's place is free.
+                self.on_status(id, BrokerStatus::Cancelled).await;
+            }
+            Action::Confirm { intent } => self.ack(intent_of(intent)?),
+            Action::Settle { intent, verdict } => {
+                let id = intent_of(intent)?;
+                let status = match verdict {
+                    reconcile::Verdict::Filled { .. } => BrokerStatus::Filled,
+                    _ => BrokerStatus::Cancelled,
+                };
+                self.take(BrokerEvent::Status { intent: id, status }).await;
+            }
+            Action::CancelLate { intent } => {
+                let id = intent_of(intent)?;
+                self.venue.cancel(id).await.map_err(|e| e.to_string())?;
+            }
+            Action::Adopt { intent } => {
+                let id = intent_of(intent)?;
+                let o = self
+                    .orders
+                    .get_mut(&id)
+                    .ok_or_else(|| format!("the desk doesn't know the order {id}"))?;
+                o.never_sent = false;
+                o.ended = false;
+                o.acked = true;
+            }
+            Action::PlaceStop { symbol } => self.cover(&symbol_of(symbol)?).await,
+            Action::CutStop { symbol } => {
+                let s = symbol_of(symbol)?;
+                let left = self.ledger.position(&s).map_or(Decimal::ZERO, |p| p.qty);
+                if left.is_zero() {
+                    let legs: Vec<IntentId> = self
+                        .stocks
+                        .get(&s)
+                        .into_iter()
+                        .flat_map(|st| [st.stop, st.target])
+                        .flatten()
+                        .map(|l| l.intent)
+                        .collect();
+                    for id in legs {
+                        self.cancel(id).await;
+                    }
+                } else if self.stocks.contains_key(&s) {
+                    self.resize(&s, left, None).await;
+                }
+            }
+            Action::BlockStock { symbol, .. } => {
+                self.block(&symbol_of(symbol)?, Block::ForeignOrder);
+            }
+        }
+        self.settle().await;
+        Ok(())
+    }
+
+    /// Carries out everything one reconciliation asks, missed fills first, so an order is settled with its fills
+    /// in the books. `commissions` are the day's, as the broker lists them: each one for a fill in the books is
+    /// booked, once. Returns what couldn't be done, one line each.
+    pub async fn apply_all(
+        &mut self,
+        actions: &[Action],
+        fills: &[ports::Execution],
+        commissions: &[ports::Commission],
+        cx: &Context,
+    ) -> Vec<String> {
+        let mut failed = Vec::new();
+        let is_fill = |a: &&Action| matches!(a, Action::RecordFill { .. });
+        let first = actions.iter().filter(is_fill);
+        let then = actions.iter().filter(|a| !is_fill(a));
+        for (n, action) in first.chain(then).enumerate() {
+            if n == actions.iter().filter(is_fill).count() {
+                self.book_commissions(commissions);
+            }
+            if let Err(e) = self.apply(action, fills, cx).await {
+                failed.push(e);
+            }
+        }
+        self.book_commissions(commissions);
+        failed
+    }
+
+    fn book_commissions(&mut self, commissions: &[ports::Commission]) {
+        let known: BTreeSet<&str> = self
+            .ledger
+            .executions()
+            .iter()
+            .filter(|f| f.commission.is_zero())
+            .map(|f| f.exec_id.as_str())
+            .collect();
+        let due: Vec<ports::Commission> = commissions
+            .iter()
+            .filter(|c| known.contains(c.exec_id.as_str()))
+            .cloned()
+            .collect();
+        for c in due {
+            self.on_commission(c);
+        }
+    }
+
+    /// Makes the stock's stop cover every share held: placed if there is none, and placed again for all of them
+    /// if it is for fewer.
+    async fn cover(&mut self, s: &Symbol) {
+        let Some(qty) = self.ledger.position(s).map(|p| p.qty) else {
+            return;
+        };
+        let Some(st) = self.stocks.get_mut(s) else {
+            return;
+        };
+        let Some(stop) = st.held.as_ref().map(|h| h.stop) else {
+            return;
+        };
+        if st.exit.is_some() {
+            return;
+        }
+        match &mut st.stop {
+            None => {
+                if self.place_leg(s, Purpose::Stop, qty, stop).await {
+                    self.notes.push(Note::StopPlacedAgain {
+                        symbol: s.clone(),
+                        stop,
+                    });
+                }
+            }
+            Some(leg) if leg.qty < qty && leg.replace.is_none() => {
+                leg.replace = Some((qty, leg.price));
+                let id = leg.intent;
+                self.cancel(id).await;
+            }
+            Some(_) => {}
         }
     }
 

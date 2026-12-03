@@ -3,7 +3,11 @@
 //! The desk is the same for every environment. What differs between them is here: who fills the orders, what a
 //! fill costs and when that is known, and how the money for an entry is set aside.
 
+use crate::reconciler::Seen;
 use crate::shadow::{Row, Shadow};
+use broker_ibkr::adapter::IbkrAdapter;
+use broker_ibkr::env::IbkrEnv;
+use broker_ibkr::gateway::Gateway;
 use chrono::{DateTime, Utc};
 use domain::{AccountId, BrokerEnv, Env, EnvKind, IntentId, OrderIntent, Side, Symbol, Virtual};
 use execution::ledger::{Budget, DEFAULT_FX_FEE_RATE, FxQuote, Ledger, LedgerError, Reservation};
@@ -12,9 +16,58 @@ use ports::{AdapterError, BracketAdapter, BrokerEvent, ExecutionAdapter};
 use rust_decimal::{Decimal, RoundingStrategy};
 use sim::costs::{Fixed, RegFees, Segment, reg_fees};
 use sim::engine::{Input, Ms, Params};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Where a broker's link stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    /// The link to the broker is up and its connection check passed: orders can go and it can be read.
+    pub link_up: bool,
+    /// The adapter's count of events that made the order state uncertain.
+    pub reconcile_requests: u64,
+}
+
+/// What one reconciliation reads from the broker: its orders, fills, positions and cash, and the day's fills
+/// and commissions in full, for a fill the desk never heard of.
+#[derive(Debug, Clone)]
+pub struct Look {
+    pub seen: Seen,
+    pub fills: Vec<ports::Execution>,
+    pub commissions: Vec<ports::Commission>,
+}
+
+/// A broker a desk can trade through and be reconciled with.
+pub trait Broker<E: BrokerEnv>: BracketAdapter<E> {
+    fn look(&self) -> impl Future<Output = Look> + Send;
+    fn standing(&self) -> Standing;
+}
+
+impl<E: IbkrEnv, G: Gateway> Broker<E> for Arc<IbkrAdapter<E, G>> {
+    async fn look(&self) -> Look {
+        let seen = crate::reconciler::look(self).await;
+        let fills = ExecutionAdapter::executions(&**self)
+            .await
+            .unwrap_or_default();
+        let commissions = self.commissions().await.unwrap_or_default();
+        Look {
+            seen,
+            fills,
+            commissions,
+        }
+    }
+
+    fn standing(&self) -> Standing {
+        let health = self.health();
+        let h = health.borrow();
+        Standing {
+            link_up: h.exits_allowed(),
+            reconcile_requests: h.reconcile_requests,
+        }
+    }
+}
 
 pub trait Venue: Send + 'static {
     type Env: EnvKind;
@@ -45,6 +98,34 @@ pub trait Venue: Send + 'static {
         fx: FxQuote,
         now: DateTime<Utc>,
     ) -> Result<(), LedgerError>;
+
+    /// What the venue's own record of fills comes to, shares bought less shares sold by stock, and a line for each
+    /// fill of an order it was never sent. `None` where the venue keeps no record of its own.
+    fn fills(
+        &self,
+    ) -> impl Future<Output = Option<(BTreeMap<Symbol, Decimal>, Vec<String>)>> + Send {
+        async { None }
+    }
+
+    /// Where the venue's link stands, for the reconciliation's timetable. `None` where nothing is reconciled with
+    /// a broker.
+    fn standing(&self) -> Option<Standing> {
+        None
+    }
+
+    /// Reads the broker for one reconciliation.
+    fn look(&self) -> impl Future<Output = Option<Look>> + Send {
+        async { None }
+    }
+
+    /// A broker account's first cash, taken from the broker's own balance when its books hold none yet.
+    fn opening_cash(
+        _ledger: &mut Ledger<Self::Env>,
+        _usd: Decimal,
+        _at: DateTime<Utc>,
+    ) -> Result<(), LedgerError> {
+        Ok(())
+    }
 
     /// One order, through the account's actor.
     fn place(
@@ -167,6 +248,29 @@ impl Venue for SimVenue {
             .map_err(|e| format!("the simulator refused market data: {e}"))
     }
 
+    async fn fills(&self) -> Option<(BTreeMap<Symbol, Decimal>, Vec<String>)> {
+        let sent: HashMap<IntentId, (Symbol, Side)> = self
+            .actor
+            .adapter()
+            .sent()
+            .iter()
+            .map(|i| (i.id, (i.symbol.clone(), i.spec.side())))
+            .collect();
+        let mut held: BTreeMap<Symbol, Decimal> = BTreeMap::new();
+        let mut unknown = Vec::new();
+        for x in ExecutionAdapter::executions(self.actor.adapter())
+            .await
+            .unwrap_or_default()
+        {
+            match sent.get(&x.intent) {
+                Some((s, Side::Buy)) => *held.entry(s.clone()).or_default() += x.qty,
+                Some((s, Side::Sell)) => *held.entry(s.clone()).or_default() -= x.qty,
+                None => unknown.push(format!("a fill for an order nobody sent: {}", x.exec_id)),
+            }
+        }
+        Some((held, unknown))
+    }
+
     fn cost(&mut self, intent: IntentId, side: Side, qty: Decimal, price: Decimal) -> Decimal {
         let seg = self.segments.entry(intent).or_default();
         let sim_side = match side {
@@ -198,13 +302,13 @@ impl Venue for SimVenue {
 /// Every order that goes to the broker also goes to the account's shadow simulator, with the market the desk
 /// sees and each fill the broker reports (Doc 9, 9.10). The shadow decides nothing: what it refuses is kept in
 /// [`BrokerVenue::take_shadow_faults`] and trading goes on.
-pub struct BrokerVenue<E: BrokerEnv, A: BracketAdapter<E>> {
+pub struct BrokerVenue<E: BrokerEnv, A: Broker<E>> {
     actor: AccountActor<E, A>,
     shadow: Shadow<E>,
     shadow_faults: Vec<String>,
 }
 
-impl<E: BrokerEnv, A: BracketAdapter<E>> BrokerVenue<E, A> {
+impl<E: BrokerEnv, A: Broker<E>> BrokerVenue<E, A> {
     /// `adapter` reports its fills, statuses and commissions on the channel the desk reads.
     pub fn new(account: AccountId<E>, adapter: A) -> Self {
         Self::with_shadow(account, adapter, Params::default())
@@ -241,7 +345,7 @@ impl<E: BrokerEnv, A: BracketAdapter<E>> BrokerVenue<E, A> {
     }
 }
 
-impl<E: BrokerEnv, A: BracketAdapter<E>> Venue for BrokerVenue<E, A> {
+impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
     type Env = E;
     type Adapter = A;
     const ENV: Env = E::ENV;
@@ -253,6 +357,27 @@ impl<E: BrokerEnv, A: BracketAdapter<E>> Venue for BrokerVenue<E, A> {
 
     fn actor_mut(&mut self) -> &mut AccountActor<E, A> {
         &mut self.actor
+    }
+
+    fn standing(&self) -> Option<Standing> {
+        Some(self.actor.adapter().standing())
+    }
+
+    async fn look(&self) -> Option<Look> {
+        Some(self.actor.adapter().look().await)
+    }
+
+    fn opening_cash(
+        ledger: &mut Ledger<E>,
+        usd: Decimal,
+        at: DateTime<Utc>,
+    ) -> Result<(), LedgerError> {
+        ledger.broker_sync(
+            domain::Currency::Usd,
+            usd,
+            "IBKR's USD balance when the account's books were opened",
+            at,
+        )
     }
 
     async fn market(&mut self, symbol: &Symbol, input: Input) -> Result<(), String> {

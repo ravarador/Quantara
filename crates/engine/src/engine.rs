@@ -14,12 +14,14 @@ use crate::bot::{Bot, Command, State, Trigger};
 use crate::desk::{Context, Desk, Held, Note};
 use crate::monitor::{Monitor, check_name, why_text};
 use crate::prompt;
+use crate::reconciler::{Books, Facts, Outcome, Reconciler, Round, Timetable, Why};
 use crate::runner;
 use crate::schedule::{DayEvent, DaySchedule, Due};
 use crate::snapshot::{self, Snapshot};
 use crate::universe::{
     ActionKind, Approval, CorporateAction, looks_like_missed_split, watched_and_traded,
 };
+use crate::venue::{SimVenue, Venue};
 use ai::budget::{BudgetAlert, BudgetPolicy, CallRequest, Skip, SpendCounter};
 use ai::catalogue::Catalogue;
 use ai::client::Exchange;
@@ -31,7 +33,7 @@ use ai::{Purpose as AiPurpose, schema};
 use calendar::earnings::Release;
 use calendar::{Calendar, Schedule as Times, Session};
 use chrono::{DateTime, NaiveDate, Utc};
-use domain::{AccountId, BotId, Env, Horizon, Purpose, Symbol, Virtual};
+use domain::{AccountId, BotId, Env, EnvKind, Horizon, Purpose, Symbol, Virtual};
 use execution::ledger::{ExitReason, Ledger, RateSource};
 use ops::Millis;
 use ops::audit::{Actor, Chain, Event};
@@ -177,8 +179,8 @@ pub struct CallRecord {
 }
 
 #[derive(Debug, Clone)]
-pub struct Settings {
-    pub account: AccountId<Virtual>,
+pub struct Settings<E: EnvKind = Virtual> {
+    pub account: AccountId<E>,
     pub bot: BotId,
     pub starting_cad: Decimal,
     pub limits: Limits,
@@ -214,10 +216,10 @@ struct Today {
     hold_exit_done: bool,
 }
 
-pub struct Engine<A: Advisor> {
-    settings: Settings,
+pub struct Engine<A: Advisor, V: Venue = SimVenue> {
+    settings: Settings<V::Env>,
     calendar: Calendar,
-    desk: Desk,
+    desk: Desk<V>,
     bot: Bot,
     monitor: Monitor,
     audit: Chain,
@@ -251,6 +253,12 @@ pub struct Engine<A: Advisor> {
     now: DateTime<Utc>,
     mono: Millis,
     last_reconcile: Option<Millis>,
+    /// At a broker: when the next check with IBKR is due, what carries over between checks, each check's result
+    /// since they were last taken, and the shares you marked as yours.
+    timetable: Timetable,
+    reconciler: Reconciler,
+    rounds: Vec<Round>,
+    yours: BTreeMap<Symbol, Decimal>,
     halted: bool,
     /// The service's halts, read at every entry, so a halt closes entries even while a step is still running.
     halt_line: Option<tokio::sync::watch::Receiver<ops::halts::HaltSet>>,
@@ -385,7 +393,7 @@ fn exit_reason_for(rule: &str) -> ExitReason {
     }
 }
 
-impl<A: Advisor> Engine<A> {
+impl<A: Advisor> Engine<A, SimVenue> {
     /// A new engine for a new Virtual account: its starting capital deposited, the bot started and checked, and
     /// waiting in Starting until every check an entry needs is fresh and up.
     pub fn new(
@@ -402,7 +410,7 @@ impl<A: Advisor> Engine<A> {
             now,
         )
         .map_err(|e| e.to_string())?;
-        Engine::with_desk(settings, advisor, now, mono, desk)
+        Engine::on(settings, advisor, now, mono, desk)
     }
 
     /// The engine of a Virtual account taken back at a start (Stage 5, B54 part 2), from what [`Restored::read`]
@@ -416,7 +424,7 @@ impl<A: Advisor> Engine<A> {
         mono: Millis,
         restored: Restored,
     ) -> Result<Engine<A>, String> {
-        let mut e = Engine::with_desk(settings, advisor, now, mono, restored.desk)?;
+        let mut e = Engine::on(settings, advisor, now, mono, restored.desk)?;
         e.last_session = restored.last_session;
         e.peak_base = restored.peak_base;
         e.next_decision = restored.next_decision;
@@ -426,6 +434,15 @@ impl<A: Advisor> Engine<A> {
         e.after_desk();
         Ok(e)
     }
+}
+
+impl<A: Advisor, V: Venue> Engine<A, V> {
+    /// The health board's name for this engine's environment.
+    const HENV: HealthEnv = match V::ENV {
+        Env::Virtual => HealthEnv::Virtual,
+        Env::Paper => HealthEnv::Paper,
+        Env::Live => HealthEnv::Live,
+    };
 
     /// What the engine knows that the account's books don't hold, for [`Engine::restore`]. It changes only when a
     /// position, a stop, the day's entries or the daily snapshot does, so it is saved with the step that changed
@@ -449,13 +466,15 @@ impl<A: Advisor> Engine<A> {
         .to_string()
     }
 
-    fn with_desk(
-        settings: Settings,
+    /// An engine for the account `desk` trades: the bot started and checked, and waiting in Starting until every
+    /// check an entry needs is fresh and up.
+    pub fn on(
+        settings: Settings<V::Env>,
         advisor: A,
         now: DateTime<Utc>,
         mono: Millis,
-        desk: Desk,
-    ) -> Result<Engine<A>, String> {
+        desk: Desk<V>,
+    ) -> Result<Engine<A, V>, String> {
         let catalogue = Catalogue::v1();
         let system = system_prompt(&catalogue);
         let spend = SpendCounter::new(settings.budget, now, settings.spent_this_month_usd);
@@ -489,6 +508,10 @@ impl<A: Advisor> Engine<A> {
             now,
             mono,
             last_reconcile: None,
+            timetable: Timetable::new(),
+            reconciler: Reconciler::new(),
+            rounds: Vec::new(),
+            yours: BTreeMap::new(),
             halted: false,
             halt_line: None,
             ready_once: false,
@@ -544,7 +567,7 @@ impl<A: Advisor> Engine<A> {
             .collect()
     }
 
-    pub fn desk(&self) -> &Desk {
+    pub fn desk(&self) -> &Desk<V> {
         &self.desk
     }
 
@@ -625,7 +648,7 @@ impl<A: Advisor> Engine<A> {
         self.mono = self.mono.max(mono);
         let status = self.account_status();
         self.monitor
-            .report(Check::Account(HealthEnv::Virtual), status, self.mono);
+            .report(Check::Account(Self::HENV), status, self.mono);
     }
 
     /// A health check's report (Doc 10, 10.5).
@@ -663,7 +686,7 @@ impl<A: Advisor> Engine<A> {
         }
         self.now = self.now.max(now);
         let e = Event::new(Actor::User, "LIMITS_IN_EFFECT")
-            .env(HealthEnv::Virtual)
+            .env(Self::HENV)
             .details(&json!({
                 "before": format!("{:?}", self.settings.limits),
                 "after": format!("{limits:?}"),
@@ -717,11 +740,9 @@ impl<A: Advisor> Engine<A> {
             if after.0 && !before.0 {
                 self.approved_since_last_call.insert(s.clone());
             }
-            let e = Event::new(Actor::User, action)
-                .env(HealthEnv::Virtual)
-                .details(
-                    &json!({ "symbol": s.as_str(), "canMonitor": after.0, "canTrade": after.1 }),
-                );
+            let e = Event::new(Actor::User, action).env(Self::HENV).details(
+                &json!({ "symbol": s.as_str(), "canMonitor": after.0, "canTrade": after.1 }),
+            );
             self.record(e);
         }
     }
@@ -742,7 +763,7 @@ impl<A: Advisor> Engine<A> {
         let cleared = self.desk.clear_block(s, crate::desk::Block::Gap);
         if cleared {
             let e = Event::new(Actor::User, "GAP_CONFIRMED")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .details(&json!({ "symbol": s.as_str() }));
             self.record(e);
         }
@@ -763,7 +784,7 @@ impl<A: Advisor> Engine<A> {
     fn line_halted(&self) -> bool {
         self.halt_line
             .as_ref()
-            .is_some_and(|l| l.borrow().halted(HealthEnv::Virtual))
+            .is_some_and(|l| l.borrow().halted(Self::HENV))
     }
 
     /// The emergency stop (RISK-4): no entries, working entries cancelled, stops and exits carry on.
@@ -773,7 +794,7 @@ impl<A: Advisor> Engine<A> {
         self.bot.raise(Trigger::Halt);
         let cancelled = self.desk.halt().await;
         let e = Event::new(actor, "HALT")
-            .env(HealthEnv::Virtual)
+            .env(Self::HENV)
             .details(&json!({ "entries_cancelled": cancelled.len() }));
         self.record(e);
         self.after_desk();
@@ -803,11 +824,8 @@ impl<A: Advisor> Engine<A> {
                     differences.join("; ")
                 ));
             }
-            self.monitor.report(
-                Check::Account(HealthEnv::Virtual),
-                Status::Healthy,
-                self.mono,
-            );
+            self.monitor
+                .report(Check::Account(Self::HENV), Status::Healthy, self.mono);
         }
         if t == Trigger::Halt {
             self.halted = false;
@@ -815,7 +833,7 @@ impl<A: Advisor> Engine<A> {
         }
         self.bot.resolve(t);
         let e = Event::new(Actor::User, "TRIGGER_RESOLVED")
-            .env(HealthEnv::Virtual)
+            .env(Self::HENV)
             .details(&json!({ "trigger": t.code() }));
         self.record(e);
         if t == Trigger::Drawdown {
@@ -823,7 +841,7 @@ impl<A: Advisor> Engine<A> {
             let f = self.figures();
             self.peak_base = Some(f.trading_equity_cad - f.flows_cad);
             let e = Event::new(Actor::User, "DRAWDOWN_PERIOD_RESET")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .details(&json!({
                     "trading_equity_cad": f.trading_equity_cad.round_dp(2).to_string(),
                     "previous_peak_cad": f.high_water_mark_cad.round_dp(2).to_string(),
@@ -838,7 +856,7 @@ impl<A: Advisor> Engine<A> {
     pub fn resume(&mut self, now: DateTime<Utc>) -> Result<(), String> {
         self.now = self.now.max(now);
         self.bot.apply(Command::Resume).map_err(|r| r.to_string())?;
-        self.record(Event::new(Actor::User, "RESUME").env(HealthEnv::Virtual));
+        self.record(Event::new(Actor::User, "RESUME").env(Self::HENV));
         self.entries_audit();
         Ok(())
     }
@@ -858,6 +876,12 @@ impl<A: Advisor> Engine<A> {
     pub async fn tick(&mut self, now: DateTime<Utc>, mono: Millis) {
         self.clock(now, mono);
         self.ensure_today();
+        if V::BROKER {
+            // What IBKR has said since the last look, then the check with IBKR when one is due.
+            self.desk.pump().await;
+            self.after_desk();
+            self.broker_check().await;
+        }
         // Every 5 minutes, and at once while a trigger waits for a clean reconciliation after an outage.
         let waiting = [
             Trigger::Database,
@@ -867,10 +891,11 @@ impl<A: Advisor> Engine<A> {
         ]
         .iter()
         .any(|t| self.bot.triggers().contains(t));
-        if waiting
-            || self
-                .last_reconcile
-                .is_none_or(|t| self.mono.saturating_sub(t) >= RECONCILE_EVERY_MS)
+        if !V::BROKER
+            && (waiting
+                || self
+                    .last_reconcile
+                    .is_none_or(|t| self.mono.saturating_sub(t) >= RECONCILE_EVERY_MS))
         {
             self.reconcile_and_report(false).await;
         }
@@ -1037,7 +1062,7 @@ impl<A: Advisor> Engine<A> {
                 last
             ));
             let e = Event::new(Actor::System, "MISSED_SPLIT_SUSPECTED")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .details(&json!({ "symbol": s.as_str(), "open": bar.open.to_string(), "lastClose": last.to_string() }));
             self.record(e);
         }
@@ -1084,7 +1109,7 @@ impl<A: Advisor> Engine<A> {
                         .find(|a| a.id == id)
                         .map(|a| a.symbol.as_str().to_string());
                     let e = Event::new(Actor::System, "DIVIDEND_CREDITED")
-                        .env(HealthEnv::Virtual)
+                        .env(Self::HENV)
                         .details(&json!({ "symbol": symbol, "usd": amount.to_string() }));
                     self.record(e);
                 }
@@ -1105,7 +1130,7 @@ impl<A: Advisor> Engine<A> {
         {
             self.bot.clear(Trigger::DailyLoss);
             let e = Event::new(Actor::System, "TRIGGER_CLEARED")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .details(&json!({ "trigger": "DAILY_LOSS" }));
             self.record(e);
         }
@@ -1318,7 +1343,7 @@ impl<A: Advisor> Engine<A> {
                     for (i, (s, _)) in asked.iter().enumerate() {
                         ranks.insert(s.clone(), i as u32 + 1);
                         let e = Event::new(Actor::System, "HOLD_OR_EXIT")
-                            .env(HealthEnv::Virtual)
+                            .env(Self::HENV)
                             .details(&json!({
                                 "symbol": s.as_str(),
                                 "action": "HOLD",
@@ -1354,7 +1379,7 @@ impl<A: Advisor> Engine<A> {
             // The AI's own calls have their rows already.
             if actor == Actor::System {
                 let e = Event::new(actor, "HOLD_OR_EXIT")
-                    .env(HealthEnv::Virtual)
+                    .env(Self::HENV)
                     .details(&json!({ "symbol": s.as_str(), "action": "EXIT", "rule": rule }));
                 self.record(e);
             }
@@ -1367,7 +1392,13 @@ impl<A: Advisor> Engine<A> {
         let Some(date) = self.today.as_ref().map(|t| t.session.date) else {
             return;
         };
-        let differences = self.reconcile_and_report(true).await;
+        // A broker account's check after the close is the one with IBKR, which reports and is kept on its own:
+        // the books adding up must not report the account reconciled over a difference with IBKR.
+        let differences = if V::BROKER {
+            self.reconcile().await
+        } else {
+            self.reconcile_and_report(true).await
+        };
         let prev = self.snapshots.last();
         let mut snap = snapshot::take(
             self.desk.ledger(),
@@ -1393,7 +1424,7 @@ impl<A: Advisor> Engine<A> {
             snap.drawdown_pct,
         );
         let e = Event::new(Actor::System, "SUMMARY")
-            .env(HealthEnv::Virtual)
+            .env(Self::HENV)
             .details(&json!({
                 "session": date.to_string(),
                 "equity_cad": snap.equity_cad.round_dp(4).to_string(),
@@ -1510,11 +1541,11 @@ impl<A: Advisor> Engine<A> {
             note: None,
         };
         let request = CallRequest {
-            env: Env::Virtual,
+            env: V::ENV,
             purpose,
             worst_usd,
         };
-        let permit = match self.spend.permit(request, &[Env::Virtual], self.now) {
+        let permit = match self.spend.permit(request, &[V::ENV], self.now) {
             Ok(p) => p,
             Err(skip) => {
                 if let Skip::Cap {
@@ -1772,7 +1803,7 @@ impl<A: Advisor> Engine<A> {
             };
             if self.desk.assign(&s, step, Some(id)) {
                 let e = Event::new(Actor::Ai, "ASSIGNMENT")
-                    .env(HealthEnv::Virtual)
+                    .env(Self::HENV)
                     .entity("AI_DECISION", id)
                     .details(&json!({
                         "symbol": s.as_str(),
@@ -1789,7 +1820,7 @@ impl<A: Advisor> Engine<A> {
     fn audit_positions(&mut self, d: &Decision, id: u128, when: &str) {
         for p in &d.positions {
             let e = Event::new(Actor::Ai, "HOLD_OR_EXIT")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .entity("AI_DECISION", id)
                 .details(&json!({
                     "symbol": p.symbol,
@@ -1815,7 +1846,7 @@ impl<A: Advisor> Engine<A> {
 
     /// Applies the monitor's triggers to the bot, and moves a starting bot to its target once entries could go.
     async fn health(&mut self) {
-        let raised = self.monitor.triggers(HealthEnv::Virtual, self.mono);
+        let raised = self.monitor.triggers(Self::HENV, self.mono);
         self.held_by = raised
             .iter()
             .map(|r| {
@@ -1838,7 +1869,7 @@ impl<A: Advisor> Engine<A> {
                         .map(|(c, w)| format!("{}: {}", check_name(*c), why_text(w)))
                         .collect();
                     let e = Event::new(Actor::System, "TRIGGER_RAISED")
-                        .env(HealthEnv::Virtual)
+                        .env(Self::HENV)
                         .details(&json!({ "trigger": r.trigger.code(), "checks": checks }));
                     self.record(e);
                 }
@@ -1855,17 +1886,14 @@ impl<A: Advisor> Engine<A> {
                 if self.bot.triggers().contains(&t) && !now.contains(&t) {
                     self.bot.clear(t);
                     let e = Event::new(Actor::System, "TRIGGER_CLEARED")
-                        .env(HealthEnv::Virtual)
+                        .env(Self::HENV)
                         .details(&json!({ "trigger": t.code() }));
                     self.record(e);
                 }
             }
         }
         if self.bot.state() == State::Starting
-            && self
-                .monitor
-                .entries(HealthEnv::Virtual, self.mono)
-                .is_open()
+            && self.monitor.entries(Self::HENV, self.mono).is_open()
         {
             self.bot.apply(Command::Ready).ok();
             self.ready_once = true;
@@ -1883,7 +1911,7 @@ impl<A: Advisor> Engine<A> {
         if -f.trading_pnl_cad >= loss_cap && !self.bot.triggers().contains(&Trigger::DailyLoss) {
             self.bot.raise(Trigger::DailyLoss);
             let e = Event::new(Actor::System, "TRIGGER_RAISED")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .details(&json!({
                     "trigger": "DAILY_LOSS",
                     "trading_pnl_cad": f.trading_pnl_cad.round_dp(2).to_string(),
@@ -1895,7 +1923,7 @@ impl<A: Advisor> Engine<A> {
         {
             self.bot.raise(Trigger::Drawdown);
             let e = Event::new(Actor::System, "TRIGGER_RAISED")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .details(&json!({
                     "trigger": "DRAWDOWN",
                     "drawdown_pct": f.drawdown_pct.to_string(),
@@ -1935,10 +1963,7 @@ impl<A: Advisor> Engine<A> {
         self.bot.takes_entries()
             && self.bot.triggers().is_empty()
             && !self.halted()
-            && self
-                .monitor
-                .entries(HealthEnv::Virtual, self.mono)
-                .is_open()
+            && self.monitor.entries(Self::HENV, self.mono).is_open()
     }
 
     fn entries_audit(&mut self) {
@@ -1947,7 +1972,7 @@ impl<A: Advisor> Engine<A> {
             return;
         }
         self.entries_were_open = Some(open);
-        let blocked: Vec<String> = match self.monitor.entries(HealthEnv::Virtual, self.mono) {
+        let blocked: Vec<String> = match self.monitor.entries(Self::HENV, self.mono) {
             Gate::Open => Vec::new(),
             Gate::Blocked(v) => v
                 .iter()
@@ -1956,14 +1981,14 @@ impl<A: Advisor> Engine<A> {
         };
         let triggers: Vec<&str> = self.bot.triggers().iter().map(|t| t.code()).collect();
         let e = Event::new(Actor::System, if open { "ENTRIES_RESUMED" } else { "ENTRIES_SUSPENDED" })
-            .env(HealthEnv::Virtual)
+            .env(Self::HENV)
             .details(&json!({ "checks": blocked, "triggers": triggers, "state": self.bot.state().db_name() }));
         self.record(e);
     }
 
     fn risk_health(&self) -> risk::Health {
         let mut h = risk::Health::all_ok();
-        if let Gate::Blocked(v) = self.monitor.entries(HealthEnv::Virtual, self.mono) {
+        if let Gate::Blocked(v) = self.monitor.entries(Self::HENV, self.mono) {
             for (c, _) in v {
                 match c {
                     Check::Database => h.db_ok = false,
@@ -2012,10 +2037,7 @@ impl<A: Advisor> Engine<A> {
             entry_cutoff,
             break_before_next_session: break_after,
             entries_open: self.entries_open(),
-            sending_open: self
-                .monitor
-                .sending(HealthEnv::Virtual, self.mono)
-                .is_open(),
+            sending_open: self.monitor.sending(Self::HENV, self.mono).is_open(),
             manage: self.bot.manages_positions(),
             halted: self.halted(),
             bot_status: match self.bot.state() {
@@ -2056,7 +2078,7 @@ impl<A: Advisor> Engine<A> {
             match &n {
                 Note::StopPlacedAgain { symbol, stop } => {
                     let e = Event::new(Actor::System, "STOP_PLACED_AGAIN")
-                        .env(HealthEnv::Virtual)
+                        .env(Self::HENV)
                         .details(&json!({ "symbol": symbol.as_str(), "stop": stop.to_string() }));
                     self.record(e);
                     self.alerts.push(format!(
@@ -2065,13 +2087,13 @@ impl<A: Advisor> Engine<A> {
                 }
                 Note::StopFailed { symbol, why } => {
                     let e = Event::new(Actor::System, "STOP_FAILED_EXIT")
-                        .env(HealthEnv::Virtual)
+                        .env(Self::HENV)
                         .details(&json!({ "symbol": symbol.as_str(), "why": why }));
                     self.record(e);
                 }
                 Note::StrategyFault { symbol, message } => {
                     let e = Event::new(Actor::System, "STRATEGY_FAULT")
-                        .env(HealthEnv::Virtual)
+                        .env(Self::HENV)
                         .details(&json!({ "symbol": symbol.as_str(), "message": message }));
                     self.record(e);
                 }
@@ -2079,12 +2101,12 @@ impl<A: Advisor> Engine<A> {
                     if !self.bot.triggers().contains(&Trigger::ActorFault) {
                         self.bot.raise(Trigger::ActorFault);
                         let e = Event::new(Actor::System, "ACCOUNT_FAULT")
-                            .env(HealthEnv::Virtual)
+                            .env(Self::HENV)
                             .details(&json!({ "why": m }));
                         self.record(e);
                     }
                     self.monitor.report(
-                        Check::Account(HealthEnv::Virtual),
+                        Check::Account(Self::HENV),
                         Status::Down(m.clone()),
                         self.mono,
                     );
@@ -2120,26 +2142,19 @@ impl<A: Advisor> Engine<A> {
         if actor != ledger {
             out.push(format!("the actor holds {actor:?}, the ledger {ledger:?}"));
         }
-        let sent = self.desk.sent_symbols();
-        let mut sim: BTreeMap<Symbol, Decimal> = self.desk.baseline().clone();
-        for x in self.desk.sim_executions().await {
-            match sent.get(&x.intent) {
-                Some((s, side)) => {
-                    let q = if *side == domain::Side::Buy {
-                        x.qty
-                    } else {
-                        -x.qty
-                    };
-                    *sim.entry(s.clone()).or_default() += q;
-                }
-                None => out.push(format!("a fill for an order nobody sent: {}", x.exec_id)),
+        // The simulator's own record of its fills. A broker's record is IBKR's, which the reconciler reads.
+        if let Some((bought, unknown)) = self.desk.venue_fills().await {
+            out.extend(unknown);
+            let mut sim: BTreeMap<Symbol, Decimal> = self.desk.baseline().clone();
+            for (s, q) in bought {
+                *sim.entry(s).or_default() += q;
             }
-        }
-        sim.retain(|_, q| !q.is_zero());
-        if sim != ledger {
-            out.push(format!(
-                "the simulator's fills hold {sim:?}, the ledger {ledger:?}"
-            ));
+            sim.retain(|_, q| !q.is_zero());
+            if sim != ledger {
+                out.push(format!(
+                    "the simulator's fills hold {sim:?}, the ledger {ledger:?}"
+                ));
+            }
         }
         let after_close = self
             .today
@@ -2154,6 +2169,148 @@ impl<A: Advisor> Engine<A> {
         out
     }
 
+    /// Each check with IBKR since this was last asked, oldest first, for `trd.ReconciliationRun`.
+    pub fn take_rounds(&mut self) -> Vec<Round> {
+        std::mem::take(&mut self.rounds)
+    }
+
+    /// You asked for a check from the reconciliation screen: it runs at the next tick.
+    pub fn ask_for_check(&mut self) {
+        self.timetable.ask();
+    }
+
+    /// The shares you hold yourself in the account, which IBKR reports together with the bot's.
+    pub fn set_yours(&mut self, yours: BTreeMap<Symbol, Decimal>) {
+        self.yours = yours;
+    }
+
+    /// The reconciliation with IBKR, when its timetable says one is due (Doc 8, 8.8; PORT-2): at startup, after
+    /// a reconnect, when the database is back, at the close, when you ask, and every 5 minutes. IBKR is read and
+    /// judged against the desk's books, the desk carries out what the check asks, and the result goes to the
+    /// health board, where a difference suspends this account's entries until you resolve it.
+    async fn broker_check(&mut self) {
+        let Some(standing) = self.desk.venue_standing() else {
+            return;
+        };
+        let database_ok = matches!(
+            self.monitor.last(Check::Database),
+            Some((Status::Healthy, _))
+        );
+        let plan = self.today.as_ref().map(|t| t.schedule.plan().clone());
+        let closed_session = match (&self.today, &plan) {
+            (Some(t), Some(p)) if self.now >= p.close => Some(t.session.date),
+            _ => self.last_session,
+        };
+        let facts = Facts {
+            link_up: standing.link_up,
+            reconcile_requests: standing.reconcile_requests,
+            database_ok,
+            closed_session,
+        };
+        let Some(why) = self.timetable.due(self.mono, &facts) else {
+            return;
+        };
+        let Some(look) = self.desk.venue_look().await else {
+            return;
+        };
+        // An account whose books are empty starts from IBKR's own balance.
+        if let Some(cash) = look.seen.cash {
+            match self.desk.open_cash(cash.usd) {
+                Ok(true) => {
+                    let e = Event::new(Actor::System, "BROKER_SYNC")
+                        .env(Self::HENV)
+                        .details(&json!({ "usd": cash.usd.to_string() }));
+                    self.record(e);
+                }
+                Ok(false) => {}
+                Err(e) => self
+                    .alerts
+                    .push(format!("IBKR's balance couldn't be booked: {e}")),
+            }
+        }
+        let trading = plan
+            .as_ref()
+            .is_some_and(|p| self.now >= p.open && self.now < p.close);
+        let intents = self.desk.open_intents();
+        let ledger = self.desk.reconcile_ledger(&self.yours);
+        let (filled, cash_moved) = self.desk.take_moved();
+        let filled_since: std::collections::HashSet<String> =
+            filled.iter().map(|s| s.as_str().to_string()).collect();
+        let round = self.reconciler.judge(
+            why,
+            trading,
+            &Books {
+                intents: &intents,
+                ledger: &ledger,
+                ledger_usd: self.desk.ledger().cash(domain::Currency::Usd),
+                reserved_usd: self.desk.ledger().reserved_usd(),
+                filled_since: &filled_since,
+                cash_moved_since: cash_moved,
+            },
+            &look.seen,
+            self.now.timestamp_millis(),
+        );
+        if matches!(round.outcome, Outcome::Failed(_)) {
+            self.timetable.failed(self.mono);
+        } else {
+            self.timetable.done(self.mono, &facts, &round);
+        }
+        self.desk
+            .set_entry_cash(Some(round.cash.for_entries.unwrap_or(Decimal::ZERO)));
+        let cx = self.context();
+        let failed = self
+            .desk
+            .apply_all(&round.actions, &look.fills, &look.commissions, &cx)
+            .await;
+        self.after_desk();
+        self.alerts.extend(round.alerts.iter().cloned());
+        self.alerts.extend(
+            failed.iter().map(|f| {
+                format!("The reconciliation asked for something the desk couldn't do: {f}")
+            }),
+        );
+        // The account's own books must add up too.
+        let own = self.reconcile().await;
+        self.last_reconcile = Some(self.mono);
+        if let Some(status) = round.status() {
+            let status = match (status, own.is_empty()) {
+                (s, true) => s,
+                (Status::Down(d), false) => Status::Down(format!("{d}; {}", own.join("; "))),
+                (_, false) => Status::Down(own.join("; ")),
+            };
+            self.monitor
+                .report(Check::Reconciled(Self::HENV), status, self.mono);
+        }
+        if round.unexpected().is_some() && !self.bot.triggers().contains(&Trigger::Unexpected) {
+            self.bot.raise(Trigger::Unexpected);
+            let e = Event::new(Actor::System, "TRIGGER_RAISED")
+                .env(Self::HENV)
+                .details(&json!({ "trigger": Trigger::Unexpected.code() }));
+            self.record(e);
+        }
+        if why == Why::Close
+            || round.outcome != Outcome::Ok
+            || !own.is_empty()
+            || !failed.is_empty()
+        {
+            let differences: Vec<String> = round
+                .differences
+                .iter()
+                .map(|d| d.line())
+                .chain(own.iter().cloned())
+                .collect();
+            let e = Event::new(Actor::System, "RECONCILED")
+                .env(Self::HENV)
+                .details(&json!({
+                    "why": why.db_name(),
+                    "outcome": round.outcome.db_name(),
+                    "differences": differences,
+                }));
+            self.record(e);
+        }
+        self.rounds.push(round);
+    }
+
     /// Reconciles and reports the result to the monitor. The audit keeps the after-close run and any that differs.
     async fn reconcile_and_report(&mut self, after_close: bool) -> Vec<String> {
         let differences = self.reconcile().await;
@@ -2164,10 +2321,10 @@ impl<A: Advisor> Engine<A> {
             Status::Down(differences.join("; "))
         };
         self.monitor
-            .report(Check::Reconciled(HealthEnv::Virtual), status, self.mono);
+            .report(Check::Reconciled(Self::HENV), status, self.mono);
         if after_close || !differences.is_empty() {
             let e = Event::new(Actor::System, "RECONCILED")
-                .env(HealthEnv::Virtual)
+                .env(Self::HENV)
                 .details(&json!({ "differences": differences }));
             self.record(e);
         }

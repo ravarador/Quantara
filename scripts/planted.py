@@ -203,6 +203,7 @@ EVENUE = "crates/engine/src/venue.rs"
 XACTOR = "crates/execution/src/actor.rs"
 PD_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "paper_desk"]
 XACTOR_TEST = ["cargo", "test", "-q", "-p", "execution", "--test", "actor"]
+PY_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "paper_day"]
 ESCH = "crates/engine/src/schedule.rs"
 ESNAP = "crates/engine/src/snapshot.rs"
 ESUP = "crates/engine/src/supervisor.rs"
@@ -1771,7 +1772,7 @@ CASES = {
         case('E11 triggers latched before the bot was ever ready', [(EENG, '        if self.ready_once {\n            let now: BTreeSet<Trigger>', '        if true {\n            let now: BTreeSet<Trigger>')], ENGINE_TEST),
         case('E12 the daily loss limit never lifts', [(EENG, '            self.bot.clear(Trigger::DailyLoss);\n', '')], ENGINE_TEST),
         case('E13 the daily loss limit at twice its size', [(EENG, '        if -f.trading_pnl_cad >= loss_cap && ', '        if -f.trading_pnl_cad >= loss_cap * Decimal::TWO && ')], ENGINE_TEST),
-        case('E14 no reconciliation while an outage trigger waits', [(EENG, '        .any(|t| self.bot.triggers().contains(t));\n        if waiting', '        .any(|_| false);\n        if waiting')], ENGINE_TEST),
+        case('E14 no reconciliation while an outage trigger waits', [(EENG, '        .any(|t| self.bot.triggers().contains(t));\n        if !V::BROKER', '        .any(|_| false);\n        if !V::BROKER')], ENGINE_TEST),
         case('E15 a trigger that clears by itself may be resolved', [(EENG, '        if t.clears_by_itself() {\n            return Err(format!("{} clears by itself", t.code()));', '        if false {\n            return Err(format!("{} clears by itself", t.code()));')], ENGINE_TEST),
         case("E16 a trigger that isn't raised may be resolved", [(EENG, '        if !self.bot.triggers().contains(&t) {\n            return Err(format!("{} is not raised", t.code()));', '        if false {\n            return Err(format!("{} is not raised", t.code()));')], ENGINE_TEST),
         case('E17 the spend cap alerts at every skip', [(EENG, '                    first: true,\n                    cap_usd,', '                    first: _,\n                    cap_usd,')], ENGINE_TEST),
@@ -1839,6 +1840,51 @@ CASES = {
         case("EA13 a failure's attempts left out", [(ECL, '    let tries = if ex.tries > 1 {', '    let tries = if ex.tries > 100 {')], ENGINE_TEST),
     ],
     # A commission that arrives after its fill (the Paper desk stage, part 1).
+    "paper-recon": [
+        case("RC1 an order found never sent is forgotten", [(EDESK, '            .filter(|(_, o)| !o.ended || o.never_sent)', '            .filter(|(_, o)| !o.ended)')], PD_TEST),
+        case("RC2 an order IBKR never confirmed counts as working", [(EDESK, '                    } else if o.acked {\n                        reconcile::Saved::Working', '                    } else if true {\n                        reconcile::Saved::Working')], PD_TEST),
+        case("RC3 a child's entry isn't told to the check", [(EDESK, '                    parent: o.parent.map(|p| p.to_string()),', '                    parent: None,')], PD_TEST),
+        case("RC4 no order counts as a protective stop", [(EDESK, '                    protective_stop: o.purpose == Purpose::Stop,', '                    protective_stop: false,')], PD_TEST),
+        case("RC5 a sale counts as shares bought in the check's ledger", [(EDESK, '                    let signed = if f.side == Side::Buy { f.qty } else { -f.qty };', '                    let signed = f.qty;')], PD_TEST, same="the rules read only the ids of the ledger's executions; the shares held come from its positions"),
+        case("RC6 an order never sent keeps its money and its place", [(EDESK, "                // What follows is what follows a cancel: an entry's money is released, a leg's place is free.\n                self.on_status(id, BrokerStatus::Cancelled).await;\n", "")], PD_TEST),
+        case("RC7 an order never sent isn't marked", [(EDESK, '                o.never_sent = true;\n', '')], PD_TEST),
+        case("RC8 an order IBKR filled is settled as cancelled", [(EDESK, '                    reconcile::Verdict::Filled { .. } => BrokerStatus::Filled,\n', '')], PD_TEST, same="its missed fills are booked first, so the order has ended as filled by the time it is settled, and what follows an order's end is the same for both"),
+        case("RC9 a check books no commission", [(EDESK, '            if n == actions.iter().filter(is_fill).count() {\n                self.book_commissions(commissions);\n            }\n', ''), (EDESK, '        self.book_commissions(commissions);\n        failed', '        failed')], PD_TEST),
+        case("RC10 an order is settled before its missed fills are booked", [(EDESK, '        for (n, action) in first.chain(then).enumerate() {', '        for (n, action) in then.chain(first).enumerate() {')], PD_TEST),
+        case("RC11 a missing stop is not placed again", [(EDESK, '            Action::PlaceStop { symbol } => self.cover(&symbol_of(symbol)?).await,', '            Action::PlaceStop { .. } => {}')], PD_TEST),
+        case("RC12 an oversized stop is left as it is", [(EDESK, '                } else if self.stocks.contains_key(&s) {\n                    self.resize(&s, left, None).await;', '                } else if false {\n                    self.resize(&s, left, None).await;')], PD_TEST),
+        case("RC13 an order placed by hand blocks nothing", [(EDESK, '                self.block(&symbol_of(symbol)?, Block::ForeignOrder);', '                let _ = symbol_of(symbol)?;')], PD_TEST),
+        case("RC14 what the desk couldn't do is not reported", [(EDESK, '            if let Err(e) = self.apply(action, fills, cx).await {\n                failed.push(e);\n            }', '            let _ = self.apply(action, fills, cx).await;')], PD_TEST),
+        case("RC15 a stop placed again is not reported", [(EDESK, '                if self.place_leg(s, Purpose::Stop, qty, stop).await {\n                    self.notes.push(Note::StopPlacedAgain {\n                        symbol: s.clone(),\n                        stop,\n                    });\n                }\n            }\n            Some(leg) if leg.qty < qty', '                self.place_leg(s, Purpose::Stop, qty, stop).await;\n            }\n            Some(leg) if leg.qty < qty')], PD_TEST),
+    ],
+    "paper-day": [
+        case("PY1 the engine never checks a broker account", [(EENG, '            self.broker_check().await;\n', '')], PY_TEST),
+        case("PY2 a check runs while the link is down", [(EENG, '            link_up: standing.link_up,', '            link_up: true,')], PY_TEST),
+        case("PY3 a check runs while the database is down", [(EENG, '            database_ok,\n            closed_session,', '            database_ok: true,\n            closed_session,')], PY_TEST),
+        case("PY4 the session's close is never told to the timetable", [(EENG, '            database_ok,\n            closed_session,', '            database_ok,\n            closed_session: None,')], PY_TEST),
+        case("PY5 IBKR's balance isn't booked into empty books", [(EENG, '            match self.desk.open_cash(cash.usd) {', '            match Ok::<bool, String>(false) {')], PY_TEST),
+        case("PY6 the opening balance leaves no audit row", [(EENG, '                        .details(&json!({ "usd": cash.usd.to_string() }));\n                    self.record(e);', '                        .details(&json!({ "usd": cash.usd.to_string() }));\n                    drop(e);')], PY_TEST),
+        case("PY7 the balance is booked at every check", [(EDESK, '        if !self.ledger.entries().is_empty() {\n            return Ok(false);\n        }\n        V::opening_cash', '        V::opening_cash')], PY_TEST),
+        case("PY8 the timetable isn't told a check is done", [(EENG, '            self.timetable.done(self.mono, &facts, &round);', '            let _ = &facts;')], PY_TEST),
+        case("PY9 a failed check is tried again at every turn", [(EENG, '            self.timetable.failed(self.mono);', '')], PY_TEST),
+        case("PY10 a failed check counts as done", [(EENG, '            self.timetable.failed(self.mono);', '            self.timetable.done(self.mono, &facts, &round);')], PY_TEST),
+        case("PY11 the check sets no cap on entries", [(EENG, '            .set_entry_cash(Some(round.cash.for_entries.unwrap_or(Decimal::ZERO)));', '            .set_entry_cash(None);')], PY_TEST),
+        case("PY12 unknown cash at IBKR caps nothing", [(EENG, '            .set_entry_cash(Some(round.cash.for_entries.unwrap_or(Decimal::ZERO)));', '            .set_entry_cash(Some(round.cash.for_entries.unwrap_or(Decimal::MAX)));')], PY_TEST),
+        case("PY13 what the check asks is not done", [(EENG, '            .apply_all(&round.actions, &look.fills, &look.commissions, &cx)', '            .apply_all(&[], &look.fills, &look.commissions, &cx)')], PY_TEST),
+        case("PY14 the check's alerts are dropped", [(EENG, '        self.alerts.extend(round.alerts.iter().cloned());\n', '')], PY_TEST),
+        case("PY15 the shares you marked as yours are ignored", [(EENG, '        let ledger = self.desk.reconcile_ledger(&self.yours);', '        let ledger = self.desk.reconcile_ledger(&BTreeMap::new());')], PY_TEST),
+        case("PY16 an unexpected position raises nothing", [(EENG, '            self.bot.raise(Trigger::Unexpected);\n', '')], PY_TEST),
+        case("PY17 a difference is not kept in the audit", [(EENG, '            || round.outcome != Outcome::Ok\n', '')], PY_TEST),
+        case("PY18 the check after the close is not kept in the audit", [(EENG, '        if why == Why::Close\n            || round.outcome', '        if false\n            || round.outcome')], PY_TEST),
+        case("PY19 every check is kept in the audit", [(EENG, '        if why == Why::Close\n            || round.outcome', '        if true\n            || round.outcome')], PY_TEST),
+        case("PY20 the rounds are not handed on", [(EENG, '        self.rounds.push(round);', '        drop(round);')], PY_TEST),
+        case("PY21 a round is handed on again and again", [(EENG, '        std::mem::take(&mut self.rounds)', '        self.rounds.clone()')], PY_TEST),
+        case("PY22 asking for a check does nothing", [(EENG, '        self.timetable.ask();', '')], PY_TEST),
+        case("PY23 the day's close reports a broker account reconciled on its books alone", [(EENG, '        let differences = if V::BROKER {\n            self.reconcile().await', '        let differences = if false {\n            self.reconcile().await')], PY_TEST),
+        case("PY24 the check reports nothing to the health board", [(EENG, '                (_, false) => Status::Down(own.join("; ")),\n            };\n            self.monitor\n                .report(Check::Reconciled(Self::HENV), status, self.mono);', '                (_, false) => Status::Down(own.join("; ")),\n            };\n            drop(status);')], PY_TEST),
+        case("PY25 the cap on entry cash is ignored by the desk", [(EDESK, '                self.entry_cash.map_or(own, |cap| own.min(cap))', '                own')], PD_TEST),
+        case("PY26 a link that refuses orders still counts as up", [(EVENUE, '            link_up: h.exits_allowed(),', '            link_up: true,')], PY_TEST),
+    ],
     "paper-shadow": [
         case("PS1 a bracket isn't given to the shadow", [(EVENUE, '        let r = self.shadow.bracket(entry, target, stop);\n        self.shadowed("a bracket", r);\n', '')], PD_TEST),
         case("PS2 the shadow isn't told of a fill", [(EVENUE, '        self.shadow.fill(intent, at_ms, qty, price);', '        let _ = (intent, at_ms, qty, price);')], PD_TEST),
@@ -1853,7 +1899,7 @@ CASES = {
         case('PD1 the entry goes to the broker alone', [(EDESK, "            Some(take) if V::BROKER => self.send_bracket(id, s, qty, limit, take, stop).await,\n", "")], PD_TEST),
         case('PD2 the far take-profit is 10 times the risk', [(EDESK, 'pub const FAR_TARGET_R: Decimal = Decimal::from_parts(20, 0, 0, false, 0);', 'pub const FAR_TARGET_R: Decimal = Decimal::from_parts(10, 0, 0, false, 0);')], PD_TEST),
         case("PD3 a broker's status is no acknowledgement", [(EDESK, '        if status != BrokerStatus::Cancelled {\n            self.ack(intent);\n        }\n', '')], PD_TEST),
-        case("PD4 a broker's commission is dropped", [(EDESK, '                    BrokerEvent::Commission(c) => self.on_commission(c),', '                    BrokerEvent::Commission(_) => {}')], PD_TEST),
+        case("PD4 a broker's commission is dropped", [(EDESK, '            BrokerEvent::Commission(c) => self.on_commission(c),', '            BrokerEvent::Commission(_) => {}')], PD_TEST),
         case('PD5 a commission in another currency is booked as USD', [(EDESK, '        if c.currency != "USD" {', '        if false {')], PD_TEST),
         case("PD6 a moved take-profit's fill is booked as a target reached", [(EDESK, '            Purpose::Target => Why::Exit(walked.unwrap_or(ExitReason::Target)),', '            Purpose::Target => Why::Exit(ExitReason::Target),')], PD_TEST),
         case("PD7 a moved take-profit's close is reported as a target reached", [(EDESK, '                    Purpose::Target => walked.unwrap_or(ExitReason::Target),', '                    Purpose::Target => ExitReason::Target,')], PD_TEST),
