@@ -80,11 +80,11 @@ pub async fn create_virtual(c: &mut Client, n: &NewVirtual<'_>) -> Result<Create
     })
 }
 
-/// What [`create_paper`] makes.
+/// What [`create_paper`] and [`create_live`] make.
 #[derive(Debug, Clone)]
 pub struct NewPaper<'a> {
     pub name: &'a str,
-    /// IBKR's paper account code, `DU` and digits.
+    /// IBKR's account code: `DU` and digits for a paper account, `U` and digits for a live one.
     pub broker_code: &'a str,
     /// What the limits' order cap was worked out from, in CAD, for the audit row. The account stores no capital:
     /// its equity is the broker's.
@@ -96,6 +96,37 @@ pub struct NewPaper<'a> {
 /// Makes a Paper account with its limits in effect at once and the audit row. It makes no bot: a Paper bot comes
 /// only from promoting a Virtual one (Doc 4). Refused, writing nothing, when an account has that code already.
 pub async fn create_paper(c: &mut Client, n: &NewPaper<'_>) -> Result<u128, StoreError> {
+    create_broker(c, BrokerEnv::Paper, n).await
+}
+
+/// The same for a Live account (Stage 5, B80): its limits are the Paper ones, so Paper rehearsed what Live does.
+/// It makes no bot: a Live bot comes only from promoting the Paper one.
+pub async fn create_live(c: &mut Client, n: &NewPaper<'_>) -> Result<u128, StoreError> {
+    create_broker(c, BrokerEnv::Live, n).await
+}
+
+/// The environments with an IBKR account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerEnv {
+    Paper,
+    Live,
+}
+
+impl BrokerEnv {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BrokerEnv::Paper => "PAPER",
+            BrokerEnv::Live => "LIVE",
+        }
+    }
+}
+
+async fn create_broker(
+    c: &mut Client,
+    env: BrokerEnv,
+    n: &NewPaper<'_>,
+) -> Result<u128, StoreError> {
+    let env = env.as_str();
     let limits = Values::of(n.limits)?;
     let mut p: Vec<&dyn ToSql> = vec![&n.name, &n.broker_code, &n.equity_cad, &n.created_by];
     let values = placeholders(p.len() + 1);
@@ -109,13 +140,13 @@ pub async fn create_paper(c: &mut Client, n: &NewPaper<'_>) -> Result<u128, Stor
          IF EXISTS (SELECT 1 FROM trd.Account WHERE BrokerAccountCode = @P2)
              THROW {BROKER_CODE_TAKEN}, 'An account has that broker code already.', 1;
          DECLARE @a UNIQUEIDENTIFIER = NEWID();
-         INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode) VALUES (@a, 'PAPER', @P1, @P2);
+         INSERT trd.Account (AccountId, Env, Name, BrokerAccountCode) VALUES (@a, '{env}', @P1, @P2);
          INSERT trd.RiskLimitSet (AccountId, Env, {cols}, EffectiveFromUtc, CreatedBy, Reason)
-             VALUES (@a, 'PAPER', {values}, CAST(SYSUTCDATETIME() AS DATETIME2(3)), @P4,
+             VALUES (@a, '{env}', {values}, CAST(SYSUTCDATETIME() AS DATETIME2(3)), @P4,
                      N'The Paper and Live defaults, Doc 7, 7.2');
          DECLARE @d NVARCHAR(MAX) = (SELECT @P1 AS name, @P2 AS brokerAccountCode, @P3 AS equityCadForLimits,
              @P4 AS username, 'tradingctl' AS via FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
-         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'ACCOUNT_CREATED', @Env = 'PAPER',
+         EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'ACCOUNT_CREATED', @Env = '{env}',
              @EntityType = 'Account', @EntityId = @a, @DetailsJson = @d;
          COMMIT TRANSACTION;
          SELECT @a;"
@@ -198,7 +229,7 @@ pub async fn virtual_account(c: &mut Client) -> Result<Option<VirtualAccount>, S
     }))
 }
 
-/// A Paper account with its bot, as tradingd's Paper day reads them at its start.
+/// A Paper or Live account with its bot, as tradingd's Paper or Live day reads them at its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaperAccount {
     pub account_id: u128,
@@ -212,13 +243,24 @@ pub async fn paper_account(
     c: &mut Client,
     broker_code: &str,
 ) -> Result<Option<PaperAccount>, StoreError> {
+    broker_account(c, BrokerEnv::Paper, broker_code).await
+}
+
+/// The account of `env` with this IBKR code and its bot, as [`paper_account`]. A Live bot comes from promoting
+/// the Paper one.
+pub async fn broker_account(
+    c: &mut Client,
+    env: BrokerEnv,
+    broker_code: &str,
+) -> Result<Option<PaperAccount>, StoreError> {
+    let env = env.as_str();
     let row = c
         .query(
             "SELECT TOP (1) a.AccountId, b.BotId, b.Status
              FROM trd.Account a JOIN trd.Bot b ON b.AccountId = a.AccountId AND b.Env = a.Env
-             WHERE a.Env = 'PAPER' AND a.BrokerAccountCode = @P1
+             WHERE a.Env = @P2 AND a.BrokerAccountCode = @P1
              ORDER BY b.CreatedUtc, b.BotId;",
-            &[&broker_code],
+            &[&broker_code, &env],
         )
         .await?
         .into_row()

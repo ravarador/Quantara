@@ -1733,7 +1733,7 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
     };
 
     let (stop_tx, stop) = watch::channel(false);
-    let day = tokio::spawn(day::run_with(deps, advisor, Some(paper), stop));
+    let day = tokio::spawn(day::run_with(deps, advisor, vec![paper], stop));
     tokio::time::sleep((et(9, 45) - now()).to_std().unwrap()).await;
     stop_tx.send(true).unwrap();
     let engine = day.await.unwrap().expect("the Virtual day ran");
@@ -1799,4 +1799,29 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
     }));
     assert!(engine.desk().ledger().position(&sym("MSFT")).is_none());
     assert!(engine.audit().verify().is_whole());
+}
+
+/// Each broker day beside Virtual gets its own copy of the shared inputs: Paper's and Live's alike (Stage 5, B80).
+#[tokio::test]
+async fn the_shared_inputs_reach_every_broker_day_beside_virtual() {
+    use engine::driver::Input;
+    let (v_tx, mut v_rx) = mpsc::channel(8);
+    let (p_tx, mut p_rx) = mpsc::channel(8);
+    let (l_tx, mut l_rx) = mpsc::channel(8);
+    let fan = day::Fan::to_all(v_tx, vec![p_tx, l_tx]);
+    fan.send(Input::Skew(15)).await.unwrap();
+    fan.send(Input::Skew(16)).await.unwrap();
+    for (name, rx) in [
+        ("Virtual", &mut v_rx),
+        ("Paper", &mut p_rx),
+        ("Live", &mut l_rx),
+    ] {
+        for want in [15, 16] {
+            match rx.try_recv() {
+                Ok(Input::Skew(ms)) => assert_eq!(ms, want, "{name}"),
+                other => panic!("{name} got {other:?}"),
+            }
+        }
+    }
+    assert_eq!(fan.dropped(), 0);
 }

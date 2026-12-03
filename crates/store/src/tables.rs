@@ -68,6 +68,33 @@ pub async fn record_event(
     Ok(())
 }
 
+/// When each `event_type` row of `env` for `account` (its `$.account` in the details) was written, oldest first:
+/// the Live day's starts, from which its sessions behind it are counted (Stage 5, B80).
+pub async fn event_times(
+    c: &mut Client,
+    event_type: &str,
+    env: &str,
+    account: &str,
+) -> Result<Vec<chrono::DateTime<chrono::Utc>>, StoreError> {
+    let rows = c
+        .query(
+            "SELECT OccurredUtc FROM ops.SystemEvent
+             WHERE EventType = @P1 AND Env = @P2 AND JSON_VALUE(DetailsJson, '$.account') = @P3
+             ORDER BY Seq;",
+            &[&event_type, &env, &account],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.iter()
+        .map(|r| {
+            r.get::<chrono::NaiveDateTime, _>(0)
+                .map(|t| t.and_utc())
+                .ok_or(StoreError::Shape("SystemEvent.OccurredUtc"))
+        })
+        .collect()
+}
+
 /// One row of the engine's audit chain, appended to `ops.AuditLog` by `ops.usp_AppendAudit`, which gives it its
 /// place in the database's chain and its time. `details_json` carries the engine's own mark for the row, so a row
 /// saved already, by a try whose answer was lost, is not appended again: false then.

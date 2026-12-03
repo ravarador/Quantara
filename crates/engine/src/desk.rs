@@ -19,7 +19,7 @@ use crate::runner::Step;
 use crate::venue::{SimVenue, Venue};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use domain::{
-    AccountId, Bar, BotId, EnvKind, Horizon, IntentId, OrderIntent, OrderSpec, OrderType,
+    AccountId, Bar, BotId, Env, EnvKind, Horizon, IntentId, OrderIntent, OrderSpec, OrderType,
     PositionView, Purpose, Quote, RiskDecisionId, Side, Signal, Symbol, TimeInForce, Virtual,
 };
 use execution::BROKER_INBOX;
@@ -27,6 +27,7 @@ use execution::ledger::{
     Budget, DEFAULT_FX_FEE_RATE, EntryContext, ExitReason, Fill, FxQuote, Ledger, LedgerError,
     Reservation, Why,
 };
+use ops::arming::Arming;
 use ports::{BrokerEvent, BrokerStatus};
 use risk::Limits;
 use rust_decimal::{Decimal, RoundingStrategy};
@@ -35,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use strategy::indicators::{Daily, Session as Features};
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 /// The unfilled rest of an entry is cancelled after this long (Doc 5, 5.5).
 pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(60);
@@ -437,7 +439,17 @@ pub struct Desk<V: Venue = SimVenue> {
     /// From the run before: the session it had opened, the entries it made in it and the stocks they were in.
     /// The same session opened again carries on from them.
     resumed: Option<(NaiveDate, u32, BTreeSet<Symbol>)>,
+    /// Live's arming (ENV-5), read at every risk check and once more as an entry goes. Only a Live desk has one;
+    /// a Live desk without one is never armed.
+    arming: Option<watch::Receiver<Arming>>,
+    /// The first Live sessions' cap on positions and entries a day (Stage 5, B80), while it holds.
+    first_sessions: bool,
 }
+
+/// The first 10 Live sessions allow 2 positions and 3 entries a day (Stage 5; Doc 12, 12.8).
+pub const FIRST_SESSIONS: u32 = 10;
+pub const FIRST_SESSIONS_POSITIONS: u32 = 2;
+pub const FIRST_SESSIONS_ENTRIES: u32 = 3;
 
 impl Desk<SimVenue> {
     pub fn new(
@@ -643,6 +655,8 @@ impl<V: Venue> Desk<V> {
             entry_cash: V::BROKER.then_some(Decimal::ZERO),
             committed: 0,
             resumed: None,
+            arming: None,
+            first_sessions: false,
         })
     }
 
@@ -952,6 +966,41 @@ impl<V: Venue> Desk<V> {
     /// The limits in effect from now on, after you change them in Settings (Doc 7, 7.7).
     pub fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
+    }
+
+    /// The limits the risk check uses: Settings' own, with the first Live sessions' cap where it holds. A lower
+    /// figure in Settings wins.
+    pub fn limits_in_force(&self) -> Limits {
+        let mut l = self.limits.clone();
+        if self.first_sessions {
+            l.max_open_positions = l.max_open_positions.min(FIRST_SESSIONS_POSITIONS);
+            l.max_trades_per_day = l.max_trades_per_day.min(FIRST_SESSIONS_ENTRIES);
+        }
+        l
+    }
+
+    /// Whether the first Live sessions' cap holds: while fewer than [`FIRST_SESSIONS`] Live sessions are behind
+    /// the account. Only a Live desk takes it.
+    pub fn set_first_sessions(&mut self, sessions_behind: u32) {
+        self.first_sessions = V::ENV == Env::Live && sessions_behind < FIRST_SESSIONS;
+    }
+
+    pub fn first_sessions(&self) -> bool {
+        self.first_sessions
+    }
+
+    /// Live's arming, from the service's [`Arming`] (ENV-5). Paper and Virtual never need one.
+    pub fn set_arming(&mut self, arming: watch::Receiver<Arming>) {
+        self.arming = Some(arming);
+    }
+
+    /// Whether an entry may go now: always outside Live; in Live only while armed.
+    pub fn live_armed(&self) -> bool {
+        V::ENV != Env::Live
+            || self
+                .arming
+                .as_ref()
+                .is_some_and(|a| a.borrow().is_armed(self.now))
     }
 
     pub fn actor_positions(&self) -> &BTreeMap<Symbol, Decimal> {
@@ -1384,7 +1433,7 @@ impl<V: Venue> Desk<V> {
         let budget = self.budget();
         risk::Account {
             env: V::ENV,
-            live_armed: true,
+            live_armed: self.live_armed(),
             halted: cx.halted,
             bot_status: cx.bot_status,
             health: cx.health.clone(),
@@ -1464,6 +1513,7 @@ impl<V: Venue> Desk<V> {
             }),
         };
         let account = self.account_view(cx);
+        let limits = self.limits_in_force();
         let outcome = crate::entry::decide(&crate::entry::Ask {
             env: V::ENV,
             quote: &q,
@@ -1471,7 +1521,7 @@ impl<V: Venue> Desk<V> {
             stop,
             target,
             horizon,
-            limits: &self.limits,
+            limits: &limits,
             settings: &self.settings,
             account: &account,
             stock: &stock,
@@ -1730,9 +1780,15 @@ impl<V: Venue> Desk<V> {
         let Some(intent) = self.prepare(id, s, purpose, qty, order_type, tif, exit_reason) else {
             return false;
         };
-        let placed = match self.commit().await {
-            Ok(()) => self.venue.place(&intent).await.map_err(|e| e.to_string()),
-            Err(e) => Err(e),
+        // Read once more as the entry goes: an arming that ended since the risk check (you disarmed, 5:00 PM
+        // came) still stops it (ENV-5).
+        let placed = if purpose == Purpose::Entry && !self.live_armed() {
+            Err("R02_LIVE_ARMED: Live isn't armed".to_string())
+        } else {
+            match self.commit().await {
+                Ok(()) => self.venue.place(&intent).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            }
         };
         match placed {
             Ok(()) => {

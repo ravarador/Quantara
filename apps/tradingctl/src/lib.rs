@@ -6,7 +6,7 @@
 //! * [`migrate`](run): `tradingctl migrate` (Doc 3, 3.14), with a copy-only backup first (Doc 10, 10.8).
 //! * [`user`]: your dashboard user, password and PIN (Doc 10, 10.2), asked for through a [`terminal::Terminal`].
 //! * [`account`]: `tradingctl account add-virtual`, the Virtual account, its bot and its first limits, and
-//!   `add-paper`, the Paper account a promotion puts its bot in.
+//!   `add-paper` and `add-live`, the Paper and Live accounts a promotion puts its bot in.
 //! * [`backup`]: the backup key and the restore to the latest moment (Doc 10, 10.7 and 10.8). `backup copy` and
 //!   `backup prune` are backupfiles' commands, run by [`files_command`] before anything else.
 
@@ -39,6 +39,9 @@ Usage:
       paper account's equity as IBKR shows it: only the limits' order cap is worked out from it. NAME defaults to
       Paper. It makes no bot: a Paper bot comes from promoting your Virtual bot on the dashboard. Refuses a code
       that isn't DU and digits, and a code an account has already.
+  tradingctl account add-live --code U1234567 --equity CAD [--name NAME] [--config FILE | --db HOST:PORT/DATABASE]
+      The same for IBKR's live account code, with the same limits as Paper. NAME defaults to Live. It makes no bot:
+      a Live bot comes from promoting your Paper bot. Refuses a code that isn't U and digits.
   tradingctl backup init-key KEYFOLDER [--config FILE]
       Export the backup certificate and its private key to KEYFOLDER as TradingBackupCert.cer and .pvk, under a
       password you choose, asked for twice. Makes the certificate first if SQL Server has none. Refuses if either
@@ -228,17 +231,24 @@ fn parse_db(s: &str) -> Result<(String, u16, String)> {
     Ok((host.to_string(), port, database.to_string()))
 }
 
-/// `tradingctl account add-virtual` and `add-paper`. Everything is checked before the database is reached.
+/// `tradingctl account add-virtual`, `add-paper` and `add-live`. Everything is checked before the database is
+/// reached.
 async fn account_command(args: &[String]) -> Result<()> {
     let Some((which, rest)) = args.split_first() else {
-        bail!("account needs add-virtual or add-paper\n\n{USAGE}");
+        bail!("account needs add-virtual, add-paper or add-live\n\n{USAGE}");
     };
-    let paper = match which.as_str() {
-        "add-virtual" => false,
-        "add-paper" => true,
+    let (paper, live) = match which.as_str() {
+        "add-virtual" => (false, false),
+        "add-paper" => (true, false),
+        "add-live" => (true, true),
         _ => bail!("unknown account command {which:?}\n\n{USAGE}"),
     };
-    let mut name = if paper { "Paper" } else { "Virtual" }.to_string();
+    let mut name = match (paper, live) {
+        (_, true) => "Live",
+        (true, false) => "Paper",
+        _ => "Virtual",
+    }
+    .to_string();
     let (mut bot, mut capital, mut code, mut equity) = (None, None, None, None);
     let (mut config, mut db) = (PathBuf::from(ops::config::DEFAULT_PATH), None);
     let mut it = rest.iter();
@@ -262,8 +272,22 @@ async fn account_command(args: &[String]) -> Result<()> {
     enum Ask {
         Virtual(account::Virtual),
         Paper(account::Paper),
+        Live(account::Paper),
     }
-    let ask = if paper {
+    let ask = if live {
+        let Some(code) = code else {
+            bail!(
+                "account add-live needs --code, IBKR's live account code, such as --code U1234567"
+            );
+        };
+        let Some(equity) = equity else {
+            bail!(
+                "account add-live needs --equity, the live account's equity in CAD as IBKR shows it, such as \
+                 --equity 25000. Only the limits' order cap is worked out from it"
+            );
+        };
+        Ask::Live(account::check_live(&name, &code, &equity)?)
+    } else if paper {
         let Some(code) = code else {
             bail!(
                 "account add-paper needs --code, IBKR's paper account code, such as --code DU1234567"
@@ -316,6 +340,18 @@ async fn account_command(args: &[String]) -> Result<()> {
             println!(
                 "Made the Paper account {:?} for IBKR's {} with Doc 7's Paper limits, in effect now, the order cap \
                  worked out from CAD {} of equity. It has no bot: promote your Virtual bot on the dashboard's \
+                 Promote page to put one in it. Account {}.",
+                v.name,
+                v.broker_code,
+                v.equity_cad,
+                uuid_text(made)
+            );
+        }
+        Ask::Live(v) => {
+            let made = account::add_live(&mut c, &v, &account::who()).await?;
+            println!(
+                "Made the Live account {:?} for IBKR's {} with the Paper and Live limits, in effect now, the order \
+                 cap worked out from CAD {} of equity. It has no bot: promote your Paper bot on the dashboard's \
                  Promote page to put one in it. Account {}.",
                 v.name,
                 v.broker_code,

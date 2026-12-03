@@ -14,7 +14,7 @@ use broker_ibkr::gateway::Update;
 use calendar::earnings::Release;
 use chrono::{DateTime, Duration as Span, NaiveDate, TimeZone, Utc};
 use chrono_tz::America::New_York;
-use domain::{Bar, MarketEvent, Paper, PriceLabel, Symbol};
+use domain::{Bar, Live, MarketEvent, Paper, PriceLabel, Symbol};
 use engine::desk::Booked;
 use engine::driver::Input;
 use engine::engine::{Answer, Call, Failure};
@@ -39,14 +39,14 @@ use store::shadow::ShadowRow;
 use tokio::sync::{mpsc, watch};
 use tradingd::book::before_sending;
 use tradingd::day::{self, AuditRow, BookError, History, Notifier, Reads, Setup, Shared, Watched};
-use tradingd::paper::{self, Deps, Loaded, Marked, OrderGateway, PaperEngine, PaperStore};
+use tradingd::paper::{self, DayEnv, Deps, Loaded, Marked, OrderGateway, PaperEngine, PaperStore};
 
 const ACCOUNT: u128 = 0xA2;
 const BOT: u128 = 0xB2;
 const VERSION: &str = "tradingd test";
 
 type Ai = Box<dyn FnMut(&Call) -> Result<Answer, Failure> + Send>;
-type Ran = Option<PaperEngine<Ai, Arc<Ibkr>>>;
+type Ran<E = Paper> = Option<PaperEngine<Ai, Arc<Ibkr>, E>>;
 
 fn d(x: &str) -> Decimal {
     Decimal::from_str(x).unwrap()
@@ -183,6 +183,8 @@ struct Rows {
     yours: BTreeMap<String, Decimal>,
     /// The cash plan's Settings amount, in USD.
     cash_plan: Decimal,
+    /// When the day started on the account before (Live counts its sessions from them).
+    day_starts: Vec<DateTime<Utc>>,
 }
 
 struct Memory {
@@ -407,10 +409,10 @@ struct MemJournal {
     rows: Arc<Mutex<Rows>>,
 }
 
-impl Journal<Paper> for MemJournal {
+impl<E: domain::BrokerEnv> Journal<E> for MemJournal {
     fn commit<'a>(
         &'a mut self,
-        booked: &'a [Booked<Paper>],
+        booked: &'a [Booked<E>],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let step = before_sending(booked, VERSION);
@@ -507,7 +509,7 @@ impl Reads for Memory {
     }
 }
 
-impl PaperStore for Memory {
+impl<E: DayEnv> PaperStore<E> for Memory {
     type Journal = MemJournal;
 
     async fn setup(&self, _now: DateTime<Utc>) -> Result<Option<Setup>, String> {
@@ -621,6 +623,10 @@ impl PaperStore for Memory {
     async fn bot_status(&self, _bot: u128, status: &str) -> Result<(), String> {
         self.up("bot status")?.statuses.push(status.into());
         Ok(())
+    }
+
+    async fn day_starts(&self, _account: u128) -> Result<Vec<DateTime<Utc>>, String> {
+        Ok(self.up("day starts")?.day_starts.clone())
     }
 }
 
@@ -765,9 +771,9 @@ struct World {
     desk: DeskLink,
 }
 
-/// One run of the Paper day.
-struct Run {
-    task: tokio::task::JoinHandle<Ran>,
+/// One run of the Paper day, or of the Live one.
+struct Run<E: DayEnv = Paper> {
+    task: tokio::task::JoinHandle<Ran<E>>,
     stop: watch::Sender<bool>,
     halts: watch::Sender<HaltSet>,
     lines: watch::Receiver<Vec<Symbol>>,
@@ -776,11 +782,19 @@ struct Run {
 impl World {
     /// 7:55 in New York, with a Paper account that has a bot and an IB Gateway that is up.
     fn new() -> World {
+        World::on(Ibkr::new())
+    }
+
+    /// The same with a live account at the live IB Gateway (Stage 5, B80).
+    fn live() -> World {
+        World::on(Ibkr::live())
+    }
+
+    fn on(ibkr: Arc<Ibkr>) -> World {
         let start = tokio::time::Instant::now();
         let t0 = et(7, 55);
         let now: day::Now =
             Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
-        let ibkr = Ibkr::new();
         let rows = Arc::new(Mutex::new(Rows {
             has_bot: true,
             ..Rows::default()
@@ -810,6 +824,19 @@ impl World {
     /// Starts the Paper day with what a Virtual day beside it would share: the health of the database, the
     /// market data session, the clock and the disk every 2 seconds with the rate, and AAPL's prices from now on.
     fn start(&mut self) -> Run {
+        self.start_as::<Paper>(PAPER_ACCOUNT, None)
+    }
+
+    /// The Live day, with Live's arming as the API holds it.
+    fn start_live(&mut self, arming: watch::Receiver<ops::arming::Arming>) -> Run<Live> {
+        self.start_as::<Live>(standin::LIVE_ACCOUNT, Some(arming))
+    }
+
+    fn start_as<E: DayEnv>(
+        &mut self,
+        code: &str,
+        arming: Option<watch::Receiver<ops::arming::Arming>>,
+    ) -> Run<E> {
         let (in_tx, in_rx) = mpsc::channel::<Input>(day::INPUT_QUEUE);
         let (lines_tx, lines) = watch::channel(Vec::new());
         let (_feed_tx, feed) = watch::channel::<Option<Arc<NoFeed>>>(None);
@@ -891,8 +918,9 @@ impl World {
             halts: halts_rx,
             now: self.now.clone(),
             settings: self.settings.clone(),
-            account_code: PAPER_ACCOUNT.to_string(),
+            account_code: code.to_string(),
             desk: self.desk.clone(),
+            arming,
         };
         let shared = Shared {
             inputs: in_rx,
@@ -902,7 +930,11 @@ impl World {
             stop: stop_rx,
         };
         Run {
-            task: tokio::spawn(paper::run(deps, orb_every_morning(), shared)),
+            task: tokio::spawn(paper::run::<E, _, _, _, _, _>(
+                deps,
+                orb_every_morning(),
+                shared,
+            )),
             stop,
             halts,
             lines,
@@ -917,7 +949,7 @@ impl World {
     }
 
     /// The service stops: the Paper day, and the Virtual day's part with it.
-    async fn stop(&mut self, run: Run) -> Ran {
+    async fn stop<E: DayEnv>(&mut self, run: Run<E>) -> Ran<E> {
         run.stop.send(true).unwrap();
         let ran = run.task.await.unwrap();
         for t in self.shared.drain(..) {
@@ -1415,6 +1447,7 @@ async fn a_login_that_isnt_the_paper_account_is_refused_and_nothing_trades() {
             settings: w.settings.clone(),
             account_code: "DU9999999".to_string(),
             desk: w.desk.clone(),
+            arming: None,
         };
         let shared = Shared {
             inputs: in_rx,
@@ -1424,7 +1457,11 @@ async fn a_login_that_isnt_the_paper_account_is_refused_and_nothing_trades() {
             stop: stop_rx,
         };
         Run {
-            task: tokio::spawn(paper::run(deps, orb_every_morning(), shared)),
+            task: tokio::spawn(paper::run::<Paper, _, _, _, _, _>(
+                deps,
+                orb_every_morning(),
+                shared,
+            )),
             stop,
             halts,
             lines,
@@ -2022,4 +2059,147 @@ async fn the_cash_plans_conversion_goes_before_nine_and_is_saved_with_the_books(
             .map(|r| (&r.trigger, &r.result))
             .collect::<Vec<_>>()
     );
+}
+
+// ---- The Live day (Stage 5, B80) ----------------------------------------------------------------------------------
+
+/// Live's arming as the API holds it: disarmed at every start.
+fn arming() -> watch::Sender<ops::arming::Arming> {
+    watch::Sender::new(ops::arming::Arming::disarmed())
+}
+
+fn at_ibkr(ibkr: &Ibkr) -> usize {
+    ibkr.with(|b| b.orders.len())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_day_that_is_never_armed_trades_nothing_and_says_it_is_running() {
+    let mut w = World::live();
+    let arm = arming();
+    let run = w.start_live(arm.subscribe());
+    w.until(et(17, 30)).await;
+    let engine = w.stop(run).await.expect("the Live day ran");
+    assert!(engine.desk().ledger().trades().is_empty());
+    assert_eq!(at_ibkr(&w.ibkr), 0, "no order went to IBKR");
+    assert!(
+        engine.journal().iter().any(|n| matches!(
+            n,
+            engine::desk::Note::Rejected {
+                rule: "R02_LIVE_ARMED",
+                ..
+            }
+        )),
+        "{:?}",
+        engine.journal()
+    );
+    let rows = w.rows.lock().unwrap();
+    assert!(
+        rows.events
+            .iter()
+            .any(|(e, d)| e == "LIVE_DAY_STARTED" && d.contains("\"account\"")),
+        "{:?}",
+        rows.events
+    );
+    assert!(!rows.events.iter().any(|(e, _)| e.starts_with("PAPER_")));
+    // Its own health rows, and none of Paper's.
+    assert!(!w.board.of(Check::Gateway(HealthEnv::Live)).is_empty());
+    assert!(w.board.of(Check::Gateway(HealthEnv::Paper)).is_empty());
+    assert!(w.board.of(Check::Account(HealthEnv::Paper)).is_empty());
+    // A first Live session: the cap holds, and is in the audit.
+    assert!(
+        rows.audit
+            .iter()
+            .any(|a| a.action == "FIRST_SESSIONS_CAP" && a.env == Some("LIVE")),
+        "{:?}",
+        rows.audit.iter().map(|a| &a.action).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_armed_live_day_trades_through_ibkr_and_saves_it_as_live() {
+    let mut w = World::live();
+    let arm = arming();
+    arm.send_modify(|a| {
+        a.arm("ravni", et(7, 50));
+    });
+    let run = w.start_live(arm.subscribe());
+    w.until(et(17, 30)).await;
+    let engine = w.stop(run).await.expect("the Live day ran");
+    let ledger = engine.desk().ledger();
+    assert_eq!(ledger.trades().len(), 1, "{:?}", engine.alerts());
+    let closed = ledger.trades()[0].closed.as_ref().expect("closed");
+    assert_eq!(closed.reason, execution::ledger::ExitReason::Stop);
+    assert_eq!(*w.fills.lock().unwrap(), 2, "an entry and a stop filled");
+    assert_eq!(ledger.cash(domain::Currency::Usd), w.ibkr.with(|b| b.usd));
+    assert_eq!(w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+    let rows = w.rows.lock().unwrap();
+    assert!(
+        rows.journaled >= 1,
+        "every order written down before it went"
+    );
+    assert!(!rows.book.is_empty() && !rows.runs.is_empty());
+    assert!(
+        rows.runs.iter().all(|r| r.env == "LIVE"),
+        "{:?}",
+        rows.runs.first()
+    );
+    assert!(rows.shadow.iter().all(|r| r.env == "LIVE"));
+    assert!(!rows.calls.is_empty());
+    assert!(rows.calls.values().all(|c| c.env == "LIVE"));
+    // The alerts of the day are Live's.
+    for (env, key, _) in w.alerts() {
+        assert_ne!(env, Some(HealthEnv::Paper), "{key}");
+        assert!(!key.ends_with(".paper"), "{key}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ten_live_sessions_behind_the_account_lift_the_first_sessions_cap() {
+    let mut w = World::live();
+    // Ten trading days before 1 December 2026, with a weekend start that isn't a session.
+    let cal = calendar::Calendar::nyse();
+    let mut starts = Vec::new();
+    let mut day = date();
+    while starts.len() < 10 {
+        day = day.pred_opt().unwrap();
+        if let Ok(x) = cal.day(day)
+            && let Some(s) = x.session()
+        {
+            starts.push(s.open - Span::minutes(90));
+        }
+    }
+    starts.push(et(8, 0) - Span::days(2));
+    w.rows.lock().unwrap().day_starts = starts.clone();
+    assert_eq!(paper::sessions_behind(&cal, &starts, et(8, 0)), 10);
+    let run = w.start_live(arming().subscribe());
+    w.until(et(9, 0)).await;
+    let engine = w.stop(run).await.expect("the Live day ran");
+    let l = engine.desk().limits_in_force();
+    assert_eq!((l.max_open_positions, l.max_trades_per_day), (5, 10));
+    assert!(!engine.desk().first_sessions());
+    assert!(
+        !w.rows
+            .lock()
+            .unwrap()
+            .audit
+            .iter()
+            .any(|a| a.action == "FIRST_SESSIONS_CAP")
+    );
+}
+
+#[test]
+fn a_session_behind_is_a_trading_day_before_today_on_which_the_day_started() {
+    let cal = calendar::Calendar::nyse();
+    let now = et(10, 0);
+    // Today's own start isn't behind it; two starts on one day are one session; a Saturday isn't one.
+    let starts = [
+        et(8, 0),
+        et(8, 0) - Span::days(1),
+        et(12, 0) - Span::days(1),
+        et(8, 0) - Span::days(3),
+        et(8, 0) - Span::days(4),
+    ];
+    // Tuesday 1 December: Monday 30 November, Saturday 28 (no session), Friday 27 November.
+    assert_eq!(paper::sessions_behind(&cal, &starts, now), 2);
+    assert_eq!(paper::sessions_behind(&cal, &[], now), 0);
 }

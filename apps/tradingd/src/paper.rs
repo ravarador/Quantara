@@ -28,12 +28,13 @@ use crate::day::{
 };
 use api::recon::{Ask, DeskLink, DeskState};
 use broker_ibkr::adapter::{ConnectError, IbkrAdapter, Options, SaveOrderId};
+use broker_ibkr::env::IbkrEnv;
 use broker_ibkr::gateway::{Gateway, Update};
 use broker_ibkr::health::Health;
 use calendar::Calendar;
 use chrono::{DateTime, Utc};
 use domain::Symbol;
-use domain::{AccountId, BotId, IntentId, Paper};
+use domain::{AccountId, BotId, IntentId, Live, Paper};
 use engine::bot::State;
 use engine::bot::Trigger;
 use engine::desk::Desk;
@@ -60,6 +61,48 @@ use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 pub const ENV: &str = "PAPER";
+
+/// The broker environments a day runs on: Paper, and Live (Stage 5, B80). Everything that differs between the two
+/// days is here; the rest is the same code, as Doc 2 asks.
+pub trait DayEnv: IbkrEnv + Send + Sync + 'static {
+    /// The database's name for it.
+    const DB: &'static str;
+    /// Its name in alerts and logs.
+    const NAME: &'static str;
+    /// The end of its alert keys: `trading.paper`.
+    const KEY: &'static str;
+    const HEALTH: HealthEnv;
+    const ROWS: rows::Env;
+    const ACCOUNTS: store::accounts::BrokerEnv;
+
+    /// A log event's name: `PAPER_DAY_STARTED`.
+    fn ev(what: &str) -> String {
+        format!("{}_{what}", Self::DB)
+    }
+
+    /// An alert key: `trading.paper`.
+    fn key(what: &str) -> String {
+        format!("{what}.{}", Self::KEY)
+    }
+}
+
+impl DayEnv for Paper {
+    const DB: &'static str = "PAPER";
+    const NAME: &'static str = "Paper";
+    const KEY: &'static str = "paper";
+    const HEALTH: HealthEnv = HealthEnv::Paper;
+    const ROWS: rows::Env = rows::Env::Paper;
+    const ACCOUNTS: store::accounts::BrokerEnv = store::accounts::BrokerEnv::Paper;
+}
+
+impl DayEnv for Live {
+    const DB: &'static str = "LIVE";
+    const NAME: &'static str = "Live";
+    const KEY: &'static str = "live";
+    const HEALTH: HealthEnv = HealthEnv::Live;
+    const ROWS: rows::Env = rows::Env::Live;
+    const ACCOUNTS: store::accounts::BrokerEnv = store::accounts::BrokerEnv::Live;
+}
 
 /// IB Gateway's order session for the Paper account (Doc 8, 8.2): the real Gateway in the service, a stand-in in
 /// the tests.
@@ -98,8 +141,8 @@ pub struct Marked {
 
 /// The Paper day's side of the database: SQL Server in the service ([`crate::paper_sql::SqlPaperStore`]), memory
 /// in the tests. Errors are text, for the log.
-pub trait PaperStore: Reads {
-    type Journal: Journal<Paper>;
+pub trait PaperStore<E: DayEnv = Paper>: Reads {
+    type Journal: Journal<E>;
     /// The Paper account, its bot and limits, the AI cap and this month's spend; `None` until the account has a
     /// bot. `starting_cad` is zero: a Paper account's equity is the broker's.
     fn setup(
@@ -139,6 +182,25 @@ pub trait PaperStore: Reads {
         bot: u128,
         status: &str,
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// When the day started on this account before, oldest first (its `<ENV>_DAY_STARTED` events): Live counts
+    /// its sessions behind it from them ([`sessions_behind`]).
+    fn day_starts(
+        &self,
+        _account: u128,
+    ) -> impl Future<Output = Result<Vec<DateTime<Utc>>, String>> + Send {
+        async { Ok(Vec::new()) }
+    }
+}
+
+/// The trading sessions behind an account: the NYSE days before today, New York time, on which its day started.
+pub fn sessions_behind(cal: &Calendar, starts: &[DateTime<Utc>], now: DateTime<Utc>) -> u32 {
+    let today = cal.exchange_date(now);
+    let days: std::collections::BTreeSet<chrono::NaiveDate> = starts
+        .iter()
+        .map(|t| cal.exchange_date(*t))
+        .filter(|d| *d < today && cal.day(*d).is_ok_and(|x| x.session().is_some()))
+        .collect();
+    u32::try_from(days.len()).unwrap_or(u32::MAX)
 }
 
 /// What the Paper day is given.
@@ -154,12 +216,14 @@ pub struct Deps<P, O, N> {
     pub account_code: String,
     /// The reconciliation screen's link to this day ([`api::recon`]).
     pub desk: DeskLink,
+    /// Live's arming (ENV-5), from the API's: a Live day without it never enters. Paper has none.
+    pub arming: Option<watch::Receiver<ops::arming::Arming>>,
 }
 
-type Adapter<G> = IbkrAdapter<Paper, G>;
-type Venue<G> = BrokerVenue<Paper, Arc<Adapter<G>>>;
+type Adapter<G, E = Paper> = IbkrAdapter<E, G>;
+type Venue<G, E = Paper> = BrokerVenue<E, Arc<Adapter<G, E>>>;
 /// The Paper engine as the day runs it.
-pub type PaperEngine<A, G> = Engine<Beating<Kept<A>>, Venue<G>>;
+pub type PaperEngine<A, G, E = Paper> = Engine<Beating<Kept<A>>, Venue<G, E>>;
 
 /// The AI's client, kept by the day while its engines come and go: a new order session means a new engine, and
 /// the same client answers it.
@@ -188,9 +252,9 @@ impl<A: Advisor + 'static> Advisor for Kept<A> {
 }
 
 /// How one order session's run ended.
-enum End<A: Advisor + 'static, G: Gateway> {
+enum End<A: Advisor + 'static, G: Gateway, E: DayEnv> {
     /// The service is stopping, or the day found something it must not trade through and waited for the stop.
-    Stopped(Option<Box<PaperEngine<A, G>>>),
+    Stopped(Option<Box<PaperEngine<A, G, E>>>),
     /// The order session is gone for good. Everything was saved; the shared inputs come back for the next one.
     Lost(mpsc::Receiver<Input>),
 }
@@ -247,18 +311,19 @@ async fn stand_down(inputs: &mut mpsc::Receiver<Input>, stop: &mut watch::Receiv
     while !idle(inputs, stop, Duration::from_secs(3600)).await {}
 }
 
-fn tell<N: Notifier>(notify: &N, key: &str, text: &str) {
-    notify.event_for(HealthEnv::Paper, key, text);
+fn tell<E: DayEnv, N: Notifier>(notify: &N, key: &str, text: &str) {
+    notify.event_for(E::HEALTH, key, text);
 }
 
 /// The Paper day. Returns the engine when the service stops, or `None` when no engine ever ran.
-pub async fn run<P, O, N, A, F>(
+pub async fn run<E, P, O, N, A, F>(
     deps: Deps<P, O, N>,
     advisor: A,
     shared: Shared<F>,
-) -> Option<PaperEngine<A, O::Gw>>
+) -> Option<PaperEngine<A, O::Gw, E>>
 where
-    P: PaperStore,
+    E: DayEnv,
+    P: PaperStore<E>,
     O: OrderGateway,
     N: Notifier,
     A: Advisor + 'static,
@@ -276,8 +341,8 @@ where
     // Only Virtual may trade on delayed prices.
     if deps.settings.hub.allow_delayed {
         warn!(
-            event = "PAPER_DAY_OFF",
-            "[virtual] delayed_prices is on, so the Paper day doesn't run: Paper trades on live prices only"
+            event = %E::ev("DAY_OFF"),
+            "[virtual] delayed_prices is on, so the {} day doesn't run: it trades on live prices only", E::NAME
         );
         stand_down(&mut inputs, &mut stop).await;
         return None;
@@ -291,7 +356,7 @@ where
             Ok(None) => failing.reset(),
             Err(e) => {
                 if failing.due() {
-                    warn!(event = "PAPER_SETUP_UNREADABLE", detail = %e, "can't read the Paper account yet");
+                    warn!(event = %E::ev("SETUP_UNREADABLE"), detail = %e, "can't read the {} account yet", E::NAME);
                 }
             }
         }
@@ -300,11 +365,11 @@ where
         }
     };
     info!(
-        event = "PAPER_DAY_STARTING",
+        event = %E::ev("DAY_STARTING"),
         account = %uuid(setup.account_id),
         bot = %uuid(setup.bot_id),
         code = %deps.account_code,
-        "the Paper account has a bot: the Paper day is starting"
+        "the {} account has a bot: its day is starting", E::NAME
     );
 
     // One engine for each order session. A session that is gone for good ends its engine, with everything
@@ -318,7 +383,7 @@ where
             feed: feed.clone(),
             stop: stop.clone(),
         };
-        match session(&deps, &setup, advisor.clone(), shared).await {
+        match session::<E, _, _, _, _, _>(&deps, &setup, advisor.clone(), shared).await {
             End::Stopped(engine) => return engine.map(|e| *e),
             End::Lost(back) => inputs = back,
         }
@@ -327,14 +392,15 @@ where
 
 /// One order session: connects, takes the account as the database and IBKR have it, and trades until the service
 /// stops or the session is gone for good.
-async fn session<P, O, N, A, F>(
+async fn session<E, P, O, N, A, F>(
     deps: &Deps<P, O, N>,
     setup: &Setup,
     advisor: Kept<A>,
     shared: Shared<F>,
-) -> End<A, O::Gw>
+) -> End<A, O::Gw, E>
 where
-    P: PaperStore,
+    E: DayEnv,
+    P: PaperStore<E>,
     O: OrderGateway,
     N: Notifier,
     A: Advisor + 'static,
@@ -358,15 +424,18 @@ where
             Ok(c) => break c,
             Err(e) => {
                 if failing.due() {
-                    warn!(event = "PAPER_GATEWAY_UNAVAILABLE", detail = %e, "can't open the Paper order session; trying again");
+                    warn!(event = %E::ev("GATEWAY_UNAVAILABLE"), detail = %e, "can't open the {} order session; trying again", E::NAME);
                 }
-                let text = format!("IB Gateway's Paper order session isn't connected: {e}");
+                let text = format!(
+                    "IB Gateway's {} order session isn't connected: {e}",
+                    E::NAME
+                );
                 let page = if watched_hours(&cal, &deps.settings.times, now()) {
                     Status::Down(text)
                 } else {
                     Status::Degraded(format!("{text} (outside market hours)"))
                 };
-                deps.notify.health(Check::Gateway(HealthEnv::Paper), page);
+                deps.notify.health(Check::Gateway(E::HEALTH), page);
             }
         }
         if idle(&mut inputs, &mut stop, backoff).await {
@@ -382,7 +451,7 @@ where
             Ok(l) => break l,
             Err(e) => {
                 if failing.due() {
-                    warn!(event = "PAPER_BOOKS_UNREADABLE", detail = %e, "can't read the Paper account's books yet");
+                    warn!(event = %E::ev("BOOKS_UNREADABLE"), detail = %e, "can't read the {} account's books yet", E::NAME);
                 }
             }
         }
@@ -392,14 +461,17 @@ where
     };
 
     let refuse = |what: &str, detail: &str| {
-        error!(event = "PAPER_DAY_REFUSED", detail = %detail, "{what}");
-        tell(
+        error!(event = %E::ev("DAY_REFUSED"), detail = %detail, "{what}");
+        tell::<E, N>(
             deps.notify.as_ref(),
-            "trading.paper",
-            &format!("Paper: {what}, so Paper is not trading. Detail: {detail}"),
+            &E::key("trading"),
+            &format!(
+                "{0}: {what}, so {0} is not trading. Detail: {detail}",
+                E::NAME
+            ),
         );
         deps.notify.health(
-            Check::Account(HealthEnv::Paper),
+            Check::Account(E::HEALTH),
             Status::Down(format!("{what}: {detail}")),
         );
     };
@@ -419,18 +491,20 @@ where
     let wall = now.clone();
     options.clock_ms = Box::new(move || wall().timestamp_millis());
     let (events_tx, events_rx) = mpsc::channel(4096);
-    let adapter = match Adapter::<O::Gw>::start(gw.clone(), options, updates, events_tx).await {
+    let adapter = match Adapter::<O::Gw, E>::start(gw.clone(), options, updates, events_tx).await {
         Ok((a, _pump)) => a,
         Err(e) => {
             let what = match e {
-                ConnectError::Refused(_) => {
-                    "IB Gateway's Paper login isn't the one this service is set up for"
-                }
-                ConnectError::Gateway(_) => {
-                    "IB Gateway's Paper order session couldn't be read at the start"
-                }
+                ConnectError::Refused(_) => format!(
+                    "IB Gateway's {} login isn't the one this service is set up for",
+                    E::NAME
+                ),
+                ConnectError::Gateway(_) => format!(
+                    "IB Gateway's {} order session couldn't be read at the start",
+                    E::NAME
+                ),
             };
-            refuse(what, &e.to_string());
+            refuse(&what, &e.to_string());
             stand_down(&mut inputs, &mut stop).await;
             return End::Stopped(None);
         }
@@ -448,9 +522,9 @@ where
                 |age| {
                     error!(
                         event = "WATCHDOG_ABORT",
-                        env = ENV,
+                        env = E::DB,
                         silent_ms = age,
-                        "the Paper engine's loop hasn't gone round for over 60 s: aborting, so the service restarts"
+                        "the {} engine's loop hasn't gone round for over 60 s: aborting, so the service restarts", E::NAME
                     );
                     std::process::abort();
                 },
@@ -473,7 +547,7 @@ where
     };
 
     let clock = DayClock::new(now.clone());
-    let settings = engine::engine::Settings::<Paper> {
+    let settings = engine::engine::Settings::<E> {
         account: AccountId::from_u128(setup.account_id),
         bot: BotId::from_u128(setup.bot_id),
         starting_cad: setup.starting_cad,
@@ -488,7 +562,7 @@ where
     let mono_now = driver::Clock::mono(&clock);
     let venue = BrokerVenue::new(settings.account, adapter.clone())
         .with_journal(deps.store.journal(setup.account_id, setup.bot_id));
-    let desk_on = |ledger: Ledger<Paper>| {
+    let desk_on = |ledger: Ledger<E>| {
         Desk::on(
             venue,
             events_rx,
@@ -503,7 +577,7 @@ where
     // An account with books is taken back from them and from what IBKR still holds. One without starts from
     // IBKR's own balance at its first check.
     let made = if loaded.saved.cash.is_empty() {
-        match desk_on(Ledger::<Paper>::new()) {
+        match desk_on(Ledger::<E>::new()) {
             Ok(desk) => Engine::on(settings, advisor, started, mono_now, desk)
                 .map(|e| (e, Books::new(setup.bot_id, started, ENGINE_VERSION))),
             Err(e) => Err(e),
@@ -512,9 +586,9 @@ where
         let open = loaded
             .open
             .iter()
-            .map(|r| open_order::<Paper>(r, settings.account, setup.bot_id))
+            .map(|r| open_order::<E>(r, settings.account, setup.bot_id))
             .collect::<Result<Vec<_>, String>>();
-        match (rebuild_broker::<Paper>(&loaded.saved, setup.bot_id), open) {
+        match (rebuild_broker::<E>(&loaded.saved, setup.bot_id), open) {
             (Ok(rebuilt), Ok(open)) => match desk_on(rebuilt.ledger.clone()) {
                 Ok(desk) => Engine::take_back(
                     settings,
@@ -539,7 +613,10 @@ where
         Ok(pair) => pair,
         Err(m) => {
             refuse(
-                "the Paper account's books couldn't be taken back from the database",
+                &format!(
+                    "the {} account's books couldn't be taken back from the database",
+                    E::NAME
+                ),
                 &m,
             );
             stand_down(&mut inputs, &mut stop).await;
@@ -554,17 +631,32 @@ where
             .map(|(s, p)| format!("{} {s}", p.qty.normalize()))
             .collect();
         info!(
-            event = "PAPER_DAY_STARTED",
+            event = %E::ev("DAY_STARTED"),
             usd = %ledger.cash(domain::Currency::Usd),
             positions = %held.join(", "),
             open_orders = loaded.open.len(),
-            "the Paper day is running"
+            "the {} day is running", E::NAME
         );
+    }
+    // Live's arming and its sessions so far, from before this start: today's isn't behind it yet.
+    if let Some(a) = &deps.arming {
+        engine.set_arming(a.clone());
+    }
+    if E::ENV == domain::Env::Live {
+        let behind = match deps.store.day_starts(setup.account_id).await {
+            Ok(starts) => sessions_behind(&cal, &starts, started),
+            Err(e) => {
+                // Unknown: the cap holds, as it does on a first session.
+                warn!(event = %E::ev("SESSIONS_UNREADABLE"), detail = %e, "can't read the {} sessions behind the account; the first sessions' cap holds", E::NAME);
+                0
+            }
+        };
+        engine.set_sessions_behind(behind, started);
     }
     let _ = deps
         .store
         .record_event(
-            "PAPER_DAY_STARTED",
+            &E::ev("DAY_STARTED"),
             &json!({ "account": uuid(setup.account_id), "bot": uuid(setup.bot_id) }).to_string(),
         )
         .await;
@@ -579,7 +671,7 @@ where
     });
     let seen = Arc::new(Mutex::new(Seen {
         books,
-        runs: RunLog::new(setup.account_id, rows::Env::Paper, started, &loaded.diffs),
+        runs: RunLog::new(setup.account_id, E::ROWS, started, &loaded.diffs),
         started,
         audited: 0,
         calls: 0,
@@ -596,9 +688,9 @@ where
             deps.notify.clone(),
         );
         let desk = deps.desk.clone();
-        move |e: &mut PaperEngine<A, O::Gw>| {
+        move |e: &mut PaperEngine<A, O::Gw, E>| {
             beat();
-            if let Some((status, _)) = e.health_of(Check::Account(HealthEnv::Paper)) {
+            if let Some((status, _)) = e.health_of(Check::Account(E::HEALTH)) {
                 let _ = account_tx.send(Some((status, Instant::now())));
             }
             seen.lock().unwrap().look(e, &out, notify.as_ref(), false);
@@ -658,7 +750,7 @@ where
     ));
     let poll = tokio::spawn(database_poll(
         deps.store.clone(),
-        ENV,
+        E::DB,
         setup.clone(),
         now.clone(),
         own.clone(),
@@ -672,7 +764,7 @@ where
         own,
         over.clone(),
     ));
-    let account = tokio::spawn(account_health(
+    let account = tokio::spawn(account_health::<E, N>(
         deps.notify.clone(),
         account_rx,
         over.clone(),
@@ -686,11 +778,11 @@ where
     };
     let _ = over_tx.send(true);
     match &lost {
-        None => info!(event = "PAPER_DAY_STOPPING", "the Paper day is stopping"),
+        None => info!(event = %E::ev("DAY_STOPPING"), "the {} day is stopping", E::NAME),
         Some(why) => warn!(
-            event = "PAPER_SESSION_LOST",
+            event = %E::ev("SESSION_LOST"),
             detail = %why,
-            "IB Gateway's Paper order session is gone for good: saving, then connecting again"
+            "IB Gateway's {} order session is gone for good: saving, then connecting again", E::NAME
         ),
     }
     drop(supervisor.lock().unwrap().take());
@@ -708,7 +800,7 @@ where
     let mut engine = match driver.await {
         Ok(e) => e,
         Err(e) => {
-            error!(event = "PAPER_DAY_FAILED", detail = %e, "the Paper engine's loop ended with a fault");
+            error!(event = %E::ev("DAY_FAILED"), detail = %e, "the {} engine's loop ended with a fault", E::NAME);
             return End::Stopped(None);
         }
     };
@@ -720,11 +812,14 @@ where
             .unwrap()
             .look(&mut engine, &out_tx, deps.notify.as_ref(), false);
         drop(out_tx);
-        tell(
+        tell::<E, N>(
             deps.notify.as_ref(),
-            "trading.paper",
-            "Paper: IB Gateway's order session ended and didn't come back by itself. The orders IBKR holds, \
-             stops included, stay in place. Paper connects again and takes the account back as IBKR has it.",
+            &E::key("trading"),
+            &format!(
+                "{0}: IB Gateway's order session ended and didn't come back by itself. The orders IBKR holds, \
+                 stops included, stay in place. {0} connects again and takes the account back as IBKR has it.",
+                E::NAME
+            ),
         );
         tokio::select! {
             biased;
@@ -745,8 +840,8 @@ where
     drop(out_tx);
     if tokio::time::timeout(STOP_GRACE, writer).await.is_err() {
         warn!(
-            event = "PAPER_DAY_UNSAVED",
-            "some of the Paper day's rows weren't saved before the stop"
+            event = %E::ev("DAY_UNSAVED"),
+            "some of the {} day's rows weren't saved before the stop", E::NAME
         );
     }
     let _ = tokio::time::timeout(
@@ -755,7 +850,7 @@ where
             .bot_status(setup.bot_id, engine.bot().state().db_name()),
     )
     .await;
-    info!(event = "PAPER_DAY_STOPPED", "the Paper day stopped");
+    info!(event = %E::ev("DAY_STOPPED"), "the {} day stopped", E::NAME);
     End::Stopped(Some(Box::new(engine)))
 }
 
@@ -767,7 +862,7 @@ fn symbols(yours: &BTreeMap<String, Decimal>) -> BTreeMap<Symbol, Decimal> {
 }
 
 /// What the reconciliation screen shows of the engine.
-fn desk_state<A: Advisor + 'static, G: Gateway>(e: &PaperEngine<A, G>) -> DeskState {
+fn desk_state<A: Advisor + 'static, G: Gateway, E: DayEnv>(e: &PaperEngine<A, G, E>) -> DeskState {
     let triggers = e.bot().triggers();
     DeskState {
         running: true,
@@ -791,7 +886,7 @@ impl Drop for Running {
 }
 
 /// Passes on to the engine what you do on the reconciliation screen, until the session is over.
-async fn screen<P: PaperStore>(
+async fn screen<E: DayEnv, P: PaperStore<E>>(
     store: Arc<P>,
     account: u128,
     mut asks: broadcast::Receiver<Ask>,
@@ -819,7 +914,7 @@ async fn screen<P: PaperStore>(
                     vec![Input::Yours(symbols(&m.yours)), Input::AskCheck]
                 }
                 Err(e) => {
-                    warn!(event = "PAPER_SCREEN_UNREADABLE", detail = %e, "can't read what the reconciliation screen changed; the next change or restart reads it");
+                    warn!(event = %E::ev("SCREEN_UNREADABLE"), detail = %e, "can't read what the reconciliation screen changed; the next change or restart reads it");
                     vec![Input::AskCheck]
                 }
             },
@@ -829,7 +924,7 @@ async fn screen<P: PaperStore>(
                 Err(_) => vec![],
             },
             Ask::Resume { by } => {
-                info!(event = "PAPER_RESUME_ASKED", by = %by, "the reconciliation screen asked Paper to run again");
+                info!(event = %E::ev("RESUME_ASKED"), by = %by, "the reconciliation screen asked {} to run again", E::NAME);
                 vec![Input::ResumeReconciled]
             }
         };
@@ -857,9 +952,9 @@ struct Seen {
 impl Seen {
     /// Passes on what the engine's last step added. `last`: the service is stopping, so every ended order's
     /// comparison row goes now.
-    fn look<A: Advisor + 'static, G: Gateway, N: Notifier>(
+    fn look<A: Advisor + 'static, G: Gateway, E: DayEnv, N: Notifier>(
         &mut self,
-        e: &mut PaperEngine<A, G>,
+        e: &mut PaperEngine<A, G, E>,
         out: &mpsc::UnboundedSender<Output>,
         notify: &N,
         last: bool,
@@ -872,11 +967,11 @@ impl Seen {
         }
         self.audited = e.audit().len();
         // Each reconciliation once, when it is made: between two of them the page's own time to live counts.
-        if let Some((status, at)) = e.health_of(Check::Reconciled(HealthEnv::Paper))
+        if let Some((status, at)) = e.health_of(Check::Reconciled(E::HEALTH))
             && self.reconciled_at != Some(at)
         {
             self.reconciled_at = Some(at);
-            notify.health(Check::Reconciled(HealthEnv::Paper), status);
+            notify.health(Check::Reconciled(E::HEALTH), status);
         }
         for c in &e.calls()[self.calls..] {
             let _ = out.send(Output::Call(c.clone()));
@@ -908,7 +1003,7 @@ impl Seen {
             let _ = out.send(Output::Run(Box::new(run)));
         }
         let epoch = e.desk().epoch();
-        for row in shadow_rows(rows::Env::Paper, epoch, &e.take_shadow(last)) {
+        for row in shadow_rows(E::ROWS, epoch, &e.take_shadow(last)) {
             let _ = out.send(Output::Shadow(Box::new(row)));
         }
         let s = (e.bot().state(), e.bot().triggers().clone());
@@ -920,8 +1015,8 @@ impl Seen {
 }
 
 /// Tells the engine and the health page how the Paper Gateway's order session is, every 2 seconds.
-async fn gateway_health<G: Gateway, N: Notifier>(
-    adapter: Arc<Adapter<G>>,
+async fn gateway_health<E: DayEnv, G: Gateway, N: Notifier>(
+    adapter: Arc<Adapter<G, E>>,
     notify: Arc<N>,
     inputs: mpsc::Sender<Input>,
     mut stop: watch::Receiver<bool>,
@@ -929,9 +1024,9 @@ async fn gateway_health<G: Gateway, N: Notifier>(
     let health = adapter.health();
     loop {
         let status = gateway_status(&health.borrow());
-        notify.health(Check::Gateway(HealthEnv::Paper), status.clone());
+        notify.health(Check::Gateway(E::HEALTH), status.clone());
         if inputs
-            .send(Input::Report(Check::Gateway(HealthEnv::Paper), status))
+            .send(Input::Report(Check::Gateway(E::HEALTH), status))
             .await
             .is_err()
         {
@@ -949,7 +1044,7 @@ const ACCOUNT_QUIET: Duration = Duration::from_secs(10);
 /// Passes the cash plan's Settings amount to the engine (Doc 8, 8.10): at once, then each time it changes, read
 /// every 15 seconds. An amount that can't be read leaves the engine with the last one it had, and is said once
 /// until it can be read again.
-async fn cash_plan_poll<P: PaperStore>(
+async fn cash_plan_poll<E: DayEnv, P: PaperStore<E>>(
     store: Arc<P>,
     inputs: mpsc::Sender<Input>,
     mut stop: watch::Receiver<bool>,
@@ -981,7 +1076,7 @@ async fn cash_plan_poll<P: PaperStore>(
 }
 
 /// Reports the Paper account's check to the health page every 2 seconds, as the engine's loop last found it.
-async fn account_health<N: Notifier>(
+async fn account_health<E: DayEnv, N: Notifier>(
     notify: Arc<N>,
     account: watch::Receiver<Option<(Status, Instant)>>,
     mut stop: watch::Receiver<bool>,
@@ -991,7 +1086,7 @@ async fn account_health<N: Notifier>(
         if let Some((status, at)) = last
             && at.elapsed() <= ACCOUNT_QUIET
         {
-            notify.health(Check::Account(HealthEnv::Paper), status);
+            notify.health(Check::Account(E::HEALTH), status);
         }
         if pause(&mut stop, HEALTH_EVERY).await {
             return;
@@ -1001,7 +1096,7 @@ async fn account_health<N: Notifier>(
 
 /// Saves what the engine's steps added, in order, trying again while the database is away; and passes the alerts
 /// and the summary on at once. Ends once the engine's loop has ended and everything is saved.
-async fn writer<P: PaperStore, N: Notifier>(
+async fn writer<E: DayEnv, P: PaperStore<E>, N: Notifier>(
     store: Arc<P>,
     notify: Arc<N>,
     account: u128,
@@ -1020,20 +1115,20 @@ async fn writer<P: PaperStore, N: Notifier>(
                 tokio::select! {
                     o = rx.recv() => o,
                     () = tokio::time::sleep(RETRY_EVERY) => {
-                        flush(&store, notify.as_ref(), account, bot, &mut pending, &mut failing, &mut refusal_told).await;
+                        flush::<E, P, N>(&store, notify.as_ref(), account, bot, &mut pending, &mut failing, &mut refusal_told).await;
                         continue;
                     }
                 }
             };
             match next {
                 Some(o) => {
-                    said(notify.as_ref(), &o);
+                    said::<E, N>(notify.as_ref(), &o);
                     pending.push_back(o);
                 }
                 None => open = false,
             }
         }
-        flush(
+        flush::<E, P, N>(
             &store,
             notify.as_ref(),
             account,
@@ -1053,34 +1148,34 @@ async fn writer<P: PaperStore, N: Notifier>(
 }
 
 /// The alerts and the summary, the moment a step adds them.
-fn said<N: Notifier>(notify: &N, o: &Output) {
+fn said<E: DayEnv, N: Notifier>(notify: &N, o: &Output) {
     match o {
         Output::Alert(text) => {
-            warn!(event = "TRADING_ALERT", env = ENV, detail = %text, "the Paper engine's alert");
+            warn!(event = "TRADING_ALERT", env = E::DB, detail = %text, "the {} engine's alert", E::NAME);
             let key = if text.starts_with("ai_budget:") {
-                "ai_budget.paper"
+                E::key("ai_budget")
             } else {
-                "trading.paper"
+                E::key("trading")
             };
-            tell(notify, key, &format!("Paper: {text}"));
+            tell::<E, N>(notify, &key, &format!("{}: {text}", E::NAME));
         }
         Output::Report(r) => {
-            info!(event = "DAY_REVIEWED", env = ENV, session = %r.session, differences = r.differences.len(), "after-close review");
-            tell(notify, "summary.paper", &r.summary);
+            info!(event = "DAY_REVIEWED", env = E::DB, session = %r.session, differences = r.differences.len(), "after-close review");
+            tell::<E, N>(notify, &E::key("summary"), &r.summary);
         }
         Output::Status(s, held_by) => {
             info!(
                 event = "BOT_STATE",
-                env = ENV,
+                env = E::DB,
                 state = s.db_name(),
                 held_by = %held_by.join(" | "),
-                "the Paper bot's state"
+                "the {} bot's state", E::NAME
             );
         }
         Output::Call(c) => {
             info!(
                 event = "AI_CALL",
-                env = ENV,
+                env = E::DB,
                 purpose = c.purpose.db_name(),
                 outcome = c.outcome,
                 cost_usd = %c.cost_usd,
@@ -1094,7 +1189,7 @@ fn said<N: Notifier>(notify: &N, o: &Output) {
 
 /// Saves the pending rows in order, stopping at the first one the database is away for, so nothing is saved out
 /// of order. A row the database refuses for itself is dropped with an error, and told once.
-async fn flush<P: PaperStore, N: Notifier>(
+async fn flush<E: DayEnv, P: PaperStore<E>, N: Notifier>(
     store: &Arc<P>,
     notify: &N,
     account: u128,
@@ -1110,7 +1205,7 @@ async fn flush<P: PaperStore, N: Notifier>(
                 (
                     "an AI call",
                     store
-                        .save_call(&call_row(c, id, bot, ENV))
+                        .save_call(&call_row(c, id, bot, E::DB))
                         .await
                         .map_err(BookError::Away),
                 )
@@ -1153,15 +1248,16 @@ async fn flush<P: PaperStore, N: Notifier>(
                 pending.pop_front();
             }
             Err(BookError::Refused(e)) => {
-                error!(event = "PAPER_ROW_REFUSED", what, detail = %e, "the database refused a row of the Paper day; it is not saved");
+                error!(event = %E::ev("ROW_REFUSED"), what, detail = %e, "the database refused a row of the {} day; it is not saved", E::NAME);
                 if !*refusal_told {
                     *refusal_told = true;
-                    tell(
+                    tell::<E, N>(
                         notify,
-                        "trading.paper",
+                        &E::key("trading"),
                         &format!(
-                            "Paper: the database refused {what}, so the pages will miss rows. The trading itself \
-                             goes on. Detail: {e}"
+                            "{}: the database refused {what}, so the pages will miss rows. The trading itself \
+                             goes on. Detail: {e}",
+                            E::NAME
                         ),
                     );
                 }
@@ -1171,10 +1267,10 @@ async fn flush<P: PaperStore, N: Notifier>(
                 if failing.due() {
                     warn!(
                         event = "DAY_SAVE_FAILED",
-                        env = ENV,
+                        env = E::DB,
                         detail = %e,
                         waiting = pending.len(),
-                        "the Paper day's rows wait for the database"
+                        "the {} day's rows wait for the database", E::NAME
                     );
                 }
                 return;

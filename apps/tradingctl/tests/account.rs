@@ -122,7 +122,40 @@ fn what_is_wrong_is_refused_before_any_database_is_reached() {
             ],
             "unknown option",
         ),
-        (vec!["account", "add-live"], "unknown account command"),
+        (vec!["account", "add-real"], "unknown account command"),
+        (
+            vec!["account", "add-live", "--db", db],
+            "add-live needs --code",
+        ),
+        (
+            vec!["account", "add-live", "--code", "U1234567", "--db", db],
+            "add-live needs --equity",
+        ),
+        (
+            vec![
+                "account",
+                "add-live",
+                "--code",
+                "DU1234567",
+                "--equity",
+                "25000",
+                "--db",
+                db,
+            ],
+            "use add-paper for it",
+        ),
+        (
+            vec![
+                "account", "add-live", "--code", "U12a", "--equity", "25000", "--db", db,
+            ],
+            "U and digits",
+        ),
+        (
+            vec![
+                "account", "add-live", "--code", "U1234567", "--equity", "-1", "--db", db,
+            ],
+            "--equity must be more than 0",
+        ),
         (vec!["account", "add-paper", "--db", db], "needs --code"),
         (
             vec!["account", "add-paper", "--code", "DU1234567", "--db", db],
@@ -425,6 +458,49 @@ async fn add_paper_makes_the_account_and_its_limits_but_no_bot_once_per_code() {
     // The Virtual account is untouched by any of it.
     assert!(
         store::views::accounts(&mut c, "VIRTUAL")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn add_live_makes_the_live_account_with_the_paper_limits_and_no_bot() {
+    let db = TestDb::create("accountlive").await;
+    let target = db_arg(&db);
+    let o = tradingctl(&[
+        "account", "add-live", "--code", "u7654321", "--equity", "25,000", "--db", &target,
+    ]);
+    let text = out(&o);
+    assert!(o.status.success(), "{text}");
+    assert!(
+        text.contains("Made the Live account \"Live\" for IBKR's U7654321"),
+        "{text}"
+    );
+    let mut c = db.admin().await;
+    let accounts = store::views::accounts(&mut c, "LIVE").await.unwrap();
+    assert_eq!(accounts.len(), 1);
+    let a = &accounts[0];
+    assert_eq!(a.broker_account_code.as_deref(), Some("U7654321"));
+    assert_eq!(a.starting_capital, None);
+    let u = store::stocks::universe(&mut c, "LIVE", None).await.unwrap();
+    assert!(u.bots.is_empty(), "a Live bot comes only from a promotion");
+    let snap = store::limits::snapshot(&mut c, "LIVE").await.unwrap();
+    assert_eq!(snap.sets.len(), 1);
+    assert_eq!(
+        snap.sets[0].limits,
+        risk::Limits::broker_defaults(Decimal::from(25_000))
+    );
+    let (first_bad, _) = store::tables::verify_audit_chain(&mut c).await.unwrap();
+    assert_eq!(first_bad, None);
+    // The live code can't be taken again, and Paper is untouched.
+    let again = tradingctl(&[
+        "account", "add-live", "--code", "U7654321", "--equity", "25000", "--db", &target,
+    ]);
+    assert!(!again.status.success(), "{}", out(&again));
+    assert!(
+        store::views::accounts(&mut c, "PAPER")
             .await
             .unwrap()
             .is_empty()
