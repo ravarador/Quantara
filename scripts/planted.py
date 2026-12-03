@@ -380,6 +380,21 @@ BI_RECONCILE = "crates/engine/src/reconcile.rs"
 BI_SETTINGS = "crates/broker-ibkr/src/settings.rs"
 BI_TICKS = "crates/broker-ibkr/src/ticks.rs"
 
+# The cash plan's morning USD.CAD order (Phase 4 part 6).
+CP_FX = "crates/broker-ibkr/src/fx.rs"
+CP_PLAN = "crates/engine/src/cashplan.rs"
+CP_ENGINE = "crates/engine/src/engine.rs"
+CP_LEDGER = "crates/execution/src/ledger.rs"
+CP_STORE = "crates/store/src/cash_plan.rs"
+CP_API = "crates/api/src/cash_plan.rs"
+CP_UI = "ui/src/components/CashPlan.tsx"
+CP_BI_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--lib", "--test", "fx", "--test", "wire_gateway"]
+CP_ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "cash_plan"]
+CP_LEDGER_TEST = ["cargo", "test", "-q", "-p", "execution", "--test", "ledger"]
+CP_STORE_TEST = ["cargo", "test", "-q", "-p", "store", "--lib", "cash_plan"]
+CP_API_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "cash_plan"]
+CP_UI_TEST = [NPM, "--prefix", "ui", "test", "--silent", "--", "src/components/CashPlan.test.tsx"]
+
 
 CASES = {
     "archcheck": [
@@ -2562,6 +2577,45 @@ CASES = {
         case("FX3 a network error keeps the URL and its key", [(FXAV, "    let e = e.without_url();", "    let e = e;")], FX_TEST),
         case("FX4 a blank key makes a client", [(FXAV, "        if key.expose().trim().is_empty() {", "        if key.expose().is_empty() {")], FX_TEST),
         case("FX5 the key sent unencoded", [(FXAV, "            encode(self.key.expose())\n", "            self.key.expose()\n")], FX_TEST),
+    ],
+    "cash-plan": [
+        case("CP1 the bare prefix taken for a conversion", [(CP_FX, " && order_ref.len() > REF_PREFIX.len()", "")], CP_BI_TEST),
+        case("CP2 the limit rounded down", [(CP_FX, "Direction::Up).normalize()", "Direction::Down).normalize()")], CP_BI_TEST),
+        case("CP3 the estimate has no floor", [(CP_FX, "(usd * COMMISSION_RATE).max(COMMISSION_MIN_USD)", "usd * COMMISSION_RATE")], CP_BI_TEST),
+        case("CP4 a cancelled order never ends", [(CP_FX, "BrokerStatus::Filled | BrokerStatus::Cancelled", "BrokerStatus::Filled")], CP_BI_TEST),
+        case("CP5 a conversion sent twice", [(BI_ADAPTER, "            if book.fx.contains_key(reference) {", "            if false {")], CP_BI_TEST),
+        case("CP6 a conversion sent while entries are suspended", [(BI_ADAPTER, "        self.check_account().await?;\n        if let Some(why) = self.health.borrow().why_no_entries() {\n            return Err(AdapterError::Unavailable(format!(\n                \"entries suspended: {why}\"\n            )));\n        }\n        let (id, contract, order) = {\n            let mut book = self.book.lock().unwrap();\n            if book.fx", "        self.check_account().await?;\n        let (id, contract, order) = {\n            let mut book = self.book.lock().unwrap();\n            if book.fx")], CP_BI_TEST),
+        case("CP7 the currency counted as a stock position", [(BI_ADAPTER, ".filter(|p| p.account == self.account && !is_currency(&p.contract))", ".filter(|p| p.account == self.account)")], CP_BI_TEST),
+        case("CP8 a commission report not given to its fill", [(BI_ADAPTER, ".find(|f| f.exec_id == c.execution_id)", ".find(|f| f.exec_id == c.execution_id && f.usd.is_zero())")], CP_BI_TEST),
+        case("CP9 a commission that came before its fill lost", [(BI_ADAPTER, "        let early = book.early.remove(&x.execution_id).map(|c| FxCommission {", "        let early = book.early.remove(&x.execution_id).filter(|_| false).map(|c| FxCommission {")], CP_BI_TEST),
+        case("CP10 IBKR's rejection not kept", [(BI_ADAPTER, '            o.rejected = Some(format!("{code}: {text}"));', "            let _ = (o, code, text);")], CP_BI_TEST),
+        case("CE1 a gap under USD 1,000 bought", [(CP_PLAN, "    if gap < MIN_GAP_USD {\n        return Size::Enough;", "    if gap <= Decimal::ZERO {\n        return Size::Enough;")], CP_ENGINE_TEST),
+        case("CE2 a small gap not raised to IDEALPRO's 25,000", [(CP_PLAN, "            IDEALPRO_MIN_USD\n        } else {\n            gap", "            gap\n        } else {\n            gap")], CP_ENGINE_TEST),
+        case("CE3 the CAD margin left out", [(CP_PLAN, "((cad - CAD_MARGIN_FLAT) / (limit * CAD_MARGIN_RATE))", "(cad / limit)")], CP_ENGINE_TEST),
+        case("CE4 raised above the amount in Settings", [(CP_PLAN, "if gap < IDEALPRO_MIN_USD && amount >= IDEALPRO_MIN_USD && affordable", "if gap < IDEALPRO_MIN_USD && affordable")], CP_ENGINE_TEST),
+        case("CE5 the window opens at 8:00", [(CP_PLAN, "        from: open - TimeDelta::minutes(60),", "        from: open - TimeDelta::minutes(90),")], CP_ENGINE_TEST),
+        case("CE6 no cancel at 9:00", [(CP_ENGINE, "        if self.now >= w.end || self.now - since >= cashplan::CANCEL_AFTER {", "        if self.now - since >= cashplan::CANCEL_AFTER {")], CP_ENGINE_TEST),
+        case("CE7 never re-priced", [(CP_ENGINE, "        if !self.morning.repriced && self.now - since >= cashplan::REPRICE_AFTER {", "        if false && !self.morning.repriced && self.now - since >= cashplan::REPRICE_AFTER {")], CP_ENGINE_TEST),
+        case("CE8 a day's conversion booked again after a restart", [(CP_ENGINE, "    async fn fx_settle(&mut self, date: NaiveDate, reference: &str, mut o: FxOrder) {\n        if self.converted_on(date) {", "    async fn fx_settle(&mut self, date: NaiveDate, reference: &str, mut o: FxOrder) {\n        if false && self.converted_on(date) {")], CP_ENGINE_TEST),
+        case("CE9 booked before the commission came", [(CP_ENGINE, "        if !o.commissions_in() && self.now - ended_at < cashplan::COMMISSION_WAIT {", "        if false && self.now - ended_at < cashplan::COMMISSION_WAIT {")], CP_ENGINE_TEST),
+        case("CE10 commissions in two currencies added up", [(CP_PLAN, "        if currency.is_some_and(|c| c != this) || c.amount < Decimal::ZERO {", "        if c.amount < Decimal::ZERO {")], CP_ENGINE_TEST),
+        case("CE11 an order sent while the account is halted", [(CP_ENGINE, "        let blocked = if self.halted() {", "        let blocked = if false {")], CP_ENGINE_TEST),
+        case("CE12 an order sent after 8:55", [(CP_ENGINE, "        let late = self.now > w.last_start;", "        let late = self.now > w.end;")], CP_ENGINE_TEST),
+        case("CE13 a stale quote used for the limit", [(CP_ENGINE, "                .is_some_and(|t| self.now - t <= cashplan::MAX_QUOTE_AGE))", "                .is_some_and(|t| self.now - t <= cashplan::MAX_QUOTE_AGE * 60))")], CP_ENGINE_TEST),
+        case("CE14 USD held taken from IBKR alone", [(CP_ENGINE, "        let held = self.desk.ledger().cash(domain::Currency::Usd).min(cash.usd);", "        let held = cash.usd;")], CP_ENGINE_TEST),
+        case("CE15 the cancel alert sent twice", [(CP_ENGINE, "        if self.morning.cancel_asked || o.cancel_asked {", "        if o.cancel_asked {")], CP_ENGINE_TEST),
+        case("CL1 a CAD commission left out of the CAD spent", [(CP_LEDGER, "            cad + fee_cad,\n", "            cad,\n")], CP_LEDGER_TEST),
+        case("CL2 the conversion's rate inverted", [(CP_LEDGER, "        let rate = (usd / cad).round_dp(8);", "        let rate = (cad / usd).round_dp(8);")], CP_LEDGER_TEST),
+        case("CL3 a negative commission accepted", [(CP_LEDGER, "        if usd <= Decimal::ZERO || cad <= Decimal::ZERO || fee < Decimal::ZERO {\n            return Err(LedgerError::Rule(\n                \"a conversion buys", "        if usd <= Decimal::ZERO || cad <= Decimal::ZERO {\n            return Err(LedgerError::Rule(\n                \"a conversion buys")], CP_LEDGER_TEST),
+        case("CS1 cents accepted", [(CP_STORE, "    } else if usd.fract() != Decimal::ZERO {", "    } else if false {")], CP_STORE_TEST),
+        case("CS2 an amount that isn't a number read as off", [(CP_STORE, """            .map_err(|_| format!("the cash plan's amount {s:?} is not a number"))?,""", "            .unwrap_or_default(),")], CP_STORE_TEST),
+        case("CS3 more than ten million accepted", [(CP_STORE, "    } else if usd > Decimal::from(MAX_USD) {", "    } else if false {")], CP_STORE_TEST),
+        case("CA1 Virtual given Paper's cash plan", [(CP_API, "        Env::Virtual => Err(", "        Env::Virtual if false => Err("), (CP_API, '        Env::Paper => Ok((Env::Paper, "PAPER")),', '        Env::Paper | Env::Virtual => Ok((Env::Paper, "PAPER")),')], CP_API_TEST),
+        case("CA2 an amount Settings refuses saved", [(CP_API, "    if let Some(p) = problem(req.usd_amount) {", "    if let Some(p) = problem(req.usd_amount).filter(|_| false) {")], CP_API_TEST),
+        case("CA3 an unchanged amount saved and audited again", [(CP_API, "    if was != new {", "    if true {")], CP_API_TEST),
+        case("CA4 Live's amount saved as Paper's", [(CP_API, '        Env::Live => Ok((Env::Live, "LIVE")),', '        Env::Live => Ok((Env::Live, "PAPER")),')], CP_API_TEST),
+        case("CU1 cents accepted on the page", [(CP_UI, "  if (!/^\\d+$/.test(t))", "  if (!/^\\d+(\\.\\d+)?$/.test(t))")], CP_UI_TEST),
+        case("CU2 more than ten million accepted on the page", [(CP_UI, "  if (Number(t) > MAX_USD)", "  if (Number(t) > MAX_USD * 10)")], CP_UI_TEST),
     ],
     "marketdata": [
         case('H1 the line budget at 100', [(MD_HUB, 'pub const MAX_LINES: usize = 90;', 'pub const MAX_LINES: usize = 100;')], MD_TEST, expect='91st_instrument'),
