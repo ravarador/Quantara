@@ -140,6 +140,9 @@ impl World {
     /// Lets the adapter take everything IBKR pushed so far. The two farm codes change nothing about orders: when
     /// the second one shows, all before it was taken.
     async fn sync(&mut self) {
+        if !self.ibkr.with(|b| b.hearing) {
+            return;
+        }
         let mut h = self.adapter.health();
         for (code, up) in [(2103, false), (2104, true)] {
             self.ibkr.code(code, None);
@@ -633,61 +636,101 @@ fn market(ibkr: &Ibkr, bid: Decimal, ask: Decimal) -> usize {
     fills
 }
 
-#[tokio::test]
-async fn a_paper_day_is_traded_through_ibkr_and_every_check_agrees_with_the_books() {
-    use domain::{Bar, MarketEvent, PriceLabel};
-    use engine::desk::Note;
-    use testkit::{DaySpec, SymbolSpec};
+/// 1 December 2026 at `h`:`m` in New York.
+fn et(h: u32, m: u32) -> DateTime<Utc> {
+    New_York
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2026, 12, 1)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&Utc)
+}
 
-    let mut w = World::with(orb_every_morning()).await;
-    let date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-    let et = |h: u32, m: u32| {
-        New_York
-            .from_local_datetime(&date.and_hms_opt(h, m, 0).unwrap())
-            .unwrap()
-            .with_timezone(&Utc)
-    };
-    let daily: Vec<Bar> = (0..60)
-        .map(|i| {
-            let close = d("150") * (Decimal::ONE - Decimal::new(60 - i, 3));
-            Bar {
-                symbol: aapl(),
-                start: et(9, 30) - TimeDelta::days(90 - i),
-                seconds: 23_400,
-                open: close - d("0.20"),
-                high: close + d("0.50"),
-                low: close - d("1.00"),
-                close,
-                volume: Decimal::from(3_900_000),
-                label: PriceLabel::Historical,
-            }
-        })
-        .collect();
-    w.engine
-        .seed_history(&aapl(), daily, vec![vec![Decimal::from(10_000); 390]; 60]);
-    w.engine.approve(&[aapl()], t0());
-    w.engine.set_fx(d("1.4000"), d("1.4005"));
-    let mut spec = SymbolSpec::new("AAPL", 14_940);
-    spec.volatility_bp = 12;
-    let built = DaySpec {
-        open: et(9, 30),
-        close: et(16, 0),
-        bar_seconds: 60,
-        seed: 7,
-        symbols: vec![spec],
-    }
-    .build();
-    let mut events = built.events.iter().peekable();
-    let mut rounds = Vec::new();
-    let mut fills = 0;
-    let mut t = t0();
-    while t <= et(16, 30) {
-        let step = (t - w.now()).num_milliseconds() as Millis;
-        let hm = t.with_timezone(&New_York).format("%H:%M").to_string();
-        for r in w.turn(step).await {
-            rounds.push((hm.clone(), r));
+/// A Paper account's session with AAPL approved, driven a minute at a time: the engine's turn with its health
+/// reports, the minute's bars and quotes, the market acting on what IBKR holds, and a turn that hears of it. On
+/// these prices the opening-range strategy buys 133 shares at 9:44 and its stop sells them at 10:21.
+struct Day {
+    w: World,
+    events: Vec<domain::MarketEvent>,
+    next: usize,
+    t: DateTime<Utc>,
+    /// Each check with IBKR, with the minute it ran in.
+    rounds: Vec<(String, Round)>,
+    /// Orders the market filled at IBKR.
+    fills: usize,
+    /// Nobody trades against the orders IBKR holds.
+    quiet: bool,
+}
+
+impl Day {
+    async fn start() -> Day {
+        use domain::{Bar, PriceLabel};
+        use testkit::{DaySpec, SymbolSpec};
+        let mut w = World::with(orb_every_morning()).await;
+        let daily: Vec<Bar> = (0..60)
+            .map(|i| {
+                let close = d("150") * (Decimal::ONE - Decimal::new(60 - i, 3));
+                Bar {
+                    symbol: aapl(),
+                    start: et(9, 30) - TimeDelta::days(90 - i),
+                    seconds: 23_400,
+                    open: close - d("0.20"),
+                    high: close + d("0.50"),
+                    low: close - d("1.00"),
+                    close,
+                    volume: Decimal::from(3_900_000),
+                    label: PriceLabel::Historical,
+                }
+            })
+            .collect();
+        w.engine
+            .seed_history(&aapl(), daily, vec![vec![Decimal::from(10_000); 390]; 60]);
+        w.engine.approve(&[aapl()], t0());
+        w.engine.set_fx(d("1.4000"), d("1.4005"));
+        let mut spec = SymbolSpec::new("AAPL", 14_940);
+        spec.volatility_bp = 12;
+        let built = DaySpec {
+            open: et(9, 30),
+            close: et(16, 0),
+            bar_seconds: 60,
+            seed: 7,
+            symbols: vec![spec],
         }
-        while let Some(ev) = events.peek() {
+        .build();
+        Day {
+            w,
+            events: built.events,
+            next: 0,
+            t: t0(),
+            rounds: Vec::new(),
+            fills: 0,
+            quiet: false,
+        }
+    }
+
+    fn hm(&self) -> String {
+        self.t.with_timezone(&New_York).format("%H:%M").to_string()
+    }
+
+    /// The engine's turn `ms` after the last one, between two minutes.
+    async fn turn(&mut self, ms: Millis) {
+        let hm = self.hm();
+        for r in self.w.turn(ms).await {
+            self.rounds.push((hm.clone(), r));
+        }
+    }
+
+    /// The minute at `self.t`, and on to the next.
+    async fn minute(&mut self) {
+        use domain::{MarketEvent, PriceLabel};
+        let t = self.t;
+        // Nothing if a test took turns of its own past the minute.
+        let step = (t - self.w.now()).num_milliseconds().max(0) as Millis;
+        self.turn(step).await;
+        while let Some(ev) = self.events.get(self.next) {
             let at = match ev {
                 MarketEvent::Bar(b) => b.end(),
                 MarketEvent::Quote(q) => q.at,
@@ -696,28 +739,69 @@ async fn a_paper_day_is_traded_through_ibkr_and_every_check_agrees_with_the_book
             if at > t {
                 break;
             }
-            let mono = w.mono;
-            match events.next().unwrap() {
+            self.next += 1;
+            let mono = self.w.mono;
+            match ev {
                 MarketEvent::Bar(b) => {
                     let mut b = b.clone();
                     b.label = PriceLabel::Live;
-                    w.engine.bar(&b, t, mono).await;
+                    self.w.engine.bar(&b, t, mono).await;
                 }
                 MarketEvent::Quote(q) => {
                     let mut q = q.clone();
                     q.label = PriceLabel::Live;
-                    w.engine.quote(&q, t, mono).await;
+                    self.w.engine.quote(&q, t, mono).await;
                     // The market acts on what IBKR holds, and the engine hears of it at its next turn.
-                    fills += market(&w.ibkr, q.bid, q.ask);
+                    if !self.quiet {
+                        self.fills += market(&self.w.ibkr, q.bid, q.ask);
+                    }
                 }
                 _ => {}
             }
         }
-        for r in w.tick(0).await {
-            rounds.push((hm.clone(), r));
+        let hm = self.hm();
+        for r in self.w.tick(0).await {
+            self.rounds.push((hm.clone(), r));
         }
-        t += TimeDelta::minutes(1);
+        self.t += TimeDelta::minutes(1);
     }
+
+    /// Every minute up to and with `h`:`m`.
+    async fn through(&mut self, h: u32, m: u32) {
+        while self.t <= et(h, m) {
+            self.minute().await;
+        }
+    }
+
+    fn held(&self) -> Decimal {
+        self.w
+            .engine
+            .desk()
+            .ledger()
+            .position(&aapl())
+            .map_or(Decimal::ZERO, |p| p.qty)
+    }
+
+    /// Checks that found a difference.
+    fn differing(&self) -> Vec<&(String, Round)> {
+        self.rounds
+            .iter()
+            .filter(|(_, r)| r.outcome != Outcome::Ok || !r.differences.is_empty())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_paper_day_is_traded_through_ibkr_and_every_check_agrees_with_the_books() {
+    use engine::desk::Note;
+    let mut day = Day::start().await;
+    day.through(16, 30).await;
+    let Day {
+        mut w,
+        rounds,
+        fills,
+        ..
+    } = day;
 
     let e = &mut w.engine;
     let entered = e
@@ -796,4 +880,151 @@ async fn a_paper_day_is_traded_through_ibkr_and_every_check_agrees_with_the_book
     assert_eq!(rows[0].actual.unwrap().qty, Decimal::from(133));
     assert!(e.take_shadow(true).is_empty());
     assert_eq!(w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_figure_from_ibkr_that_a_fill_explains_is_not_a_difference() {
+    let mut day = Day::start().await;
+    day.through(9, 43).await;
+    // Ten shares more at IBKR than the books hold, seen by a check a moment before the entry fills: a first look.
+    day.w.ibkr.with(|b| b.shares += 10.0);
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    assert_eq!(day.held(), Decimal::from(133), "the entry filled at 9:44");
+    let first = &day.rounds.last().unwrap().1;
+    assert_eq!((first.why, first.look_again), (Why::Manual, true));
+    // The second look comes after the fill. The stock traded in between, so the two looks say nothing yet.
+    day.minute().await;
+    let second = &day.rounds.last().unwrap().1;
+    assert_eq!(
+        (
+            second.report.as_ref().map(|r| r.position_mismatches.len()),
+            second.differences.len()
+        ),
+        (Some(1), 0),
+        "{second:?}"
+    );
+    day.w.ibkr.with(|b| b.shares -= 10.0);
+    day.through(10, 15).await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    let before = day.rounds.len();
+
+    // IBKR's cash figure is 500 USD off at a check at 10:20 and still at one at 10:22, and the stop sold in
+    // between: cash moved, so the two figures are not compared.
+    day.through(10, 19).await;
+    day.w.ibkr.with(|b| b.usd += Decimal::from(500));
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    assert_eq!(day.held(), Decimal::from(133));
+    day.minute().await;
+    assert_eq!(day.held(), Decimal::ZERO, "the stop sold at 10:21");
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    let checks: Vec<(&str, Why)> = day.rounds[before..]
+        .iter()
+        .map(|(hm, r)| (hm.as_str(), r.why))
+        .filter(|(hm, _)| *hm >= "10:20")
+        .collect();
+    assert_eq!(checks, [("10:20", Why::Manual), ("10:22", Why::Manual)]);
+    day.w.ibkr.with(|b| b.usd -= Decimal::from(500));
+    day.through(10, 40).await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    assert!(
+        day.rounds[before..]
+            .iter()
+            .all(|(_, r)| r.actions.is_empty() && r.alerts.is_empty()),
+        "{:?}",
+        &day.rounds[before..]
+    );
+    let e = &day.w.engine;
+    assert_eq!(e.bot().state(), State::Running);
+    assert_eq!(e.bot().triggers().len(), 0, "{:?}", e.bot().triggers());
+    assert_eq!(
+        e.health_of(Check::Reconciled(HealthEnv::Paper))
+            .map(|(s, _)| s),
+        Some(Status::Healthy)
+    );
+    // The same figure at two checks with nothing traded between them is a difference.
+    day.w.ibkr.with(|b| b.usd += Decimal::from(500));
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    day.w.engine.ask_for_check();
+    day.minute().await;
+    let differing = day.differing();
+    assert_eq!(differing.len(), 1, "{differing:?}");
+    assert_eq!(
+        differing[0].1.differences[0].kind,
+        engine::reconciler::Kind::Cash
+    );
+}
+
+#[tokio::test]
+async fn an_order_sent_a_moment_ago_is_left_for_the_next_check_while_the_session_is_open() {
+    let mut day = Day::start().await;
+    day.through(9, 43).await;
+    // The entry's bracket is sent at 9:44. IBKR's word that it has the orders is lost on the way, and for a while
+    // IBKR doesn't list them either. Nobody sells to the entry yet.
+    day.quiet = true;
+    day.w.ibkr.with(|b| b.hearing = false);
+    day.minute().await;
+    day.w.ibkr.with(|b| b.hearing = true);
+    let sent = day.w.ibkr.with(|b| std::mem::take(&mut b.orders));
+    assert_eq!(sent.len(), 3);
+    let unconfirmed = |day: &Day| {
+        day.w
+            .engine
+            .desk()
+            .open_intents()
+            .iter()
+            .filter(|i| i.state == engine::reconcile::Saved::Unconfirmed)
+            .count()
+    };
+    assert_eq!(unconfirmed(&day), 3);
+    // A check half a minute on: the session is open and the orders are that fresh, so they may be on their way.
+    // Nothing is decided about them.
+    day.w.engine.ask_for_check();
+    day.turn(30_000).await;
+    let (_, half) = day.rounds.last().unwrap();
+    assert_eq!(
+        (
+            half.why,
+            &half.outcome,
+            half.actions.len(),
+            half.alerts.len()
+        ),
+        (Why::Manual, &Outcome::Ok, 0, 0),
+        "{half:?}"
+    );
+    assert_eq!(unconfirmed(&day), 3);
+    // By the next check IBKR lists them: they did arrive.
+    day.w.ibkr.with(|b| b.orders = sent);
+    day.w.engine.ask_for_check();
+    day.turn(30_001).await;
+    let (_, full) = day.rounds.last().unwrap();
+    assert_eq!(
+        full.actions
+            .iter()
+            .filter(|a| matches!(a, engine::reconciler::Action::Confirm { .. }))
+            .count(),
+        3,
+        "{full:?}"
+    );
+    assert_eq!((&full.outcome, full.differences.len()), (&Outcome::Ok, 0));
+    assert_eq!(unconfirmed(&day), 0);
+    // Nobody sold to the entry in its 60 seconds, so the desk cancels it, with its stop and take-profit.
+    day.quiet = false;
+    day.through(10, 0).await;
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    assert_eq!(
+        day.w.ibkr.with(|b| b
+            .orders
+            .values()
+            .map(|o| (o.live(), o.filled))
+            .collect::<Vec<_>>()),
+        [(false, 0.0); 3]
+    );
+    assert_eq!(day.held(), Decimal::ZERO);
+    assert!(day.w.engine.desk().open_intents().is_empty());
+    assert_eq!(day.w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
 }
