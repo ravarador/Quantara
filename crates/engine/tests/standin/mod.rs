@@ -1,0 +1,481 @@
+//! A stand-in IBKR for whole sessions (Stage 5, B61), shared by the tests that run the adapter against it.
+//!
+//! [`Ibkr`] behaves like IBKR as far as Doc 8 describes it: it holds a bracket's legs until the transmitting one
+//! arrives, changes an order sent again under the same id, cancels a bracket's children with their parent and one
+//! child when the other fills, lists a completed order without its order id and with its unfilled part as the
+//! total, sends each fill with a commission report, and never replays an event the adapter wasn't listening for.
+//!
+//! One modelling choice is mine, because IBKR's pages don't say: a leg sent with transmit off is not in the open
+//! order list until its bracket is transmitted. Whether Paper lists it is on the PC test list.
+#![allow(dead_code)]
+
+#[path = "../../../broker-ibkr/tests/support/mod.rs"]
+pub mod support;
+
+use broker_ibkr::connect::Hello;
+use broker_ibkr::gateway::{Gateway, GatewayError, LedgerRow, Update};
+use ibapi::accounts::Position;
+use ibapi::config::Config;
+use ibapi::contracts::Contract;
+use ibapi::orders::{
+    Action, CommissionReport, ExecutionData, ExecutionSide, Order, OrderData, OrderState,
+    OrderStatusKind as K,
+};
+use rust_decimal::Decimal;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use support::{PAPER_ACCOUNT, commission, exec_data, good_config, position, status};
+use tokio::sync::mpsc;
+
+pub fn dec(f: f64) -> Decimal {
+    broker_ibkr::orders::from_wire(f).unwrap()
+}
+
+/// What the account starts with at IBKR, in USD.
+pub const START_USD: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+
+// ---- The stand-in IBKR ------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct Held {
+    pub contract: Contract,
+    pub order: Order,
+    /// Its bracket was transmitted: IBKR acts on it and lists it.
+    pub transmitted: bool,
+    pub status: K,
+    pub filled: f64,
+}
+
+impl Held {
+    pub fn live(&self) -> bool {
+        !matches!(self.status, K::Filled | K::Cancelled)
+    }
+
+    pub fn left(&self) -> f64 {
+        self.order.total_quantity - self.filled
+    }
+}
+
+#[derive(Default)]
+pub struct Book {
+    pub orders: BTreeMap<i32, Held>,
+    pub executions: Vec<ExecutionData>,
+    pub commissions: Vec<CommissionReport>,
+    pub shares: f64,
+    /// USD cash, moved by every fill and its commission.
+    pub usd: Decimal,
+    pub next_exec: u32,
+    /// Gateway is connected to IBKR's servers. While it isn't, nothing can be sent or listed.
+    pub link_up: bool,
+    /// The adapter's stream is being read. While it isn't, what IBKR pushes is lost: it is never sent again.
+    pub hearing: bool,
+    pub stream: Option<mpsc::Sender<Update>>,
+    /// Every order that arrived, new or changed: (order id, orderRef, new).
+    pub arrived: Vec<(i32, String, bool)>,
+    /// How many requests to send an order were made, arrived or not.
+    pub place_calls: usize,
+    /// The place with this number fails. With `true` the order arrives all the same and only the reply is lost.
+    pub place_fails: Option<(usize, bool)>,
+    /// What went wrong on IBKR's side of the story: a stop that went down, an order acted on while held.
+    pub broken: Vec<String>,
+    /// IBKR fails to cancel a bracket's other child when one fills.
+    pub keeps_siblings: bool,
+    /// Every cancel asked for, by order id.
+    pub cancel_calls: Vec<i32>,
+    /// The currency IBKR reports commissions in, when it isn't USD.
+    pub commission_currency: Option<String>,
+}
+
+pub struct Ibkr {
+    pub b: Mutex<Book>,
+}
+
+impl Ibkr {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Ibkr {
+            b: Mutex::new(Book {
+                link_up: true,
+                hearing: true,
+                usd: START_USD,
+                ..Book::default()
+            }),
+        })
+    }
+
+    pub fn with<T>(&self, f: impl FnOnce(&mut Book) -> T) -> T {
+        f(&mut self.b.lock().unwrap())
+    }
+
+    /// A message code on the stream, heard or not.
+    pub fn code(&self, code: i32, order_id: Option<i32>) {
+        self.with(|b| {
+            b.push(Update::Code {
+                code,
+                text: format!("code {code}"),
+                order_id,
+            })
+        });
+    }
+
+    /// Fills up to `shares` of an order, if IBKR could: it is live, transmitted, and a sell has shares to sell.
+    /// Returns the execution id.
+    pub fn fill(&self, order_id: i32, shares: f64) -> Option<String> {
+        self.fill_at(order_id, shares, None)
+    }
+
+    /// The same, at `price` when given, and otherwise at the order's own limit or stop price.
+    pub fn fill_at(&self, order_id: i32, shares: f64, price: Option<f64>) -> Option<String> {
+        self.with(|b| {
+            let o = b.orders.get(&order_id)?.clone();
+            if !o.transmitted || !o.live() {
+                return None;
+            }
+            let buy = o.order.action == Action::Buy;
+            let shares = if buy {
+                shares.min(o.left())
+            } else {
+                shares.min(o.left()).min(b.shares)
+            };
+            if shares < 1.0 {
+                return None;
+            }
+            b.next_exec += 1;
+            let exec_id = format!("0000e0d5.{:08x}.01.01", b.next_exec);
+            let price = price.or(o.order.limit_price).or(o.order.aux_price).unwrap();
+            let e = exec_data(
+                &exec_id,
+                PAPER_ACCOUNT,
+                &o.order.order_ref,
+                "AAPL",
+                if buy {
+                    ExecutionSide::Bought
+                } else {
+                    ExecutionSide::Sold
+                },
+                shares,
+                price,
+            );
+            b.executions.push(e.clone());
+            let mut c = commission(&exec_id, 1.0, (!buy).then_some(12.5));
+            if let Some(currency) = &b.commission_currency {
+                c.currency = currency.clone();
+            }
+            b.commissions.push(c.clone());
+            b.shares += if buy { shares } else { -shares };
+            let value = dec(shares) * dec(price);
+            b.usd += if buy { -value } else { value };
+            b.usd -= Decimal::ONE;
+            let held = b.orders.get_mut(&order_id).unwrap();
+            held.filled += shares;
+            let done = held.left() < 1.0;
+            if done {
+                held.status = K::Filled;
+            }
+            let (parent, now) = (held.order.parent_id, held.status.clone());
+            b.push(Update::Fill(e));
+            b.push(Update::Commission(c));
+            b.push(Update::Status(status(order_id, now)));
+            if done && parent != 0 && !b.keeps_siblings {
+                // One child filled: IBKR cancels the other.
+                let siblings: Vec<i32> = b
+                    .orders
+                    .iter()
+                    .filter(|(id, o)| **id != order_id && o.order.parent_id == parent && o.live())
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in siblings {
+                    b.end(id);
+                }
+            }
+            Some(exec_id)
+        })
+    }
+
+    /// IBKR corrects an execution: the same one again under an id that differs after the last period (8.7).
+    pub fn correct(&self, exec_id: &str) -> String {
+        self.with(|b| {
+            let mut e = b
+                .executions
+                .iter()
+                .find(|e| e.execution.execution_id == exec_id)
+                .unwrap()
+                .clone();
+            let new = format!("{}.02", exec_id.rsplit_once('.').unwrap().0);
+            e.execution.execution_id = new.clone();
+            b.executions.push(e.clone());
+            let c = commission(&new, 1.0, None);
+            b.commissions.push(c.clone());
+            b.push(Update::Fill(e));
+            b.push(Update::Commission(c));
+            new
+        })
+    }
+}
+
+impl Book {
+    pub fn push(&mut self, u: Update) {
+        if self.hearing
+            && let Some(tx) = &self.stream
+        {
+            tx.try_send(u).expect("the stream has room");
+        }
+    }
+
+    pub fn as_listed(&self, id: i32) -> OrderData {
+        let o = &self.orders[&id];
+        let mut order = o.order.clone();
+        order.filled_quantity = o.filled;
+        OrderData {
+            order_id: id,
+            contract: o.contract.clone(),
+            order,
+            order_state: OrderState {
+                status: o.status.clone(),
+                ..OrderState::default()
+            },
+        }
+    }
+
+    /// Cancels one order and, with a parent that bought nothing, its children.
+    pub fn end(&mut self, id: i32) {
+        let Some(o) = self.orders.get_mut(&id) else {
+            return;
+        };
+        if !o.live() {
+            return;
+        }
+        if !o.transmitted {
+            // Never transmitted: Gateway forgets it, and IBKR never knew it.
+            self.orders.remove(&id);
+            return;
+        }
+        o.status = K::Cancelled;
+        let bought_nothing = o.order.parent_id == 0 && o.filled < 1.0;
+        self.push(Update::Status(status(id, K::Cancelled)));
+        if bought_nothing {
+            let children: Vec<i32> = self
+                .orders
+                .iter()
+                .filter(|(_, c)| c.order.parent_id == id && c.live())
+                .map(|(c, _)| *c)
+                .collect();
+            for c in children {
+                self.end(c);
+            }
+        }
+    }
+
+    pub fn down(&self) -> Result<(), GatewayError> {
+        if self.link_up {
+            Ok(())
+        } else {
+            Err(GatewayError("not connected".into()))
+        }
+    }
+}
+
+impl Gateway for Ibkr {
+    async fn hello(&self) -> Hello {
+        self.with(|b| Hello {
+            server_version: 222,
+            accounts: vec![PAPER_ACCOUNT.to_string()],
+            next_order_id: b.orders.keys().max().map_or(1, |m| m + 1),
+        })
+    }
+
+    async fn config(&self) -> Result<Config, GatewayError> {
+        Ok(good_config(4002, 11))
+    }
+
+    async fn place(
+        &self,
+        order_id: i32,
+        contract: &Contract,
+        order: &Order,
+    ) -> Result<(), GatewayError> {
+        self.with(|b| {
+            b.place_calls += 1;
+            b.down()?;
+            let lost = match b.place_fails {
+                Some((n, arrives)) if n == b.place_calls => {
+                    b.place_fails = None;
+                    if !arrives {
+                        return Err(GatewayError("the socket closed".into()));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            let reply = || {
+                if lost {
+                    Err(GatewayError("no reply".into()))
+                } else {
+                    Ok(())
+                }
+            };
+            if order.account != PAPER_ACCOUNT {
+                b.broken
+                    .push(format!("order {order_id} for {}", order.account));
+            }
+            if let Some(o) = b.orders.get_mut(&order_id) {
+                // The same id again: a change.
+                if o.order.order_ref != order.order_ref {
+                    b.broken.push(format!(
+                        "order id {order_id} sent for {} and for {}",
+                        o.order.order_ref, order.order_ref
+                    ));
+                    return reply();
+                }
+                b.arrived.push((order_id, order.order_ref.clone(), false));
+                if !o.live() {
+                    b.push(Update::Code {
+                        code: 104,
+                        text: "Cannot modify a filled order".into(),
+                        order_id: Some(order_id),
+                    });
+                    return reply();
+                }
+                if order.order_type != o.order.order_type
+                    || order.action != o.order.action
+                    || order.parent_id != o.order.parent_id
+                    || order.tif != o.order.tif
+                {
+                    b.broken.push(format!(
+                        "a change to {order_id} changed more than a price or a size"
+                    ));
+                }
+                if order.total_quantity > o.order.total_quantity {
+                    b.broken.push(format!("order {order_id} was made larger"));
+                }
+                if order.total_quantity < o.filled {
+                    b.broken
+                        .push(format!("order {order_id} was made smaller than it filled"));
+                }
+                o.order.total_quantity = order.total_quantity;
+                if order.order_type == "STP" && order.aux_price < o.order.aux_price {
+                    b.broken.push(format!("stop {order_id} went down"));
+                }
+                o.order.aux_price = order.aux_price;
+                o.order.limit_price = order.limit_price;
+                let listed = b.as_listed(order_id);
+                b.push(Update::Open(listed));
+                return reply();
+            }
+            b.arrived.push((order_id, order.order_ref.clone(), true));
+            b.orders.insert(
+                order_id,
+                Held {
+                    contract: contract.clone(),
+                    order: order.clone(),
+                    transmitted: false,
+                    status: K::PendingSubmit,
+                    filled: 0.0,
+                },
+            );
+            if order.transmit {
+                // This one and, for a bracket's last leg, its parent and the parent's other children.
+                let parent = order.parent_id;
+                let go: Vec<i32> = b
+                    .orders
+                    .iter()
+                    .filter(|(id, o)| {
+                        **id == order_id
+                            || (parent != 0 && (**id == parent || o.order.parent_id == parent))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in go {
+                    let o = b.orders.get_mut(&id).unwrap();
+                    o.transmitted = true;
+                    // IBKR shows a stop it holds as PreSubmitted.
+                    o.status = if o.order.order_type == "STP" {
+                        K::PreSubmitted
+                    } else {
+                        K::Submitted
+                    };
+                    let (listed, now) = (b.as_listed(id), b.orders[&id].status.clone());
+                    b.push(Update::Open(listed));
+                    b.push(Update::Status(status(id, now)));
+                }
+            }
+            reply()
+        })
+    }
+
+    async fn cancel(&self, order_id: i32) -> Result<(), GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            b.cancel_calls.push(order_id);
+            if b.orders.get(&order_id).is_some_and(Held::live) {
+                b.end(order_id);
+            } else {
+                b.push(Update::Code {
+                    code: 10147,
+                    text: "OrderId that needs to be cancelled is not found".into(),
+                    order_id: Some(order_id),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    async fn open_orders(&self) -> Result<Vec<OrderData>, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(b.orders
+                .iter()
+                .filter(|(_, o)| o.transmitted && o.live())
+                .map(|(id, _)| b.as_listed(*id))
+                .collect())
+        })
+    }
+
+    async fn completed_orders(&self) -> Result<Vec<OrderData>, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(b.orders
+                .iter()
+                .filter(|(_, o)| o.transmitted && !o.live())
+                .map(|(id, o)| {
+                    // As ibapi lists a completed order: no order id, and the unfilled part as the total (8.8).
+                    let mut l = b.as_listed(*id);
+                    l.order_id = -1;
+                    l.order.order_id = 0;
+                    l.order.total_quantity = o.left();
+                    l
+                })
+                .collect())
+        })
+    }
+
+    async fn executions(&self) -> Result<Vec<ExecutionData>, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(b.executions.clone())
+        })
+    }
+
+    async fn commissions(&self) -> Result<Vec<CommissionReport>, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(b.commissions.clone())
+        })
+    }
+
+    async fn ledger(&self) -> Result<Vec<LedgerRow>, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(vec![
+                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "USD", &b.usd.to_string()),
+                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "CAD", "0"),
+            ])
+        })
+    }
+
+    async fn positions(&self) -> Result<Vec<Position>, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(vec![position(PAPER_ACCOUNT, "AAPL", b.shares)])
+        })
+    }
+}

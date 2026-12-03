@@ -724,6 +724,11 @@ impl<V: Venue> Desk<V> {
             .collect()
     }
 
+    /// An exit for the stock's position has started and not ended.
+    pub fn exiting(&self, s: &Symbol) -> bool {
+        self.stocks.get(s).is_some_and(|st| st.exit.is_some())
+    }
+
     pub fn last_quote(&self, s: &Symbol) -> Option<&Quote> {
         self.stocks.get(s).and_then(|x| x.quote.as_ref())
     }
