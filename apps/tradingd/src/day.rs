@@ -679,15 +679,6 @@ pub fn hold_input(code: &str, by: String) -> Option<Input> {
     }
 }
 
-/// Says that no Virtual day runs once it is over, however it ends.
-struct OnPanel(DeskLink);
-
-impl Drop for OnPanel {
-    fn drop(&mut self) {
-        self.0.publish(DeskState::default());
-    }
-}
-
 /// Passes on the hold panel's clears to the engine until the day stops. Virtual takes no other ask.
 async fn hold_asks(
     mut asks: tokio::sync::broadcast::Receiver<Ask>,
@@ -1011,9 +1002,9 @@ where
     }
     let fan = Fan::to_all(in_tx.clone(), senders);
 
-    // The hold panel's asks; the panel counts the day as running from the first look on.
+    // The hold panel's asks. The panel counts the day as running from the first look on, and only while this
+    // listens, so it knows the day is over once the stop ends it.
     let panel = tokio::spawn(hold_asks(deps.desk.listen(), in_tx.clone(), stop.clone()));
-    let _on_panel = OnPanel(deps.desk.clone());
 
     let observer = {
         let desk = deps.desk.clone();
