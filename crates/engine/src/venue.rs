@@ -128,6 +128,15 @@ pub trait Venue: Send + 'static {
         Ok(())
     }
 
+    /// A broker account's books made to match the broker's balance, by `change_usd`.
+    fn sync_cash(
+        _ledger: &mut Ledger<Self::Env>,
+        _change_usd: Decimal,
+        _at: DateTime<Utc>,
+    ) -> Result<(), LedgerError> {
+        Ok(())
+    }
+
     /// One order, through the account's actor.
     fn place(
         &mut self,
@@ -458,6 +467,19 @@ impl<E: BrokerEnv, A: Broker<E>> Venue for BrokerVenue<E, A> {
             domain::Currency::Usd,
             usd,
             "IBKR's USD balance when the account's books were opened",
+            at,
+        )
+    }
+
+    fn sync_cash(
+        ledger: &mut Ledger<E>,
+        change_usd: Decimal,
+        at: DateTime<Utc>,
+    ) -> Result<(), LedgerError> {
+        ledger.broker_sync(
+            domain::Currency::Usd,
+            change_usd,
+            "IBKR's USD balance, taken on the reconciliation screen",
             at,
         )
     }

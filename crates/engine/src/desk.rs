@@ -1101,6 +1101,15 @@ impl<V: Venue> Desk<V> {
         self.stocks.get(s).is_some_and(|st| !st.today.is_empty())
     }
 
+    /// The stocks that have this block, in order.
+    pub fn blocked_by(&self, b: Block) -> Vec<Symbol> {
+        self.stocks
+            .iter()
+            .filter(|(_, st)| st.blocks.contains(&b))
+            .map(|(s, _)| s.clone())
+            .collect()
+    }
+
     pub fn clear_block(&mut self, s: &Symbol, b: Block) -> bool {
         self.stocks
             .get_mut(s)
@@ -2325,6 +2334,12 @@ impl<V: Venue> Desk<V> {
         }
         V::opening_cash(&mut self.ledger, usd, self.now)?;
         Ok(!self.ledger.entries().is_empty())
+    }
+
+    /// A broker account's books take the broker's own USD balance: the gap is booked as one more BROKER_SYNC
+    /// row. A Virtual account has no broker, so nothing is booked.
+    pub fn sync_cash(&mut self, change_usd: Decimal) -> Result<(), LedgerError> {
+        V::sync_cash(&mut self.ledger, change_usd, self.now)
     }
 
     /// The orders the desk has open, as the reconciliation's rules take them: not yet confirmed by the venue,
