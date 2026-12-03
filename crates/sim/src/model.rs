@@ -140,6 +140,28 @@ mod tests {
     }
 
     #[test]
+    fn a_change_to_any_one_setting_is_a_version_of_its_own() {
+        let base = Model::default();
+        let changes: [fn(&mut Model); 9] = [
+            |m| m.params.arrival_ms += 1,
+            |m| m.params.stop_ms += 1,
+            |m| m.params.impact_ticks += 1,
+            |m| m.params.queue_fraction = d("0.5"),
+            |m| m.params.tick = d("0.0001"),
+            |m| m.reg.sec_rate = d("0.0000278"),
+            |m| m.reg.taf_per_share = d("0.000195"),
+            |m| m.reg.taf_max = Some(d("9.79")),
+            |m| m.reg.cat_per_share = d("0.000035"),
+        ];
+        let mut seen = std::collections::BTreeSet::from([base.version()]);
+        for change in changes {
+            let mut m = base.clone();
+            change(&mut m);
+            assert!(seen.insert(m.version()), "{m:?} has a version already seen");
+        }
+    }
+
+    #[test]
     fn each_setting_has_its_range() {
         let mut m = Model::default();
         m.params.arrival_ms = -1;
