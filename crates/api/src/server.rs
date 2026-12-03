@@ -6,6 +6,7 @@ use crate::alerts::{self, Vault};
 use crate::arming;
 use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
+use crate::backtests;
 use crate::halts;
 use crate::problem::ApiError;
 use crate::promotions;
@@ -76,6 +77,8 @@ pub struct Api<B> {
     pub backups: crate::backups::Backups,
     pub(crate) sign_ins: Arc<Mutex<SignInLimit>>,
     pub(crate) rate: Arc<RateLimit>,
+    /// Held while a backtest runs: one at a time (Stage 5, B65).
+    pub(crate) backtest: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<B> Clone for Api<B> {
@@ -96,6 +99,7 @@ impl<B> Clone for Api<B> {
             backups: self.backups.clone(),
             sign_ins: self.sign_ins.clone(),
             rate: self.rate.clone(),
+            backtest: self.backtest.clone(),
         }
     }
 }
@@ -119,6 +123,7 @@ impl<B: Backend> Api<B> {
             backups: crate::backups::Backups::default(),
             sign_ins: Arc::new(Mutex::new(SignInLimit::default())),
             rate: Arc::new(RateLimit::default()),
+            backtest: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -322,6 +327,8 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
         .route("/v1/halts/resume", post(halts::resume::<B>))
         .route("/v1/promotions/check", get(promotions::check::<B>))
         .route("/v1/promotions", post(promotions::promote::<B>))
+        .route("/v1/backtests", post(backtests::run::<B>))
+        .route("/v1/backtests/strategies", get(backtests::choices))
         .route("/v1/env/live/arming", get(arming::get::<B>))
         .route("/v1/env/live/arm", post(arming::arm::<B>))
         .route("/v1/env/live/disarm", post(arming::disarm_route::<B>))

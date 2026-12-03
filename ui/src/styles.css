@@ -1018,3 +1018,21 @@ button.link {
   gap: 2px;
   font-size: 0.85rem;
 }
+
+.backtest-stock {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  margin: 8px 0;
+  padding: 4px 12px 8px;
+}
+.backtest-stock .filters {
+  margin: 4px 0;
+}
+.backtest-params summary {
+  cursor: pointer;
+  font-size: 0.9rem;
+  color: var(--quiet);
+}
+.backtest-params label span {
+  font-size: 0.75rem;
+}

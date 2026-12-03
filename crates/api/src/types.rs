@@ -1656,3 +1656,181 @@ pub struct PromotionDone {
     pub assignments: i32,
     pub universe_entries: i32,
 }
+
+/// One stock of a backtest: its symbol, the strategy's code (`ORB`, `VWAP_RECLAIM`…) and the parameters that differ
+/// from the strategy's defaults.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestStockRequest {
+    pub symbol: String,
+    pub strategy: String,
+    #[serde(default)]
+    #[ts(optional, type = "Record<string, string>")]
+    pub params: std::collections::BTreeMap<String, Decimal>,
+}
+
+/// `POST /api/v1/backtests`: run the stored 1-minute bars of `from` to `to` (dates, both included) through the
+/// engine with AI off (BT-1 to BT-3).
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestRequest {
+    #[ts(type = "string")]
+    pub from: NaiveDate,
+    #[ts(type = "string")]
+    pub to: NaiveDate,
+    #[ts(type = "string")]
+    pub starting_capital_cad: Decimal,
+    /// One USD.CAD rate for every session: no rate history is stored.
+    #[ts(type = "string")]
+    pub usd_cad: Decimal,
+    /// Half the bid-ask spread of the made-up quotes, in USD; 0.01 when left out.
+    #[serde(default)]
+    #[ts(optional, type = "string")]
+    pub half_spread: Option<Decimal>,
+    pub stocks: Vec<BacktestStockRequest>,
+}
+
+/// What a backtest had to work with for one stock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestStock {
+    pub symbol: String,
+    pub strategy: String,
+    pub strategy_version: u32,
+    /// 1-minute bars in the sessions run.
+    pub bars: u32,
+    /// Daily bars before the first session, of the 60 the strategies look back on.
+    pub daily_bars: u32,
+    /// Sessions with no 1-minute bar at all: the stock could not trade on them.
+    #[ts(type = "string[]")]
+    pub missing_sessions: Vec<NaiveDate>,
+}
+
+/// The account after one session of a backtest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestDay {
+    #[ts(type = "string")]
+    pub date: NaiveDate,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub equity_cad: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub trading_pnl_cad: Decimal,
+    pub open_positions: u32,
+}
+
+/// One side of the comparison: the figures of its closed trades, and the sessions they closed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestSide {
+    pub stats: Stats,
+    #[ts(type = "string | null")]
+    pub first: Option<NaiveDate>,
+    #[ts(type = "string | null")]
+    pub last: Option<NaiveDate>,
+}
+
+/// BT-4: one strategy version's results in this backtest, and in the Virtual and Paper journals (every closed trade
+/// of that version there, whatever its dates).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestComparison {
+    pub strategy: String,
+    pub version: u32,
+    pub backtest: BacktestSide,
+    #[serde(rename = "virtual")]
+    pub virtual_env: BacktestSide,
+    pub paper: BacktestSide,
+}
+
+/// A backtest's result. Nothing is stored: the same request over the same stored bars gives the same result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestResult {
+    #[ts(type = "string")]
+    pub from: NaiveDate,
+    #[ts(type = "string")]
+    pub to: NaiveDate,
+    pub sessions: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub starting_capital_cad: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ending_equity_cad: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub usd_cad: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub half_spread: Decimal,
+    pub stocks: Vec<BacktestStock>,
+    /// The closed trades, in the journal's order and shape.
+    pub trades: Vec<TradeRow>,
+    /// Trades still open after the last session: they are in the ending equity at the last close, not in `trades`.
+    pub open_trades: u32,
+    pub stats: Stats,
+    pub days: Vec<BacktestDay>,
+    pub comparison: Vec<BacktestComparison>,
+    /// What to keep in mind reading the result: AI off, the made-up quotes, survivorship, missing data.
+    pub notes: Vec<String>,
+    /// What the engine alerted on during the run, the first 50.
+    pub alerts: Vec<String>,
+}
+
+/// One parameter of a strategy, with the range a value must be in and on whose steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StrategyParam {
+    pub name: String,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub min: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub step: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub default: Decimal,
+    /// 0 is allowed too, and turns the feature off.
+    pub zero_means_off: bool,
+}
+
+/// One strategy a backtest can run: this build's version of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StrategyChoice {
+    pub code: String,
+    pub version: u32,
+    /// `INTRADAY` or `MULTIDAY`.
+    pub horizon: String,
+    pub description: String,
+    pub params: Vec<StrategyParam>,
+}
+
+/// `GET /api/v1/backtests/strategies`: the strategies that trade, and the most a backtest runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct BacktestChoices {
+    pub strategies: Vec<StrategyChoice>,
+    pub max_stocks: u32,
+    pub max_sessions: u32,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub default_half_spread: Decimal,
+}

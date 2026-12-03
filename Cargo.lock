@@ -89,6 +89,7 @@ dependencies = [
  "serde",
  "serde_json",
  "store",
+ "strategy",
  "tempfile",
  "testkit",
  "tokio",

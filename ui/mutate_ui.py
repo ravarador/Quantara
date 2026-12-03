@@ -167,6 +167,27 @@ MUTANTS = [
     ("P145 Live's page asks for a check", "src/pages/Promote.tsx", "export const NEXT: Record<Env, Env | null> = { virtual: 'paper', paper: 'live', live: null }", "export const NEXT: Record<Env, Env | null> = { virtual: 'paper', paper: 'live', live: 'live' }"),
     ("P146 the chosen bot not asked about", "src/pages/Promote.tsx", "      if (botId !== '') q.set('botId', botId)\n", ""),
     ("P147 the promotion sent without the bot it showed", "src/pages/Promote.tsx", "    if (c.bot !== null) body.botId = c.bot.botId\n", ""),
+    # The backtest page (B65).
+    ('P148 the symbol sent as typed', 'src/pages/Backtest.tsx', '    const symbol = s.symbol.trim().toUpperCase()\n', '    const symbol = s.symbol.trim()\n'),
+    ('P149 a parameter of another strategy sent', 'src/pages/Backtest.tsx', "    for (const p of strategy.params) {\n      const typed = (s.params[p.name] ?? '').trim()\n      if (typed === '') continue", "    for (const [name, v] of Object.entries(s.params)) {\n      const p = { name, min: '', max: '', step: '', default: '', zeroMeansOff: false }\n      const typed = v.trim()\n      if (typed === '') continue"),
+    ('P150 an empty half spread sent as empty', 'src/pages/Backtest.tsx', "  if (d.halfSpread.trim() !== '') body.halfSpread = d.halfSpread.trim()\n", '  body.halfSpread = d.halfSpread.trim()\n'),
+    ('P151 a stock listed twice sent', 'src/pages/Backtest.tsx', '    else if (seen.has(symbol)) problems.push(`${symbol} is listed twice.`)\n', ''),
+    ('P152 only the first problem of the form shown', 'src/pages/Backtest.tsx', '      setProblems(r.problems)\n', '      setProblems(r.problems.slice(0, 1))\n'),
+    ('P153 a form with problems sent anyway', 'src/pages/Backtest.tsx', '      setProblems(r.problems)\n      return\n', '      setProblems(r.problems)\n'),
+    ('P154 a second click runs a second backtest', 'src/pages/Backtest.tsx', '    if (run.isPending) return\n', ''),
+    ('P155 a changed strategy keeps the old parameters', 'src/pages/Backtest.tsx', 'onChange={(e) => stock(i, { strategy: e.target.value, params: {} })}', 'onChange={(e) => stock(i, { strategy: e.target.value })}'),
+    ('P156 more stocks than a run takes', 'src/pages/Backtest.tsx', 'disabled={draft.stocks.length >= choices.maxStocks}', 'disabled={false}'),
+    ('P157 removing a stock removes the first', 'src/pages/Backtest.tsx', 'stocks: draft.stocks.filter((_, n) => n !== i) })}', 'stocks: draft.stocks.filter((_, n) => n !== 0) })}'),
+    ('P158 an earlier result stays under a refusal', 'src/pages/Backtest.tsx', "  const run = useMutation({ mutationFn: (body: BacktestRequest) => api.post<BacktestResult>('/api/v1/backtests', body) })", "  const run0 = useMutation({ mutationFn: (body: BacktestRequest) => api.post<BacktestResult>('/api/v1/backtests', body) })\n  const [kept, setKept] = useState<BacktestResult | undefined>(undefined)\n  if (run0.data !== undefined && run0.data !== kept) setKept(run0.data)\n  const run = { ...run0, data: kept }"),
+    ("P159 the account's change worked out in floats", 'src/pages/Backtest.tsx', "  const cents = (a: string) => BigInt(a.replace('.', ''))\n  const diff = cents(r.endingEquityCad) - cents(r.startingCapitalCad)\n  const abs = (diff < 0n ? -diff : diff).toString().padStart(3, '0')\n  return `${diff < 0n ? '-' : ''}${abs.slice(0, -2)}.${abs.slice(-2)}`", '  return (Number(r.endingEquityCad) - Number(r.startingCapitalCad)).toFixed(2)'),
+    ('P160 the notes after the figures', 'src/pages/Backtest.tsx', '      <div className="pending" data-testid="notes">\n        <strong>Read this first</strong>\n        <ul>\n          {r.notes.map((n) => (\n            <li key={n}>{n}</li>\n          ))}\n        </ul>\n      </div>\n', ''),
+    ('P161 only the first note shown', 'src/pages/Backtest.tsx', '          {r.notes.map((n) => (', '          {r.notes.slice(0, 1).map((n) => ('),
+    ("P162 Paper's row shows Virtual's figures", 'src/pages/Backtest.tsx', "    ['Paper', c.paper],", "    ['Paper', c.virtual],"),
+    ('P163 sessions with no bars not called out', 'src/pages/Backtest.tsx', "<td className={s.missingSessions.length > 0 ? 'warn' : undefined}>{s.missingSessions.length === 0 ? 'None' : s.missingSessions.join(', ')}</td>", '<td>None</td>'),
+    ("P164 the engine's alerts never shown", 'src/pages/Backtest.tsx', '      {r.alerts.length > 0 && (', '      {r.alerts.length > 99 && ('),
+    ('P165 a range without its off value', 'src/pages/Backtest.tsx', "${p.zeroMeansOff ? ', or 0 for off' : ''}", ''),
+    ("P166 the refusal's reason not shown", 'src/pages/Backtest.tsx', '          {describeError(run.error)}\n', '          The backtest could not run.\n'),
+    ('P167 the first session may come after the last', 'src/pages/Backtest.tsx', "  else if (d.from > d.to) problems.push('The first session is after the last.')\n", ''),
 ]
 def run():
     out = ""

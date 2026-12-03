@@ -135,16 +135,16 @@ function ReviewFigures({ env, data, refreshing }: { env: Env; data: ReviewData; 
   )
 }
 
-function pct(v: string | null): string {
+export function pct(v: string | null): string {
   return v === null ? '—' : `${v} %`
 }
 
-function factor(s: Stats): string {
+export function factor(s: Stats): string {
   if (s.profitFactor !== null) return s.profitFactor
   return s.totals.wins > 0 ? 'No losses' : '—'
 }
 
-function Figures({ stats }: { stats: Stats }) {
+export function Figures({ stats }: { stats: Stats }) {
   const tiles: [string, string, string?][] = [
     ['Win rate', pct(stats.winRatePct), 'win-rate'],
     ['Profit factor', factor(stats), 'profit-factor'],

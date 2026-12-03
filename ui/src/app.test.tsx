@@ -14,6 +14,7 @@ const PAGES: [string, RegExp][] = [
   ['journal', /journal$/],
   ['review', /review$/],
   ['promote', /^Promote/],
+  ['backtest', /^Backtest/],
   ['health', /health$/],
   ['audit', /^Audit log$/],
   ['settings', /settings$/],
@@ -85,5 +86,5 @@ test('the menu links stay inside the environment', async () => {
   renderAt('/live')
   await screen.findByRole('heading', { level: 1, name: 'Live overview' })
   const menu = screen.getByRole('navigation', { name: 'Pages' })
-  expect([...menu.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/live', '/live/alerts', '/live/stocks', '/live/scanner', '/live/journal', '/live/review', '/live/promote', '/live/health', '/live/audit', '/live/settings'])
+  expect([...menu.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/live', '/live/alerts', '/live/stocks', '/live/scanner', '/live/journal', '/live/review', '/live/promote', '/live/backtest', '/live/health', '/live/audit', '/live/settings'])
 })

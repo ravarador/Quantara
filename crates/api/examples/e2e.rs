@@ -354,6 +354,63 @@ fn stocks() -> Vec<StoredStock> {
     ]
 }
 
+/// Apple's 1-minute bars for a backtest (B65): ten sessions of flat volume from 2 November 2026, then five built
+/// sessions, Monday 16 to Friday 20 November. The dates are fixed, so they are always finished sessions.
+fn backtest_bars() -> Vec<StoredBar> {
+    let apple = Uuid::from_u128(0x5001);
+    let cal = calendar::Calendar::nyse();
+    let day = |n: u32| chrono::NaiveDate::from_ymd_opt(2026, 11, n).expect("a day of November");
+    let session = |n: u32| cal.day(day(n)).ok().and_then(|d| d.session().cloned());
+    let stored =
+        |start: DateTime<Utc>, o: Decimal, h: Decimal, l: Decimal, c: Decimal, v: Decimal| {
+            StoredBar {
+                instrument_id: apple,
+                interval: Interval::OneMinute,
+                bar: PriceBar {
+                    start_utc: start,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c,
+                    volume: v,
+                    label: "HISTORICAL".into(),
+                },
+            }
+        };
+    let mut out = Vec::new();
+    let flat = Decimal::new(14_940, 2);
+    for s in (2..=13).filter_map(session) {
+        for m in 0..(s.close - s.open).num_minutes() {
+            out.push(stored(
+                s.open + chrono::Duration::minutes(m),
+                flat,
+                flat,
+                flat,
+                flat,
+                Decimal::from(10_000),
+            ));
+        }
+    }
+    let mut open_cents = 14_940_i64;
+    for (i, s) in (16..=20).filter_map(session).enumerate() {
+        let built = testkit::DaySpec {
+            open: s.open,
+            close: s.close,
+            bar_seconds: 60,
+            seed: 7 + i as u64,
+            symbols: vec![testkit::SymbolSpec::new("AAPL", open_cents)],
+        }
+        .build();
+        for b in built.bars() {
+            out.push(stored(b.start, b.open, b.high, b.low, b.close, b.volume));
+            open_cents = (b.close * Decimal::ONE_HUNDRED)
+                .try_into()
+                .unwrap_or(open_cents);
+        }
+    }
+    out
+}
+
 /// Apple's stored bars: 320 trading days to today, and a minute bar for each minute of the last day's session.
 /// The prices wander by a fixed rule, so every run draws the same chart.
 fn bars() -> Vec<StoredBar> {
@@ -521,6 +578,7 @@ async fn main() {
         m.days = days();
         m.stocks = stocks();
         m.bars = bars();
+        m.bars.extend(backtest_bars());
         m.bots = [(1, Env::Virtual), (2, Env::Paper), (3, Env::Live)]
             .into_iter()
             .map(|(n, env)| StoredBot {

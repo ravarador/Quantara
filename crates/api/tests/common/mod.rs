@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod healthchecks;
+pub mod market;
 pub mod service;
 pub mod telegram;
 

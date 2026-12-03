@@ -184,6 +184,12 @@ GL = "crates/gates/src/lib.rs"
 
 # The engine (B29): its unit tests, the rule tests and the five synthetic days.
 ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine"]
+# B65: backtests on the engine, and the acceptance test against the service's loop.
+BT_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "backtest"]
+EBT = "crates/engine/src/backtest.rs"
+# B65: the backtest route, in memory.
+ABT_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "backtests"]
+ABT = "crates/api/src/backtests.rs"
 EBOT = "crates/engine/src/bot.rs"
 EMON = "crates/engine/src/monitor.rs"
 EENG = "crates/engine/src/engine.rs"
@@ -1665,6 +1671,56 @@ CASES = {
         case('G65 a comment added to ORB', [(SO, 'pub struct Orb;', '// A comment, which changes the code all the same.\npub struct Orb;')], STRAT_PIN, PINNED),
         case('G66 a comment added to the shared indicators', [(SI, '/// The mean of the last `n` values.', '/// The mean of the last `n` values, the plain average.')], STRAT_PIN, PINNED),
         case('G67 the hash leaves out the shared code', [(SL, 'for part in std::iter::once(own).chain(SHARED) {', 'for part in std::iter::once(own).chain(SHARED.into_iter().take(0)) {')], STRAT_PIN, PINNED),
+    ],
+    "backtest": [
+        # B65 (BT-1 to BT-3): the same trades as the Virtual replay, no look-ahead, AI off.
+        # Not planted: the clock's work before a minute's prices instead of after. On the test's five sessions both
+        # orders give the same trades, so no test pins the order within a minute.
+        case("BT2 prices seen a minute early", [(EBT, "if at(e).is_some_and(|when| when > t) {", "if at(e).is_some_and(|when| when > t + Duration::minutes(1)) {")], BT_TEST),
+        case("BT3 the day's USD.CAD not set", [(EBT, "        engine.set_fx(day.fx.0, day.fx.1);\n", "")], BT_TEST),
+        case("BT4 a refused plan runs as if it traded nothing", [(EBT, 'find(|c| c.outcome != "OK")', 'find(|c| c.outcome == "NEVER")')], BT_TEST),
+        case("BT5 the script's answers cost money", [(EBT, "        Ok(Answer::new(answer.to_string(), Decimal::ZERO))", "        Ok(Answer::new(answer.to_string(), Decimal::new(1, 2)))")], BT_TEST),
+        case("BT6 a stock nobody named is traded", [(EBT, '"symbol": s, "strategy": "NO_TRADE", "params": [], "confidence": 1.0,', '"symbol": s, "strategy": "ORB_V1", "params": [], "confidence": 1.0,')], BT_TEST),
+        case("BT7 the stock's own spread ignored", [(EBT, "            .unwrap_or(default_half_spread)\n", "            .map_or(default_half_spread, |_| default_half_spread)\n")], BT_TEST),
+        case("BT8 a made-up quote at its bar's start", [(EBT, "            at: b.end(),", "            at: b.start,")], BT_TEST),
+        case("BT9 the earlier sessions not given to the strategies", [(EBT, "    for (symbol, h) in history {\n        engine.seed_history(symbol, h.daily.clone(), h.volumes.clone());\n", "    for (symbol, h) in history {\n        let _ = (symbol, h);\n")], BT_TEST),
+        case("BT10 sessions in any order", [(EBT, "        if pair[1].date <= pair[0].date {", "        if pair[1].date < pair[0].date - Duration::days(400) {")], BT_TEST),
+        case("BT11 a made-up quote one cent wide whatever the spread", [(EBT, "            ask: (b.close + half).max(bid),", "            ask: bid + cent,")], BT_TEST),
+        case("BT12 a made-up quote shows the whole bar's volume", [(EBT, "let size = (b.volume * QUOTE_SIZE_SHARE).floor().max(ROUND_LOT);", "let size = b.volume.floor().max(ROUND_LOT);")], BT_TEST),
+        case("BT13 the run stops at the close, before the after-close work", [(EBT, "const AFTER_CLOSE_MIN: i64 = 70;", "const AFTER_CLOSE_MIN: i64 = 0;")], BT_TEST),
+        # A run of many days: each morning's own history, and what the relative-volume check looks back on.
+        case("BT14 a day's own history never given to the strategies", [(EBT, "        for (symbol, h) in &day.history {\n            engine.seed_history(symbol, h.daily.clone(), h.volumes.clone());\n        }\n", "")], BT_TEST),
+        case("BT15 a session's volumes go on past a missing minute", [(EBT, "            if *start != next {\n                break;\n            }\n", "")], BT_TEST),
+        case("BT16 a session's volumes take in what comes after its close", [(EBT, "day.range(s.open..s.close)", "day.range(s.open..)")], BT_TEST),
+        # The route (BT-1 to BT-4): what it accepts, what each morning reads, and what the result says.
+        case("AB1 today's unfinished session runs", [(ABT, "    if req.to >= today {", "    if req.to > today {")], ABT_TEST),
+        case("AB2 sixty-one sessions run", [(ABT, "    if sessions.len() > MAX_SESSIONS {", "    if sessions.len() > MAX_SESSIONS + 1 {")], ABT_TEST),
+        case("AB3 NO_TRADE accepted as a strategy", [(ABT, ".find(|i| i.code == wanted && !i.envelope.is_empty())", ".find(|i| i.code == wanted)")], ABT_TEST),
+        case("AB4 a parameter outside its range accepted", [(ABT, "range.check(*value)", "range.check(range.default)")], ABT_TEST),
+        case("AB5 a stock listed twice accepted", [(ABT, "if !seen.insert(symbol.clone()) {", "if !seen.insert(symbol.clone()) && symbol.as_str().is_empty() {")], ABT_TEST),
+        case("AB6 a morning sees its own day's daily bar", [(ABT, ".filter(|b| b.start_utc.date_naive() < date)", ".filter(|b| b.start_utc.date_naive() <= date)")], ABT_TEST),
+        case("AB7 a morning sees its own day's volumes", [(ABT, ".flat_map(|m| m.range(..date))", ".flat_map(|m| m.range(..=date))")], ABT_TEST),
+        case("AB8 the minutes before the first session not read", [(ABT, "sessions_back(cal, first, VOLUME_SESSIONS)", "sessions_back(cal, first, 0)")], ABT_TEST),
+        case("AB9 a session is given the later sessions' bars", [(ABT, ".filter(|b| b.start_utc >= open && b.start_utc < close)", ".filter(|b| b.start_utc >= open)")], ABT_TEST),
+        case("AB10 the request's half spread ignored", [(ABT, "backtest::with_quotes(bars, &half, checked.half_spread)", "backtest::with_quotes(bars, &half, DEFAULT_HALF_SPREAD)")], ABT_TEST),
+        case("AB11 the request's USD.CAD ignored", [(ABT, "fx: (checked.usd_cad, checked.usd_cad),", "fx: (Decimal::ONE, Decimal::ONE),")], ABT_TEST),
+        case("AB12 open trades not counted", [(ABT, "            open = open.saturating_add(1);\n", "")], ABT_TEST),
+        case("AB13 the comparison mixes a strategy's versions", [(ABT, "            && t.strategy_version.and_then(|v| u32::try_from(v).ok()) == Some(version)\n", "")], ABT_TEST),
+        case("AB14 Paper's side reads Virtual's journal", [(ABT, "journal(&st, Env::Paper, code, version)", "journal(&st, Env::Virtual, code, version)")], ABT_TEST),
+        case("AB15 the survivorship note dropped", [(ABT, '"Survivorship: only stocks', '"Only stocks')], ABT_TEST),
+        case("AB16 sessions without bars not reported", [(ABT, "            if today.is_empty() {\n", "            if today.is_empty() && bars.len() > usize::MAX - 1 {\n")], ABT_TEST),
+        case("AB17 a second run starts while one is going", [(ABT, "let Ok(_one) = st.backtest.try_lock() else {", "let Ok(_one) = std::sync::Arc::new(tokio::sync::Mutex::new(())).try_lock_owned() else {")], ABT_TEST),
+        case("AB18 a run with no bars at all gives an empty result", [(ABT, "    if stocks.iter().all(|s| s.bars == 0) {", "    if stocks.is_empty() {")], ABT_TEST),
+        case("AB19 a stock listed only in CAD runs", [(ABT, '.find(|l| l.currency == "USD")', ".find(|l| !l.currency.is_empty())")], ABT_TEST),
+        case("AB20 the strategy asked for without its version", [(ABT, 'strategy: format!("{}_V{}", c.code, c.version),', "strategy: c.code.to_string(),")], ABT_TEST),
+        case("AB21 the parameters you typed not used", [(ABT, "                        params: c.params.clone(),", "                        params: Vec::new(),")], ABT_TEST),
+        case("AB22 the ending equity is the starting capital", [(ABT, "|d| d.equity_cad", "|_| review::cents(checked.starting_cad)")], ABT_TEST),
+        case("AB23 more daily bars than the service reads", [(ABT, "let n = daily.len().saturating_sub(DAILY_SESSIONS);", "let n = daily.len().saturating_sub(DAILY_SESSIONS + 5);")], ABT_TEST),
+        case("AB24 a tenth of the smallest capital accepted", [(ABT, "req.starting_capital_cad < d(1_000)", "req.starting_capital_cad < d(100)")], ABT_TEST),
+        case("AB25 the list of strategies offers NO_TRADE", [(ABT, "        .into_iter()\n        .filter(|i| !i.envelope.is_empty())\n        .map(|i| StrategyChoice {", "        .into_iter()\n        .map(|i| StrategyChoice {")], ABT_TEST),
+        case("AB26 a trade's result in USD shown as CAD", [(ABT, "trading_pnl_cad: Some(c.trading_pnl_cad),", "trading_pnl_cad: Some(c.net_usd),")], ABT_TEST),
+        case("AB27 the journals' trades of every strategy compared", [(ABT, "&& t.strategy.as_deref() == Some(code)", "&& t.strategy.is_some()")], ABT_TEST, same="the journal query itself asks for that strategy's trades, so the check after it only guards against a backend that ignores the filter"),
+        case("AB28 the backtest's side counts every strategy's trades", [(ABT, "r.strategy.as_deref() == Some(code) && r.strategy_version == Some(version)", "r.strategy.is_some()")], ABT_TEST),
     ],
     "engine": [
         # The bot's triggers (Doc 5, 5.3).
