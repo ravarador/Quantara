@@ -87,19 +87,31 @@ impl World {
 
     /// The same account with `ai` answering the engine's calls.
     async fn with(ai: Ai) -> World {
-        let ibkr = Ibkr::new();
+        World::make(ai, settings()).await
+    }
+
+    /// A new connection to `ibkr`: the adapter and the desk's inbox of what IBKR says.
+    async fn connect(
+        ibkr: &Arc<Ibkr>,
+        clock: &Arc<std::sync::atomic::AtomicI64>,
+    ) -> (Arc<Adapter>, mpsc::Receiver<ports::BrokerEvent>) {
         let (utx, urx) = mpsc::channel(4096);
         let (etx, erx) = mpsc::channel(4096);
         ibkr.with(|b| b.stream = Some(utx));
         let mut o = Options::new(PAPER_ACCOUNT, None, Box::new(|_, _| Ok(())));
         // IBKR's figures are stamped with the engine's own clock, which each test moves.
-        let clock = Arc::new(std::sync::atomic::AtomicI64::new(t0().timestamp_millis()));
         let c = clock.clone();
         o.clock_ms = Box::new(move || c.load(std::sync::atomic::Ordering::SeqCst));
         let (adapter, _pump) = Adapter::start(ibkr.clone(), o, urx, etx)
             .await
             .expect("the adapter starts");
-        let s = settings();
+        (adapter, erx)
+    }
+
+    async fn make(ai: Ai, s: Settings<Paper>) -> World {
+        let ibkr = Ibkr::new();
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(t0().timestamp_millis()));
+        let (adapter, erx) = World::connect(&ibkr, &clock).await;
         let desk = Desk::on(
             BrokerVenue::new(s.account, adapter.clone()),
             erx,
@@ -120,6 +132,32 @@ impl World {
         };
         w.healthy();
         w
+    }
+
+    /// The service stops and starts again: a new connection to the same IBKR, and an engine that takes the
+    /// account back from what the database would hold if every step so far was saved: the books, the engine's
+    /// notes and the orders not ended. Whatever IBKR said in between is lost.
+    async fn restart(&mut self, ai: Ai, s: Settings<Paper>) {
+        let kept = self.engine.kept();
+        let ledger = self.engine.desk().ledger().clone();
+        let open = standin::desk::open_orders(self.engine.desk().booked());
+        let now = self.now();
+        let (adapter, erx) = World::connect(&self.ibkr, &self.clock).await;
+        let desk = Desk::on(
+            BrokerVenue::new(s.account, adapter.clone()),
+            erx,
+            s.account,
+            s.bot,
+            s.limits.clone(),
+            ledger,
+            now,
+        )
+        .unwrap();
+        self.engine = Engine::take_back(s, ai, now, self.mono, desk, &kept, open)
+            .await
+            .expect("the engine takes the account back");
+        self.adapter = adapter;
+        self.healthy();
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -667,9 +705,15 @@ struct Day {
 
 impl Day {
     async fn start() -> Day {
+        Day::start_with(settings(), START_USD).await
+    }
+
+    /// The same session for an account with these settings and `usd` at IBKR.
+    async fn start_with(s: Settings<Paper>, usd: Decimal) -> Day {
         use domain::{Bar, PriceLabel};
         use testkit::{DaySpec, SymbolSpec};
-        let mut w = World::with(orb_every_morning()).await;
+        let mut w = World::make(orb_every_morning(), s).await;
+        w.ibkr.with(|b| b.usd = usd);
         let daily: Vec<Bar> = (0..60)
             .map(|i| {
                 let close = d("150") * (Decimal::ONE - Decimal::new(60 - i, 3));
@@ -1027,4 +1071,147 @@ async fn an_order_sent_a_moment_ago_is_left_for_the_next_check_while_the_session
     assert_eq!(day.held(), Decimal::ZERO);
     assert!(day.w.engine.desk().open_intents().is_empty());
     assert_eq!(day.w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+}
+
+// ---- A start after a stop (the Paper desk stage, part 4) ----------------------------------------------------------
+
+#[tokio::test]
+async fn an_engine_stopped_with_a_position_open_takes_the_account_back_and_carries_the_day_on() {
+    let mut day = Day::start().await;
+    day.through(9, 50).await;
+    assert_eq!(day.held(), Decimal::from(133));
+    let before = serde_json::from_str::<serde_json::Value>(&day.w.engine.kept()).unwrap();
+    let placed = day.w.ibkr.with(|b| b.place_calls);
+    let checks = day.rounds.len();
+
+    // Ten minutes down. The account comes back as it was, and nothing is sent to IBKR again.
+    day.t += TimeDelta::minutes(10);
+    day.w.mono += 600_000;
+    day.w.restart(orb_every_morning(), settings()).await;
+    // The prices of the minutes it was down are gone for good.
+    while day.events.get(day.next).is_some_and(|ev| match ev {
+        domain::MarketEvent::Bar(b) => b.end() < day.t,
+        domain::MarketEvent::Quote(q) => q.at < day.t,
+        _ => true,
+    }) {
+        day.next += 1;
+    }
+    let e = &day.w.engine;
+    assert_eq!(day.held(), Decimal::from(133));
+    assert_eq!(
+        e.desk().open_intents().len(),
+        2,
+        "the take-profit and the stop"
+    );
+    assert_eq!(day.w.ibkr.with(|b| b.place_calls), placed);
+    // The engine's own notes came back with it.
+    let after = serde_json::from_str::<serde_json::Value>(&e.kept()).unwrap();
+    for k in [
+        "last_session",
+        "next_decision",
+        "peak_base",
+        "actions_done",
+        "dividends_due",
+    ] {
+        assert_eq!(after[k], before[k], "{k}");
+    }
+    assert_eq!(after["last_session"], "2026-12-01");
+    assert_eq!(
+        e.desk().entry_cash(),
+        Some(Decimal::ZERO),
+        "nothing is spent before the first check"
+    );
+
+    // Its first check is the one for a start, and it agrees with IBKR. The stop sells at 10:21 as on any day.
+    day.through(10, 30).await;
+    let new: Vec<Why> = day.rounds[checks..].iter().map(|(_, r)| r.why).collect();
+    assert_eq!(new[0], Why::Startup, "{new:?}");
+    assert_eq!(day.differing(), Vec::<&(String, Round)>::new());
+    let e = &day.w.engine;
+    let ledger = e.desk().ledger();
+    assert_eq!((day.held(), ledger.trades().len()), (Decimal::ZERO, 1));
+    assert_eq!(
+        ledger.trades()[0].closed.as_ref().map(|c| c.reason),
+        Some(execution::ledger::ExitReason::Stop)
+    );
+    assert_eq!(ledger.cash(Currency::Usd), day.w.ibkr.with(|b| b.usd));
+    assert_eq!(day.w.ibkr.with(|b| b.place_calls), placed);
+    assert_eq!(e.bot().state(), State::Running);
+    // The session it was stopped in is still the one that closes at 16:00: one check for the close, then.
+    day.through(16, 5).await;
+    let closes: Vec<&str> = day
+        .rounds
+        .iter()
+        .filter(|(_, r)| r.why == Why::Close)
+        .map(|(hm, _)| hm.as_str())
+        .collect();
+    assert_eq!(closes, ["16:00"]);
+    assert_eq!(day.w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+
+    // Notes of another version, or books that don't add up, give no engine at all.
+    let kept = day.w.engine.kept().replace("\"v\":", "\"v\":9");
+    let (adapter, erx) = World::connect(&day.w.ibkr, &day.w.clock).await;
+    let s = settings();
+    let desk = Desk::on(
+        BrokerVenue::new(s.account, adapter),
+        erx,
+        s.account,
+        s.bot,
+        s.limits.clone(),
+        day.w.engine.desk().ledger().clone(),
+        day.w.now(),
+    )
+    .unwrap();
+    let refused = Engine::take_back(
+        s,
+        orb_every_morning(),
+        day.w.now(),
+        day.w.mono,
+        desk,
+        &kept,
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("the kept state is of another version")
+    );
+}
+
+#[tokio::test]
+async fn a_paper_accounts_first_day_measures_its_loss_against_the_balance_it_was_opened_with() {
+    use engine::desk::Note;
+    // The account was set up as one of 140,000 CAD, and IBKR holds 20,000 USD: 28,000 CAD at 1.40. The entry is
+    // 26 shares with a stop 0.75 USD under it: 27 CAD to lose. With the day's loss limit at 0.05% of the equity
+    // at the start of the day, that is over the limit of the real balance (14 CAD) and would be under the
+    // other's (70 CAD).
+    let mut s = settings();
+    s.limits.max_daily_loss_pct = d("0.05");
+    let mut day = Day::start_with(s, Decimal::from(20_000)).await;
+    day.through(10, 0).await;
+    assert_eq!(day.held(), Decimal::ZERO);
+    let refused: Vec<&str> = day
+        .w
+        .engine
+        .journal()
+        .iter()
+        .filter_map(|n| match n {
+            Note::Rejected { rule, .. } => Some(*rule),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, ["R05_DAILY_LOSS"], "{:?}", day.w.engine.journal());
+    assert_eq!(day.w.ibkr.with(|b| b.place_calls), 0);
+
+    // With the limit at 0.2%, 56 CAD, the same entry is taken, sized to the real balance.
+    let mut s = settings();
+    s.limits.max_daily_loss_pct = d("0.2");
+    let mut day = Day::start_with(s, Decimal::from(20_000)).await;
+    day.through(10, 0).await;
+    assert_eq!(
+        day.held(),
+        Decimal::from(26),
+        "{:?}",
+        day.w.engine.journal()
+    );
 }
