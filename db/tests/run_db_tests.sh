@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Recreates the throw-away test database inside the SQL Server container, applies the baseline and runs T001-T007,
+# Recreates the throw-away test database inside the SQL Server container, applies every migration and runs T001-T008,
 # plus the backup scripts in ../ops. T006 needs SQL Server Agent running in the container:
 #   docker exec -u 0 mssql-bp /opt/mssql/bin/mssql-conf set sqlagent.enabled true && docker restart mssql-bp
 # Usage: MSSQL_SA_PASSWORD=... bash tests/run_db_tests.sh [container]   (default container: mssql-bp)
-# On Windows, run_db_tests.ps1 runs the database-level suites (T001 to T004 and T007) against TradingTest, and never
+# On Windows, run_db_tests.ps1 runs the database-level suites (T001 to T004, T007 and T008) against TradingTest, and never
 # T005 or T006, which change Agent jobs, the backup certificate and sa (Doc 13, 13.4).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; DB_DIR="$(dirname "$HERE")"
 CTR="${1:-mssql-bp}"; DB=TradingTest
 SQL=(/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD}" -C -b -I)
 docker exec "$CTR" mkdir -p /tmp/bpdb /var/opt/mssql/backup
-for f in "$HERE"/00_recreate_test_db.sql "$DB_DIR"/V001__baseline.sql "$HERE"/T00*.sql; do docker cp "$f" "$CTR:/tmp/bpdb/$(basename "$f")"; done
+for f in "$HERE"/00_recreate_test_db.sql "$DB_DIR"/V[0-9][0-9][0-9]__*.sql "$HERE"/T00*.sql; do docker cp "$f" "$CTR:/tmp/bpdb/$(basename "$f")"; done
 docker exec "$CTR" "${SQL[@]}" -v DbName="$DB" -i /tmp/bpdb/00_recreate_test_db.sql
-docker exec "$CTR" "${SQL[@]}" -d "$DB" -i /tmp/bpdb/V001__baseline.sql
+# Every migration, in order, as tradingctl migrate applies them: the suites run on the schema the service runs on.
+for f in "$DB_DIR"/V[0-9][0-9][0-9]__*.sql; do echo "applying $(basename "$f")"; docker exec "$CTR" "${SQL[@]}" -d "$DB" -i "/tmp/bpdb/$(basename "$f")"; done
 echo "== T001 constraints";   docker exec "$CTR" "${SQL[@]}" -d "$DB" -W -s '|' -i /tmp/bpdb/T001__constraints.sql
 echo "== T002 plans, storage"; docker exec "$CTR" "${SQL[@]}" -d "$DB" -W -i /tmp/bpdb/T002__plans_storage.sql
 echo "== T004 risk limits";    docker exec "$CTR" "${SQL[@]}" -d "$DB" -W -s '|' -i /tmp/bpdb/T004__risk_limits.sql
+echo "== T008 Phase 4 tables (V003)"; docker exec "$CTR" "${SQL[@]}" -d "$DB" -W -s '|' -i /tmp/bpdb/T008__phase4_tables.sql
 echo "== T003 backup, restore"; docker exec "$CTR" "${SQL[@]}" -W -v DbName="$DB" BackupDir=/var/opt/mssql/backup/ DataDir=/var/opt/mssql/data/ -i /tmp/bpdb/T003__backup_restore.sql
 
 # ---- Doc 10: backup encryption, key files, restore drill, Agent jobs (needs SQL Server Agent running in the container)
