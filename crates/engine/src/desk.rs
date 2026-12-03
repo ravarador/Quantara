@@ -687,6 +687,11 @@ impl<V: Venue> Desk<V> {
         self.account
     }
 
+    /// The venue's own record of its fills, for the check against the ledger ([`Venue::fills`]).
+    pub async fn venue_fills(&self) -> Option<(BTreeMap<Symbol, Decimal>, Vec<String>)> {
+        self.venue.fills().await
+    }
+
     /// Where the desk's orders go.
     pub fn venue_mut(&mut self) -> &mut V {
         &mut self.venue

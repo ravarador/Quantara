@@ -12,7 +12,7 @@ use ports::{AdapterError, BracketAdapter, BrokerEvent, ExecutionAdapter};
 use rust_decimal::{Decimal, RoundingStrategy};
 use sim::costs::{Fixed, RegFees, Segment, reg_fees};
 use sim::engine::{Input, Ms, Params};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use tokio::sync::mpsc;
 
@@ -45,6 +45,14 @@ pub trait Venue: Send + 'static {
         fx: FxQuote,
         now: DateTime<Utc>,
     ) -> Result<(), LedgerError>;
+
+    /// What the venue's own record of fills comes to, shares bought less shares sold by stock, and a line for each
+    /// fill of an order it was never sent. `None` where the venue keeps no record of its own.
+    fn fills(
+        &self,
+    ) -> impl Future<Output = Option<(BTreeMap<Symbol, Decimal>, Vec<String>)>> + Send {
+        async { None }
+    }
 
     /// One order, through the account's actor.
     fn place(
@@ -165,6 +173,29 @@ impl Venue for SimVenue {
             .market(symbol, input)
             .await
             .map_err(|e| format!("the simulator refused market data: {e}"))
+    }
+
+    async fn fills(&self) -> Option<(BTreeMap<Symbol, Decimal>, Vec<String>)> {
+        let sent: HashMap<IntentId, (Symbol, Side)> = self
+            .actor
+            .adapter()
+            .sent()
+            .iter()
+            .map(|i| (i.id, (i.symbol.clone(), i.spec.side())))
+            .collect();
+        let mut held: BTreeMap<Symbol, Decimal> = BTreeMap::new();
+        let mut unknown = Vec::new();
+        for x in ExecutionAdapter::executions(self.actor.adapter())
+            .await
+            .unwrap_or_default()
+        {
+            match sent.get(&x.intent) {
+                Some((s, Side::Buy)) => *held.entry(s.clone()).or_default() += x.qty,
+                Some((s, Side::Sell)) => *held.entry(s.clone()).or_default() -= x.qty,
+                None => unknown.push(format!("a fill for an order nobody sent: {}", x.exec_id)),
+            }
+        }
+        Some((held, unknown))
     }
 
     fn cost(&mut self, intent: IntentId, side: Side, qty: Decimal, price: Decimal) -> Decimal {
