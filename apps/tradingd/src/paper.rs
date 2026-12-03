@@ -322,8 +322,12 @@ where
         Ok((a, _pump)) => a,
         Err(e) => {
             let what = match e {
-                ConnectError::Refused(_) => "IB Gateway's Paper login isn't the one this service is set up for",
-                ConnectError::Gateway(_) => "IB Gateway's Paper order session couldn't be read at the start",
+                ConnectError::Refused(_) => {
+                    "IB Gateway's Paper login isn't the one this service is set up for"
+                }
+                ConnectError::Gateway(_) => {
+                    "IB Gateway's Paper order session couldn't be read at the start"
+                }
             };
             refuse(what, &e.to_string());
             stand_down(&mut inputs, &mut stop).await;
@@ -422,8 +426,7 @@ where
                 )
                 .await
                 .map(|e| {
-                    let books =
-                        Books::resumed(setup.bot_id, started, ENGINE_VERSION, &e, &rebuilt);
+                    let books = Books::resumed(setup.bot_id, started, ENGINE_VERSION, &e, &rebuilt);
                     (e, books)
                 }),
                 Err(e) => Err(e),
@@ -484,7 +487,12 @@ where
         reconciled_at: None,
     }));
     let observer = {
-        let (seen, out, beat, notify) = (seen.clone(), out_tx.clone(), beat.clone(), deps.notify.clone());
+        let (seen, out, beat, notify) = (
+            seen.clone(),
+            out_tx.clone(),
+            beat.clone(),
+            deps.notify.clone(),
+        );
         move |e: &mut PaperEngine<A, O::Gw>| {
             beat();
             if let Some((status, _)) = e.health_of(Check::Account(HealthEnv::Paper)) {
@@ -857,10 +865,7 @@ async fn flush<P: PaperStore, N: Notifier>(
                 store.save_book(account, bot, step).await,
             ),
             Output::Run(run) => ("a check with IBKR", store.save_run(run).await),
-            Output::Shadow(row) => (
-                "a simulator comparison row",
-                store.save_shadow(row).await,
-            ),
+            Output::Shadow(row) => ("a simulator comparison row", store.save_shadow(row).await),
         };
         match r {
             Ok(()) => {

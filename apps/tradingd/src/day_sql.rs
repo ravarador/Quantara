@@ -23,12 +23,15 @@ use std::future::Future;
 use store::stocks::Interval;
 
 /// SQL Server's error numbers for a duplicate key.
-const DUPLICATE: [u32; 2] = [2627, 2601];
+pub(crate) const DUPLICATE: [u32; 2] = [2627, 2601];
 
 pub struct SqlDayStore {
     pool: store::Pool,
     scan: StoreScan,
     sink: StoreSink,
+    /// Whose approvals, limits and events this store reads and writes: Virtual's, or Paper's for the Paper day
+    /// ([`crate::paper_sql::SqlPaperStore`]).
+    env: &'static str,
 }
 
 impl SqlDayStore {
@@ -37,6 +40,15 @@ impl SqlDayStore {
             scan: StoreScan::new(pool.clone()),
             sink: StoreSink::new(pool.clone()),
             pool,
+            env: ENV,
+        }
+    }
+
+    /// The same reads for the Paper day.
+    pub fn paper(pool: store::Pool) -> SqlDayStore {
+        SqlDayStore {
+            env: crate::paper::ENV,
+            ..SqlDayStore::new(pool)
         }
     }
 
@@ -45,7 +57,7 @@ impl SqlDayStore {
     }
 }
 
-fn text(e: store::StoreError) -> String {
+pub(crate) fn text(e: store::StoreError) -> String {
     e.to_string()
 }
 
@@ -163,7 +175,7 @@ impl DayStore for SqlDayStore {
 
     async fn universe(&self, bot: u128, day: NaiveDate) -> Result<Vec<Watched>, String> {
         let mut c = self.conn().await?;
-        let u = store::stocks::universe(&mut c, ENV, Some(day))
+        let u = store::stocks::universe(&mut c, self.env, Some(day))
             .await
             .map_err(text)?;
         Ok(u.entries
@@ -175,7 +187,9 @@ impl DayStore for SqlDayStore {
 
     async fn limits(&self, account: u128) -> Result<Option<Limits>, String> {
         let mut c = self.conn().await?;
-        let s = store::limits::snapshot(&mut c, ENV).await.map_err(text)?;
+        let s = store::limits::snapshot(&mut c, self.env)
+            .await
+            .map_err(text)?;
         Ok(effective(&s, account))
     }
 
@@ -305,7 +319,7 @@ impl DayStore for SqlDayStore {
 
     async fn record_event(&self, event: &str, details: &str) -> Result<(), String> {
         let mut c = self.conn().await?;
-        store::tables::record_event(&mut c, event, Some(ENV), Some(details))
+        store::tables::record_event(&mut c, event, Some(self.env), Some(details))
             .await
             .map_err(text)
     }

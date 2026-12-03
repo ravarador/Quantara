@@ -20,6 +20,7 @@ pub mod day;
 pub mod day_ibkr;
 pub mod day_sql;
 pub mod paper;
+pub mod paper_sql;
 
 use ops::backoff::{Backoff, Jitter};
 use ops::secrets::{DpapiScope, Protector};
@@ -89,7 +90,45 @@ pub struct Wiring<P> {
 pub struct DayWiring {
     pub gateway: day_ibkr::IbkrGateway,
     pub settings: day::DaySettings,
+    /// The Paper day beside it, from `[ibkr.paper] enabled`. It starts trading only once the Paper account has
+    /// a bot, and never while `[virtual] delayed_prices` is on.
+    pub paper: Option<PaperWiring>,
 }
+
+/// The Paper Gateway's order session (Doc 8, 8.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaperWiring {
+    pub address: String,
+    /// `[ibkr.paper] order_client_id`.
+    pub client_id: i32,
+    /// `[ibkr.paper] expected_account`: the adapter refuses any other login.
+    pub account: String,
+}
+
+impl paper::OrderGateway for PaperWiring {
+    type Gw = broker_ibkr::live_gateway::IbapiGateway;
+
+    async fn connect(
+        &self,
+    ) -> Result<
+        (
+            Self::Gw,
+            tokio::sync::mpsc::Receiver<broker_ibkr::gateway::Update>,
+        ),
+        String,
+    > {
+        broker_ibkr::live_gateway::IbapiGateway::connect_to(
+            &self.address,
+            self.client_id,
+            broker_ibkr::live_gateway::rate_limiter(),
+        )
+        .await
+        .map_err(|e| format!("client {} at {}: {e}", self.client_id, self.address))
+    }
+}
+
+/// The Paper day's connections to the database.
+const PAPER_POOL_SIZE: u32 = 4;
 
 /// The Virtual day's connections to the database.
 const DAY_POOL_SIZE: u32 = 4;
@@ -271,16 +310,17 @@ fn start_day(
     stop: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let store = day_sql::SqlDayStore::new(store::pool(database.clone(), DAY_POOL_SIZE));
+    let notify = std::sync::Arc::new(day_ibkr::ApiNotifier {
+        alerts: api.alerts.clone(),
+        monitor: api.monitor.clone(),
+    });
     let deps = day::Deps {
         store: std::sync::Arc::new(store),
         gateway: std::sync::Arc::new(d.gateway.clone()),
         earnings: std::sync::Arc::new(day_ibkr::VaultEarnings {
             vault: api.vault.clone(),
         }),
-        notify: std::sync::Arc::new(day_ibkr::ApiNotifier {
-            alerts: api.alerts.clone(),
-            monitor: api.monitor.clone(),
-        }),
+        notify: notify.clone(),
         halts: api.halts.subscribe(),
         taps,
         now: std::sync::Arc::new(chrono::Utc::now),
@@ -304,8 +344,43 @@ fn start_day(
              delayed ones, about 15 minutes old. Its results then aren't the real market's"
         );
     }
+    // The Paper day beside it: its own engine, Claude calls, books and order session.
+    let paper: Option<day::PaperStart<broker_ibkr::feed::IbkrFeed>> = d.paper.clone().map(|p| {
+        info!(
+            event = "PAPER_DAY_WIRED",
+            gateway = %p.address,
+            client_id = p.client_id,
+            account = %p.account,
+            "the Paper day starts once the Paper account has a bot"
+        );
+        let deps = paper::Deps {
+            store: std::sync::Arc::new(paper_sql::SqlPaperStore::new(
+                store::pool(database.clone(), PAPER_POOL_SIZE),
+                database.clone(),
+                p.account.clone(),
+                p.client_id,
+            )),
+            orders: std::sync::Arc::new(p.clone()),
+            notify,
+            halts: api.halts.subscribe(),
+            now: std::sync::Arc::new(chrono::Utc::now) as day::Now,
+            settings: d.settings.clone(),
+            account_code: p.account,
+        };
+        let advisor = day_ibkr::VaultClaude {
+            vault: api.vault.clone(),
+            settings: d.settings.call.clone(),
+            base: None,
+        };
+        let start: day::PaperStart<broker_ibkr::feed::IbkrFeed> = Box::new(move |shared| {
+            tokio::spawn(async move {
+                paper::run(deps, advisor, shared).await;
+            })
+        });
+        start
+    });
     tokio::spawn(async move {
-        day::run(deps, advisor, stop).await;
+        day::run_with(deps, advisor, paper, stop).await;
     })
 }
 
@@ -780,6 +855,11 @@ pub fn day_wiring(config: &ops::config::Config) -> Option<DayWiring> {
             delayed_prices: config.virtual_day.delayed_prices,
         },
         settings,
+        paper: config.ibkr.paper.enabled.then(|| PaperWiring {
+            address: format!("{}:{}", config.ibkr.paper.host, config.ibkr.paper.port),
+            client_id: config.ibkr.paper.order_client_id,
+            account: config.ibkr.paper.expected_account.clone(),
+        }),
     })
 }
 

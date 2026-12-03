@@ -149,6 +149,10 @@ impl Notifier for ApiNotifier {
         self.alerts.event(key, Some(Env::Virtual), message);
     }
 
+    fn event_for(&self, env: Env, key: &str, message: &str) {
+        self.alerts.event(key, Some(env), message);
+    }
+
     fn health(&self, check: Check, status: Status) {
         self.monitor.report(check, status);
     }
