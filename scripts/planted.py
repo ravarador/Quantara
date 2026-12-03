@@ -341,6 +341,9 @@ BI_ORDERS_TEST = ["sh", "-c", "cargo test -q -p broker-ibkr --lib --test adapter
                   " && cargo test -q -p engine --test broker_sessions"]
 # Reconciliation, stops and cash in the engine (B62).
 RECON_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "broker_sessions"]
+API_RECON = "crates/api/src/recon.rs"
+API_RECON_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "reconciliation"]
+API_RECON_SQL = ["cargo", "test", "-q", "-p", "api", "--test", "sqlserver", "the_reconciliation_screen", "--", "--include-ignored"]
 RECON_SQL = ["cargo", "test", "-q", "-p", "store", "--test", "sqlserver", "reconciliation_runs", "--",
              "--include-ignored"]
 E_RECONCILER = "crates/engine/src/reconciler.rs"
@@ -976,7 +979,7 @@ CASES = {
         # Answers and the database.
         case("R1 a database error's cause sent to the browser", [(AR, "BackendError::Failed(m) => ApiError::internal(m),", "BackendError::Failed(m) => ApiError::validation(StatusCode::INTERNAL_SERVER_ERROR, m),")], API_TEST),
         case("R2 a database that isn't there called a bug", [(AQ, "StoreError::Db(_) | StoreError::Io(_) | StoreError::Timeout(_) => {\n            BackendError::Unavailable(e.to_string())", "StoreError::Db(_) | StoreError::Io(_) | StoreError::Timeout(_) => {\n            BackendError::Failed(e.to_string())")], API_TEST),
-        case("R3 a quantity typed as a number for the dashboard", [(AT, '    #[ts(type = "string")]\n    #[serde(with = "rust_decimal::serde::str")]\n    pub qty: Decimal,', '    #[ts(type = "number")]\n    #[serde(with = "rust_decimal::serde::str")]\n    pub qty: Decimal,')], API_TEST),
+        case("R3 a quantity typed as a number for the dashboard", [(AT, '    pub side: String,\n    #[ts(type = "string")]\n    #[serde(with = "rust_decimal::serde::str")]\n    pub qty: Decimal,', '    pub side: String,\n    #[ts(type = "number")]\n    #[serde(with = "rust_decimal::serde::str")]\n    pub qty: Decimal,')], API_TEST),
         case("D1 the sixth wrong PIN locks", [(TAB, "         IF @n >= @P2\n", "         IF @n > @P2\n")], API_TEST),
         case("D2 the count kept through a lockout", [(TAB, "UPDATE ops.AppUser SET FailedPinCount = 0, PinLockedUntilUtc = @until WHERE UserId = @id;", "UPDATE ops.AppUser SET PinLockedUntilUtc = @until WHERE UserId = @id;")], API_TEST),
         case("D3 a sign-in leaves the failed count", [(TAB, "UPDATE ops.AppUser SET FailedLoginCount = 0, LastLoginUtc = SYSUTCDATETIME() WHERE UserId = @id;", "UPDATE ops.AppUser SET LastLoginUtc = SYSUTCDATETIME() WHERE UserId = @id;")], API_TEST),
@@ -1926,7 +1929,7 @@ CASES = {
         case("PS33 a Paper account is given capital of its own", [(TPSQL, '            starting_cad: Decimal::ZERO,', '            starting_cad: Decimal::ONE,')], PSQL_TEST),
         case("PS34 a start reads Virtual's books", [(TPSQL, '        let saved = rows::load_in(&mut c, rows::Env::Paper, account)', '        let saved = rows::load_in(&mut c, rows::Env::Virtual, account)')], PSQL_TEST),
         case("PS35 a start reads Virtual's open orders", [(TPSQL, '        let open = rows::open_orders(&mut c, rows::Env::Paper, account)', '        let open = rows::open_orders(&mut c, rows::Env::Virtual, account)')], PSQL_TEST),
-        case("PS36 a start reads Virtual's differences", [(TPSQL, '        let diffs = store::recon::open_diffs(&mut c, account, ENV)', '        let diffs = store::recon::open_diffs(&mut c, account, "VIRTUAL")')], PSQL_TEST),
+        case("PS36 a start reads Virtual's differences", [(TPSQL, '            .map_err(text)?;\n        let diffs = store::recon::open_diffs(&mut c, account, ENV)', '            .map_err(text)?;\n        let diffs = store::recon::open_diffs(&mut c, account, "VIRTUAL")')], PSQL_TEST),
         case("PS37 the books are saved as Virtual's", [(TPSQL, '        rows::save_in(&mut c, rows::Env::Paper, account, bot, step)', '        rows::save_in(&mut c, rows::Env::Virtual, account, bot, step)')], PSQL_TEST),
         case("PS38 the journal writes in Virtual's rows", [(TPSQL, '            env: rows::Env::Paper,\n            account,', '            env: rows::Env::Virtual,\n            account,')], PSQL_TEST),
         case("PS39 an AI call saved twice is an error", [(TPSQL, '            Err(e) if e.code().is_some_and(|n| DUPLICATE.contains(&n)) => Ok(()),', '            Err(e) if e.code().is_some_and(|n| DUPLICATE.contains(&n)) && false => Ok(()),')], PSQL_TEST, same="store::ai::save_call skips a call it has already, so a duplicate key can come only from two saves racing, which one writer never does"),
@@ -1938,6 +1941,80 @@ CASES = {
         case("PS46 a lost order session is told under the summary's key", [(TPAP, '            "trading.paper",\n            "Paper: IB Gateway\'s order session ended', '            "summary.paper",\n            "Paper: IB Gateway\'s order session ended')], PRUN_TEST),
         case("PS47 the day ends with its first order session", [(TPAP, '            End::Lost(back) => inputs = back,', '            End::Lost(_) => return None,')], PRUN_TEST),
         case("PS44 the order numbers are saved for another account", [(TPSQL, '            account_code: self.account_code.clone(),\n            client_id: self.client_id,', '            account_code: "DU0000009".into(),\n            client_id: self.client_id,')], PSQL_TEST),
+    ],
+    "recon-screen": [
+        # The engine's side (part 5, step 1).
+        case("RS1 shares marked as yours ask for no check", [(EENG, '            self.yours = yours;\n            self.timetable.ask();', '            self.yours = yours;')], PY_TEST),
+        case("RS2 shares marked as yours are not kept", [(EENG, '            self.record(e);\n            self.yours = yours;', '            self.record(e);\n            drop(yours);')], PY_TEST),
+        case("RS3 taking IBKR's cash figure asks for no check", [(EENG, '        self.take_cash = Some(by.to_string());\n        self.timetable.ask();', '        self.take_cash = Some(by.to_string());')], PY_TEST),
+        case("RS4 IBKR's cash figure is taken at every check from then on", [(EENG, '        if let Some(by) = self.take_cash.take() {', '        if let Some(by) = self.take_cash.clone() {')], PY_TEST),
+        case("RS5 the gap is booked the wrong way round", [(EENG, '                    let change = cash.usd - books;', '                    let change = books - cash.usd;')], PY_TEST),
+        case("RS6 taking IBKR's cash figure leaves no audit row", [(EENG, '                                "by": by,\n                            }));\n                        self.record(e);', '                                "by": by,\n                            }));\n                        drop(e);')], PY_TEST),
+        case("RS7 a broker venue books no row for the cash taken", [(EVENUE, '        ledger.broker_sync(\n            domain::Currency::Usd,\n            change_usd,\n            "IBKR\'s USD balance, taken on the reconciliation screen",\n            at,\n        )', '        let _ = (ledger, change_usd, at);\n        Ok(())')], PY_TEST),
+        case("RS8 a cleared order block asks for no check", [(EENG, '                .details(&json!({ "symbol": s.to_string(), "by": by }));\n            self.record(e);\n            self.timetable.ask();', '                .details(&json!({ "symbol": s.to_string(), "by": by }));\n            self.record(e);')], PY_TEST),
+        case("RS9 a cleared order block stays", [(EDESK, '            .is_some_and(|st| st.blocks.remove(&b))', '            .is_some_and(|st| st.blocks.contains(&b))')], PY_TEST),
+        case("RS10 every block counts as an order of yours", [(EDESK, '            .filter(|(_, st)| st.blocks.contains(&b))', '            .filter(|(_, st)| !st.blocks.is_empty() || st.blocks.contains(&b))')], PRUN_TEST, same="in these tests a stock is blocked by nothing but an order of yours, so the two lists are the same"),
+        # The engine's loop.
+        case("RS11 the loop drops a check you asked for", [(EDRV, '                    Input::AskCheck => engine.ask_for_check(),', '                    Input::AskCheck => {}')], PRUN_TEST),
+        case("RS12 the loop drops your shares", [(EDRV, '                    Input::Yours(y) => engine.set_yours(y),', '                    Input::Yours(_) => {}')], PRUN_TEST),
+        case("RS13 the loop drops the cash figure you took", [(EDRV, '                    Input::TakeCash(by) => engine.take_broker_cash(&by),', '                    Input::TakeCash(_) => {}')], PRUN_TEST),
+        case("RS14 the loop drops a cleared order block", [(EDRV, '                        engine.clear_order_block(&s, &by);', '                        let _ = (&s, &by);')], PRUN_TEST),
+        case("RS15 Resume leaves a difference's trigger raised", [(EDRV, '                        for t in [Trigger::ReconMismatch, Trigger::Unexpected] {', '                        for t in [Trigger::Unexpected] {')], PRUN_TEST),
+        case("RS16 Resume leaves an unexplained position's trigger raised", [(EDRV, '                        for t in [Trigger::ReconMismatch, Trigger::Unexpected] {', '                        for t in [Trigger::ReconMismatch] {')], PRUN_TEST),
+        case("RS17 Resume leaves the bot paused", [(EDRV, '                        let _ = engine.resume(now);\n                        engine.ask_for_check();', '                        engine.ask_for_check();')], PRUN_TEST),
+        # The Paper day.
+        case("RS18 the day never tells the screen how it stands", [(TPAP, '            desk.publish(desk_state(e));', '            let _ = desk_state(e);')], PRUN_TEST),
+        case("RS19 a difference shows as an unexplained position", [(TPAP, '        mismatch: triggers.contains(&Trigger::ReconMismatch),\n        unexpected: triggers.contains(&Trigger::Unexpected),', '        mismatch: triggers.contains(&Trigger::Unexpected),\n        unexpected: triggers.contains(&Trigger::ReconMismatch),')], PRUN_TEST),
+        case("RS20 the stocks blocked by your orders are not shown", [(TPAP, '        blocked_by_your_orders: e\n            .blocked_by_your_orders()\n            .iter()\n            .map(|s| s.to_string())\n            .collect(),', '        blocked_by_your_orders: Vec::new(),')], PRUN_TEST),
+        case("RS21 a start doesn't read your shares", [(TPAP, '    engine.set_yours(symbols(&loaded.yours));', '    engine.set_yours(BTreeMap::new());')], PRUN_TEST),
+        case("RS22 a resolved difference that comes back is taken for the old one", [(TPAP, '                    seen.lock().unwrap().runs.seed(&m.diffs);', '                    let _ = &m.diffs;')], PRUN_TEST),
+        case("RS23 your shares aren't read again when the screen changes them", [(TPAP, '                    vec![Input::Yours(symbols(&m.yours)), Input::AskCheck]', '                    vec![Input::AskCheck]')], PRUN_TEST),
+        case("RS24 no check follows what the screen changed", [(TPAP, '                    vec![Input::Yours(symbols(&m.yours)), Input::AskCheck]', '                    vec![Input::Yours(symbols(&m.yours))]')], PRUN_TEST, same="the engine asks for a check itself when your shares change, and a resolved difference alone is found again by the next check on the clock; the test's own Reload always changes the shares or is followed by a wait"),
+        case("RS25 a database that is away costs the check too", [(TPAP, '                    vec![Input::AskCheck]\n                }\n            },', '                    vec![]\n                }\n            },')], PRUN_TEST),
+        case("RS26 Check now reaches no engine", [(TPAP, '            Ask::Check => vec![Input::AskCheck],', '            Ask::Check => vec![],')], PRUN_TEST),
+        case("RS27 Resume reaches no engine", [(TPAP, '                vec![Input::ResumeReconciled]', '                vec![]')], PRUN_TEST),
+        case("RS28 the cash figure you took reaches no engine", [(TPAP, '            Ask::TakeCash { by } => vec![Input::TakeCash(by)],', '            Ask::TakeCash { by: _ } => vec![],')], PRUN_TEST),
+        case("RS29 a start reads nobody's shares from the database", [(TPSQL, '        let yours = yours(&mut c, account).await?;\n        Ok(Loaded {', '        let yours = BTreeMap::new();\n        Ok(Loaded {')], PSQL_TEST),
+        case("RS30 the screen's changes are read from Virtual's differences", [(TPSQL, '        let mut c = self.conn().await?;\n        let diffs = store::recon::open_diffs(&mut c, account, ENV)', '        let mut c = self.conn().await?;\n        let diffs = store::recon::open_diffs(&mut c, account, "VIRTUAL")')], PSQL_TEST),
+        # The database.
+        case("RS31 a difference is resolved from another environment's screen", [(S_RECON, '             WHERE d.DiffId = @P1 AND r.Env = @P2 AND d.ResolvedUtc IS NULL;', '             WHERE d.DiffId = @P1 AND d.ResolvedUtc IS NULL;')], RECON_SQL),
+        case("RS32 a resolved difference is resolved again", [(S_RECON, '             WHERE d.DiffId = @P1 AND r.Env = @P2 AND d.ResolvedUtc IS NULL;', '             WHERE d.DiffId = @P1 AND r.Env = @P2;')], RECON_SQL),
+        case("RS33 resolving a difference leaves no audit row", [(S_RECON, '             IF @n = 1\n             BEGIN', '             IF @n = 2\n             BEGIN')], RECON_SQL),
+        case("RS34 shares you no longer hold are still listed", [(S_RECON, '             WHERE h.AccountId = @P1 AND h.Qty > 0', '             WHERE h.AccountId = @P1')], RECON_SQL),
+        case("RS35 marking shares leaves no audit row", [(S_RECON, "                 EXEC ops.usp_AppendAudit @Actor = 'USER', @Action = 'SHARES_MARKED_YOURS', @Env = @P2,\n                     @EntityType = 'ManualHolding', @EntityId = @h, @DetailsJson = @d;", "                 SET @d = @d;")], RECON_SQL),
+        case("RS36 the checks are listed oldest first", [(S_RECON, '             ORDER BY StartedUtc DESC, RunId;', '             ORDER BY StartedUtc, RunId;')], RECON_SQL),
+        case("RS37 every check is listed, however many are asked for", [(S_RECON, '            "SELECT TOP (@P3) RunId, TriggerType,', '            "SELECT TOP (@P3 + 1000) RunId, TriggerType,')], RECON_SQL),
+        case("RS38 the screen's account is any environment's", [(S_RECON, '             WHERE a.Env = @P1\n             ORDER BY CASE', '             WHERE @P1 = @P1\n             ORDER BY CASE')], RECON_SQL),
+        # The API.
+        case("RS40 Virtual has a reconciliation screen", [(API_RECON, '            Env::Virtual => None,', '            Env::Virtual => Some(&self.paper),')], API_RECON_TEST),
+        case("RS41 Live's screen is Paper's", [(API_RECON, '            Env::Live => Some(&self.live),', '            Env::Live => Some(&self.paper),')], API_RECON_TEST),
+        case("RS42 a day that died without a word still counts as running", [(API_RECON, '        s.running = s.running && self.asks.receiver_count() > 0;', '        s.running = s.running || self.asks.receiver_count() > 1_000;')], API_RECON_TEST),
+        case("RS43 a day that only listens counts as running", [(API_RECON, '        s.running = s.running && self.asks.receiver_count() > 0;', '        s.running = self.asks.receiver_count() > 0;')], API_RECON_TEST),
+        case("RS44 an ask is taken with no day to carry it out", [(API_RECON, '        self.state().running && self.asks.send(a).is_ok()', '        self.asks.send(a).is_ok() || true')], API_RECON_TEST),
+        case("RS45 the screen lists 200 checks", [(API_RECON, 'pub const CHECKS: i64 = 20;', 'pub const CHECKS: i64 = 200;')], API_RECON_TEST),
+        case("RS46 a difference is resolved with an empty note", [(API_RECON, '    if note.is_empty() || note.chars().count() > MAX_NOTE {', '    if note.chars().count() > MAX_NOTE {')], API_RECON_TEST),
+        case("RS47 a note longer than its column is taken", [(API_RECON, '    if note.is_empty() || note.chars().count() > MAX_NOTE {', '    if note.is_empty() {')], API_RECON_TEST),
+        case("RS48 the note is kept untrimmed", [(API_RECON, '    let note = req.note.trim().to_string();', '    let note = req.note.to_string();')], API_RECON_TEST),
+        case("RS49 a resolved difference isn't told to the day", [(API_RECON, '"a difference was resolved");\n    l.ask(Ask::Reload);', '"a difference was resolved");')], API_RECON_TEST),
+        case("RS50 a difference that isn't open answers as resolved", [(API_RECON, '        return Err(ApiError::NotFound("open difference"));', '        return answer(&st, env, l).await;')], API_RECON_TEST),
+        case("RS51 a symbol is kept as typed", [(API_RECON, '    let s = text.trim().to_uppercase();', '    let s = text.trim().to_string();')], API_RECON_TEST),
+        case("RS52 a symbol of any length is taken", [(API_RECON, '    if s.is_empty() || s.chars().count() > MAX_SYMBOL {', '    if s.is_empty() {')], API_RECON_TEST),
+        case("RS53 a negative number of shares is taken", [(API_RECON, '    if qty < Decimal::ZERO || qty.scale() > 4 || qty >= Decimal::from(1_000_000_000) {', '    if qty.scale() > 4 || qty >= Decimal::from(1_000_000_000) {')], API_RECON_TEST),
+        case("RS54 shares with more decimals than the column are taken", [(API_RECON, '    if qty < Decimal::ZERO || qty.scale() > 4 || qty >= Decimal::from(1_000_000_000) {', '    if qty < Decimal::ZERO || qty >= Decimal::from(1_000_000_000) {')], API_RECON_TEST),
+        case("RS55 a billion shares are taken", [(API_RECON, '    if qty < Decimal::ZERO || qty.scale() > 4 || qty >= Decimal::from(1_000_000_000) {', '    if qty < Decimal::ZERO || qty.scale() > 4 {')], API_RECON_TEST),
+        case("RS56 a long note on your shares is taken", [(API_RECON, '    if note.as_ref().is_some_and(|n| n.chars().count() > MAX_NOTE) {', '    if note.as_ref().is_some_and(|n| n.is_empty()) {')], API_RECON_TEST),
+        case("RS57 a blank note on your shares is kept", [(API_RECON, '        .map(str::trim)\n        .filter(|n| !n.is_empty())\n        .map(str::to_string);\n    if note', '        .map(str::to_string);\n    if note')], API_RECON_TEST),
+        case("RS59 marked shares aren't told to the day", [(API_RECON, '"shares marked as yours");\n    l.ask(Ask::Reload);', '"shares marked as yours");')], API_RECON_TEST),
+        case("RS60 taking the cash figure is audited as a resume", [(API_RECON, '        .recon_action(env, "RECON_CASH_TAKEN", &u.username, None)', '        .recon_action(env, "RECON_RESUMED", &u.username, None)')], API_RECON_TEST),
+        case("RS61 Resume asks the day to take the cash figure", [(API_RECON, '    if !l.ask(Ask::Resume { by: u.username }) {', '    if !l.ask(Ask::TakeCash { by: u.username }) {')], API_RECON_TEST),
+        case("RS62 a stock that isn't blocked is cleared", [(API_RECON, '    if !l.state().blocked_by_your_orders.contains(&symbol) {', '    if !l.state().running {')], API_RECON_TEST),
+        case("RS63 a cleared order block is audited without its stock", [(API_RECON, '        .recon_action(env, "ORDER_BLOCK_CLEARED", &u.username, Some(&symbol))', '        .recon_action(env, "ORDER_BLOCK_CLEARED", &u.username, None)')], API_RECON_TEST),
+        case("RS64 a check is asked of no day and answers as done", [(API_RECON, '    if !l.ask(Ask::Check) {\n        return Err(not_running(env));\n    }', '    l.ask(Ask::Check);')], API_RECON_TEST),
+        case("RS65 the screen shows another environment's rows", [(API_RECON, '    let snap = st.backend.reconciliation(env, CHECKS).await?;', '    let snap = st.backend.reconciliation(Env::Paper, CHECKS).await?;')], API_RECON_TEST),
+        case("RS66 the audit row of what the day carries out is Live's", [(API_SQL, '        with_conn!(self, c => recon::audit_action(c, env.domain().as_str(), action, &details))', '        with_conn!(self, c => recon::audit_action(c, "LIVE", action, &details))')], API_RECON_SQL),
+        case("RS67 a stock not on file is reported as marked, on the database", [(API_SQL, '        Ok(if done {\n            HoldingMarked::Done\n        } else {\n            HoldingMarked::NoStock\n        })', '        let _ = done;\n        Ok(HoldingMarked::Done)')], API_RECON_SQL),
+        case("RS68 the screen's differences are another environment's, on the database", [(API_SQL, '            open: recon::open_diffs(c, id, db).await.map_err(err)?,', '            open: recon::open_diffs(c, id, "LIVE").await.map_err(err)?,')], API_RECON_SQL),
+        case("RS69 your shares are left off the screen, on the database", [(API_SQL, '            holdings: recon::holdings(c, id).await.map_err(err)?,', '            holdings: Vec::new(),')], API_RECON_SQL),
     ],
     "paper-restart": [
         case("PR1 a single order is sent without being written down", [(EDESK, '        let placed = match self.commit().await {', '        let placed = match Ok::<(), String>(()) {')], PD_TEST),
@@ -2017,7 +2094,7 @@ CASES = {
         case("PY36 notes of another version are taken back", [(EENG, '    if kept.get("v").and_then(|v| v.as_u64()) != Some(KEPT_VERSION) {', '    if kept.get("v").is_none() {')], PY_TEST),
         case("PY20 the rounds are not handed on", [(EENG, '        self.rounds.push(Checked {\n            at: self.now,\n            round,\n        });', '        drop(round);')], PY_TEST),
         case("PY21 a round is handed on again and again", [(EENG, '        std::mem::take(&mut self.rounds)', '        self.rounds.clone()')], PY_TEST),
-        case("PY22 asking for a check does nothing", [(EENG, '        self.timetable.ask();', '')], PY_TEST),
+        case("PY22 asking for a check does nothing", [(EENG, '    pub fn ask_for_check(&mut self) {\n        self.timetable.ask();', '    pub fn ask_for_check(&mut self) {')], PY_TEST),
         case("PY23 the day's close reports a broker account reconciled on its books alone", [(EENG, '        let differences = if V::BROKER {\n            self.reconcile().await', '        let differences = if false {\n            self.reconcile().await')], PY_TEST),
         case("PY24 the check reports nothing to the health board", [(EENG, '                (_, false) => Status::Down(own.join("; ")),\n            };\n            self.monitor\n                .report(Check::Reconciled(Self::HENV), status, self.mono);', '                (_, false) => Status::Down(own.join("; ")),\n            };\n            drop(status);')], PY_TEST),
         case("PY25 the cap on entry cash is ignored by the desk", [(EDESK, '                self.entry_cash.map_or(own, |cap| own.min(cap))', '                own')], PD_TEST),
@@ -2511,7 +2588,7 @@ CASES = {
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.
