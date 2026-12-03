@@ -59,16 +59,7 @@ pub struct Row {
     pub ended_ms: Ms,
 }
 
-/// The name `trd.SimShadow.PredictedBasis` keeps.
-pub fn basis_name(b: Basis) -> &'static str {
-    match b {
-        Basis::Marketable => "Marketable",
-        Basis::PriceCame => "PriceCame",
-        Basis::TradeThrough => "TradeThrough",
-        Basis::Queue => "Queue",
-        Basis::Stop => "Stop",
-    }
-}
+pub use sim::calibration::basis_name;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShadowError {

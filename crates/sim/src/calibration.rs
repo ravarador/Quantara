@@ -37,6 +37,22 @@ pub const BASES: [Basis; 5] = [
     Basis::Stop,
 ];
 
+/// The name `trd.SimShadow.PredictedBasis` keeps for a fill rule.
+pub fn basis_name(b: Basis) -> &'static str {
+    match b {
+        Basis::Marketable => "Marketable",
+        Basis::PriceCame => "PriceCame",
+        Basis::TradeThrough => "TradeThrough",
+        Basis::Queue => "Queue",
+        Basis::Stop => "Stop",
+    }
+}
+
+/// The rule a stored name stands for; `None` for one the live simulator doesn't have, such as `BarReplay`.
+pub fn basis_of(name: &str) -> Option<Basis> {
+    BASES.into_iter().find(|b| basis_name(*b) == name)
+}
+
 /// One side of an order's row: its first fill, the shares filled in all and their average price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fill {
@@ -560,6 +576,21 @@ mod tests {
         );
         assert_eq!(r.versions[0].version, "sim-0");
         assert_eq!((r.stop.measured, r.stop.suggested), (None, None));
+    }
+
+    #[test]
+    fn every_rule_has_the_name_the_table_keeps_and_reads_back() {
+        let names: Vec<&str> = BASES.into_iter().map(basis_name).collect();
+        assert_eq!(
+            names,
+            ["Marketable", "PriceCame", "TradeThrough", "Queue", "Stop"]
+        );
+        for b in BASES {
+            assert_eq!(basis_of(basis_name(b)), Some(b));
+        }
+        assert_eq!(basis_of("BarReplay"), None);
+        assert_eq!(basis_of("stop"), None);
+        assert_eq!(basis_of(""), None);
     }
 
     #[test]

@@ -590,7 +590,7 @@ impl Backend for SqlBackend {
             .map(|r| {
                 let predicted = match r.predicted {
                     Some((f, name)) => {
-                        let basis = crate::calibration::basis_of(&name).ok_or_else(|| {
+                        let basis = sim::calibration::basis_of(&name).ok_or_else(|| {
                             BackendError::Failed(format!(
                                 "shadow row of intent {} has the basis {name:?}, which the live simulator doesn't have",
                                 Uuid::from_u128(r.intent)

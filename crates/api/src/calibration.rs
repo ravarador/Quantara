@@ -22,8 +22,8 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Days, NaiveDate, Utc};
-use sim::calibration::{self, MIN_SAMPLES, Report, Spread, Tuning};
-use sim::engine::{Basis, Params};
+use sim::calibration::{self, MIN_SAMPLES, Report, Spread, Tuning, basis_name};
+use sim::engine::Params;
 use std::collections::HashMap;
 
 /// The days a report covers.
@@ -34,24 +34,6 @@ pub fn week(to: NaiveDate) -> (NaiveDate, DateTime<Utc>, DateTime<Utc>) {
     let from = to.checked_sub_days(Days::new(DAYS - 1)).unwrap_or(to);
     let after = to.checked_add_days(Days::new(1)).unwrap_or(to);
     (from, day_start(from), day_start(after))
-}
-
-/// The name of a fill rule, as `trd.SimShadow.PredictedBasis` keeps it.
-pub fn basis_name(b: Basis) -> &'static str {
-    match b {
-        Basis::Marketable => "Marketable",
-        Basis::PriceCame => "PriceCame",
-        Basis::TradeThrough => "TradeThrough",
-        Basis::Queue => "Queue",
-        Basis::Stop => "Stop",
-    }
-}
-
-/// The rule a stored name stands for; `None` for one the live simulator doesn't have.
-pub fn basis_of(name: &str) -> Option<Basis> {
-    calibration::BASES
-        .into_iter()
-        .find(|b| basis_name(*b) == name)
 }
 
 fn count(n: usize) -> u32 {
@@ -176,16 +158,6 @@ mod tests {
         assert_eq!(from, d("2026-10-28"));
         assert_eq!(start, Utc.with_ymd_and_hms(2026, 10, 28, 4, 0, 0).unwrap());
         assert_eq!(end, Utc.with_ymd_and_hms(2026, 11, 4, 5, 0, 0).unwrap());
-    }
-
-    #[test]
-    fn every_rule_has_the_name_the_table_keeps_and_reads_back() {
-        for b in calibration::BASES {
-            assert_eq!(basis_of(basis_name(b)), Some(b));
-        }
-        assert_eq!(basis_of("Stop"), Some(Basis::Stop));
-        assert_eq!(basis_of("BarReplay"), None);
-        assert_eq!(basis_of("stop"), None);
     }
 
     #[test]
