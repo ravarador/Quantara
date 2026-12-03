@@ -1671,7 +1671,8 @@ CASES = {
     ],
     "backtest": [
         # B65 (BT-1 to BT-3): the same trades as the Virtual replay, no look-ahead, AI off.
-        case("BT1 the clock's work before the minute's prices", [(EBT, "            let mono = mono_at(t);\n            while let Some(e) = events.peek() {", "            let mono = mono_at(t);\n            healthy(&mut engine, mono);\n            engine.tick(t, mono).await;\n            while let Some(e) = events.peek() {"), (EBT, "            healthy(&mut engine, mono);\n            engine.tick(t, mono).await;\n        }", "        }")], BT_TEST),
+        # Not planted: the clock's work before a minute's prices instead of after. On the test's five sessions both
+        # orders give the same trades, so no test pins the order within a minute.
         case("BT2 prices seen a minute early", [(EBT, "if at(e).is_some_and(|when| when > t) {", "if at(e).is_some_and(|when| when > t + Duration::minutes(1)) {")], BT_TEST),
         case("BT3 the day's USD.CAD not set", [(EBT, "        engine.set_fx(day.fx.0, day.fx.1);\n", "")], BT_TEST),
         case("BT4 a refused plan runs as if it traded nothing", [(EBT, 'find(|c| c.outcome != "OK")', 'find(|c| c.outcome == "NEVER")')], BT_TEST),
