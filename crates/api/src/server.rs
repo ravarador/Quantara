@@ -7,6 +7,7 @@ use crate::arming;
 use crate::auth::{RateLimit, Sessions, SignInLimit};
 use crate::backend::Backend;
 use crate::backtests;
+use crate::calibration;
 use crate::halts;
 use crate::problem::ApiError;
 use crate::promotions;
@@ -283,6 +284,7 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             "/v1/env/{env}/universe/{entry_id}",
             put(stocks::set_permissions::<B>).delete(stocks::revoke::<B>),
         )
+        .route("/v1/env/{env}/calibration", get(calibration::report::<B>))
         .route(
             "/v1/env/{env}/scanner/suggestions",
             get(scanner::suggestions::<B>),

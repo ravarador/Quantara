@@ -4,9 +4,9 @@ use crate::backend::{
     ActionRecorded, ActionWrite, ApprovalWrite, Approved, ArmingWrite, Backend, BackendError,
     ChainCheck, Changed, Decided, Decision, EarningsChange, EarningsSnapshot, HaltRecord,
     HaltWrite, IdKind, Judge, LimitsSnapshot, LimitsWrite, ListChange, PriceBar, Promoted,
-    PromotionParties, PromotionWrite, Res, StockWrite, StoredDay, StoredSet, StoredTrade,
-    SuggestionSnapshot, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot, UserRecord,
-    WrittenSet,
+    PromotionParties, PromotionWrite, Res, ShadowSnapshot, StockWrite, StoredDay, StoredSet,
+    StoredTrade, SuggestionSnapshot, TelegramChat, TelegramStatus, TradeQuery, UniverseSnapshot,
+    UserRecord, WrittenSet,
 };
 use crate::types::{
     Account, ActionKind, AuditEntry, BotRef, CorporateAction, EarningsDate, EarningsTiming, Env,
@@ -14,8 +14,8 @@ use crate::types::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use store::{
-    Pool, StoreError, alerts, earnings, halts, journal, limits, promotion, scanner, stocks, tables,
-    views,
+    Pool, StoreError, alerts, earnings, halts, journal, limits, promotion, scanner, shadow, stocks,
+    tables, views,
 };
 use uuid::Uuid;
 
@@ -571,6 +571,49 @@ impl Backend for SqlBackend {
                 label: b.label,
             })
             .collect())
+    }
+
+    async fn shadow(&self, env: Env, to: Option<NaiveDate>) -> Res<ShadowSnapshot> {
+        let today = crate::calibration::today(Utc::now());
+        let to = to.unwrap_or(today);
+        let (_, start, end) = crate::calibration::week(to);
+        let scope = env.domain().as_str();
+        let rows = with_conn!(self, c => shadow::compared(c, scope, start, end))?;
+        let acks_ms = with_conn!(self, c => shadow::ack_ms(c, scope, start, end))?;
+        let fill = |f: shadow::Filled| sim::calibration::Fill {
+            first_fill_ms: f.first_fill_utc.timestamp_millis(),
+            qty: f.qty,
+            avg_price: f.avg_price,
+        };
+        let samples = rows
+            .into_iter()
+            .map(|r| {
+                let predicted = match r.predicted {
+                    Some((f, name)) => {
+                        let basis = crate::calibration::basis_of(&name).ok_or_else(|| {
+                            BackendError::Failed(format!(
+                                "shadow row of intent {} has the basis {name:?}, which the live simulator doesn't have",
+                                Uuid::from_u128(r.intent)
+                            ))
+                        })?;
+                        Some((fill(f), basis))
+                    }
+                    None => None,
+                };
+                Ok(sim::calibration::Sample {
+                    version: r.version,
+                    buy: r.buy,
+                    predicted,
+                    actual: r.actual.map(fill),
+                })
+            })
+            .collect::<Res<Vec<_>>>()?;
+        Ok(ShadowSnapshot {
+            to,
+            today,
+            samples,
+            acks_ms,
+        })
     }
 
     async fn suggestions(&self, env: Env, date: Option<NaiveDate>) -> Res<SuggestionSnapshot> {

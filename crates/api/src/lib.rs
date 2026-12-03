@@ -11,6 +11,7 @@ pub mod auth;
 pub mod backend;
 pub mod backtests;
 pub mod backups;
+pub mod calibration;
 pub mod halts;
 pub mod heartbeat;
 pub mod limits;

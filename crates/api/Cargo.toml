@@ -24,6 +24,8 @@ risk = { workspace = true }
 rust_decimal = { workspace = true, features = ["serde-with-str"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The calibration report's figures, from shadow rows (Doc 9, 9.10; Stage 5, B64).
+sim = { workspace = true }
 store = { workspace = true }
 strategy = { workspace = true }
 tokio = { workspace = true }
