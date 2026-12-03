@@ -67,6 +67,20 @@ pub const NO_SUCH_ORDER: i32 = -101;
 /// master client, so it also hears the commissions of orders placed by hand, which never get a fill of ours.
 pub const EARLY_COMMISSIONS_HELD: usize = 1024;
 
+/// The row of the account summary's `$LEDGER` rows read as a currency's cash. IBKR's pages name it; which rows
+/// IB Canada really sends is on Doc 8's Paper test list (8.14 #21).
+pub const CASH_TAG: &str = "CashBalance";
+
+/// IBKR's cash in this account, as its `$LEDGER:USD` and `$LEDGER:CAD` rows report it (8.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Balances {
+    pub usd: Decimal,
+    /// `None` when IBKR sent no CAD row.
+    pub cad: Option<Decimal>,
+    /// When IBKR answered, in milliseconds since the Unix epoch.
+    pub at_ms: i64,
+}
+
 /// Saves an order id with its intent, before the order is sent (8.6). An error stops the order.
 pub type SaveOrderId = Box<dyn Fn(IntentId, i32) -> Result<(), String> + Send + Sync>;
 
@@ -683,6 +697,31 @@ impl<E: IbkrEnv, G: Gateway> IbkrAdapter<E, G> {
                 .collect::<Result<_, _>>()?,
             positions: by_symbol,
             started_ms,
+        })
+    }
+
+    /// IBKR's cash for this account, asked for now. Entries spend the lower of this and the ledger, and nothing
+    /// when it can't be read (Doc 7, R20; 8.8). Asked for afresh each time rather than kept as an open
+    /// subscription: a subscription's first reply carries every row, so the figure is never older than its reply.
+    pub async fn cash(&self) -> Result<Balances, GatewayError> {
+        let rows = self.gw.ledger().await?;
+        let at_ms = (self.clock_ms)();
+        let of = |currency: &str| -> Result<Option<Decimal>, GatewayError> {
+            rows.iter()
+                .find(|r| r.account == self.account && r.tag == CASH_TAG && r.currency == currency)
+                .map(|r| {
+                    r.value.trim().parse::<Decimal>().map_err(|_| {
+                        GatewayError(format!("unreadable {currency} cash {:?}", r.value))
+                    })
+                })
+                .transpose()
+        };
+        let usd = of("USD")?
+            .ok_or_else(|| GatewayError("IBKR sent no USD cash row for this account".into()))?;
+        Ok(Balances {
+            usd,
+            cad: of("CAD")?,
+            at_ms,
         })
     }
 

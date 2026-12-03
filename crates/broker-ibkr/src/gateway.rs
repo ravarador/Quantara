@@ -29,6 +29,17 @@ impl fmt::Display for GatewayError {
 
 impl std::error::Error for GatewayError {}
 
+/// One row of the account summary's `$LEDGER` rows: a cash figure of one account in one currency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerRow {
+    pub account: String,
+    /// IBKR's name for the figure, such as `CashBalance`.
+    pub tag: String,
+    pub currency: String,
+    /// The figure as IBKR printed it.
+    pub value: String,
+}
+
 /// Something the Gateway pushed without being asked. Large variants stay unboxed: an update is moved once, from
 /// the reader to the adapter.
 #[derive(Debug, Clone)]
@@ -89,6 +100,10 @@ pub trait Gateway: Send + Sync + 'static {
 
     /// Every position the login holds.
     fn positions(&self) -> impl Future<Output = Result<Vec<Position>, GatewayError>> + Send;
+
+    /// The account summary's `$LEDGER:USD` and `$LEDGER:CAD` rows, asked for afresh: a subscription's first
+    /// reply carries every row (8.8).
+    fn ledger(&self) -> impl Future<Output = Result<Vec<LedgerRow>, GatewayError>> + Send;
 }
 
 /// A shared connection is still the same connection: the order adapter and the market data feed (B51) may share
@@ -137,5 +152,9 @@ impl<G: Gateway> Gateway for std::sync::Arc<G> {
 
     fn positions(&self) -> impl Future<Output = Result<Vec<Position>, GatewayError>> + Send {
         (**self).positions()
+    }
+
+    fn ledger(&self) -> impl Future<Output = Result<Vec<LedgerRow>, GatewayError>> + Send {
+        (**self).ledger()
     }
 }

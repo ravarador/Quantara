@@ -2392,3 +2392,58 @@ async fn an_order_that_may_not_have_left_is_never_changed() {
     ));
     assert_eq!(r.gw.placed().len(), 2);
 }
+
+// ---- IBKR's cash (B62; 8.8) -------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cash_is_this_accounts_cash_balance_rows() {
+    let gw = ScriptedGateway::paper();
+    gw.with(|s| {
+        s.ledger = vec![
+            ledger_row("DU999", "CashBalance", "USD", "1.00"),
+            ledger_row(PAPER_ACCOUNT, "TotalCashBalance", "USD", "2.00"),
+            ledger_row(PAPER_ACCOUNT, "CashBalance", "BASE", "3.00"),
+            ledger_row(PAPER_ACCOUNT, "CashBalance", "USD", " 25431.87 "),
+            ledger_row(PAPER_ACCOUNT, "CashBalance", "CAD", "-12.5"),
+        ];
+    });
+    let r = start(gw).await;
+    let c = r.adapter.cash().await.unwrap();
+    assert_eq!(c.usd, d("25431.87"));
+    assert_eq!(c.cad, Some(d("-12.5")));
+    assert_eq!(c.at_ms, 1_000_000, "the time IBKR answered, from the clock");
+    // No CAD row is no CAD figure, not zero.
+    r.gw.with(|s| drop(s.ledger.pop()));
+    assert_eq!(r.adapter.cash().await.unwrap().cad, None);
+}
+
+#[tokio::test]
+async fn cash_that_is_missing_or_unreadable_is_an_error_never_a_zero() {
+    let r = start(ScriptedGateway::paper()).await;
+    let err = |r: Result<broker_ibkr::adapter::Balances, GatewayError>| r.unwrap_err().to_string();
+    assert!(err(r.adapter.cash().await).contains("no USD cash row"));
+    // Another account's row, or another figure of ours, is not our cash.
+    r.gw.with(|s| {
+        s.ledger = vec![
+            ledger_row("DU999", "CashBalance", "USD", "1.00"),
+            ledger_row(PAPER_ACCOUNT, "TotalCashBalance", "USD", "2.00"),
+        ]
+    });
+    assert!(err(r.adapter.cash().await).contains("no USD cash row"));
+    for bad in ["", "n/a", "1,000.00"] {
+        r.gw.with(|s| s.ledger = vec![ledger_row(PAPER_ACCOUNT, "CashBalance", "USD", bad)]);
+        assert!(
+            err(r.adapter.cash().await).contains("unreadable USD cash"),
+            "{bad:?}"
+        );
+    }
+    r.gw.with(|s| {
+        s.ledger = vec![
+            ledger_row(PAPER_ACCOUNT, "CashBalance", "USD", "10"),
+            ledger_row(PAPER_ACCOUNT, "CashBalance", "CAD", "ten"),
+        ]
+    });
+    assert!(err(r.adapter.cash().await).contains("unreadable CAD cash"));
+    r.gw.with(|s| s.lists_fail = Some(GatewayError("down".into())));
+    assert!(err(r.adapter.cash().await).contains("down"));
+}

@@ -13,6 +13,7 @@ pub mod monitor;
 pub mod prompt;
 pub mod protect;
 pub mod reconcile;
+pub mod reconciler;
 pub mod runner;
 pub mod schedule;
 pub mod snapshot;

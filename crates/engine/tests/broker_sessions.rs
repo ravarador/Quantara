@@ -19,7 +19,7 @@ mod support;
 
 use broker_ibkr::adapter::{IbkrAdapter, Options};
 use broker_ibkr::connect::Hello;
-use broker_ibkr::gateway::{Gateway, GatewayError, Update};
+use broker_ibkr::gateway::{Gateway, GatewayError, LedgerRow, Update};
 use domain::{
     AccountId, IntentId, OrderIntent, OrderSpec, OrderType, Paper, Purpose, RiskDecisionId, Symbol,
     TimeInForce,
@@ -51,6 +51,9 @@ fn dec(f: f64) -> Decimal {
     broker_ibkr::orders::from_wire(f).unwrap()
 }
 
+/// What the account starts with at IBKR, in USD.
+const START_USD: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+
 // ---- The stand-in IBKR ------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -79,6 +82,8 @@ struct Book {
     executions: Vec<ExecutionData>,
     commissions: Vec<CommissionReport>,
     shares: f64,
+    /// USD cash, moved by every fill and its commission.
+    usd: Decimal,
     next_exec: u32,
     /// Gateway is connected to IBKR's servers. While it isn't, nothing can be sent or listed.
     link_up: bool,
@@ -105,6 +110,7 @@ impl Ibkr {
             b: Mutex::new(Book {
                 link_up: true,
                 hearing: true,
+                usd: START_USD,
                 ..Book::default()
             }),
         })
@@ -162,6 +168,9 @@ impl Ibkr {
             let c = commission(&exec_id, 1.0, (!buy).then_some(12.5));
             b.commissions.push(c.clone());
             b.shares += if buy { shares } else { -shares };
+            let value = dec(shares) * dec(price);
+            b.usd += if buy { -value } else { value };
+            b.usd -= Decimal::ONE;
             let held = b.orders.get_mut(&order_id).unwrap();
             held.filled += shares;
             let done = held.left() < 1.0;
@@ -447,6 +456,16 @@ impl Gateway for Ibkr {
         self.with(|b| {
             b.down()?;
             Ok(b.commissions.clone())
+        })
+    }
+
+    async fn ledger(&self) -> Result<Vec<LedgerRow>, GatewayError> {
+        self.with(|b| {
+            b.down()?;
+            Ok(vec![
+                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "USD", &b.usd.to_string()),
+                support::ledger_row(PAPER_ACCOUNT, "CashBalance", "CAD", "0"),
+            ])
         })
     }
 

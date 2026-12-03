@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use broker_ibkr::connect::Hello;
-use broker_ibkr::gateway::{Gateway, GatewayError};
+use broker_ibkr::gateway::{Gateway, GatewayError, LedgerRow};
 use ibapi::accounts::Position;
 use ibapi::config::{ApiConfig, ApiPrecautions, ApiSettings, Config};
 use ibapi::contracts::Contract;
@@ -47,6 +47,7 @@ pub struct Script {
     pub executions: Vec<ExecutionData>,
     pub positions: Vec<Position>,
     pub commissions: Vec<CommissionReport>,
+    pub ledger: Vec<LedgerRow>,
     /// Every order sent, in order.
     pub placed: Vec<(i32, Contract, Order)>,
     pub cancels: Vec<i32>,
@@ -185,6 +186,10 @@ impl Gateway for ScriptedGateway {
     async fn positions(&self) -> Result<Vec<Position>, GatewayError> {
         self.list(|s| s.positions.clone())
     }
+
+    async fn ledger(&self) -> Result<Vec<LedgerRow>, GatewayError> {
+        self.list(|s| s.ledger.clone())
+    }
 }
 
 /// An order IBKR lists, for `account`, with `order_ref`.
@@ -286,5 +291,14 @@ pub fn commission(exec_id: &str, amount: f64, realized: Option<f64>) -> Commissi
         currency: "USD".to_string(),
         realized_pnl: realized,
         ..CommissionReport::default()
+    }
+}
+
+pub fn ledger_row(account: &str, tag: &str, currency: &str, value: &str) -> LedgerRow {
+    LedgerRow {
+        account: account.to_string(),
+        tag: tag.to_string(),
+        currency: currency.to_string(),
+        value: value.to_string(),
     }
 }

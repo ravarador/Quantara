@@ -184,6 +184,30 @@ struct PPosition {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct PSummaryRequest {
+    #[prost(int32, optional, tag = "1")]
+    req_id: Option<i32>,
+    #[prost(string, optional, tag = "2")]
+    group: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    tags: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PSummary {
+    #[prost(int32, optional, tag = "1")]
+    req_id: Option<i32>,
+    #[prost(string, optional, tag = "2")]
+    account: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    tag: Option<String>,
+    #[prost(string, optional, tag = "4")]
+    value: Option<String>,
+    #[prost(string, optional, tag = "5")]
+    currency: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 struct PEmpty {}
 
 #[derive(Clone, PartialEq, Message)]
@@ -279,6 +303,8 @@ const IN_EXECUTION_END: i32 = 55;
 const IN_COMMISSION: i32 = 59;
 const IN_POSITION: i32 = 61;
 const IN_POSITION_END: i32 = 62;
+const IN_SUMMARY: i32 = 63;
+const IN_SUMMARY_END: i32 = 64;
 const IN_COMPLETED_ORDER: i32 = 101;
 const IN_COMPLETED_END: i32 = 102;
 const IN_CONFIG: i32 = 110;
@@ -290,6 +316,7 @@ const OUT_IDS: i32 = 8;
 const OUT_ALL_OPEN_ORDERS: i32 = 16;
 const OUT_MANAGED_ACCOUNTS: i32 = 17;
 const OUT_POSITIONS: i32 = 61;
+const OUT_SUMMARY: i32 = 62;
 const OUT_START_API: i32 = 71;
 const OUT_COMPLETED_ORDERS: i32 = 99;
 const OUT_CONFIG: i32 = 108;
@@ -326,6 +353,11 @@ struct Book {
     completed_api_only: Vec<Option<bool>>,
     /// Whether the positions dump ends with its end marker, as Gateway's does.
     positions_end: bool,
+    /// The account summary's rows: (account, tag, value, currency).
+    summary: Vec<(String, String, String, String)>,
+    /// What each account summary request asked for: (group, tags).
+    summary_asked: Vec<(String, String)>,
+    summary_end: bool,
 }
 
 fn paper_book() -> Book {
@@ -353,6 +385,9 @@ fn paper_book() -> Book {
         client_id: None,
         completed_api_only: vec![],
         positions_end: true,
+        summary: vec![],
+        summary_asked: vec![],
+        summary_end: true,
     }
 }
 
@@ -559,6 +594,26 @@ async fn stand_in(book: Book) -> StandIn {
                     }
                     if b.positions_end {
                         send(frame(IN_POSITION_END, &PEmpty {}));
+                    }
+                }
+                OUT_SUMMARY => {
+                    let req = PSummaryRequest::decode(payload).unwrap();
+                    b.summary_asked
+                        .push((req.group.unwrap_or_default(), req.tags.unwrap_or_default()));
+                    for (account, tag, value, currency) in &b.summary {
+                        send(frame(
+                            IN_SUMMARY,
+                            &PSummary {
+                                req_id: req.req_id,
+                                account: Some(account.clone()),
+                                tag: Some(tag.clone()),
+                                value: Some(value.clone()),
+                                currency: Some(currency.clone()),
+                            },
+                        ));
+                    }
+                    if b.summary_end {
+                        send(frame(IN_SUMMARY_END, &PReqId { req_id: req.req_id }));
                     }
                 }
                 _ => {}
@@ -1108,5 +1163,51 @@ async fn positions_without_their_end_marker_are_not_a_snapshot() {
     let (gw, _u) = connect(&s).await;
     let gw = gw.with_list_timeout(Duration::from_millis(500));
     let e = gw.positions().await.unwrap_err();
+    assert!(e.0.contains("end marker"), "{e}");
+}
+
+fn summary_row(
+    account: &str,
+    tag: &str,
+    value: &str,
+    currency: &str,
+) -> (String, String, String, String) {
+    (account.into(), tag.into(), value.into(), currency.into())
+}
+
+#[tokio::test]
+async fn the_cash_figure_is_asked_for_by_currency_and_read_back_from_the_wire() {
+    let mut b = paper_book();
+    b.summary = vec![
+        summary_row("DU4200002", "CashBalance", "98450.25", "USD"),
+        summary_row("DU4200002", "TotalCashBalance", "98450.25", "USD"),
+        summary_row("DU4200002", "CashBalance", "1200.00", "CAD"),
+        // Another account under the same login is not this account's cash.
+        summary_row("DU9999999", "CashBalance", "5.00", "USD"),
+    ];
+    let s = stand_in(b).await;
+    let (a, _events) = adapter(&s).await.unwrap();
+    let cash = a.cash().await.unwrap();
+    assert_eq!(cash.usd, d("98450.25"));
+    assert_eq!(cash.cad, Some(d("1200.00")));
+    let b = s.book.lock().unwrap();
+    // 8.8: the per-currency ledger rows, which is where IBKR reports cash by currency.
+    assert_eq!(
+        b.summary_asked,
+        vec![("All".to_string(), "$LEDGER:USD,$LEDGER:CAD".to_string())]
+    );
+    // Reading cash never places or cancels anything.
+    assert!(b.placed.is_empty() && b.cancels.is_empty());
+}
+
+#[tokio::test]
+async fn a_cash_reply_without_its_end_marker_is_not_a_figure() {
+    let mut b = paper_book();
+    b.summary = vec![summary_row("DU4200002", "CashBalance", "98450.25", "USD")];
+    b.summary_end = false;
+    let s = stand_in(b).await;
+    let (gw, _u) = connect(&s).await;
+    let gw = gw.with_list_timeout(Duration::from_millis(500));
+    let e = gw.ledger().await.unwrap_err();
     assert!(e.0.contains("end marker"), "{e}");
 }
