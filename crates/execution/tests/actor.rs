@@ -116,3 +116,121 @@ async fn the_brokers_refusals_come_back_unchanged() {
     );
     assert_eq!(actor.adapter().sent().len(), 2);
 }
+
+fn leg<E: EnvKind>(account: AccountId<E>, n: u128, purpose: Purpose) -> OrderIntent<E> {
+    let (order_type, tif) = match purpose {
+        Purpose::Entry => (
+            OrderType::Limit {
+                limit: Decimal::new(19025, 2),
+            },
+            TimeInForce::Day,
+        ),
+        Purpose::Stop => (
+            OrderType::Stop {
+                stop: Decimal::new(18800, 2),
+            },
+            TimeInForce::Gtc,
+        ),
+        _ => (
+            OrderType::Limit {
+                limit: Decimal::new(19500, 2),
+            },
+            TimeInForce::Gtc,
+        ),
+    };
+    OrderIntent {
+        spec: OrderSpec::new(purpose, Decimal::from(10), order_type, tif).unwrap(),
+        ..intent(account, n)
+    }
+}
+
+#[tokio::test]
+async fn a_bracket_goes_as_one_and_its_fills_move_the_position() {
+    use ports::{BrokerEvent, Execution};
+    let acct = AccountId::<Paper>::from_u128(2);
+    let broker = ScriptedBroker::<Paper>::new("DU0000000");
+    broker.reply(Reply::Ack);
+    let mut actor = AccountActor::new(acct, broker);
+    let (e, t, s) = (
+        leg(acct, 20, Purpose::Entry),
+        leg(acct, 21, Purpose::Target),
+        leg(acct, 22, Purpose::Stop),
+    );
+    let acks = actor.place_bracket(&e, &t, &s).await.unwrap();
+    assert_eq!(acks.map(|a| a.intent), [e.id, t.id, s.id]);
+    assert_eq!(
+        actor.adapter().sent(),
+        vec![e.clone(), t.clone(), s.clone()]
+    );
+    for id in [e.id, t.id, s.id] {
+        assert_eq!(actor.state(id), Some(execution::IntentState::Sent));
+    }
+    // The entry buys and the stop sells: the actor knows both legs, so neither fill is unknown to it.
+    let fill = |exec: &str, intent, qty: i64| {
+        BrokerEvent::Fill(Execution {
+            exec_id: exec.into(),
+            intent,
+            qty: Decimal::from(qty),
+            price: Decimal::from(190),
+        })
+    };
+    actor.on_event(fill("x1", e.id, 10)).await;
+    assert_eq!(actor.positions()[&e.symbol], Decimal::from(10));
+    actor.on_event(fill("x2", s.id, 10)).await;
+    assert_eq!(actor.positions()[&e.symbol], Decimal::ZERO);
+    assert_eq!(actor.unknown_fills(), 0);
+}
+
+#[tokio::test]
+async fn a_bracket_is_an_entry_to_the_halt_and_to_the_account_check() {
+    let acct = AccountId::<Paper>::from_u128(2);
+    let other = AccountId::<Paper>::from_u128(3);
+    // No reply is scripted: a bracket that reached the broker would panic.
+    let mut actor = AccountActor::new(acct, ScriptedBroker::<Paper>::new("DU0000000"));
+    let (e, t, s) = (
+        leg(acct, 20, Purpose::Entry),
+        leg(acct, 21, Purpose::Target),
+        leg(acct, 22, Purpose::Stop),
+    );
+    // One leg for another account refuses all three.
+    let err = actor
+        .place_bracket(&e, &t, &leg(other, 22, Purpose::Stop))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PlaceError::WrongAccount {
+            actor: acct,
+            intent: other
+        }
+    );
+    actor.halt().await;
+    assert_eq!(
+        actor.place_bracket(&e, &t, &s).await,
+        Err(PlaceError::Halted)
+    );
+    assert!(actor.adapter().sent().is_empty());
+    assert_eq!(actor.state(e.id), None, "nothing was saved");
+}
+
+#[tokio::test]
+async fn a_refused_bracket_is_refused_whole_and_never_recovered_as_sent() {
+    let acct = AccountId::<Paper>::from_u128(2);
+    let broker = ScriptedBroker::<Paper>::new("DU0000000");
+    broker.reply(Reply::Unavailable("not connected".into()));
+    let mut actor = AccountActor::new(acct, broker);
+    let (e, t, s) = (
+        leg(acct, 20, Purpose::Entry),
+        leg(acct, 21, Purpose::Target),
+        leg(acct, 22, Purpose::Stop),
+    );
+    assert_eq!(
+        actor.place_bracket(&e, &t, &s).await,
+        Err(PlaceError::Adapter(AdapterError::Unavailable(
+            "not connected".into()
+        )))
+    );
+    for id in [e.id, t.id, s.id] {
+        assert_eq!(actor.state(id), Some(execution::IntentState::Rejected));
+    }
+}

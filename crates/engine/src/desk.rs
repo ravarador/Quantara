@@ -44,6 +44,12 @@ pub const EXIT_LAST_TRY: u32 = 4;
 pub const MAX_ENTRY_SLIPPAGE_PCT: Decimal = Decimal::from_parts(25, 0, 0, false, 2);
 /// Costs may take at most this share of the planned profit, in percent (Doc 5, 5.6).
 pub const MAX_COST_SHARE_PCT: Decimal = Decimal::from_parts(20, 0, 0, false, 0);
+/// A bracket needs a take-profit. For a strategy that names none, it rests this many times the entry's risk above
+/// the entry, where it is not expected to fill.
+pub const FAR_TARGET_R: Decimal = Decimal::from_parts(20, 0, 0, false, 0);
+/// A broker cancels a bracket's other child itself when one fills. One still working this long after its position
+/// closed is cancelled by the desk.
+pub const LEFTOVER_LEG: TimeDelta = TimeDelta::seconds(10);
 /// Bars of volume the liquidity cap looks at.
 const LIQUIDITY_BARS: usize = 20;
 
@@ -253,6 +259,8 @@ struct Order {
     filled_value: Decimal,
     /// Filled whole, cancelled or refused: nothing more happens to it.
     ended: bool,
+    /// The venue has said it has the order.
+    acked: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -262,6 +270,8 @@ struct Leg {
     qty: Decimal,
     /// Cancelled to be placed again with this quantity and price.
     replace: Option<(Decimal, Decimal)>,
+    /// A child of its entry's bracket at a broker, which cancels it when the bracket's other child fills.
+    bracket: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +293,10 @@ struct ExitWork {
     cancelling: bool,
     /// The stop and target were asked to make way for the exit.
     legs_cancelled: bool,
+    /// At a broker: `order` is the position's own take-profit, moved down to the bid (Doc 5, 5.5).
+    walking: bool,
+    /// The take-profit couldn't be moved: the exit cancels both children and sells, as the simulator's does.
+    no_walk: bool,
 }
 
 /// What the desk keeps about a position beyond the ledger's numbers.
@@ -334,6 +348,8 @@ struct Stock {
     target: Option<Leg>,
     exit: Option<ExitWork>,
     held: Option<Held>,
+    /// When the position closed with a bracket child left for the broker to cancel.
+    leftover_since: Option<DateTime<Utc>>,
 }
 
 impl Stock {
@@ -356,6 +372,7 @@ impl Stock {
             target: None,
             exit: None,
             held: None,
+            leftover_since: None,
         }
     }
 }
@@ -1254,17 +1271,28 @@ impl<V: Venue> Desk<V> {
             self.ignore(s, format!("no money for the entry: {e}"));
             return;
         }
-        let ok = self
-            .send(
-                id,
-                s,
-                Purpose::Entry,
-                qty,
-                OrderType::Limit { limit },
-                TimeInForce::Day,
-                ExitReason::Signal,
-            )
-            .await;
+        // At a broker the take-profit and the stop go with the entry, so the broker holds them from the first
+        // share bought. The simulator gets the entry alone, and the two when it ends.
+        let leg_target = if V::BROKER {
+            Some(target.unwrap_or_else(|| cent_down(limit + FAR_TARGET_R * (limit - stop))))
+        } else {
+            target
+        };
+        let ok = match leg_target {
+            Some(take) if V::BROKER => self.send_bracket(id, s, qty, limit, take, stop).await,
+            _ => {
+                self.send(
+                    id,
+                    s,
+                    Purpose::Entry,
+                    qty,
+                    OrderType::Limit { limit },
+                    TimeInForce::Day,
+                    ExitReason::Signal,
+                )
+                .await
+            }
+        };
         if !ok {
             self.ledger.release(id);
             return;
@@ -1276,7 +1304,7 @@ impl<V: Venue> Desk<V> {
             intent: id,
             sent: self.now,
             stop,
-            target,
+            target: leg_target,
             filled: Decimal::ZERO,
             cancelling: false,
         });
@@ -1307,8 +1335,10 @@ impl<V: Venue> Desk<V> {
         self.settle().await;
     }
 
+    /// Books an order about to be sent: its risk decision if it only reduces a position, its intent, and the
+    /// request to submit it. It counts as one action of the minute.
     #[allow(clippy::too_many_arguments)]
-    async fn send(
+    fn prepare(
         &mut self,
         id: IntentId,
         s: &Symbol,
@@ -1317,12 +1347,12 @@ impl<V: Venue> Desk<V> {
         order_type: OrderType,
         tif: TimeInForce,
         exit_reason: ExitReason,
-    ) -> bool {
+    ) -> Option<OrderIntent<V::Env>> {
         let spec = match OrderSpec::new(purpose, qty, order_type, tif) {
             Ok(spec) => spec,
             Err(e) => {
                 self.notes.push(Note::Fault(format!("{s}: {e:?}")));
-                return false;
+                return None;
             }
         };
         let intent = OrderIntent {
@@ -1361,6 +1391,7 @@ impl<V: Venue> Desk<V> {
                 filled: Decimal::ZERO,
                 filled_value: Decimal::ZERO,
                 ended: false,
+                acked: false,
             },
         );
         self.order_event(id, OrderEventKind::SubmitRequested, None);
@@ -1372,9 +1403,39 @@ impl<V: Venue> Desk<V> {
             self.sent.pop_front();
         }
         self.sent.push_back(self.now);
+        Some(intent)
+    }
+
+    /// The venue has the order. The simulator has it as soon as it is placed; a broker says so with the order's
+    /// first status.
+    fn ack(&mut self, id: IntentId) {
+        if let Some(o) = self.orders.get_mut(&id)
+            && !o.acked
+        {
+            o.acked = true;
+            self.order_event(id, OrderEventKind::Acknowledged, None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send(
+        &mut self,
+        id: IntentId,
+        s: &Symbol,
+        purpose: Purpose,
+        qty: Decimal,
+        order_type: OrderType,
+        tif: TimeInForce,
+        exit_reason: ExitReason,
+    ) -> bool {
+        let Some(intent) = self.prepare(id, s, purpose, qty, order_type, tif, exit_reason) else {
+            return false;
+        };
         match self.venue.actor_mut().place(&intent).await {
             Ok(_) => {
-                self.order_event(id, OrderEventKind::Acknowledged, None);
+                if !V::BROKER {
+                    self.ack(id);
+                }
                 true
             }
             Err(e) => {
@@ -1391,6 +1452,84 @@ impl<V: Venue> Desk<V> {
                 false
             }
         }
+    }
+
+    /// An entry with its take-profit and its stop as one bracket, at a broker (Doc 5, 5.5; Doc 8, 8.6). The three
+    /// are sent or refused together. The children are for the whole entry, and are made smaller if it ends with
+    /// less bought.
+    async fn send_bracket(
+        &mut self,
+        entry: IntentId,
+        s: &Symbol,
+        qty: Decimal,
+        limit: Decimal,
+        take: Decimal,
+        stop: Decimal,
+    ) -> bool {
+        let (target_id, stop_id) = (
+            IntentId::from_u128(self.id()),
+            IntentId::from_u128(self.id()),
+        );
+        let ids = [entry, target_id, stop_id];
+        let signal = ExitReason::Signal;
+        let legs = [
+            self.prepare(
+                entry,
+                s,
+                Purpose::Entry,
+                qty,
+                OrderType::Limit { limit },
+                TimeInForce::Day,
+                signal,
+            ),
+            self.prepare(
+                target_id,
+                s,
+                Purpose::Target,
+                qty,
+                OrderType::Limit { limit: take },
+                TimeInForce::Gtc,
+                signal,
+            ),
+            self.prepare(
+                stop_id,
+                s,
+                Purpose::Stop,
+                qty,
+                OrderType::Stop { stop },
+                TimeInForce::Gtc,
+                signal,
+            ),
+        ];
+        let why = match &legs {
+            [Some(e), Some(t), Some(p)] => match self.venue.bracket(e, t, p).await {
+                Ok(()) => None,
+                Err(e) => Some(e.to_string()),
+            },
+            _ => Some("a leg of the bracket couldn't be built".to_string()),
+        };
+        if let Some(why) = why {
+            for id in ids {
+                self.order_event(id, OrderEventKind::Rejected, Some(why.clone()));
+                self.orders.remove(&id);
+            }
+            self.ignore(s, format!("ENTRY refused: {why}"));
+            return false;
+        }
+        let st = self.stocks.get_mut(s).expect("known");
+        let leg = |intent, price| {
+            Some(Leg {
+                intent,
+                price,
+                qty,
+                replace: None,
+                bracket: true,
+            })
+        };
+        st.target = leg(target_id, take);
+        st.stop = leg(stop_id, stop);
+        st.leftover_since = None;
+        true
     }
 
     /// One more row of an order's history. Nothing is written for an order that has ended already, so a cancel
@@ -1436,14 +1575,37 @@ impl<V: Venue> Desk<V> {
                 match e {
                     BrokerEvent::Fill(x) => self.on_fill(x).await,
                     BrokerEvent::Status { intent, status } => self.on_status(intent, status).await,
-                    // The simulator charges its costs with the fill; a broker's report is booked in B62.
-                    BrokerEvent::Commission(_) => {}
+                    // The simulator charges its costs with the fill; a broker reports them after it.
+                    BrokerEvent::Commission(c) => self.on_commission(c),
                 }
             }
             if !any {
                 break;
             }
         }
+    }
+
+    /// A broker's commission for a fill it reported before (Doc 8, 8.7).
+    fn on_commission(&mut self, c: ports::Commission) {
+        if c.currency != "USD" {
+            self.notes.push(Note::Fault(format!(
+                "the commission for {} is in {}, not USD: not booked",
+                c.exec_id, c.currency
+            )));
+            return;
+        }
+        if let Err(e) = V::commission(&mut self.ledger, &c.exec_id, c.amount, self.now) {
+            self.notes.push(Note::Fault(format!(
+                "the ledger refused the commission for {}: {e}",
+                c.exec_id
+            )));
+        }
+    }
+
+    /// Everything the venue has reported since the last look. A broker reports when it will, so the engine asks
+    /// here on every tick; the simulator has reported by the time the desk's own calls return.
+    pub async fn pump(&mut self) {
+        self.settle().await;
     }
 
     async fn on_fill(&mut self, x: ports::Execution) {
@@ -1454,8 +1616,16 @@ impl<V: Venue> Desk<V> {
             )));
             return;
         };
+        self.ack(x.intent);
         let side = o.purpose.side();
         let commission = self.venue.cost(x.intent, side, x.qty, x.price);
+        // A take-profit an exit moved down to the bid sells for the exit's reason, not as a target reached.
+        let walked = self
+            .stocks
+            .get(&o.symbol)
+            .and_then(|st| st.exit.as_ref())
+            .filter(|w| w.walking && w.order.is_some_and(|(i, _)| i == x.intent))
+            .map(|w| w.reason);
         let why = match o.purpose {
             Purpose::Entry => {
                 let h = self.pending_held.get(&x.intent);
@@ -1467,7 +1637,7 @@ impl<V: Venue> Desk<V> {
                 })
             }
             Purpose::Stop => Why::Exit(ExitReason::Stop),
-            Purpose::Target => Why::Exit(ExitReason::Target),
+            Purpose::Target => Why::Exit(walked.unwrap_or(ExitReason::Target)),
             Purpose::Exit | Purpose::Flatten => Why::Exit(o.exit_reason),
         };
         let fill = Fill {
@@ -1524,18 +1694,32 @@ impl<V: Venue> Desk<V> {
             Purpose::Stop | Purpose::Target | Purpose::Exit | Purpose::Flatten => {
                 let reason = match o.purpose {
                     Purpose::Stop => ExitReason::Stop,
-                    Purpose::Target => ExitReason::Target,
+                    Purpose::Target => walked.unwrap_or(ExitReason::Target),
                     _ => o.exit_reason,
                 };
                 if left.is_zero() {
-                    // The other legs can't fill now: cancel them.
+                    // The other legs can't fill now: cancel them. A broker cancels a bracket's other child itself
+                    // when one fills, so that one is left to it, and looked at again in a while.
                     let st = self.stocks.get_mut(&s).expect("known");
+                    let by_bracket = [st.stop, st.target]
+                        .into_iter()
+                        .flatten()
+                        .any(|l| l.bracket && l.intent == x.intent);
+                    let theirs: Vec<IntentId> = [st.stop, st.target]
+                        .into_iter()
+                        .flatten()
+                        .filter(|l| by_bracket && l.bracket && l.intent != x.intent)
+                        .map(|l| l.intent)
+                        .collect();
+                    if !theirs.is_empty() {
+                        st.leftover_since = Some(self.now);
+                    }
                     let others: Vec<IntentId> =
                         [st.stop.map(|l| l.intent), st.target.map(|l| l.intent)]
                             .into_iter()
                             .flatten()
                             .chain(st.exit.as_ref().and_then(|w| w.order.map(|(i, _)| i)))
-                            .filter(|i| *i != x.intent)
+                            .filter(|i| *i != x.intent && !theirs.contains(i))
                             .collect();
                     // An exit still working ends with its own order's status; one with nothing working ends now.
                     match &mut st.exit {
@@ -1557,20 +1741,53 @@ impl<V: Venue> Desk<V> {
                         at: self.now,
                     });
                 } else {
-                    // Part sold: the protective legs shrink to what is left.
-                    self.resize(&s, left).await;
+                    // Part sold: the protective legs shrink to what is left. At a broker the order that sold keeps
+                    // its size: what it has left to sell is the rest already.
+                    self.resize(&s, left, V::BROKER.then_some(x.intent)).await;
                 }
             }
         }
     }
 
-    async fn resize(&mut self, s: &Symbol, left: Decimal) {
+    /// Makes the stop and the target no larger than `left`, leaving `except` as it is. A broker changes the
+    /// order in place; the simulator's is cancelled and placed again, and so is a broker's that wouldn't change.
+    async fn resize(&mut self, s: &Symbol, left: Decimal, except: Option<IntentId>) {
         let st = self.stocks.get_mut(s).expect("known");
+        let large: Vec<IntentId> = [st.stop, st.target]
+            .into_iter()
+            .flatten()
+            .filter(|l| l.qty > left && l.replace.is_none() && Some(l.intent) != except)
+            .map(|l| l.intent)
+            .collect();
         let mut cancel = Vec::new();
-        for leg in [&mut st.stop, &mut st.target].into_iter().flatten() {
-            if leg.qty > left && leg.replace.is_none() {
-                leg.replace = Some((left, leg.price));
-                cancel.push(leg.intent);
+        for intent in large {
+            let in_place = if V::BROKER {
+                match self.venue.resize(intent, left).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        self.notes.push(Note::Fault(format!(
+                            "{s}: {intent} couldn't be made smaller in place ({e}); it is placed again"
+                        )));
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            let st = self.stocks.get_mut(s).expect("known");
+            for leg in [&mut st.stop, &mut st.target].into_iter().flatten() {
+                if leg.intent != intent {
+                    continue;
+                }
+                if in_place {
+                    leg.qty = left;
+                } else {
+                    leg.replace = Some((left, leg.price));
+                    cancel.push(intent);
+                }
+            }
+            if in_place && let Some(o) = self.orders.get_mut(&intent) {
+                o.qty = left;
             }
         }
         for i in cancel {
@@ -1579,6 +1796,9 @@ impl<V: Venue> Desk<V> {
     }
 
     async fn on_status(&mut self, intent: IntentId, status: BrokerStatus) {
+        if status != BrokerStatus::Cancelled {
+            self.ack(intent);
+        }
         if !matches!(status, BrokerStatus::Filled | BrokerStatus::Cancelled) {
             return;
         }
@@ -1617,8 +1837,23 @@ impl<V: Venue> Desk<V> {
                     return;
                 };
                 *slot = None;
-                let exiting = st.exit.is_some();
+                if st.stop.is_none() && st.target.is_none() {
+                    st.leftover_since = None;
+                }
                 let left = self.ledger.position(&s).map_or(Decimal::ZERO, |p| p.qty);
+                // The take-profit an exit was moving has ended: sold, or cancelled under it.
+                if let Some(w) = st.exit.as_mut()
+                    && w.order.is_some_and(|(i, _)| i == intent)
+                {
+                    w.order = None;
+                    w.walking = false;
+                    w.no_walk = true;
+                    w.cancelling = false;
+                    if left.is_zero() {
+                        st.exit = None;
+                    }
+                }
+                let exiting = st.exit.is_some();
                 if status == BrokerStatus::Cancelled && left > Decimal::ZERO {
                     if exiting {
                         // A leg made way for the exit.
@@ -1679,6 +1914,7 @@ impl<V: Venue> Desk<V> {
                 price,
                 qty,
                 replace: None,
+                bracket: false,
             });
             if purpose == Purpose::Stop {
                 st.stop = leg;
@@ -1693,11 +1929,18 @@ impl<V: Venue> Desk<V> {
     }
 
     /// The target, then the stop, for the shares bought (Doc 5, 5.5: the stop is sent last).
+    /// A leg the position has already, from its entry's bracket at a broker, is made no larger than the shares
+    /// bought and otherwise left alone.
     async fn protect(&mut self, s: &Symbol, qty: Decimal, stop: Decimal, target: Option<Decimal>) {
-        if let Some(t) = target {
+        let st = &self.stocks[s];
+        let (has_target, has_stop) = (st.target.is_some(), st.stop.is_some());
+        if has_target || has_stop {
+            self.resize(s, qty, None).await;
+        }
+        if !has_target && let Some(t) = target {
             self.place_leg(s, Purpose::Target, qty, t).await;
         }
-        if self.place_leg(s, Purpose::Stop, qty, stop).await {
+        if has_stop || self.place_leg(s, Purpose::Stop, qty, stop).await {
             self.notes.push(Note::Protected {
                 symbol: s.clone(),
                 qty,
@@ -1714,6 +1957,8 @@ impl<V: Venue> Desk<V> {
                 tries: 0,
                 cancelling: false,
                 legs_cancelled: false,
+                walking: false,
+                no_walk: false,
             });
             self.next_exit(s).await;
         }
@@ -1773,6 +2018,28 @@ impl<V: Venue> Desk<V> {
         if leg.replace.is_some() || !cx.sending_open {
             return;
         }
+        if V::BROKER {
+            // The same order, at the higher price: the position is never without its stop.
+            match self.venue.raise_stop(leg.intent, to).await {
+                Ok(()) => {
+                    let st = self.stocks.get_mut(s).expect("known");
+                    if let Some(l) = &mut st.stop {
+                        l.price = to;
+                    }
+                    if let Some(h) = &mut st.held {
+                        h.stop = to;
+                    }
+                    self.notes.push(Note::StopMoved {
+                        symbol: s.clone(),
+                        from: leg.price,
+                        to,
+                    });
+                }
+                Err(e) => self.ignore(s, format!("the stop stays at {}: {e}", leg.price)),
+            }
+            self.settle().await;
+            return;
+        }
         let st = self.stocks.get_mut(s).expect("known");
         if let Some(l) = &mut st.stop {
             l.replace = Some((l.qty, to));
@@ -1807,6 +2074,8 @@ impl<V: Venue> Desk<V> {
             tries: 0,
             cancelling: false,
             legs_cancelled: false,
+            walking: false,
+            no_walk: false,
         });
         self.notes.push(Note::ExitStarted {
             symbol: s.clone(),
@@ -1826,6 +2095,10 @@ impl<V: Venue> Desk<V> {
             return;
         };
         if w.order.is_some() || w.cancelling || left.is_zero() {
+            return;
+        }
+        if V::BROKER && !w.no_walk && st.target.is_some() {
+            self.walk_exit(s).await;
             return;
         }
         // The simulator's adapter has no one-cancels-all route, so the stop and the target are cancelled, and seen
@@ -1871,6 +2144,54 @@ impl<V: Venue> Desk<V> {
             .await;
         if ok && let Some(w) = self.stocks.get_mut(s).and_then(|st| st.exit.as_mut()) {
             w.order = Some((id, self.now));
+        }
+    }
+
+    /// The exit at a broker (Doc 5, 5.5): the position's own take-profit is moved down to the bid, so the stop
+    /// keeps working until the shares are sold and the broker then cancels it. Priced as the simulator's exit is,
+    /// and moved again every 15 seconds. If the take-profit can't be moved, the exit falls back to cancelling both
+    /// children and selling.
+    async fn walk_exit(&mut self, s: &Symbol) {
+        let st = self.stocks.get_mut(s).expect("known");
+        let (Some(w), Some(leg)) = (st.exit.as_mut(), st.target) else {
+            return;
+        };
+        if leg.replace.is_some() {
+            // Being placed again at another size: the exit waits for the new order.
+            return;
+        }
+        let Some(q) = st.quote.clone() else {
+            return;
+        };
+        let tries = w.tries + 1;
+        let price = if tries >= EXIT_LAST_TRY {
+            cent_down(q.bid * Decimal::new(99, 2))
+        } else {
+            cent_down(q.bid - five_bp(q.bid))
+        }
+        .max(Decimal::new(1, 2));
+        let moved = self.venue.reprice_target(leg.intent, price).await;
+        let st = self.stocks.get_mut(s).expect("known");
+        let Some(w) = st.exit.as_mut() else {
+            return;
+        };
+        match moved {
+            Ok(()) => {
+                w.tries = tries;
+                w.walking = true;
+                w.order = Some((leg.intent, self.now));
+                if let Some(l) = &mut st.target {
+                    l.price = price;
+                }
+            }
+            Err(e) => {
+                w.walking = false;
+                w.no_walk = true;
+                w.order = None;
+                self.notes.push(Note::Fault(format!(
+                    "{s}: the take-profit couldn't be moved to the bid ({e}); the exit cancels and sells"
+                )));
+            }
         }
     }
 
@@ -1926,6 +2247,22 @@ impl<V: Venue> Desk<V> {
             self.cancel(id).await;
             self.settle().await;
         }
+        // A bracket child the broker should have cancelled with its position's close, and hasn't.
+        let st = self.stocks.get_mut(s).expect("known");
+        if st.leftover_since.is_some_and(|t| now - t >= LEFTOVER_LEG) {
+            st.leftover_since = None;
+            let legs: Vec<IntentId> = [st.stop, st.target]
+                .into_iter()
+                .flatten()
+                .map(|l| l.intent)
+                .collect();
+            if st.held.is_none() {
+                for id in legs {
+                    self.cancel(id).await;
+                }
+                self.settle().await;
+            }
+        }
         if !cx.sending_open {
             return;
         }
@@ -1934,6 +2271,10 @@ impl<V: Venue> Desk<V> {
             return;
         };
         match w.order {
+            Some((_, sent)) if w.walking && !w.cancelling && now - sent >= EXIT_REPRICE => {
+                self.walk_exit(s).await;
+                self.settle().await;
+            }
             Some((id, sent)) if !w.cancelling && now - sent >= EXIT_REPRICE => {
                 w.cancelling = true;
                 self.cancel(id).await;

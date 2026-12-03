@@ -1,7 +1,9 @@
 use crate::fault::{FaultPoint, Faults, NoFaults};
 use crate::outbox::{IntentState, MemOutbox, Outbox, OutboxError};
 use domain::{AccountId, Env, EnvKind, IntentId, OrderIntent, Purpose, Side, Symbol};
-use ports::{AdapterError, BrokerEvent, BrokerStatus, Execution, ExecutionAdapter, SubmitAck};
+use ports::{
+    AdapterError, BracketAdapter, BrokerEvent, BrokerStatus, Execution, ExecutionAdapter, SubmitAck,
+};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -260,6 +262,53 @@ impl<E: EnvKind, A: ExecutionAdapter<E>, O: Outbox<E>, F: Faults> AccountActor<E
             }
             Err(e) => {
                 let _ = self.set_state(intent.id, IntentState::Rejected).await;
+                Err(PlaceError::Adapter(e))
+            }
+        }
+    }
+
+    /// Sends an entry with its take-profit and stop as one bracket, at a broker that takes one. All three are
+    /// committed to the outbox before the adapter sees any, and all three end the same way: sent, or refused and
+    /// never sent again.
+    pub async fn place_bracket(
+        &mut self,
+        entry: &OrderIntent<E>,
+        target: &OrderIntent<E>,
+        stop: &OrderIntent<E>,
+    ) -> Result<[SubmitAck; 3], PlaceError<E>>
+    where
+        A: BracketAdapter<E>,
+    {
+        let legs = [entry, target, stop];
+        if let Some(other) = legs.iter().find(|i| i.account != self.account) {
+            return Err(PlaceError::WrongAccount {
+                actor: self.account,
+                intent: other.account,
+            });
+        }
+        if self.halted {
+            return Err(PlaceError::Halted);
+        }
+        for leg in legs {
+            self.outbox.save(leg).await.map_err(PlaceError::Outbox)?;
+            self.intents
+                .insert(leg.id, (leg.clone(), IntentState::Saved));
+        }
+        self.faults.at(FaultPoint::AfterOutboxCommit);
+        match self.adapter.submit_bracket(entry, target, stop).await {
+            Ok(acks) => {
+                self.faults.at(FaultPoint::AfterHandOff);
+                for leg in legs {
+                    if self.set_state(leg.id, IntentState::Sent).await.is_err() {
+                        self.halted = true;
+                    }
+                }
+                Ok(acks)
+            }
+            Err(e) => {
+                for leg in legs {
+                    let _ = self.set_state(leg.id, IntentState::Rejected).await;
+                }
                 Err(PlaceError::Adapter(e))
             }
         }
