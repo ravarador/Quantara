@@ -125,6 +125,10 @@ impl paper::OrderGateway for PaperWiring {
         .await
         .map_err(|e| format!("client {} at {}: {e}", self.client_id, self.address))
     }
+
+    async fn ended(&self, gw: &Self::Gw) -> String {
+        gw.ended().await
+    }
 }
 
 /// The Paper day's connections to the database.

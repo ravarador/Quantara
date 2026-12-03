@@ -13,6 +13,9 @@
 //! * **What is saved**: the books' steps, every check with IBKR and its differences, the shadow simulator's
 //!   rows, the engine's audit rows and its AI calls.
 //! * **Health**: the Paper Gateway, the Paper account and its reconciliation each report to the health page.
+//! * **An order session gone for good** (IB Gateway down longer than ibapi keeps trying, as its nightly restart
+//!   can be) ends that session's engine with everything saved. The day connects again and the next engine takes
+//!   the account back, as at a start. What IBKR holds meanwhile, stops included, stays in place.
 
 use crate::ai_calls::call_row;
 use crate::book::{Books, open_order, rebuild_broker};
@@ -57,11 +60,14 @@ pub const ENV: &str = "PAPER";
 /// IB Gateway's order session for the Paper account (Doc 8, 8.2): the real Gateway in the service, a stand-in in
 /// the tests.
 pub trait OrderGateway: Send + Sync + 'static {
-    type Gw: Gateway;
+    type Gw: Gateway + Clone;
     /// A new connection on the order client id, with everything IBKR says on it.
     fn connect(
         &self,
     ) -> impl Future<Output = Result<(Self::Gw, mpsc::Receiver<Update>), String>> + Send;
+    /// Resolves once this connection is gone for good, with why: ibapi gave up reconnecting it, as it does when
+    /// IB Gateway stays down for minutes. A drop that is repaired on the same connection never resolves it.
+    fn ended(&self, gw: &Self::Gw) -> impl Future<Output = String> + Send;
 }
 
 /// What a start reads about the account.
@@ -134,7 +140,41 @@ pub struct Deps<P, O, N> {
 type Adapter<G> = IbkrAdapter<Paper, G>;
 type Venue<G> = BrokerVenue<Paper, Arc<Adapter<G>>>;
 /// The Paper engine as the day runs it.
-pub type PaperEngine<A, G> = Engine<Beating<A>, Venue<G>>;
+pub type PaperEngine<A, G> = Engine<Beating<Kept<A>>, Venue<G>>;
+
+/// The AI's client, kept by the day while its engines come and go: a new order session means a new engine, and
+/// the same client answers it.
+pub struct Kept<A>(Arc<tokio::sync::Mutex<A>>);
+
+impl<A> Kept<A> {
+    fn new(advisor: A) -> Kept<A> {
+        Kept(Arc::new(tokio::sync::Mutex::new(advisor)))
+    }
+}
+
+impl<A> Clone for Kept<A> {
+    fn clone(&self) -> Self {
+        Kept(self.0.clone())
+    }
+}
+
+impl<A: Advisor + 'static> Advisor for Kept<A> {
+    fn ask(
+        &mut self,
+        call: &engine::engine::Call,
+    ) -> impl Future<Output = Result<engine::engine::Answer, engine::engine::Failure>> + Send {
+        let (advisor, call) = (self.0.clone(), call.clone());
+        async move { advisor.lock().await.ask(&call).await }
+    }
+}
+
+/// How one order session's run ended.
+enum End<A: Advisor + 'static, G: Gateway> {
+    /// The service is stopping, or the day found something it must not trade through and waited for the stop.
+    Stopped(Option<Box<PaperEngine<A, G>>>),
+    /// The order session is gone for good. Everything was saved; the shared inputs come back for the next one.
+    Lost(mpsc::Receiver<Input>),
+}
 
 /// What a step added, for the writer.
 #[derive(Debug, Clone)]
@@ -213,7 +253,6 @@ where
         mut stop,
     } = shared;
     let now = deps.now.clone();
-    let cal = Calendar::nyse();
 
     // Only Virtual may trade on delayed prices.
     if deps.settings.hub.allow_delayed {
@@ -249,6 +288,49 @@ where
         "the Paper account has a bot: the Paper day is starting"
     );
 
+    // One engine for each order session. A session that is gone for good ends its engine, with everything
+    // saved, and the next one takes the account back from the database and from IBKR, as a start does.
+    let advisor = Kept::new(advisor);
+    loop {
+        let shared = Shared {
+            inputs,
+            own: own.clone(),
+            lines: lines.clone(),
+            feed: feed.clone(),
+            stop: stop.clone(),
+        };
+        match session(&deps, &setup, advisor.clone(), shared).await {
+            End::Stopped(engine) => return engine.map(|e| *e),
+            End::Lost(back) => inputs = back,
+        }
+    }
+}
+
+/// One order session: connects, takes the account as the database and IBKR have it, and trades until the service
+/// stops or the session is gone for good.
+async fn session<P, O, N, A, F>(
+    deps: &Deps<P, O, N>,
+    setup: &Setup,
+    advisor: Kept<A>,
+    shared: Shared<F>,
+) -> End<A, O::Gw>
+where
+    P: PaperStore,
+    O: OrderGateway,
+    N: Notifier,
+    A: Advisor + 'static,
+    F: DailyHistory + Send + Sync + 'static,
+{
+    let Shared {
+        mut inputs,
+        own,
+        lines,
+        feed,
+        mut stop,
+    } = shared;
+    let now = deps.now.clone();
+    let cal = Calendar::nyse();
+
     // The order session. Away is said to the health page while it is tried again.
     let mut backoff = Duration::from_secs(1);
     let mut failing = Quiet::default();
@@ -269,7 +351,7 @@ where
             }
         }
         if idle(&mut inputs, &mut stop, backoff).await {
-            return None;
+            return End::Stopped(None);
         }
         backoff = (backoff * 2).min(CONNECT_BACKOFF_MAX);
     };
@@ -286,7 +368,7 @@ where
             }
         }
         if idle(&mut inputs, &mut stop, RETRY_EVERY).await {
-            return None;
+            return End::Stopped(None);
         }
     };
 
@@ -318,7 +400,7 @@ where
     let wall = now.clone();
     options.clock_ms = Box::new(move || wall().timestamp_millis());
     let (events_tx, events_rx) = mpsc::channel(4096);
-    let adapter = match Adapter::<O::Gw>::start(gw, options, updates, events_tx).await {
+    let adapter = match Adapter::<O::Gw>::start(gw.clone(), options, updates, events_tx).await {
         Ok((a, _pump)) => a,
         Err(e) => {
             let what = match e {
@@ -331,7 +413,7 @@ where
             };
             refuse(what, &e.to_string());
             stand_down(&mut inputs, &mut stop).await;
-            return None;
+            return End::Stopped(None);
         }
     };
 
@@ -442,7 +524,7 @@ where
                 &m,
             );
             stand_down(&mut inputs, &mut stop).await;
-            return None;
+            return End::Stopped(None);
         }
     };
     {
@@ -501,22 +583,25 @@ where
             seen.lock().unwrap().look(e, &out, notify.as_ref(), false);
         }
     };
-    // The loop's inputs: the shared ones and the day's own, until the service stops.
+    // The session's own end: the service stopping, or the order session gone for good.
+    let (over_tx, over) = watch::channel(false);
+    // The loop's inputs: the shared ones and the day's own, until the session is over. The shared queue comes
+    // back for the next session.
     let (in_tx, in_rx) = mpsc::channel::<Input>(crate::day::INPUT_QUEUE);
     let forward = {
-        let mut stop = stop.clone();
+        let mut over = over.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
-                    () = stopped(&mut stop) => return,
+                    () = stopped(&mut over) => return inputs,
                     i = inputs.recv() => match i {
                         Some(i) => {
                             if in_tx.send(i).await.is_err() {
-                                return;
+                                return inputs;
                             }
                         }
-                        None => return,
+                        None => return inputs,
                     },
                 }
             }
@@ -545,34 +630,72 @@ where
         own.clone(),
         lines,
         feed,
-        stop.clone(),
+        over.clone(),
     ));
     let gateway = tokio::spawn(gateway_health(
         adapter.clone(),
         deps.notify.clone(),
         own,
-        stop.clone(),
+        over.clone(),
     ));
     let account = tokio::spawn(account_health(
         deps.notify.clone(),
         account_rx,
-        stop.clone(),
+        over.clone(),
     ));
 
-    let _ = stop.wait_for(|s| *s).await;
-    info!(event = "PAPER_DAY_STOPPING", "the Paper day is stopping");
+    let lost = tokio::select! {
+        biased;
+        () = stopped(&mut stop) => None,
+        why = deps.orders.ended(&gw) => Some(why),
+    };
+    let _ = over_tx.send(true);
+    match &lost {
+        None => info!(event = "PAPER_DAY_STOPPING", "the Paper day is stopping"),
+        Some(why) => warn!(
+            event = "PAPER_SESSION_LOST",
+            detail = %why,
+            "IB Gateway's Paper order session is gone for good: saving, then connecting again"
+        ),
+    }
     drop(supervisor.lock().unwrap().take());
     for t in [&poll, &gateway, &account] {
         t.abort();
     }
-    let _ = (poll.await, gateway.await, account.await, forward.await);
+    let _ = (poll.await, gateway.await, account.await);
+    let inputs = forward.await.ok();
     let mut engine = match driver.await {
         Ok(e) => e,
         Err(e) => {
             error!(event = "PAPER_DAY_FAILED", detail = %e, "the Paper engine's loop ended with a fault");
-            return None;
+            return End::Stopped(None);
         }
     };
+    if lost.is_some() {
+        // No order can be sent or cancelled on this session any more; what IBKR holds stays there, stops
+        // included. The engine isn't stopped, it is made again: first everything it did is saved, because the
+        // next one reads the account back from the database.
+        seen.lock()
+            .unwrap()
+            .look(&mut engine, &out_tx, deps.notify.as_ref(), false);
+        drop(out_tx);
+        tell(
+            deps.notify.as_ref(),
+            "trading.paper",
+            "Paper: IB Gateway's order session ended and didn't come back by itself. The orders IBKR holds, \
+             stops included, stay in place. Paper connects again and takes the account back as IBKR has it.",
+        );
+        tokio::select! {
+            biased;
+            () = stopped(&mut stop) => return End::Stopped(Some(Box::new(engine))),
+            _ = writer => {}
+        }
+        drop(engine);
+        return match inputs {
+            Some(inputs) => End::Lost(inputs),
+            None => End::Stopped(None),
+        };
+    }
     // The stop itself comes after the observer's last look: its rows, and every ended order's comparison row.
     engine.shutdown(now());
     seen.lock()
@@ -592,7 +715,7 @@ where
     )
     .await;
     info!(event = "PAPER_DAY_STOPPED", "the Paper day stopped");
-    Some(engine)
+    End::Stopped(Some(Box::new(engine)))
 }
 
 /// What the day has already passed on of the engine, so each thing goes to the writer once.
@@ -611,7 +734,7 @@ struct Seen {
 impl Seen {
     /// Passes on what the engine's last step added. `last`: the service is stopping, so every ended order's
     /// comparison row goes now.
-    fn look<A: Advisor, G: Gateway, N: Notifier>(
+    fn look<A: Advisor + 'static, G: Gateway, N: Notifier>(
         &mut self,
         e: &mut PaperEngine<A, G>,
         out: &mpsc::UnboundedSender<Output>,

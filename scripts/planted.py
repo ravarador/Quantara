@@ -1934,6 +1934,9 @@ CASES = {
         case("PS41 a refused row is retried for ever", [(TPSQL, '        Some(_) => BookError::Refused(text(e)),', '        Some(_) => BookError::Away(text(e)),')], PSQL_TEST),
         case("PS42 the Paper store reads Virtual's approvals", [(TDS, '            env: crate::paper::ENV,', '            env: ENV,')], PSQL_TEST),
         case("PS43 any Paper account is taken for the one named", [(SACC, "             WHERE a.Env = 'PAPER' AND a.BrokerAccountCode = @P1", "             WHERE a.Env = 'PAPER' AND @P1 = @P1")], PSQL_TEST),
+        case("PS45 an order session gone for good isn't noticed", [(TPAP, '        why = deps.orders.ended(&gw) => Some(why),', '        why = std::future::pending::<String>() => Some(why),')], PRUN_TEST),
+        case("PS46 a lost order session is told under the summary's key", [(TPAP, '            "trading.paper",\n            "Paper: IB Gateway\'s order session ended', '            "summary.paper",\n            "Paper: IB Gateway\'s order session ended')], PRUN_TEST),
+        case("PS47 the day ends with its first order session", [(TPAP, '            End::Lost(back) => inputs = back,', '            End::Lost(_) => return None,')], PRUN_TEST),
         case("PS44 the order numbers are saved for another account", [(TPSQL, '            account_code: self.account_code.clone(),\n            client_id: self.client_id,', '            account_code: "DU0000009".into(),\n            client_id: self.client_id,')], PSQL_TEST, same="the numbers are saved and read back through the same session, so the test can't tell which code it names"),
     ],
     "paper-restart": [

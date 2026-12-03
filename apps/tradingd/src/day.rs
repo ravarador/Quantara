@@ -559,7 +559,8 @@ impl Fan {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub async fn send(&self, i: Input) -> Result<(), mpsc::error::SendError<Input>> {
+    /// An error when the first engine's loop has ended: nobody takes inputs any more.
+    pub async fn send(&self, i: Input) -> Result<(), Closed> {
         if let Some(also) = &self.also {
             let delayed = match &i {
                 Input::Bar(b) => b.label == domain::PriceLabel::Delayed,
@@ -579,9 +580,13 @@ impl Fan {
                 }
             }
         }
-        self.first.send(i).await
+        self.first.send(i).await.map_err(|_| Closed)
     }
 }
+
+/// The engine's loop has ended, so its queue takes nothing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Closed;
 
 /// What the Virtual day shares with a Paper day beside it.
 pub struct Shared<F> {
@@ -1753,6 +1758,7 @@ struct Loaded {
 
 /// The day's view of the database: approvals and limits every [`POLL_EVERY`], earnings dates and corporate actions
 /// every [`SLOW_POLL_EVERY`] and when the approvals change, and each watched stock's history once a session.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
     store: Arc<S>,
     who: &'static str,

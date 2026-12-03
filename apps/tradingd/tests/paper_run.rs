@@ -593,12 +593,33 @@ impl PaperStore for Memory {
 
 // ---- IB Gateway's order session, the dashboard and the Virtual day's part ----------------------------------------
 
-/// The stand-in's order session: refused until `up_from`.
+/// The stand-in's order session: refused until `up_from`, and gone for good each time `lost` is sent.
 struct Orders {
     ibkr: Arc<Ibkr>,
     now: day::Now,
-    up_from: DateTime<Utc>,
+    up_from: Mutex<DateTime<Utc>>,
     connects: Mutex<Vec<(DateTime<Utc>, bool)>>,
+    lost: watch::Sender<u32>,
+}
+
+impl Orders {
+    fn new(ibkr: &Arc<Ibkr>, now: &day::Now, up_from: DateTime<Utc>) -> Arc<Orders> {
+        Arc::new(Orders {
+            ibkr: ibkr.clone(),
+            now: now.clone(),
+            up_from: Mutex::new(up_from),
+            connects: Mutex::new(Vec::new()),
+            lost: watch::channel(0).0,
+        })
+    }
+
+    /// ibapi gives up on the connection: nothing IBKR says is heard any more, and IB Gateway takes no new
+    /// connection until `back`.
+    fn lose(&self, back: DateTime<Utc>) {
+        self.ibkr.with(|b| b.hearing = false);
+        *self.up_from.lock().unwrap() = back;
+        self.lost.send_modify(|n| *n += 1);
+    }
 }
 
 impl OrderGateway for Orders {
@@ -606,14 +627,23 @@ impl OrderGateway for Orders {
 
     async fn connect(&self) -> Result<(Arc<Ibkr>, mpsc::Receiver<Update>), String> {
         let t = (self.now)();
-        let up = t >= self.up_from;
+        let up = t >= *self.up_from.lock().unwrap();
         self.connects.lock().unwrap().push((t, up));
         if !up {
             return Err("connection refused".into());
         }
         let (tx, rx) = mpsc::channel(4096);
-        self.ibkr.with(|b| b.stream = Some(tx));
+        self.ibkr.with(|b| {
+            b.stream = Some(tx);
+            b.hearing = true;
+        });
         Ok((self.ibkr.clone(), rx))
+    }
+
+    async fn ended(&self, _gw: &Arc<Ibkr>) -> String {
+        let mut lost = self.lost.subscribe();
+        let _ = lost.changed().await;
+        "ibapi gave up reconnecting after 20 attempts".into()
     }
 }
 
@@ -726,12 +756,7 @@ impl World {
                 rows: rows.clone(),
                 ibkr: ibkr.clone(),
             }),
-            orders: Arc::new(Orders {
-                ibkr: ibkr.clone(),
-                now: now.clone(),
-                up_from: t0,
-                connects: Mutex::new(Vec::new()),
-            }),
+            orders: Orders::new(&ibkr, &now, t0),
             board: Arc::new(Board {
                 now: now.clone(),
                 events: Mutex::new(Vec::new()),
@@ -1258,12 +1283,7 @@ async fn books_that_cant_be_made_again_keep_paper_from_trading_and_say_so() {
 async fn the_paper_day_waits_for_its_bot_and_for_ib_gateway() {
     let mut w = World::new();
     w.rows.lock().unwrap().has_bot = false;
-    w.orders = Arc::new(Orders {
-        ibkr: w.ibkr.clone(),
-        now: w.now.clone(),
-        up_from: et(8, 30),
-        connects: Mutex::new(Vec::new()),
-    });
+    w.orders = Orders::new(&w.ibkr, &w.now, et(8, 30));
     let run = w.start();
     // No bot: IB Gateway isn't even asked.
     w.until(et(7, 57)).await;
@@ -1490,6 +1510,126 @@ async fn the_service_halt_for_paper_stops_its_entries_and_virtuals_halt_doesnt()
     let engine = w.stop(run).await.expect("the Paper day ran");
     assert!(engine.desk().ledger().trades().is_empty());
     assert_eq!(w.ibkr.with(|b| b.arrived.len()), 0);
+}
+
+/// IB Gateway stays down longer than ibapi keeps trying, as at its nightly restart: the order session is gone for
+/// good. Here it happens at 10:00 with shares held, and IB Gateway is back at 10:30; the stop sells meanwhile.
+#[tokio::test(start_paused = true)]
+async fn an_order_session_gone_for_good_is_opened_again_and_the_account_taken_back() {
+    let mut w = World::new();
+    let run = w.start();
+    w.until(et(10, 0)).await;
+    let sent = w.ibkr.with(|b| b.arrived.len());
+    let held = w.ibkr.with(|b| b.shares);
+    assert!(held > 0.0, "shares are held at 10:00");
+    let saved_before = w.rows.lock().unwrap().book.len();
+    w.orders.lose(et(10, 30));
+
+    // You are told once; the Gateway's check is down while it is tried again; nothing more is sent.
+    w.until(et(10, 29)).await;
+    let alerts = w.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(
+        (alerts[0].0, alerts[0].1.as_str()),
+        (Some(HealthEnv::Paper), "trading.paper")
+    );
+    assert!(
+        alerts[0].2.contains("order session ended"),
+        "{}",
+        alerts[0].2
+    );
+    let gateway = w.board.of(Check::Gateway(HealthEnv::Paper));
+    let since: Vec<&(DateTime<Utc>, Status)> = gateway
+        .iter()
+        .filter(|(t, _)| *t > et(10, 0) + Span::seconds(3))
+        .collect();
+    assert!(since.len() > 10, "{}", since.len());
+    assert!(
+        since
+            .iter()
+            .all(|(_, s)| matches!(s, Status::Down(m) if m.contains("isn't connected"))),
+        "{since:?}"
+    );
+    let tried = w.orders.connects.lock().unwrap().clone();
+    assert!(
+        tried.len() > 10 && tried[1..].iter().all(|c| !c.1),
+        "{tried:?}"
+    );
+    // The stop sold at IBKR while nobody was listening, and everything the first engine did was saved.
+    assert_eq!(w.ibkr.with(|b| b.shares), 0.0);
+    assert_eq!(*w.fills.lock().unwrap(), 2);
+    {
+        let rows = w.rows.lock().unwrap();
+        assert!(rows.book.len() >= saved_before);
+        assert_eq!(
+            rows.book.iter().flat_map(|s| &s.executions).count(),
+            1,
+            "only the entry's fill is in the books yet"
+        );
+        assert_eq!(rows.events.len(), 1);
+    }
+
+    // Back at 10:30: a new session, the account taken back, and its first check books the stop's fill.
+    w.until(et(10, 32)).await;
+    {
+        let rows = w.rows.lock().unwrap();
+        let events: Vec<&str> = rows.events.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(events, ["PAPER_DAY_STARTED", "PAPER_DAY_STARTED"]);
+        assert_eq!(rows.book.iter().flat_map(|s| &s.executions).count(), 2);
+        let last = rows
+            .book
+            .iter()
+            .flat_map(|s| &s.trades)
+            .next_back()
+            .unwrap();
+        assert!(last.closed.is_some(), "the trade is closed in the books");
+        assert_eq!(
+            rows.runs.iter().filter(|r| r.trigger == "STARTUP").count(),
+            2
+        );
+    }
+    assert_eq!(
+        w.board
+            .of(Check::Gateway(HealthEnv::Paper))
+            .last()
+            .unwrap()
+            .1,
+        Status::Healthy
+    );
+    w.until(et(17, 30)).await;
+    let engine = w.stop(run).await.expect("the Paper day ran");
+
+    let ledger = engine.desk().ledger();
+    assert_eq!(ledger.trades().len(), 1);
+    assert!(ledger.trades()[0].closed.is_some());
+    assert!(ledger.positions().is_empty() && ledger.check().is_ok());
+    assert_eq!(ledger.cash(domain::Currency::Usd), w.ibkr.with(|b| b.usd));
+    assert_eq!(
+        w.ibkr.with(|b| b.arrived.len()),
+        sent,
+        "no order was sent again"
+    );
+    assert_eq!(w.ibkr.with(|b| b.broken.clone()), Vec::<String>::new());
+    let rows = w.rows.lock().unwrap();
+    assert_eq!(
+        rows.book
+            .iter()
+            .flat_map(|s| &s.cash)
+            .filter(|c| c.entry_type == "BROKER_SYNC")
+            .count(),
+        1
+    );
+    assert_eq!(sum(&rows.book, "USD"), ledger.cash(domain::Currency::Usd));
+    // The same AI client answers the second engine: the after-close review is made and saved.
+    assert!(
+        rows.calls
+            .values()
+            .any(|c| c.purpose == "DAILY_REVIEW" && c.outcome == "OK")
+    );
+    assert_eq!(rows.statuses.last().map(String::as_str), Some("STOPPED"));
+    let last = rows.events.last().unwrap();
+    assert_eq!(last.0, "DAY_REVIEWED");
+    assert!(last.1.contains("\"differences\":[]"), "{}", last.1);
 }
 
 #[tokio::test(start_paused = true)]
