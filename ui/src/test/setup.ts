@@ -9,6 +9,7 @@ import { resetCalibration } from './calibration'
 import { resetFixtures } from './fixtures'
 import { resetHalts } from './halts'
 import { resetPromotions } from './promotions'
+import { resetReconciliation } from './reconciliation'
 import { server } from './server'
 import { resetStocks } from './stocks'
 
@@ -24,5 +25,6 @@ afterEach(() => {
   resetPromotions()
   resetBacktests()
   resetCalibration()
+  resetReconciliation()
 })
 afterAll(() => server.close())

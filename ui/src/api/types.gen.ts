@@ -864,7 +864,11 @@ account: ReconAccount | null,
  */
 running: boolean, 
 /**
- * Whether the account is suspended for a position or a fill no order of the bot explains.
+ * Whether the bot waits for you because a check found a difference.
+ */
+mismatch: boolean, 
+/**
+ * Whether the bot waits for you because a check found a position or a fill no order of its own explains.
  */
 unexpected: boolean, 
 /**

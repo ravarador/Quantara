@@ -159,6 +159,49 @@ async fn record(State((log, port)): State<(Log, u16)>, req: Request, next: Next)
     response
 }
 
+/// A stand-in for Paper's trading day, for the reconciliation screen: it runs, its bot waits for you over a
+/// difference, and AAPL waits on an order of yours. Each check you cause is written down as one that agreed, a
+/// cleared order block goes, and a resume lets the bot run. Live has no day.
+async fn paper_day(link: api::recon::DeskLink, backend: MemoryBackend) {
+    use api::recon::{Ask, DeskState};
+    let mut asks = link.listen();
+    let mut state = DeskState {
+        running: true,
+        blocked_by_your_orders: vec!["AAPL".into()],
+        mismatch: true,
+        unexpected: false,
+    };
+    link.publish(state.clone());
+    let mut n = 0x7010_u128;
+    while let Ok(ask) = asks.recv().await {
+        match ask {
+            Ask::Check | Ask::Reload | Ask::TakeCash { .. } => {}
+            Ask::ClearOrderBlock { symbol, .. } => {
+                state.blocked_by_your_orders.retain(|s| *s != symbol)
+            }
+            Ask::Resume { .. } => state.mismatch = false,
+        }
+        n += 1;
+        let now = Utc::now();
+        let mut m = backend.0.lock().unwrap();
+        if let Some((_, s)) = m.recon.iter_mut().find(|(e, _)| *e == Env::Paper) {
+            s.runs.insert(
+                0,
+                store::recon::RunSummary {
+                    run_id: n,
+                    trigger: "MANUAL".into(),
+                    started_utc: now,
+                    finished_utc: Some(now),
+                    result: Some("OK".into()),
+                    diff_count: 0,
+                },
+            );
+        }
+        drop(m);
+        link.publish(state.clone());
+    }
+}
+
 fn account(n: u128, env: Env) -> Account {
     Account {
         account_id: Uuid::from_u128(n),
@@ -635,6 +678,48 @@ async fn main() {
                 })
                 .collect();
         }
+        // The reconciliation screen (the Paper desk stage, part 5): Paper's account with a start that agreed, a
+        // check that found 8 NVDA shares where the books have 10, and that difference still open. The stand-in
+        // trading day below says the rest.
+        {
+            use chrono::TimeZone;
+            let at = |h: u32, m: u32| Utc.with_ymd_and_hms(2026, 12, 3, h, m, 0).unwrap();
+            let run = |id: u128, trigger: &str, h: u32, m: u32, result: &str, diffs: i32| {
+                store::recon::RunSummary {
+                    run_id: id,
+                    trigger: trigger.into(),
+                    started_utc: at(h, m),
+                    finished_utc: Some(at(h, m)),
+                    result: Some(result.into()),
+                    diff_count: diffs,
+                }
+            };
+            m.recon = vec![(
+                Env::Paper,
+                api::backend::ReconSnapshot {
+                    account: store::recon::ScreenAccount {
+                        account_id: 2,
+                        name: account(2, Env::Paper).name,
+                        broker_code: account(2, Env::Paper).broker_account_code,
+                    },
+                    runs: vec![
+                        run(0x7002, "PERIODIC", 15, 5, "MISMATCH", 1),
+                        run(0x7001, "STARTUP", 13, 0, "OK", 0),
+                    ],
+                    open: vec![store::recon::OpenDiff {
+                        diff_id: 0x7101,
+                        run_id: 0x7002,
+                        trigger: "PERIODIC".into(),
+                        found_utc: at(15, 5),
+                        kind: "POSITION".into(),
+                        symbol: Some("NVDA".into()),
+                        expected: "10 shares".into(),
+                        actual: "8 shares".into(),
+                    }],
+                    holdings: Vec::new(),
+                },
+            )];
+        }
         // The scanner's list for today in New York (B52): two suggestions for Virtual's bot, waiting for you.
         let today = api::review::session_date(chrono::Utc::now());
         let virtual_bot = Uuid::from_u128(0x6001);
@@ -750,6 +835,7 @@ async fn main() {
     tokio::spawn(api::backups::run(guarded.clone()));
     tokio::spawn(api::backups::run_monitor(guarded.clone()));
     tokio::spawn(api::arming::run(guarded.clone(), api::arming::LOOK_EVERY));
+    tokio::spawn(paper_day(guarded.desks.paper.clone(), backend.clone()));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),
