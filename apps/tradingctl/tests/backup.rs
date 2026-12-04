@@ -548,7 +548,7 @@ async fn migrate_takes_a_copy_only_backup_before_it_applies_anything() {
         std::fs::copy(&m.file, files.join(name)).unwrap();
     }
     std::fs::write(
-        files.join("V004__probe.sql"),
+        files.join("V005__probe.sql"),
         "CREATE TABLE dbo.B46Probe (Id INT NOT NULL);\n",
     )
     .unwrap();
@@ -575,7 +575,7 @@ async fn migrate_takes_a_copy_only_backup_before_it_applies_anything() {
     let first = out.find("Copy-only backup first: ").expect(&out);
     let copy_file =
         out[first..].lines().next().unwrap()["Copy-only backup first: ".len()..].to_string();
-    let applied = out.find("V004 probe: applied").expect(&out);
+    let applied = out.find("V005 probe: applied").expect(&out);
     assert!(first < applied, "the backup comes first: {out}");
     assert!(
         out.contains(&format!("Copy-only backup first: {dir}{}_COPY_", db.name)),
@@ -593,7 +593,7 @@ async fn migrate_takes_a_copy_only_backup_before_it_applies_anything() {
 
     // A failed backup stops the migration, with nothing applied: here the "folder" is the first backup's file.
     std::fs::write(
-        files.join("V005__probe.sql"),
+        files.join("V006__probe.sql"),
         "CREATE TABLE dbo.B46Probe3 (Id INT NOT NULL);\n",
     )
     .unwrap();
@@ -615,7 +615,7 @@ async fn migrate_takes_a_copy_only_backup_before_it_applies_anything() {
         out.contains("No backup first: tradingd.toml has no [backup] section yet"),
         "{out}"
     );
-    assert!(out.contains("V005 probe: applied"), "{out}");
+    assert!(out.contains("V006 probe: applied"), "{out}");
     assert_eq!(copy_only_backups(&mut c, &db.name).await, 1);
     drop(db);
     empty_server_dir(&dir).await;
