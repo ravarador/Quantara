@@ -141,6 +141,13 @@ impl<E: DayEnv> Reads for SqlPaperStore<E> {
     ) -> impl Future<Output = Result<(), String>> + Send {
         Reads::keep_daily_bars(&self.reads, instrument, bars)
     }
+    fn keep_minute_bars(
+        &self,
+        instrument: u128,
+        bars: &[domain::Bar],
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        Reads::keep_minute_bars(&self.reads, instrument, bars)
+    }
 }
 
 /// The shares marked as yours in the account, by symbol.

@@ -43,7 +43,13 @@ type Asked = (DateTime<Utc>, &'static str);
 
 const ACCOUNT: u128 = 0xA1;
 const BOT: u128 = 0xB1;
-const IDS: [(&str, u128); 4] = [("AAPL", 1), ("MSFT", 2), ("NVDA", 3), ("AMD", 4)];
+const IDS: [(&str, u128); 5] = [
+    ("AAPL", 1),
+    ("MSFT", 2),
+    ("NVDA", 3),
+    ("AMD", 4),
+    ("NOMIN", 5),
+];
 
 fn d(x: &str) -> Decimal {
     Decimal::from_str(x).unwrap()
@@ -266,13 +272,31 @@ impl MarketDataFeed for Feed {
 }
 
 impl HistorySource for Feed {
+    /// One bar for the first minute asked for, except for a stock the script has no history for.
     async fn minute_bars(
         &self,
-        _symbol: &Symbol,
-        _from: DateTime<Utc>,
+        symbol: &Symbol,
+        from: DateTime<Utc>,
         _to: DateTime<Utc>,
     ) -> Result<Vec<Bar>, FeedError> {
-        Ok(Vec::new())
+        self.log.lock().unwrap().push((
+            (self.now)(),
+            format!("minutes {symbol} {}", from.format("%Y-%m-%d %H:%M")),
+        ));
+        if symbol.as_str() == "NOMIN" {
+            return Err(FeedError(format!("no minutes for {symbol}")));
+        }
+        Ok(vec![Bar {
+            symbol: symbol.clone(),
+            start: from,
+            seconds: 60,
+            open: d("100"),
+            high: d("100"),
+            low: d("100"),
+            close: d("100"),
+            volume: d("5000"),
+            label: PriceLabel::Historical,
+        }])
     }
 }
 
@@ -433,6 +457,11 @@ struct Rows {
     verdicts: Vec<(DateTime<Utc>, engine::picks::Verdict)>,
     /// Stocks Claude judged on an earlier day whose bar for that day is still wanted, until bars are kept for them.
     outcomes_wanted: Vec<&'static str>,
+    /// Stocks whose last sessions' 1-minute bars the database lacks: each has only this many sessions of volumes
+    /// until minute bars are kept for it.
+    minutes_short: HashMap<u128, usize>,
+    /// The 1-minute bars kept, by instrument.
+    minutes_kept: HashMap<u128, usize>,
 }
 
 struct Memory {
@@ -616,10 +645,34 @@ impl DayStore for Memory {
                 )
             })
             .collect();
+        // A stock short of minutes has too few sessions of volumes, and wants the last two sessions' minutes.
+        let short = rows.minutes_short.get(&instrument).copied();
         Ok(History {
             daily,
-            volumes: vec![vec![Decimal::from(10_000); 390]; day::VOLUME_SESSIONS],
+            volumes: vec![vec![Decimal::from(10_000); 390]; short.unwrap_or(day::VOLUME_SESSIONS)],
+            minutes_missing: match short {
+                Some(_) => vec![
+                    (
+                        at_et(before - Span::days(2), 9, 30),
+                        at_et(before - Span::days(2), 16, 0),
+                    ),
+                    (
+                        at_et(before - Span::days(1), 9, 30),
+                        at_et(before - Span::days(1), 16, 0),
+                    ),
+                ],
+                None => Vec::new(),
+            },
         })
+    }
+
+    async fn keep_minute_bars(&self, instrument: u128, bars: &[Bar]) -> Result<u64, String> {
+        let mut rows = self.up("minute bars")?;
+        *rows.minutes_kept.entry(instrument).or_default() += bars.len();
+        if !bars.is_empty() {
+            rows.minutes_short.remove(&instrument);
+        }
+        Ok(bars.len() as u64)
     }
 
     async fn keep_daily_bars(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
@@ -2420,4 +2473,118 @@ async fn claudes_picks_are_approved_before_the_morning_call_only_where_settings_
         assert_eq!(engine.picked().len(), 1);
         assert!(engine.audit().verify().is_whole());
     }
+}
+
+/// A stock approved with too few sessions of 1-minute bars in the database gets them from IBKR's history, once, so
+/// that its relative volume is there on its first day. A stock that has them isn't asked for, and one IBKR can't
+/// answer for is tried again only after [`day::HISTORY_RETRY`].
+#[tokio::test(start_paused = true)]
+async fn a_newly_approved_stocks_minutes_come_from_ibkr_once() {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let script = Arc::new(script());
+    let never = (et(23, 0), et(23, 0));
+    let feed_log = Arc::new(Mutex::new(Vec::new()));
+    let gateway = Arc::new(ScriptGateway {
+        script: script.clone(),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: feed_log.clone(),
+    });
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL"), standing("MSFT"), standing("NOMIN")],
+            daily: HashMap::from([
+                (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+                (id_of("NOMIN"), trend(d("50"), d("0.50"), d("1.00"))),
+            ]),
+            minutes_short: HashMap::from([(id_of("AAPL"), 3), (id_of("NOMIN"), 0)]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let deps = Deps {
+        store: memory.clone(),
+        gateway: gateway.clone(),
+        earnings: Arc::new(Key),
+        notify: board.clone(),
+        halts,
+        taps,
+        now: now.clone(),
+        settings: day::DaySettings::default(),
+        desk: api::recon::DeskLink::default(),
+    };
+    let advisor = SlowClaude {
+        log: Arc::new(Mutex::new(Vec::new())),
+        now: now.clone(),
+    };
+    let (stop_tx, stop) = watch::channel(false);
+    let day = tokio::spawn(day::run(deps, advisor, stop));
+    tokio::time::sleep((et(8, 20) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    day.await.unwrap().expect("the day ran");
+    heartbeat.abort();
+
+    let log = feed_log.lock().unwrap().clone();
+    let asked = |symbol: &str| -> Vec<(DateTime<Utc>, String)> {
+        log.iter()
+            .filter(|(_, l)| l.starts_with(&format!("minutes {symbol} ")))
+            .cloned()
+            .collect()
+    };
+    // AAPL: each of its two missing sessions once, after the Gateway came up, and never again.
+    let aapl = asked("AAPL");
+    assert_eq!(
+        aapl.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(),
+        [
+            "minutes AAPL 2026-11-29 14:30",
+            "minutes AAPL 2026-11-30 14:30"
+        ],
+        "{log:?}"
+    );
+    assert!(aapl[0].0 >= et(8, 5) && aapl[0].0 < et(8, 6), "{aapl:?}");
+    // MSFT has its minutes: IBKR isn't asked.
+    assert!(asked("MSFT").is_empty(), "{log:?}");
+    // NOMIN: IBKR fails on the first session, so the second isn't asked for, and the next try waits five minutes.
+    let nomin = asked("NOMIN");
+    assert!(nomin.len() >= 2 && nomin.len() <= 4, "{nomin:?}");
+    assert!(
+        nomin
+            .iter()
+            .all(|(_, l)| l == "minutes NOMIN 2026-11-29 14:30"),
+        "{nomin:?}"
+    );
+    for pair in nomin.windows(2) {
+        assert!(
+            pair[1].0 - pair[0].0 >= Span::from_std(day::HISTORY_RETRY).unwrap(),
+            "{nomin:?}"
+        );
+    }
+    let rows = memory.rows.lock().unwrap();
+    assert_eq!(rows.minutes_kept.get(&id_of("AAPL")), Some(&2));
+    assert_eq!(rows.minutes_kept.get(&id_of("NOMIN")), None);
+    assert!(!rows.minutes_short.contains_key(&id_of("AAPL")));
 }
