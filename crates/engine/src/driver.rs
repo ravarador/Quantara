@@ -76,6 +76,8 @@ pub enum Input {
     ClearHold(Trigger, String),
     /// Virtual's simulator settings as saved now: a change waits for the next open once an order is booked.
     SimModel(sim::model::Model),
+    /// The scanner's suggestions Claude may judge today, and whether the environment's Settings let it (V004).
+    Candidates(crate::picks::Candidates),
 }
 
 /// The time, as the engine takes it: the wall clock and a monotonic one.
@@ -229,6 +231,7 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                         let _ = engine.clear_hold(t, &by, now, mono).await;
                     }
                     Input::SimModel(m) => engine.set_sim_model(m),
+                    Input::Candidates(c) => engine.set_candidates(c),
                 }
             }
             _ = tick.tick() => engine.tick(clock.now(), clock.mono()).await,

@@ -190,6 +190,39 @@ impl DayStore for SqlDayStore {
             .collect())
     }
 
+    async fn outcomes_missing(
+        &self,
+        from: NaiveDate,
+        before: NaiveDate,
+    ) -> Result<Vec<(u128, Symbol)>, String> {
+        let mut c = self.conn().await?;
+        let rows = store::scanner::ai_outcomes_missing(&mut c, from, before)
+            .await
+            .map_err(text)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, s)| Some((id, Symbol::new(&s).ok()?)))
+            .collect())
+    }
+
+    async fn candidates(
+        &self,
+        bot: u128,
+        day: NaiveDate,
+    ) -> Result<crate::picks::PickList, String> {
+        let mut c = self.conn().await?;
+        crate::picks::read(&mut c, self.env, bot, day).await
+    }
+
+    async fn apply_verdict(
+        &self,
+        bot: u128,
+        v: &engine::picks::Verdict,
+    ) -> Result<store::scanner::AiApplied, String> {
+        let mut c = self.conn().await?;
+        crate::picks::apply(&mut c, self.env, bot, v).await
+    }
+
     async fn limits(&self, account: u128) -> Result<Option<Limits>, String> {
         let mut c = self.conn().await?;
         let s = store::limits::snapshot(&mut c, self.env)

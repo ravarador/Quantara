@@ -31,6 +31,19 @@ defaults: LimitValues | null, };
 export type ActionKind = "SPLIT" | "DIVIDEND";
 
 /**
+ * Claude's verdict on a suggestion: a pick is approved for its day without you; a pass still waits for you.
+ */
+export type AiVerdict = { 
+/**
+ * `PICK` or `PASS`.
+ */
+verdict: string, 
+/**
+ * Among the day's picks, 1 is the most wanted; none for a pass.
+ */
+rank: number | null, reason: string, decidedUtc: string, };
+
+/**
  * A condition holds for a while and clears by itself; an event happened once and shows until you acknowledge it.
  */
 export type AlertKind = "condition" | "event";
@@ -758,6 +771,54 @@ link: string, expiresUtc: string, };
 export type Permissions = { canMonitor: boolean, canTrade: boolean, };
 
 /**
+ * One stock Claude judged, in the picks report.
+ */
+export type PickOutcome = { symbol: string, 
+/**
+ * `PICK` or `PASS`.
+ */
+verdict: string, rank: number | null, 
+/**
+ * The suggestion's status: a pick that isn't `APPROVED_DAY` wasn't approved (no room, or you had decided).
+ */
+status: string, 
+/**
+ * Its day's move from open to close, in percent; none until the day's bar is kept.
+ */
+movePct: string | null, };
+
+/**
+ * One trading day of the picks report.
+ */
+export type PicksDay = { date: string, picked: PicksSide, passed: PicksSide, stocks: Array<PickOutcome>, };
+
+/**
+ * `GET /api/v1/env/{env}/scanner/picks-report?days=`: Claude's picks beside the stocks it passed on, by how each
+ * moved from the open to the close of its day. It measures the choice of stocks, not the trades: a pick the
+ * strategies never entered still counts. `edgePct` is the picks' average less the passes'; none until both sides
+ * have a measured stock.
+ */
+export type PicksReport = { env: Env, from: string, to: string, picked: PicksSide, passed: PicksSide, edgePct: string | null, 
+/**
+ * The days with a verdict, newest first.
+ */
+days: Array<PicksDay>, };
+
+/**
+ * One side of the picks report, Claude's picks or the stocks it passed on: how many, how many of those have their
+ * day's bar yet, and how the measured ones moved from the open to the close of their day.
+ */
+export type PicksSide = { count: number, measured: number, 
+/**
+ * How many of the measured closed above their open.
+ */
+up: number, 
+/**
+ * The average move from open to close, in percent; none while nothing is measured.
+ */
+avgMovePct: string | null, };
+
+/**
  * RFC 9457 problem details, with a stable machine code the UI switches on (Doc 4, 4.7).
  */
 export type Problem = { type: string, title: string, status: number, code: string, detail: string | null, 
@@ -948,7 +1009,19 @@ export type Review = { env: Env, filters: TradeFilters, groupBy: GroupBy, total:
  * The scanner's filters for one environment (`$.scanner` in its settings), and the universe cap that all three share
  * (`$.universe.cap` in the GLOBAL settings, UNI-5).
  */
-export type ScannerSettings = { scanCodes: Array<string>, location: string, minPriceUsd: string, maxPriceUsd: string, minAvgDollarVolumeUsd: string, minAtrPct: string, maxAtrPct: string, skipEarningsWithinDays: number, maxSuggestions: number, universeCap: number, };
+export type ScannerSettings = { scanCodes: Array<string>, location: string, minPriceUsd: string, maxPriceUsd: string, minAvgDollarVolumeUsd: string, minAtrPct: string, maxAtrPct: string, skipEarningsWithinDays: number, maxSuggestions: number, universeCap: number, 
+/**
+ * Claude picks the day's stocks from the suggestions and they are approved for the day without you.
+ */
+aiPicks: boolean, 
+/**
+ * The most stocks Claude may pick a day.
+ */
+aiMaxPicks: number, 
+/**
+ * Your PIN: needed to turn `aiPicks` on in Paper or Live. Never sent back.
+ */
+pin?: string, };
 
 /**
  * How long an approval lasts: one New York trading day, or until you revoke it.
@@ -1130,7 +1203,11 @@ reason: string,
 /**
  * `PENDING`, `APPROVED_DAY`, `APPROVED_STANDING`, `REJECTED` or `EXPIRED`.
  */
-status: string, decidedUtc: string | null, createdUtc: string, };
+status: string, decidedUtc: string | null, createdUtc: string, 
+/**
+ * Claude's verdict, where the environment lets it pick and it judged this suggestion.
+ */
+ai: AiVerdict | null, };
 
 /**
  * `POST /api/v1/env/{env}/scanner/suggestions/{id}/approve`: for its own day or standing, with both permissions.

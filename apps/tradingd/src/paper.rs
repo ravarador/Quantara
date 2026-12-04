@@ -263,6 +263,8 @@ enum End<A: Advisor + 'static, G: Gateway, E: DayEnv> {
 #[derive(Debug, Clone)]
 enum Output {
     Call(CallRecord),
+    /// Claude's verdicts on the scanner's list, to keep and apply (V004).
+    Picks(engine::picks::Picked),
     Alert(String),
     Report(DayReport),
     Status(State, Vec<String>),
@@ -675,6 +677,7 @@ where
         started,
         audited: 0,
         calls: 0,
+        picked: 0,
         alerts: 0,
         reports: 0,
         state: None,
@@ -947,6 +950,7 @@ struct Seen {
     started: DateTime<Utc>,
     audited: usize,
     calls: usize,
+    picked: usize,
     alerts: usize,
     reports: usize,
     state: Option<(State, std::collections::BTreeSet<engine::bot::Trigger>)>,
@@ -981,6 +985,10 @@ impl Seen {
             let _ = out.send(Output::Call(c.clone()));
         }
         self.calls = e.calls().len();
+        for p in &e.picked()[self.picked..] {
+            let _ = out.send(Output::Picks(p.clone()));
+        }
+        self.picked = e.picked().len();
         let mut missed = Vec::new();
         for a in &e.alerts()[self.alerts..] {
             match missed_before(a, self.started) {
@@ -1187,7 +1195,11 @@ fn said<E: DayEnv, N: Notifier>(notify: &N, o: &Output) {
                 "an AI call ended"
             );
         }
-        Output::Book(_) | Output::Audit(_) | Output::Run(_) | Output::Shadow(_) => {}
+        Output::Book(_)
+        | Output::Audit(_)
+        | Output::Run(_)
+        | Output::Shadow(_)
+        | Output::Picks(_) => {}
     }
 }
 
@@ -1214,6 +1226,16 @@ async fn flush<E: DayEnv, P: PaperStore<E>, N: Notifier>(
                         .map_err(BookError::Away),
                 )
             }
+            Output::Picks(p) => (
+                "Claude's picks",
+                match crate::picks::keep(store.as_ref(), E::DB, bot, p).await {
+                    Ok(k) => {
+                        tell::<E, N>(notify, &E::key("trading"), &k.words(E::NAME));
+                        Ok(())
+                    }
+                    Err(e) => Err(BookError::Away(e)),
+                },
+            ),
             Output::Report(r) => {
                 let details = json!({
                     "session": r.session.to_string(),

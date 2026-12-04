@@ -5,8 +5,10 @@
 //!
 //! * **An approval is one transaction**: the suggestion's status, the `trd.UniverseEntry` that names it, and the
 //!   `UNIVERSE_APPROVED` audit row, so a suggestion is never approved without its entry or the other way round.
-//! * **A suggestion waits**: nothing here, nor anywhere else, turns a suggestion into an approval without you. One
-//!   not decided by the end of its day is EXPIRED at the next scan, and an expired one can't be approved.
+//! * **A suggestion waits** for you, unless the environment's Settings let Claude pick (V004, off by default):
+//!   then [`apply_ai_verdict`] keeps Claude's verdict on each suggestion and approves its picks for their day, with
+//!   an AI audit row. One not decided by the end of its day is EXPIRED at the next scan, and an expired one can't
+//!   be approved.
 //! * **The universe cap** (UNI-5) holds here too: an approval that would take the day past it is refused.
 
 use crate::stocks::{
@@ -282,11 +284,24 @@ pub struct Suggestion {
     pub status: String,
     pub decided_utc: Option<DateTime<Utc>>,
     pub created_utc: DateTime<Utc>,
+    /// Claude's verdict, when it judged this suggestion (V004).
+    pub ai: Option<AiJudged>,
+}
+
+/// Claude's verdict on a suggestion, as kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiJudged {
+    /// True for PICK, false for PASS.
+    pub pick: bool,
+    /// Among the picks, 1 is the most wanted; `None` for a pass.
+    pub rank: Option<i32>,
+    pub reason: String,
+    pub decided_utc: DateTime<Utc>,
 }
 
 const SUGGESTION: &str = "s.SuggestionId, s.BotId, b.Name, s.Env, s.TradingDate, s.ScanCode, s.ScanRank,
     s.MetricsJson, s.Reason, s.Status, s.DecidedUtc, s.CreatedUtc, i.InstrumentId, i.Symbol, i.PrimaryExchange,
-    i.Currency, i.Name";
+    i.Currency, i.Name, s.AiVerdict, s.AiRank, s.AiReason, s.AiDecidedUtc";
 
 const SUGGESTION_FROM: &str =
     "trd.ScannerSuggestion s JOIN trd.Bot b ON b.BotId = s.BotId AND b.Env = s.Env
@@ -311,6 +326,15 @@ fn suggestion(r: &Row) -> Result<Suggestion, StoreError> {
             .map(|t| DateTime::from_naive_utc_and_offset(t, Utc)),
         created_utc: time(r, 11, "CreatedUtc")?,
         instrument: stock(r, 12)?,
+        ai: match r.get::<&str, _>(17) {
+            Some(v) => Some(AiJudged {
+                pick: v == "PICK",
+                rank: r.get::<i32, _>(18),
+                reason: text(r, 19, "AiReason")?,
+                decided_utc: time(r, 20, "AiDecidedUtc")?,
+            }),
+            None => None,
+        },
     })
 }
 
@@ -425,6 +449,222 @@ pub async fn approve_suggestion(
     decided(one(c, &sql, &p).await, |r| {
         Ok(Decided::Approved(Box::new(entry(&r)?)))
     })
+}
+
+/// The suggestions Claude may judge for `bot_id` on `day`, best first: the ones still PENDING that it hasn't
+/// judged. With them, how many of that day's suggestions it has already judged.
+pub async fn ai_candidates(
+    c: &mut Client,
+    bot_id: u128,
+    day: NaiveDate,
+) -> Result<(Vec<Suggestion>, i32), StoreError> {
+    let sql = format!(
+        "SET NOCOUNT ON;
+         SELECT COUNT(*) FROM trd.ScannerSuggestion WHERE BotId = @P1 AND TradingDate = @P2 AND AiVerdict IS NOT NULL;
+         SELECT {SUGGESTION} FROM {SUGGESTION_FROM}
+         WHERE s.BotId = @P1 AND s.TradingDate = @P2 AND s.Status = 'PENDING' AND s.AiVerdict IS NULL
+         ORDER BY s.ScanRank, i.Symbol;"
+    );
+    let b = Uuid::from_u128(bot_id);
+    let mut sets = c.query(sql, &[&b, &day]).await?.into_results().await?;
+    let rows = sets.pop().unwrap_or_default();
+    let judged = sets
+        .pop()
+        .unwrap_or_default()
+        .first()
+        .and_then(|r| r.get::<i32, _>(0))
+        .ok_or(StoreError::Shape("the judged count"))?;
+    let list = rows.iter().map(suggestion).collect::<Result<Vec<_>, _>>()?;
+    Ok((list, judged))
+}
+
+/// What [`apply_ai_verdict`] did with one verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiApplied {
+    /// A pick, approved for its day: the stock.
+    Approved(String),
+    /// The verdict is kept and nothing else changed: a pass, or a pick you had already decided on.
+    Kept(String),
+    /// A pick the bot already has approved; the verdict is kept.
+    Have(String),
+    /// A pick the day's universe has no room for (UNI-5): the verdict is kept and the suggestion still waits.
+    Full(String, i32),
+    /// Claude had already judged this suggestion: nothing changed.
+    Already(String),
+    /// A pick whose day has passed; the verdict is kept.
+    PastDay(String),
+    NoSuchSuggestion,
+}
+
+/// Keeps Claude's verdict on one of `bot_id`'s suggestions and, for a pick that is still PENDING, approves it for
+/// its own day to monitor and trade: the verdict, the suggestion's status, its `trd.UniverseEntry` and an
+/// `UNIVERSE_APPROVED` audit row whose actor is AI, in one transaction. `rank` is 1 for the most wanted pick and
+/// `None` for a pass. Applying the same verdict again changes nothing.
+pub async fn apply_ai_verdict(
+    c: &mut Client,
+    env: &str,
+    bot_id: u128,
+    suggestion_id: u128,
+    pick: bool,
+    rank: Option<i32>,
+    reason: &str,
+) -> Result<AiApplied, StoreError> {
+    let today = stocks::today();
+    let cap = stocks::cap_sql();
+    let sql = format!(
+        "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
+         DECLARE @status VARCHAR(18), @inst UNIQUEIDENTIFIER, @day DATE, @symbol VARCHAR(16), @had VARCHAR(4);
+         DECLARE @result VARCHAR(12) = 'KEPT', @cap INT = {cap};
+         SELECT @status = s.Status, @inst = s.InstrumentId, @day = s.TradingDate, @symbol = i.Symbol,
+                @had = s.AiVerdict
+         FROM trd.ScannerSuggestion s WITH (UPDLOCK) JOIN ref.Instrument i ON i.InstrumentId = s.InstrumentId
+         WHERE s.SuggestionId = @P3 AND s.Env = @P1 AND s.BotId = @P2;
+         IF @status IS NULL SET @result = 'NONE';
+         ELSE IF @had IS NOT NULL SET @result = 'ALREADY';
+         ELSE
+         BEGIN
+             UPDATE trd.ScannerSuggestion
+             SET AiVerdict = @P4, AiRank = @P5, AiReason = @P6, AiDecidedUtc = SYSUTCDATETIME()
+             WHERE SuggestionId = @P3;
+             IF @P4 = 'PICK' AND @status = 'PENDING'
+             BEGIN
+                 IF @day < {today} SET @result = 'PAST';
+                 ELSE IF EXISTS (SELECT 1 FROM trd.UniverseEntry WITH (UPDLOCK, HOLDLOCK)
+                        WHERE BotId = @P2 AND InstrumentId = @inst AND RevokedUtc IS NULL
+                          AND (Scope = 'STANDING' OR TradingDate = @day)) SET @result = 'HAVE';
+                 ELSE IF NOT EXISTS (SELECT 1 FROM trd.UniverseEntry WITH (UPDLOCK, HOLDLOCK)
+                        WHERE InstrumentId = @inst AND RevokedUtc IS NULL AND CanMonitor = 1
+                          AND (Scope = 'STANDING' OR TradingDate = @day))
+                    AND (SELECT COUNT(DISTINCT InstrumentId) FROM trd.UniverseEntry WITH (UPDLOCK, HOLDLOCK)
+                         WHERE RevokedUtc IS NULL AND CanMonitor = 1 AND (Scope = 'STANDING' OR TradingDate = @day))
+                        >= @cap SET @result = 'FULL';
+                 ELSE
+                 BEGIN
+                     DECLARE @id UNIQUEIDENTIFIER = NEWID();
+                     INSERT trd.UniverseEntry (UniverseEntryId, BotId, Env, InstrumentId, Scope, TradingDate,
+                         CanMonitor, CanTrade, SuggestionId)
+                     VALUES (@id, @P2, @P1, @inst, 'DAY', @day, 1, 1, @P3);
+                     UPDATE trd.ScannerSuggestion SET Status = 'APPROVED_DAY', DecidedUtc = SYSUTCDATETIME()
+                     WHERE SuggestionId = @P3;
+                     DECLARE @d NVARCHAR(MAX) = (SELECT @symbol AS symbol,
+                         LOWER(CONVERT(NCHAR(36), @inst)) AS instrumentId, LOWER(CONVERT(NCHAR(36), @P2)) AS botId,
+                         'DAY' AS scope, @day AS tradingDate, CAST(1 AS BIT) AS canMonitor, CAST(1 AS BIT) AS canTrade,
+                         LOWER(CONVERT(NCHAR(36), @P3)) AS suggestionId, @P5 AS aiRank, @P6 AS aiReason
+                         FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES);
+                     EXEC ops.usp_AppendAudit @Actor = 'AI', @Action = 'UNIVERSE_APPROVED', @Env = @P1,
+                         @EntityType = 'UniverseEntry', @EntityId = @id, @DetailsJson = @d;
+                     SET @result = 'APPROVED';
+                 END;
+             END;
+         END;
+         COMMIT TRANSACTION;
+         SELECT @result, @symbol, @cap;"
+    );
+    let (b, s) = (Uuid::from_u128(bot_id), Uuid::from_u128(suggestion_id));
+    let verdict = if pick { "PICK" } else { "PASS" };
+    let rank = if pick { rank } else { None };
+    let p: [&dyn ToSql; 6] = [&env, &b, &s, &verdict, &rank, &reason];
+    let r = one(c, &sql, &p)
+        .await?
+        .ok_or(StoreError::Shape("the verdict's result"))?;
+    let symbol = r.get::<&str, _>(1).unwrap_or_default().to_string();
+    Ok(match r.get::<&str, _>(0) {
+        Some("APPROVED") => AiApplied::Approved(symbol),
+        Some("KEPT") => AiApplied::Kept(symbol),
+        Some("HAVE") => AiApplied::Have(symbol),
+        Some("FULL") => AiApplied::Full(symbol, r.get::<i32, _>(2).unwrap_or_default()),
+        Some("ALREADY") => AiApplied::Already(symbol),
+        Some("PAST") => AiApplied::PastDay(symbol),
+        Some("NONE") => AiApplied::NoSuchSuggestion,
+        _ => return Err(StoreError::Shape("the verdict's result")),
+    })
+}
+
+/// New York's date now, by the database's clock: the day the report's window ends on.
+pub async fn today(c: &mut Client) -> Result<NaiveDate, StoreError> {
+    let sql = format!("SELECT {};", stocks::today());
+    let rows = c.simple_query(sql).await?.into_first_result().await?;
+    rows.first()
+        .and_then(|r| r.get::<NaiveDate, _>(0))
+        .ok_or(StoreError::Shape("today"))
+}
+
+/// How one stock Claude judged did on its day: for the report that sets its picks beside what it passed on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiOutcome {
+    pub trading_date: NaiveDate,
+    pub symbol: String,
+    pub pick: bool,
+    pub rank: Option<i32>,
+    /// The suggestion's status now: a pick that wasn't approved (no room, or you had decided) still shows here.
+    pub status: String,
+    /// That day's open and close (`md.BarDaily`), once the bar is kept.
+    pub open: Option<Decimal>,
+    pub close: Option<Decimal>,
+}
+
+/// Every suggestion Claude judged in `env` from `from` to `to`, oldest day first, the picks in their order, each
+/// with its day's open and close when `md.BarDaily` has that day.
+pub async fn ai_outcomes(
+    c: &mut Client,
+    env: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<AiOutcome>, StoreError> {
+    let rows = c
+        .query(
+            "SELECT s.TradingDate, i.Symbol, s.AiVerdict, s.AiRank, s.Status, d.[Open], d.[Close]
+             FROM trd.ScannerSuggestion s
+             JOIN ref.Instrument i ON i.InstrumentId = s.InstrumentId
+             LEFT JOIN md.BarDaily d ON d.InstrumentId = s.InstrumentId AND d.TradingDate = s.TradingDate
+             WHERE s.Env = @P1 AND s.AiVerdict IS NOT NULL AND s.TradingDate BETWEEN @P2 AND @P3
+             ORDER BY s.TradingDate, CASE WHEN s.AiVerdict = 'PICK' THEN 0 ELSE 1 END, s.AiRank, i.Symbol;",
+            &[&env, &from, &to],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(AiOutcome {
+                trading_date: r
+                    .get::<NaiveDate, _>(0)
+                    .ok_or(StoreError::Shape("TradingDate"))?,
+                symbol: text(r, 1, "Symbol")?,
+                pick: r.get::<&str, _>(2) == Some("PICK"),
+                rank: r.get::<i32, _>(3),
+                status: text(r, 4, "Status")?,
+                open: r.get::<Decimal, _>(5),
+                close: r.get::<Decimal, _>(6),
+            })
+        })
+        .collect()
+}
+
+/// The stocks Claude judged on a day from `from` up to, not including, `before`, in any environment, whose daily
+/// bar for that day isn't kept yet: the ones the report still needs from IBKR.
+pub async fn ai_outcomes_missing(
+    c: &mut Client,
+    from: NaiveDate,
+    before: NaiveDate,
+) -> Result<Vec<(u128, String)>, StoreError> {
+    let rows = c
+        .query(
+            "SELECT DISTINCT s.InstrumentId, i.Symbol
+             FROM trd.ScannerSuggestion s
+             JOIN ref.Instrument i ON i.InstrumentId = s.InstrumentId
+             WHERE s.AiVerdict IS NOT NULL AND s.TradingDate >= @P1 AND s.TradingDate < @P2
+               AND NOT EXISTS (SELECT 1 FROM md.BarDaily d
+                               WHERE d.InstrumentId = s.InstrumentId AND d.TradingDate = s.TradingDate)
+             ORDER BY i.Symbol;",
+            &[&from, &before],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.iter()
+        .map(|r| Ok((id(r, 0, "InstrumentId")?, text(r, 1, "Symbol")?)))
+        .collect()
 }
 
 /// Rejects a suggestion, with its `SCANNER_REJECTED` audit row.

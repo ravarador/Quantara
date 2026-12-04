@@ -76,6 +76,7 @@ fn suggestion(
             status: "PENDING".into(),
             decided_utc: None,
             created_utc: clock(),
+            ai: None,
         },
     }
 }
@@ -629,7 +630,7 @@ async fn the_scanners_filters_are_each_environments_and_the_cap_is_shared() {
             "location": "STK.US.MAJOR",
             "minPriceUsd": "5", "maxPriceUsd": "500", "minAvgDollarVolumeUsd": "20000000",
             "minAtrPct": "1.5", "maxAtrPct": "10", "skipEarningsWithinDays": 2, "maxSuggestions": 45,
-            "universeCap": 45,
+            "universeCap": 45, "aiPicks": false, "aiMaxPicks": 15,
         }),
         "the defaults"
     );
@@ -693,6 +694,213 @@ async fn the_scanners_filters_are_each_environments_and_the_cap_is_shared() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(w.actions().len(), 2, "{:?}", w.actions());
+}
+
+/// Letting Claude pick the day's stocks (V004): off by default, a switch per environment. Turning it on where a
+/// broker account trades takes your PIN, as raising a limit does; Virtual, turning it off and the number of picks
+/// don't.
+#[tokio::test]
+async fn claudes_picks_are_switched_on_per_environment_and_need_the_pin_at_a_broker() {
+    let w = World::new().await;
+    let body = |ai_picks: bool, max: u32, pin: Option<&str>| {
+        let mut b: Value = serde_json::from_str(&settings_body(45, "10")).unwrap();
+        b["aiPicks"] = json!(ai_picks);
+        b["aiMaxPicks"] = json!(max);
+        if let Some(p) = pin {
+            b["pin"] = json!(p);
+        }
+        b.to_string()
+    };
+    let put = |env: &'static str, body: String| {
+        let w = &w;
+        async move {
+            w.call("PUT", &format!("/api/v1/env/{env}/scanner/settings"), &body)
+                .await
+        }
+    };
+    // A body from before V004 leaves it off, with the default number.
+    let a = put("virtual", settings_body(45, "10")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(
+        (&a.json["aiPicks"], &a.json["aiMaxPicks"]),
+        (&json!(false), &json!(15))
+    );
+
+    // Virtual: on without a PIN.
+    let a = put("virtual", body(true, 8, None)).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    assert_eq!(
+        (&a.json["aiPicks"], &a.json["aiMaxPicks"]),
+        (&json!(true), &json!(8))
+    );
+    assert!(a.json.get("pin").is_none(), "{}", a.text);
+    // The other environments keep their own switch.
+    for env in ["paper", "live"] {
+        let other = w.ok(&format!("/api/v1/env/{env}/scanner/settings")).await;
+        assert_eq!(other.json["aiPicks"], json!(false), "{env}");
+    }
+
+    // Paper and Live: on needs the PIN, and a refusal changes nothing.
+    for env in ["paper", "live"] {
+        let changes = || {
+            w.actions()
+                .iter()
+                .filter(|a| *a == "SCANNER_SETTINGS_CHANGED")
+                .count()
+        };
+        let before = changes();
+        let a = put(env, body(true, 8, None)).await;
+        assert!(
+            a.is(StatusCode::FORBIDDEN, "PIN_REQUIRED"),
+            "{env}: {} {}",
+            a.status,
+            a.text
+        );
+        let a = put(env, body(true, 8, Some("000000"))).await;
+        assert!(
+            a.is(StatusCode::FORBIDDEN, "PIN_INVALID"),
+            "{env}: {} {}",
+            a.status,
+            a.text
+        );
+        assert_eq!(changes(), before, "{env}: no settings written");
+        let now = w.ok(&format!("/api/v1/env/{env}/scanner/settings")).await;
+        assert_eq!(now.json["aiPicks"], json!(false), "{env}");
+        let a = put(env, body(true, 8, Some(common::PIN))).await;
+        assert_eq!(a.status, StatusCode::OK, "{env}: {}", a.text);
+        assert_eq!(a.json["aiPicks"], json!(true));
+        assert!(a.json.get("pin").is_none(), "{}", a.text);
+        // Already on: changing the number, or anything else, needs no PIN.
+        let a = put(env, body(true, 5, None)).await;
+        assert_eq!(a.status, StatusCode::OK, "{env}: {}", a.text);
+        assert_eq!(a.json["aiMaxPicks"], json!(5));
+        // Off needs none either.
+        let a = put(env, body(false, 5, None)).await;
+        assert_eq!(a.status, StatusCode::OK, "{env}: {}", a.text);
+        assert_eq!(a.json["aiPicks"], json!(false));
+    }
+
+    // The number of picks has the scanner's own bounds.
+    refused(&put("virtual", body(true, 0, None)).await, &["aiMaxPicks"]);
+    refused(&put("virtual", body(true, 88, None)).await, &["aiMaxPicks"]);
+}
+
+/// The picks report (V004): Claude's picks beside what it passed on, by each stock's move from its day's open to
+/// its close, over the days asked for; a stock without its day's bar is counted and not measured.
+#[tokio::test]
+async fn the_picks_report_sets_claudes_picks_beside_what_it_passed_on() {
+    let w = World::new().await;
+    // Nothing judged yet: an empty report over the default 30 days.
+    let a = w.ok("/api/v1/env/virtual/scanner/picks-report").await;
+    assert_eq!(
+        a.json,
+        json!({
+            "env": "virtual", "from": "2026-11-01", "to": "2026-11-30",
+            "picked": {"count": 0, "measured": 0, "up": 0, "avgMovePct": null},
+            "passed": {"count": 0, "measured": 0, "up": 0, "avgMovePct": null},
+            "edgePct": null, "days": [],
+        })
+    );
+    {
+        let mut m = w.b.0.lock().unwrap();
+        let verdict = |v: &str, rank: Option<i32>| api::types::AiVerdict {
+            verdict: v.into(),
+            rank,
+            reason: "scripted".into(),
+            decided_utc: clock(),
+        };
+        for s in m.suggestions.iter_mut() {
+            let n = s.suggestion.suggestion_id.as_u128();
+            s.suggestion.ai = match n {
+                S_AAPL => Some(verdict("PICK", Some(1))),
+                S_NVDA2 => Some(verdict("PICK", Some(1))),
+                S_MSFT => Some(verdict("PASS", None)),
+                S_OLD_DAY => Some(verdict("PASS", None)),
+                // Paper's: its own environment's report.
+                S_PAPER => Some(verdict("PICK", Some(1))),
+                _ => None,
+            };
+            if n == S_AAPL {
+                s.suggestion.status = "APPROVED_DAY".into();
+            }
+        }
+        let d = |x: &str| x.parse::<rust_decimal::Decimal>().unwrap();
+        m.daily_moves = vec![
+            // Today: AAPL +2%, MSFT -1%; NVDA's bar isn't kept yet.
+            (Uuid::from_u128(AAPL), day("2026-11-30"), d("200"), d("204")),
+            (Uuid::from_u128(MSFT), day("2026-11-30"), d("400"), d("396")),
+            // The 27th: NVDA +0.5%, passed on.
+            (
+                Uuid::from_u128(NVDA),
+                day("2026-11-27"),
+                d("100"),
+                d("100.5"),
+            ),
+        ];
+    }
+    let a = w.ok("/api/v1/env/virtual/scanner/picks-report").await;
+    assert_eq!(
+        a.json,
+        json!({
+            "env": "virtual", "from": "2026-11-01", "to": "2026-11-30",
+            "picked": {"count": 2, "measured": 1, "up": 1, "avgMovePct": "2.00"},
+            "passed": {"count": 2, "measured": 2, "up": 1, "avgMovePct": "-0.25"},
+            "edgePct": "2.25",
+            "days": [
+                {"date": "2026-11-30",
+                 "picked": {"count": 2, "measured": 1, "up": 1, "avgMovePct": "2.00"},
+                 "passed": {"count": 1, "measured": 1, "up": 0, "avgMovePct": "-1.00"},
+                 "stocks": [
+                    {"symbol": "AAPL", "verdict": "PICK", "rank": 1, "status": "APPROVED_DAY", "movePct": "2.00"},
+                    {"symbol": "NVDA", "verdict": "PICK", "rank": 1, "status": "PENDING", "movePct": null},
+                    {"symbol": "MSFT", "verdict": "PASS", "rank": null, "status": "PENDING", "movePct": "-1.00"},
+                 ]},
+                {"date": "2026-11-27",
+                 "picked": {"count": 0, "measured": 0, "up": 0, "avgMovePct": null},
+                 "passed": {"count": 1, "measured": 1, "up": 1, "avgMovePct": "0.50"},
+                 "stocks": [
+                    {"symbol": "NVDA", "verdict": "PASS", "rank": null, "status": "PENDING", "movePct": "0.50"},
+                 ]},
+            ],
+        }),
+        "{}",
+        a.text
+    );
+    // One day only: the 27th is outside it.
+    let a = w
+        .ok("/api/v1/env/virtual/scanner/picks-report?days=1")
+        .await;
+    assert_eq!(
+        (&a.json["from"], a.json["days"].as_array().unwrap().len()),
+        (&json!("2026-11-30"), 1)
+    );
+    // Paper's report is Paper's: its one pick, not measured against anything.
+    let a = w.ok("/api/v1/env/paper/scanner/picks-report").await;
+    assert_eq!(a.json["picked"]["count"], json!(1));
+    assert_eq!(a.json["passed"]["count"], json!(0));
+    assert_eq!(a.json["edgePct"], Value::Null);
+    // Days out of range, and a signed-out caller.
+    for bad in ["0", "91", "x", "-1"] {
+        let a = w
+            .call(
+                "GET",
+                &format!("/api/v1/env/virtual/scanner/picks-report?days={bad}"),
+                "",
+            )
+            .await;
+        assert!(
+            a.is(StatusCode::BAD_REQUEST, "VALIDATION"),
+            "{bad}: {} {}",
+            a.status,
+            a.text
+        );
+    }
+    let a = send(
+        &w.app(),
+        browser("GET", "/api/v1/env/virtual/scanner/picks-report", None, ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.text);
 }
 
 fn feed(n: u128, date: &str, timing: EarningsTiming) -> StoredEarnings {

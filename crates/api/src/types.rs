@@ -1359,6 +1359,89 @@ pub struct Suggestion {
     pub status: String,
     pub decided_utc: Option<DateTime<Utc>>,
     pub created_utc: DateTime<Utc>,
+    /// Claude's verdict, where the environment lets it pick and it judged this suggestion.
+    #[serde(default)]
+    pub ai: Option<AiVerdict>,
+}
+
+/// Claude's verdict on a suggestion: a pick is approved for its day without you; a pass still waits for you.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct AiVerdict {
+    /// `PICK` or `PASS`.
+    pub verdict: String,
+    /// Among the day's picks, 1 is the most wanted; none for a pass.
+    pub rank: Option<i32>,
+    pub reason: String,
+    pub decided_utc: DateTime<Utc>,
+}
+
+/// One side of the picks report, Claude's picks or the stocks it passed on: how many, how many of those have their
+/// day's bar yet, and how the measured ones moved from the open to the close of their day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PicksSide {
+    pub count: u32,
+    pub measured: u32,
+    /// How many of the measured closed above their open.
+    pub up: u32,
+    /// The average move from open to close, in percent; none while nothing is measured.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub avg_move_pct: Option<Decimal>,
+}
+
+/// One stock Claude judged, in the picks report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PickOutcome {
+    pub symbol: String,
+    /// `PICK` or `PASS`.
+    pub verdict: String,
+    pub rank: Option<i32>,
+    /// The suggestion's status: a pick that isn't `APPROVED_DAY` wasn't approved (no room, or you had decided).
+    pub status: String,
+    /// Its day's move from open to close, in percent; none until the day's bar is kept.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub move_pct: Option<Decimal>,
+}
+
+/// One trading day of the picks report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PicksDay {
+    #[ts(type = "string")]
+    pub date: NaiveDate,
+    pub picked: PicksSide,
+    pub passed: PicksSide,
+    pub stocks: Vec<PickOutcome>,
+}
+
+/// `GET /api/v1/env/{env}/scanner/picks-report?days=`: Claude's picks beside the stocks it passed on, by how each
+/// moved from the open to the close of its day. It measures the choice of stocks, not the trades: a pick the
+/// strategies never entered still counts. `edgePct` is the picks' average less the passes'; none until both sides
+/// have a measured stock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct PicksReport {
+    pub env: Env,
+    #[ts(type = "string")]
+    pub from: NaiveDate,
+    #[ts(type = "string")]
+    pub to: NaiveDate,
+    pub picked: PicksSide,
+    pub passed: PicksSide,
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub edge_pct: Option<Decimal>,
+    /// The days with a verdict, newest first.
+    pub days: Vec<PicksDay>,
 }
 
 /// `GET /api/v1/env/{env}/scanner/suggestions?date=`: the day's list, each bot's best first.
@@ -1555,6 +1638,20 @@ pub struct ScannerSettings {
     pub skip_earnings_within_days: u32,
     pub max_suggestions: u32,
     pub universe_cap: i32,
+    /// Claude picks the day's stocks from the suggestions and they are approved for the day without you.
+    #[serde(default)]
+    pub ai_picks: bool,
+    /// The most stocks Claude may pick a day.
+    #[serde(default = "default_ai_max_picks")]
+    pub ai_max_picks: u32,
+    /// Your PIN: needed to turn `aiPicks` on in Paper or Live. Never sent back.
+    #[serde(default, skip_serializing)]
+    #[ts(optional)]
+    pub pin: Option<String>,
+}
+
+fn default_ai_max_picks() -> u32 {
+    marketdata::scanner::DEFAULT_AI_MAX_PICKS
 }
 
 /// A bot a promotion can start from, with its account (Doc 12, 12.9).

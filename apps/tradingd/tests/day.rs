@@ -427,6 +427,12 @@ struct Rows {
     limits: Option<Limits>,
     /// The simulator's settings, when a test saves some; the defaults otherwise.
     sim: Option<sim::model::Model>,
+    /// Settings let Claude pick, and at most this many (V004); off when `None`.
+    ai_picks: Option<u32>,
+    /// Claude's verdicts as kept, each with when.
+    verdicts: Vec<(DateTime<Utc>, engine::picks::Verdict)>,
+    /// Stocks Claude judged on an earlier day whose bar for that day is still wanted, until bars are kept for them.
+    outcomes_wanted: Vec<&'static str>,
 }
 
 struct Memory {
@@ -457,6 +463,83 @@ impl Memory {
 }
 
 impl DayStore for Memory {
+    async fn outcomes_missing(
+        &self,
+        _from: NaiveDate,
+        _before: NaiveDate,
+    ) -> Result<Vec<(u128, Symbol)>, String> {
+        let rows = self.up("outcomes")?;
+        Ok(rows
+            .outcomes_wanted
+            .iter()
+            .map(|s| (id_of(s), sym(s)))
+            .collect())
+    }
+
+    async fn candidates(
+        &self,
+        bot: u128,
+        day: NaiveDate,
+    ) -> Result<tradingd::picks::PickList, String> {
+        let rows = self.up("candidates")?;
+        let Some(max_picks) = rows.ai_picks else {
+            return Ok(tradingd::picks::PickList::default());
+        };
+        let waiting = rows
+            .suggestions
+            .iter()
+            .filter(|(b, d, p)| {
+                *b == bot
+                    && *d == day
+                    && !rows
+                        .verdicts
+                        .iter()
+                        .any(|(_, v)| v.suggestion_id == p.instrument_id)
+            })
+            .map(|(_, _, p)| tradingd::picks::Waiting {
+                suggestion_id: p.instrument_id,
+                symbol: p.symbol.clone(),
+                instrument_id: p.instrument_id,
+                why: p.reason.clone(),
+            })
+            .collect();
+        Ok(tradingd::picks::PickList {
+            enabled: true,
+            max_picks,
+            judged: !rows.verdicts.is_empty(),
+            waiting,
+        })
+    }
+
+    async fn apply_verdict(
+        &self,
+        _bot: u128,
+        v: &engine::picks::Verdict,
+    ) -> Result<store::scanner::AiApplied, String> {
+        let t = (self.now)();
+        let mut rows = self.up("a verdict")?;
+        let name = v.symbol.as_str().to_string();
+        if rows
+            .verdicts
+            .iter()
+            .any(|(_, x)| x.suggestion_id == v.suggestion_id)
+        {
+            return Ok(store::scanner::AiApplied::Already(name));
+        }
+        rows.verdicts.push((t, v.clone()));
+        if !v.pick {
+            return Ok(store::scanner::AiApplied::Kept(name));
+        }
+        rows.universe.push(Watched {
+            approval: Approval {
+                day: Some(date()),
+                ..Approval::standing(v.symbol.clone())
+            },
+            instrument_id: v.suggestion_id,
+        });
+        Ok(store::scanner::AiApplied::Approved(name))
+    }
+
     async fn setup(&self, _now: DateTime<Utc>) -> Result<Option<Setup>, String> {
         drop(self.up("setup")?);
         Ok(Some(Setup {
@@ -542,6 +625,7 @@ impl DayStore for Memory {
     async fn keep_daily_bars(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
         let mut rows = self.up("daily bars")?;
         Memory::keep(&mut rows, instrument, bars);
+        rows.outcomes_wanted.retain(|s| id_of(s) != instrument);
         Ok(())
     }
 
@@ -844,6 +928,18 @@ impl Advisor for SlowClaude {
                 }
             }
             "HOLD_EXIT" => answer["positions"] = positions("HOLD"),
+            // Claude's picks: NVDA, and a pass on everything else.
+            "PICKS" => {
+                let picks: Vec<Value> = stocks
+                    .iter()
+                    .filter(|s| *s == "NVDA")
+                    .map(|s| json!({"symbol": s, "verdict": "PICK", "explanation": "near the 20-day high on volume"}))
+                    .chain(stocks.iter().filter(|s| *s != "NVDA").map(
+                        |s| json!({"symbol": s, "verdict": "PASS", "explanation": "nothing sets it apart today"}),
+                    ))
+                    .collect();
+                answer = json!({"summary": "One leader worth watching.", "picks": picks});
+            }
             _ => {
                 answer = json!({"summary": "A scripted review.", "strategy_notes": [], "suggestions": []});
             }
@@ -2136,4 +2232,192 @@ async fn the_simulator_settings_saved_before_the_start_are_in_force_all_day() {
             .all(|s| s.sim_model.as_deref() == Some(saved.version().as_str()))
     );
     assert!(engine.audit().verify().is_whole());
+}
+
+/// Claude's picks through the whole service (V004): with Settings on, the 8:30 list is judged at 8:45, the pick is
+/// approved for the day without anyone, its prices are subscribed, and the 9:00 call gives it a strategy. With
+/// Settings off, the same morning asks nothing and the list waits.
+#[tokio::test(start_paused = true)]
+async fn claudes_picks_are_approved_before_the_morning_call_only_where_settings_let_it() {
+    for ai_picks in [Some(1u32), None] {
+        let start = tokio::time::Instant::now();
+        let t0 = et(7, 50);
+        let now: day::Now =
+            Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+        let script = Arc::new(script());
+        let never = (et(23, 0), et(23, 0));
+        let feed_log = Arc::new(Mutex::new(Vec::new()));
+        let gateway = Arc::new(ScriptGateway {
+            script: script.clone(),
+            now: now.clone(),
+            up_from: et(8, 5),
+            lost: never,
+            connects: Mutex::new(Vec::new()),
+            log: feed_log.clone(),
+        });
+        let memory = Arc::new(Memory {
+            now: now.clone(),
+            outage: never,
+            rows: Mutex::new(Rows {
+                universe: vec![standing("AAPL"), standing("MSFT")],
+                daily: HashMap::from([
+                    (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                    (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+                ]),
+                ai_picks,
+                outcomes_wanted: vec!["AMD", "MSFT"],
+                ..Rows::default()
+            }),
+        });
+        let board = Arc::new(Board {
+            now: now.clone(),
+            events: Mutex::new(Vec::new()),
+            health: Mutex::new(Vec::new()),
+        });
+        let taps = day::Taps::new();
+        let (_halts_tx, halts) = watch::channel(HaltSet::new());
+        let heartbeat = {
+            let taps = taps.clone();
+            tokio::spawn(async move {
+                loop {
+                    taps.database(Status::Healthy);
+                    taps.disk(d("48.0"));
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                }
+            })
+        };
+        let deps = Deps {
+            store: memory.clone(),
+            gateway: gateway.clone(),
+            earnings: Arc::new(Key),
+            notify: board.clone(),
+            halts,
+            taps,
+            now: now.clone(),
+            settings: day::DaySettings::default(),
+            desk: api::recon::DeskLink::default(),
+        };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let advisor = SlowClaude {
+            log: asked.clone(),
+            now: now.clone(),
+        };
+        let (stop_tx, stop) = watch::channel(false);
+        let day = tokio::spawn(day::run(deps, advisor, stop));
+        tokio::time::sleep((et(10, 32) - now()).to_std().unwrap()).await;
+        stop_tx.send(true).unwrap();
+        let engine = day.await.unwrap().expect("the day ran");
+        heartbeat.abort();
+        let asked: Vec<_> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.0 <= et(9, 20))
+            .cloned()
+            .collect();
+        let rows = memory.rows.lock().unwrap();
+        // The picks report's bars, whatever the switch says: an hour into the session, the bars of the stocks Claude
+        // judged on an earlier day are fetched once. AMD's are kept; IBKR has none for MSFT, so it stays wanted
+        // for tomorrow. AAPL isn't wanted, so it isn't asked for.
+        let log = feed_log.lock().unwrap().clone();
+        for symbol in ["AMD", "MSFT"] {
+            let line = format!("daily {symbol} 12");
+            let fetched: Vec<_> = log.iter().filter(|(_, l)| *l == line).collect();
+            assert_eq!(fetched.len(), 1, "{log:?}");
+            assert!(
+                fetched[0].0 >= et(10, 30) && fetched[0].0 < et(10, 31),
+                "{fetched:?}"
+            );
+        }
+        assert_eq!(rows.outcomes_wanted, ["MSFT"]);
+        assert!(!log.iter().any(|(_, l)| l == "daily AAPL 12"));
+        let events = board.events.lock().unwrap().clone();
+        let suggested: Vec<&str> = rows
+            .suggestions
+            .iter()
+            .map(|(_, _, p)| p.symbol.as_str())
+            .collect();
+        assert!(
+            suggested.contains(&"NVDA") && suggested.contains(&"AMD"),
+            "{suggested:?}"
+        );
+        let Some(_) = ai_picks else {
+            // Off: nothing asked before the morning call, nothing approved, the list still waits.
+            assert_eq!(asked.iter().map(|a| a.1).collect::<Vec<_>>(), ["MORNING"]);
+            assert!(rows.verdicts.is_empty());
+            assert_eq!(rows.universe.len(), 2);
+            assert!(engine.picked().is_empty());
+            assert!(!events.iter().any(|(_, _, m)| m.contains("Claude picked")));
+            continue;
+        };
+        // On: the picks call at 8:45, then the morning call at 9:00.
+        assert_eq!(
+            asked.iter().map(|a| a.1).collect::<Vec<_>>(),
+            ["PICKS", "MORNING"]
+        );
+        assert_eq!((asked[0].0, asked[1].0), (et(8, 45), et(9, 0)));
+        // Every verdict kept, the pick first, within moments of the answer (which took 30 seconds).
+        let kept: Vec<(&str, bool, Option<i32>)> = rows
+            .verdicts
+            .iter()
+            .map(|(_, v)| (v.symbol.as_str(), v.pick, v.rank))
+            .collect();
+        assert_eq!(kept[0], ("NVDA", true, Some(1)));
+        assert_eq!(kept.len(), suggested.len());
+        assert!(
+            kept[1..]
+                .iter()
+                .all(|(_, pick, rank)| !pick && rank.is_none())
+        );
+        assert!(
+            rows.verdicts
+                .iter()
+                .all(|(t, _)| *t >= et(8, 45) && *t <= et(8, 46)),
+            "{:?}",
+            rows.verdicts
+        );
+        // NVDA is approved for today, and nothing else was.
+        let approved: Vec<(&str, Option<NaiveDate>)> = rows
+            .universe
+            .iter()
+            .map(|w| (w.approval.symbol.as_str(), w.approval.day))
+            .collect();
+        assert_eq!(
+            approved,
+            [("AAPL", None), ("MSFT", None), ("NVDA", Some(date()))]
+        );
+        // Its prices were subscribed before the morning call, and that call gave it a strategy.
+        let line = log
+            .iter()
+            .find(|(_, l)| l == "subscribe NVDA")
+            .map(|(t, _)| *t)
+            .expect("NVDA's line");
+        assert!(line >= et(8, 45) && line < et(9, 0), "{line}");
+        assert_eq!(
+            engine.desk().assignment(&sym("NVDA")).map(|(c, _)| c),
+            Some("BREAKOUT_SWING")
+        );
+        assert_eq!(engine.desk().assignment(&sym("AMD")), None);
+        // You were told, once, and the call's row is saved with the others.
+        let told: Vec<&str> = events
+            .iter()
+            .filter(|(_, _, m)| m.contains("Claude picked"))
+            .map(|(_, _, m)| m.as_str())
+            .collect();
+        assert_eq!(
+            told,
+            [format!(
+                "Claude picked 1 stock for Virtual today: NVDA, and passed on {}.",
+                suggested.len() - 1
+            )
+            .as_str()]
+        );
+        assert!(
+            rows.calls
+                .values()
+                .any(|c| c.purpose == "PICKS" && c.outcome == "OK")
+        );
+        assert_eq!(engine.picked().len(), 1);
+        assert!(engine.audit().verify().is_whole());
+    }
 }

@@ -805,9 +805,48 @@ async fn main() {
                     status: "PENDING".into(),
                     decided_utc: None,
                     created_utc: chrono::Utc::now(),
+                    ai: None,
                 },
             })
             .collect();
+        // The day before, Claude judged the same two (V004): it picked NVDA, which closed 2% above its open, and
+        // passed on SHOP, which closed 1% below, so the picks report has both sides measured.
+        let earlier = today - chrono::Duration::days(1);
+        let judged: Vec<StoredSuggestion> = m
+            .suggestions
+            .iter()
+            .map(|s| {
+                let pick = s.suggestion.stock.symbol == "NVDA";
+                let mut s = s.clone();
+                s.suggestion.suggestion_id =
+                    Uuid::from_u128(s.suggestion.suggestion_id.as_u128() + 0x100);
+                s.suggestion.trading_date = earlier;
+                s.suggestion.status = if pick { "APPROVED_DAY" } else { "EXPIRED" }.into();
+                s.suggestion.ai = Some(api::types::AiVerdict {
+                    verdict: if pick { "PICK" } else { "PASS" }.into(),
+                    rank: pick.then_some(1),
+                    reason: if pick {
+                        "Steady climb on rising volume."
+                    } else {
+                        "Its range is too tight for the day."
+                    }
+                    .into(),
+                    decided_utc: chrono::Utc::now() - chrono::Duration::days(1),
+                });
+                s
+            })
+            .collect();
+        for s in &judged {
+            let pick = s.suggestion.stock.symbol == "NVDA";
+            let (open, close) = if pick { ("100", "102") } else { ("50", "49.5") };
+            m.daily_moves.push((
+                s.suggestion.stock.instrument_id,
+                earlier,
+                open.parse().unwrap(),
+                close.parse().unwrap(),
+            ));
+        }
+        m.suggestions.extend(judged);
     }
     // What the scanner test changes, as seeded, so 18760 can put it back between browsers (check.ps1 runs Chrome,
     // then Edge, against this one server).

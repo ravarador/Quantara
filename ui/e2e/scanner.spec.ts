@@ -1,6 +1,7 @@
 // The scanner screen in a real browser (Stage 5, B52; UNI-4): the morning's list waits for you, an approved suggestion
 // becomes an approval on the stocks page with its audit row, a rejected one is never watched, and the page draws
-// under the Content-Security-Policy with no console error.
+// under the Content-Security-Policy with no console error. Claude's picks (V004) are switched on and off in Virtual,
+// and the picks report sets the stock it picked beside the one it passed on.
 import { expect, test } from '@playwright/test'
 import { call, DASH, signIn, watchForErrors } from './helpers'
 
@@ -48,6 +49,37 @@ test('the morning’s list waits for your approval, and only what you approve is
   // The approval shows on the stocks page.
   await page.goto(`${DASH}/virtual/stocks`)
   await expect(page.getByTestId('approval').filter({ hasText: 'NVDA' })).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+test('Claude’s picks are switched on in Virtual, and the report sets its picks beside the stocks passed on', async ({ page }) => {
+  await signIn(page)
+  const errors = watchForErrors(page)
+  await page.goto(`${DASH}/virtual/scanner`)
+  // The day before, Claude picked NVDA (+2%) and passed on SHOP (−1%).
+  await expect(page.getByRole('heading', { name: 'How Claude’s picks did' })).toBeVisible()
+  const sides = page.getByTestId('picks-side')
+  await expect(sides.nth(0)).toContainText('+2.00%')
+  await expect(sides.nth(1)).toContainText('−1.00%')
+  await expect(page.getByTestId('picks-edge')).toHaveText(
+    'So far the picks did 3.00 percentage points better on average than the stocks passed on.',
+  )
+  await page.getByText('Day by day').click()
+  await expect(page.getByTestId('picks-day')).toContainText('NVDA +2.00%')
+
+  // On in Virtual with no PIN, and off again, each saved and audited.
+  const form = page.getByRole('form', { name: 'Claude’s picks' })
+  const box = form.getByLabel(/Let Claude approve its picks in Virtual/)
+  await expect(box).not.toBeChecked()
+  await box.check()
+  await expect(form.getByLabel('Your PIN')).toHaveCount(0)
+  await form.getByRole('button', { name: 'Save' }).click()
+  await expect(page.getByText('Saved. Claude picks Virtual’s stocks from the next list that waits.')).toBeVisible()
+  expect((await call(page, 'GET', '/api/v1/env/virtual/scanner/settings')).body.aiPicks).toBe(true)
+  await box.uncheck()
+  await form.getByRole('button', { name: 'Save' }).click()
+  await expect(page.getByText('Saved. Every suggestion in Virtual waits for you.')).toBeVisible()
+  expect((await call(page, 'GET', '/api/v1/env/virtual/scanner/settings')).body.aiPicks).toBe(false)
   expect(errors).toEqual([])
 })
 

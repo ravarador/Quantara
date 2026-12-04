@@ -96,6 +96,20 @@ impl<E: DayEnv> Reads for SqlPaperStore<E> {
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send {
         Reads::limits(&self.reads, account)
     }
+    fn candidates(
+        &self,
+        bot: u128,
+        day: NaiveDate,
+    ) -> impl Future<Output = Result<crate::picks::PickList, String>> + Send {
+        Reads::candidates(&self.reads, bot, day)
+    }
+    fn apply_verdict(
+        &self,
+        bot: u128,
+        v: &engine::picks::Verdict,
+    ) -> impl Future<Output = Result<store::scanner::AiApplied, String>> + Send {
+        Reads::apply_verdict(&self.reads, bot, v)
+    }
     fn sim_model(&self) -> impl Future<Output = Result<sim::model::Model, String>> + Send {
         Reads::sim_model(&self.reads)
     }

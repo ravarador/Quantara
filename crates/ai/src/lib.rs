@@ -24,15 +24,18 @@ pub enum Purpose {
     Event,
     HoldExit,
     DailyReview,
+    /// 8:45: Claude picks the day's stocks from the scanner's list, where the environment's Settings turn it on.
+    Picks,
 }
 
 impl Purpose {
-    pub const ALL: [Purpose; 5] = [
+    pub const ALL: [Purpose; 6] = [
         Purpose::Morning,
         Purpose::Hourly,
         Purpose::Event,
         Purpose::HoldExit,
         Purpose::DailyReview,
+        Purpose::Picks,
     ];
 
     /// The text `CK_AiCall_Purpose` takes.
@@ -43,6 +46,7 @@ impl Purpose {
             Purpose::Event => "EVENT",
             Purpose::HoldExit => "HOLD_EXIT",
             Purpose::DailyReview => "DAILY_REVIEW",
+            Purpose::Picks => "PICKS",
         }
     }
 }

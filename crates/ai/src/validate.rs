@@ -561,6 +561,109 @@ pub fn validate_review(text: &str, cat: &Catalogue) -> Result<Review, Rejection>
     }
 }
 
+/// A checked picks answer: the picks in the order given (most wanted first), and the candidates passed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picks {
+    pub summary: String,
+    /// Symbol and explanation, most wanted first.
+    pub picked: Vec<(String, String)>,
+    /// Symbol and explanation.
+    pub passed: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPicks {
+    summary: String,
+    picks: Vec<RawPick>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPick {
+    symbol: String,
+    verdict: String,
+    explanation: String,
+}
+
+/// Parses and checks the picks answer: only today's candidates, each exactly once, PICK or PASS, at most
+/// `max_picks` picks, and an explanation for each. Any problem rejects the whole answer.
+pub fn validate_picks(
+    text: &str,
+    candidates: &[String],
+    max_picks: usize,
+) -> Result<Picks, Rejection> {
+    let raw: RawPicks = serde_json::from_str(text).map_err(|e| Rejection::Schema(e.to_string()))?;
+    let known: BTreeSet<String> = normalise_symbols(candidates).into_iter().collect();
+    let mut c = Checks { found: Vec::new() };
+    let mut seen = BTreeSet::new();
+    let (mut picked, mut passed) = (Vec::new(), Vec::new());
+    for (i, p) in raw.picks.iter().enumerate() {
+        let at = format!("picks[{i}]");
+        let symbol = p.symbol.trim().to_ascii_uppercase();
+        let explanation = c.explanation(&p.explanation, &at);
+        if !known.contains(&symbol) {
+            c.add(
+                &at,
+                "P01_UNKNOWN_SYMBOL",
+                format!("{symbol} is not one of today's candidates"),
+            );
+            continue;
+        }
+        if !seen.insert(symbol.clone()) {
+            c.add(
+                &at,
+                "P02_DUPLICATE_SYMBOL",
+                format!("{symbol} is listed more than once"),
+            );
+            continue;
+        }
+        match p.verdict.trim().to_ascii_uppercase().as_str() {
+            "PICK" => picked.push((symbol, explanation)),
+            "PASS" => passed.push((symbol, explanation)),
+            other => c.add(
+                &at,
+                "P03_UNKNOWN_VERDICT",
+                format!("{other} is not PICK or PASS"),
+            ),
+        }
+    }
+    let missing: Vec<&String> = known.iter().filter(|s| !seen.contains(*s)).collect();
+    if !missing.is_empty() {
+        c.add(
+            "picks",
+            "P04_MISSING_CANDIDATE",
+            format!(
+                "every candidate needs a verdict; missing: {}",
+                missing
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    if picked.len() > max_picks {
+        c.add(
+            "picks",
+            "P05_TOO_MANY_PICKS",
+            format!(
+                "{} picks, but at most {max_picks} are allowed today",
+                picked.len()
+            ),
+        );
+    }
+    if c.found.is_empty() {
+        Ok(Picks {
+            summary: clip(&raw.summary, MAX_SUMMARY_CHARS),
+            picked,
+            passed,
+        })
+    } else {
+        Err(Rejection::Envelope(c.found))
+    }
+}
+
 /// The message for the one corrective retry: what failed, in plain words.
 pub fn corrective_message(violations: &[Violation]) -> String {
     let mut s = String::from(
@@ -589,6 +692,70 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    const PICKS_OK: &str = r#"{
+      "summary": "Mixed open; favour liquid leaders in an uptrend.",
+      "picks": [
+        {"symbol": "nvda", "verdict": "PICK", "explanation": "above both averages, 1.3% from the 20-day high"},
+        {"symbol": "AAPL", "verdict": "PICK", "explanation": "RSI(14) 55, steady trend, tight spread"},
+        {"symbol": "XYZ", "verdict": "PASS", "explanation": "earnings in 1 day"}
+      ]
+    }"#;
+
+    #[test]
+    fn picks_keep_the_order_and_split_the_verdicts() {
+        let p = validate_picks(PICKS_OK, &syms(&["AAPL", "NVDA", "xyz"]), 2).expect("valid");
+        assert_eq!(
+            p.picked.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+            ["NVDA", "AAPL"]
+        );
+        assert_eq!(p.passed.len(), 1);
+        assert_eq!(p.passed[0].0, "XYZ");
+        assert!(p.summary.starts_with("Mixed open"));
+    }
+
+    #[test]
+    fn picks_refuse_each_broken_rule() {
+        // One pick too many.
+        assert_eq!(
+            rules(validate_picks(PICKS_OK, &syms(&["AAPL", "NVDA", "XYZ"]), 1)),
+            ["P05_TOO_MANY_PICKS"]
+        );
+        // A candidate left out, and one that isn't a candidate.
+        assert_eq!(
+            rules(validate_picks(
+                PICKS_OK,
+                &syms(&["AAPL", "NVDA", "MSFT"]),
+                5
+            )),
+            ["P01_UNKNOWN_SYMBOL", "P04_MISSING_CANDIDATE"]
+        );
+        let twice = r#"{"summary": "s", "picks": [
+            {"symbol": "AAPL", "verdict": "PICK", "explanation": "a"},
+            {"symbol": "AAPL", "verdict": "PASS", "explanation": "b"},
+            {"symbol": "NVDA", "verdict": "MAYBE", "explanation": ""}]}"#;
+        assert_eq!(
+            rules(validate_picks(twice, &syms(&["AAPL", "NVDA"]), 5)),
+            [
+                "P02_DUPLICATE_SYMBOL",
+                "C02_EMPTY_EXPLANATION",
+                "P03_UNKNOWN_VERDICT"
+            ]
+        );
+        // Not the right shape at all.
+        assert!(matches!(
+            validate_picks(r#"{"summary": "s"}"#, &syms(&["AAPL"]), 5),
+            Err(Rejection::Schema(_))
+        ));
+        assert!(matches!(
+            validate_picks(
+                r#"{"summary": "s", "picks": [], "extra": 1}"#,
+                &syms(&["AAPL"]),
+                5
+            ),
+            Err(Rejection::Schema(_))
+        ));
     }
 
     const MORNING_OK: &str = r#"{

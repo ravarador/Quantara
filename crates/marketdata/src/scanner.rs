@@ -11,8 +11,9 @@
 //! 5. The best, at most [`Settings::max_suggestions`] (45 by default, UNI-5's cap), are written for each bot as
 //!    PENDING, each with its reason and the numbers behind it.
 //!
-//! Nothing here approves anything: a suggestion is only a suggestion until you approve it, and an unapproved stock
-//! is never traded (risk R03, Doc 7). [`plan`] and [`metrics`] are pure; [`run`] does the I/O through the
+//! Nothing here approves anything: a suggestion is only a suggestion until you approve it, or, where the
+//! environment's [`Settings::ai_picks`] is on, until Claude picks it at 8:45 (the engine's picks call). An
+//! unapproved stock is never traded (risk R03, Doc 7). [`plan`] and [`metrics`] are pure; [`run`] does the I/O through the
 //! [`ScanStore`], [`ports::ScannerSource`] and [`ports::DailyHistory`] it is given.
 
 use calendar::Calendar;
@@ -61,7 +62,15 @@ pub struct Settings {
     /// it anyway (Doc 6: earn_days 0 to 2).
     pub skip_earnings_within_days: u32,
     pub max_suggestions: u32,
+    /// Claude picks the day's stocks from the suggestions itself and they are approved for the day without you
+    /// (V004). Off unless you turn it on for the environment.
+    pub ai_picks: bool,
+    /// The most stocks Claude may pick a day.
+    pub ai_max_picks: u32,
 }
+
+/// The most stocks Claude picks a day unless Settings say otherwise.
+pub const DEFAULT_AI_MAX_PICKS: u32 = 15;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -79,6 +88,8 @@ impl Default for Settings {
             max_atr_pct: Decimal::new(10, 0),
             skip_earnings_within_days: 2,
             max_suggestions: 45,
+            ai_picks: false,
+            ai_max_picks: DEFAULT_AI_MAX_PICKS,
         }
     }
 }
@@ -139,6 +150,9 @@ impl Settings {
         }
         if self.max_suggestions == 0 || self.max_suggestions > MAX_SUGGESTIONS {
             p.push(("maxSuggestions", format!("between 1 and {MAX_SUGGESTIONS}")));
+        }
+        if self.ai_max_picks == 0 || self.ai_max_picks > MAX_SUGGESTIONS {
+            p.push(("aiMaxPicks", format!("between 1 and {MAX_SUGGESTIONS}")));
         }
         p
     }

@@ -9,7 +9,7 @@
 //! rest of the month, so the counter errs high.
 //!
 //! Above the second alert, when more than one environment runs, only the one with the most at stake (Live, else
-//! Paper) keeps its hourly, event and review calls; the others keep the morning and hold-or-exit calls, so testing
+//! Paper) keeps its hourly, event and review calls; the others keep the picks, morning and hold-or-exit calls, so testing
 //! in Virtual can't use up the money for Live's 3:30 PM decision.
 //!
 //! Pure: the time is passed in.
@@ -280,7 +280,10 @@ impl SpendCounter {
             .max_by_key(|e| stake(*e))
             .expect("at least the caller's environment");
         // Another environment with more at stake is running exactly when `keeps` isn't the caller's.
-        let essential = matches!(call.purpose, Purpose::Morning | Purpose::HoldExit);
+        let essential = matches!(
+            call.purpose,
+            Purpose::Morning | Purpose::HoldExit | Purpose::Picks
+        );
         if !essential && call.env != keeps && committed >= self.policy.at_pct(self.policy.alerts[1])
         {
             return Err(Skip::Priority {
