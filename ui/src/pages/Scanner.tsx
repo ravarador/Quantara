@@ -1,7 +1,9 @@
 // The scanner screen (Stage 5, B52): the morning's list for your approval (UNI-4), with the day's universe against
 // its cap (UNI-5); the scanner's filters; the earnings dates the bots trade around (Doc 8, 8.11), where yours replace
 // the feed's; and splits and dividends entered by hand (Doc 9, 9.7). A suggestion is only a suggestion: nothing is
-// watched or traded until you approve it.
+// watched or traded until it is approved, by you or, where the environment's switch is on, by Claude: its picks are
+// approved for their day before the morning call, each with its reason, and the picks report sets them beside the
+// stocks it passed on.
 import { useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
@@ -11,6 +13,8 @@ import type {
   EarningsTiming,
   Env,
   NewCorporateAction,
+  PicksReport,
+  PicksSide,
   ScannerSettings,
   Scope,
   StockSearch,
@@ -21,6 +25,7 @@ import { ApiError } from '../api/client'
 import { useApi } from '../api/hooks'
 import { ProblemNote } from '../components/Problem'
 import { ENV_NAME } from '../env'
+import { pinRefusal } from '../pin'
 import { useEnv, usePageTitle } from '../page'
 import { listing } from '../stocks'
 
@@ -49,10 +54,12 @@ export function Scanner() {
     <section className="scanner">
       <h1>{ENV_NAME[env]} scanner</h1>
       <p className="quiet">
-        Each trading morning at 8:30 the scanner suggests stocks for {ENV_NAME[env]}’s bots. Nothing is watched or traded until you
-        approve it here.
+        Each trading morning at 8:30 the scanner suggests stocks for {ENV_NAME[env]}’s bots. Nothing is watched or traded until it
+        is approved here: by you, or by Claude where you switch that on below.
       </p>
       <Suggestions env={env} />
+      <ClaudePicks env={env} />
+      <Report env={env} />
       <Earnings />
       <Actions />
       <Filters env={env} />
@@ -145,6 +152,11 @@ function Row({ env, s, past }: { env: Env; s: Suggestion; past: boolean }) {
       <td>{s.botName}</td>
       <td>
         #{s.rank} · {s.reason}
+        {s.ai !== null && (
+          <p className={s.ai.verdict === 'PICK' ? 'verdict pick' : 'verdict quiet'} data-testid="verdict">
+            {verdictText(s)} {s.ai.reason}
+          </p>
+        )}
       </td>
       <td>{STATUS_LABEL[s.status] ?? s.status}</td>
       <td>
@@ -179,6 +191,194 @@ function Row({ env, s, past }: { env: Env; s: Suggestion; past: boolean }) {
         ) : null}
       </td>
     </tr>
+  )
+}
+
+/** How Claude's verdict on a suggestion reads, before its reason. */
+function verdictText(s: Suggestion): string {
+  if (s.ai === null) return ''
+  if (s.ai.verdict !== 'PICK') return 'Claude passed on it:'
+  const rank = s.ai.rank === null ? '' : `, #${s.ai.rank} of its picks`
+  return s.status === 'PENDING' ? `Claude picked it${rank}, but it wasn’t approved, so it waits for you:` : `Claude picked it${rank}:`
+}
+
+/** A move in percent with its sign, to two places. */
+function pct(v: string | null): string {
+  if (v === null) return 'not known yet'
+  const n = Number(v)
+  return `${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(n).toFixed(2)}%`
+}
+
+function ClaudePicks({ env }: { env: Env }) {
+  const api = useApi()
+  const qc = useQueryClient()
+  const current = useQuery({
+    queryKey: ['scanner-settings', env],
+    queryFn: () => api.get<ScannerSettings>(`/api/v1/env/${env}/scanner/settings`),
+  })
+  const [on, setOn] = useState<boolean | null>(null)
+  const [max, setMax] = useState<number | null>(null)
+  const [pin, setPin] = useState('')
+  const save = useMutation({
+    mutationFn: (s: ScannerSettings) => api.put<ScannerSettings>(`/api/v1/env/${env}/scanner/settings`, s),
+    onSuccess: (s) => {
+      qc.setQueryData(['scanner-settings', env], s)
+      setOn(null)
+      setMax(null)
+      setPin('')
+    },
+    onError: (e) => {
+      if (pinRefusal(e)?.clear) setPin('')
+    },
+  })
+  if (current.isPending || current.isError) return null
+  const aiPicks = on ?? current.data.aiPicks
+  const aiMaxPicks = max ?? current.data.aiMaxPicks
+  const changed = aiPicks !== current.data.aiPicks || aiMaxPicks !== current.data.aiMaxPicks
+  const needsPin = env !== 'virtual' && aiPicks && !current.data.aiPicks
+  const refusal = save.isError ? pinRefusal(save.error) : null
+  return (
+    <>
+      <h2>Claude’s picks</h2>
+      <p className="quiet">
+        With this on, at 8:45 Claude reads the morning’s list with each stock’s recent prices, picks the ones it judges best for the
+        day and gives a reason for every stock. Its picks are approved for that day only, to monitor and trade in {ENV_NAME[env]},
+        before the 9:00 call. The ones it passes on still wait for you. Standing approvals stay yours.
+      </p>
+      <form
+        className="inline"
+        aria-label="Claude’s picks"
+        onSubmit={(e) => {
+          e.preventDefault()
+          save.mutate({ ...current.data, aiPicks, aiMaxPicks, ...(needsPin ? { pin } : {}) })
+        }}
+      >
+        <label>
+          <input type="checkbox" checked={aiPicks} onChange={(e) => setOn(e.target.checked)} /> Let Claude approve its picks in{' '}
+          {ENV_NAME[env]}
+        </label>
+        <label>
+          Most picks a day
+          <input
+            type="number"
+            min={1}
+            value={aiMaxPicks}
+            onChange={(e) => setMax(Number(e.target.value))}
+            aria-invalid={refusedFields(save.error).includes('aiMaxPicks')}
+          />
+        </label>
+        {needsPin && (
+          <label className="pin">
+            Your PIN
+            <input type="password" inputMode="numeric" autoComplete="off" value={pin} onChange={(e) => setPin(e.target.value)} />
+          </label>
+        )}
+        <button type="submit" disabled={save.isPending || !changed || (needsPin && pin === '')}>
+          Save
+        </button>
+      </form>
+      {env === 'live' && aiPicks && <p className="warn">In Live, a stock Claude picks is traded with real money.</p>}
+      {save.isError &&
+        (refusal !== null ? (
+          <p className="problem" role="alert">
+            {refusal.text}
+          </p>
+        ) : (
+          <ProblemNote error={save.error} />
+        ))}
+      {save.isSuccess && !changed && (
+        <p className="done" role="status">
+          {current.data.aiPicks
+            ? `Saved. Claude picks ${ENV_NAME[env]}’s stocks from the next list that waits.`
+            : `Saved. Every suggestion in ${ENV_NAME[env]} waits for you.`}
+        </p>
+      )}
+    </>
+  )
+}
+
+function SideRow({ name, side }: { name: string; side: PicksSide }) {
+  return (
+    <tr data-testid="picks-side">
+      <th scope="row">{name}</th>
+      <td>{side.count}</td>
+      <td>{side.measured}</td>
+      <td>{side.measured === 0 ? '' : `${side.up} of ${side.measured}`}</td>
+      <td>{side.measured === 0 ? 'not known yet' : pct(side.avgMovePct)}</td>
+    </tr>
+  )
+}
+
+function Report({ env }: { env: Env }) {
+  const api = useApi()
+  const report = useQuery({
+    queryKey: ['picks-report', env],
+    queryFn: () => api.get<PicksReport>(`/api/v1/env/${env}/scanner/picks-report`),
+  })
+  if (report.isPending) return null
+  if (report.isError) return <ProblemNote error={report.error} />
+  const r = report.data
+  if (r.picked.count + r.passed.count === 0) return null
+  const edge = r.edgePct === null ? null : Number(r.edgePct)
+  return (
+    <>
+      <h2>How Claude’s picks did</h2>
+      <p className="quiet">
+        From {r.from} to {r.to}: each stock’s move from the open to the close of the day Claude judged it. It measures the choice of
+        stocks, not the trades. A day’s moves come in the next trading morning.
+      </p>
+      <table className="grid">
+        <thead>
+          <tr>
+            <th scope="col">
+              <span className="visually-hidden">Side</span>
+            </th>
+            <th scope="col">Stocks</th>
+            <th scope="col">Measured</th>
+            <th scope="col">Closed up</th>
+            <th scope="col">Average move</th>
+          </tr>
+        </thead>
+        <tbody>
+          <SideRow name="Claude’s picks" side={r.picked} />
+          <SideRow name="Passed on" side={r.passed} />
+        </tbody>
+      </table>
+      {edge !== null && (
+        <p data-testid="picks-edge">
+          {edge === 0
+            ? 'So far the picks and the stocks passed on moved the same on average.'
+            : `So far the picks did ${Math.abs(edge).toFixed(2)} percentage points ${edge > 0 ? 'better' : 'worse'} on average than the stocks passed on.`}
+        </p>
+      )}
+      <details>
+        <summary>Day by day</summary>
+        <table className="grid">
+          <thead>
+            <tr>
+              <th scope="col">Day</th>
+              <th scope="col">Claude’s picks</th>
+              <th scope="col">Passed on</th>
+            </tr>
+          </thead>
+          <tbody>
+            {r.days.map((d) => (
+              <tr key={d.date} data-testid="picks-day">
+                <th scope="row">{d.date}</th>
+                {(['PICK', 'PASS'] as const).map((v) => (
+                  <td key={v}>
+                    {d.stocks
+                      .filter((x) => x.verdict === v)
+                      .map((x) => `${x.symbol} ${pct(x.movePct)}${v === 'PICK' && x.status === 'PENDING' ? ' (not approved)' : ''}`)
+                      .join(', ')}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </>
   )
 }
 
@@ -464,7 +664,8 @@ function Filters({ env }: { env: Env }) {
         aria-label="Scanner filters"
         onSubmit={(e) => {
           e.preventDefault()
-          save.mutate(s)
+          // Claude's picks have their own form: a filter edit begun before that switch changed mustn't put it back.
+          save.mutate({ ...s, aiPicks: current.data.aiPicks, aiMaxPicks: current.data.aiMaxPicks })
         }}
       >
         <label>

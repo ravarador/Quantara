@@ -14,6 +14,7 @@ use crate::bot::{Bot, Command, State, Trigger};
 use crate::cashplan;
 use crate::desk::{Context, Desk, Held, Note};
 use crate::monitor::{Monitor, check_name, why_text};
+use crate::picks::{self, Candidates, Picked, Verdict};
 use crate::prompt;
 use crate::reconciler::{Books, Facts, Outcome, Reconciler, Round, Timetable, Why};
 use crate::runner;
@@ -29,7 +30,9 @@ use ai::client::Exchange;
 use ai::cost::{Ttl, prices_for, unknown_model_prices, worst_case};
 use ai::json::Json;
 use ai::request::{CallSettings, body_with, request_hash, system_prompt};
-use ai::validate::{Decision, Rejection, Review, corrective_message, validate, validate_review};
+use ai::validate::{
+    Decision, Rejection, Review, corrective_message, validate, validate_picks, validate_review,
+};
 use ai::{Purpose as AiPurpose, schema};
 use broker_ibkr::fx::FxOrder;
 use calendar::earnings::Release;
@@ -216,6 +219,8 @@ struct Today {
     /// The morning call has run, and the hold-or-exit decision hasn't: an approval now makes an event call.
     morning_done: bool,
     hold_exit_done: bool,
+    /// The approvals time has come: Claude's picks may be asked for, once (V004).
+    picks_open: bool,
 }
 
 pub struct Engine<A: Advisor, V: Venue = SimVenue> {
@@ -249,6 +254,12 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     snapshots: Vec<Snapshot>,
     reports: Vec<DayReport>,
     calls: Vec<CallRecord>,
+    /// The scanner's suggestions Claude may judge and the Settings for it, as the service last read them (V004).
+    candidates: Candidates,
+    /// The day the picks call was last tried: one try a day, whatever came of it.
+    picks_tried: Option<NaiveDate>,
+    /// Each checked picks answer, for the service to keep and apply.
+    picked: Vec<Picked>,
     alerts: Vec<String>,
     journal: Vec<Note>,
     next_decision: u128,
@@ -574,6 +585,9 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             snapshots: Vec::new(),
             reports: Vec::new(),
             calls: Vec::new(),
+            candidates: Candidates::default(),
+            picks_tried: None,
+            picked: Vec::new(),
             alerts: Vec::new(),
             journal: Vec::new(),
             next_decision: 0,
@@ -664,6 +678,16 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
 
     pub fn calls(&self) -> &[CallRecord] {
         &self.calls
+    }
+
+    /// Each checked picks answer so far, oldest first: the service keeps the verdicts and approves the picks.
+    pub fn picked(&self) -> &[Picked] {
+        &self.picked
+    }
+
+    /// The day's suggestions Claude may judge, and whether the environment's Settings let it (V004).
+    pub fn set_candidates(&mut self, c: Candidates) {
+        self.candidates = c;
     }
 
     pub fn alerts(&self) -> &[String] {
@@ -1525,6 +1549,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             }
             self.health().await;
         }
+        self.pick().await;
         self.event_call().await;
         self.limits_check();
         self.entries_audit();
@@ -1594,13 +1619,25 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             marks: BTreeMap::new(),
             morning_done: false,
             hold_exit_done: false,
+            picks_open: false,
         });
     }
 
     async fn run(&mut self, event: DayEvent, at: DateTime<Utc>) {
         match event {
-            DayEvent::Scanner | DayEvent::Approvals => {}
+            DayEvent::Scanner => {}
+            DayEvent::Approvals => {
+                if let Some(t) = self.today.as_mut() {
+                    t.picks_open = true;
+                }
+                self.pick().await;
+            }
             DayEvent::Morning => {
+                // A list that came late is judged first, so its picks wait only for the database.
+                if let Some(t) = self.today.as_mut() {
+                    t.picks_open = true;
+                }
+                self.pick().await;
                 self.morning().await;
                 if let Some(t) = self.today.as_mut() {
                     t.morning_done = true;
@@ -1739,6 +1776,143 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         }
         self.last_session = Some(date);
         self.after_desk();
+    }
+
+    /// Claude's picks from the scanner's list (V004): once a day, from the approvals time until the hold-or-exit
+    /// decision, when the environment's Settings turn it on and suggestions still wait. The verdicts go to the
+    /// service, which keeps them and approves the picks; nothing is approved here.
+    async fn pick(&mut self) {
+        let Some(t) = self.today.as_ref() else {
+            return;
+        };
+        let day = t.session.date;
+        let c = &self.candidates;
+        if !t.picks_open
+            || t.hold_exit_done
+            || !c.enabled
+            || c.judged
+            || c.day != Some(day)
+            || c.list.is_empty()
+            || self.picks_tried == Some(day)
+        {
+            return;
+        }
+        self.picks_tried = Some(day);
+        let list = self.candidates.list.clone();
+        let max = self.candidates.max_picks.max(1) as usize;
+        let symbols: Vec<String> = list.iter().map(|c| c.symbol.as_str().to_string()).collect();
+        let held: Vec<String> = self
+            .desk
+            .held()
+            .keys()
+            .map(|s| s.as_str().to_string())
+            .collect();
+        let approved = sym_strings(&self.approved());
+        let limits = self.desk.limits_in_force();
+        let stocks: Vec<prompt::StockFacts> = list
+            .iter()
+            .map(|c| prompt::StockFacts {
+                symbol: c.symbol.as_str(),
+                daily: &c.daily,
+                today: &[],
+                volumes: &[],
+                quote: self.desk.last_quote(&c.symbol),
+                earn_days: self.earn_days(&c.symbol),
+                current: ai::catalogue::NO_TRADE.to_string(),
+            })
+            .collect();
+        let mut user = prompt::user_message(&prompt::Facts {
+            purpose: AiPurpose::Picks.db_name(),
+            now: self.now,
+            environment: V::ENV.as_str(),
+            max_positions: limits.max_open_positions,
+            entries_left_today: limits
+                .max_trades_per_day
+                .saturating_sub(self.desk.entries_today()),
+            max_overnight_exposure_pct: limits.max_overnight_exposure_pct,
+            stocks,
+            positions: Vec::new(),
+            closed: self.closed_for_prompt(),
+        });
+        user.push_str(&picks::task(&list, &approved, &held, max as u32));
+        let schema = schema::picks_schema(&symbols);
+        let trigger = format!("Claude's picks: {} candidates, at most {max}", list.len());
+        let mut fix = None;
+        let mut answer = None;
+        for attempt in 1..=2u8 {
+            if attempt == 2 && fix.is_none() {
+                break;
+            }
+            let Some(text) = self
+                .ask_with(
+                    AiPurpose::Picks,
+                    user.clone(),
+                    &schema,
+                    fix.take(),
+                    attempt,
+                    trigger.clone(),
+                )
+                .await
+            else {
+                break;
+            };
+            match validate_picks(&text, &symbols, max) {
+                Ok(p) => {
+                    answer = Some(p);
+                    break;
+                }
+                Err(r) => {
+                    self.outcome(attempt, r.outcome());
+                    fix = Some(correction(&r));
+                }
+            }
+        }
+        let Some(p) = answer else {
+            self.alerts.push(format!(
+                "ai: Claude's picks weren't made today, so the scanner's {} suggestions wait for your approval",
+                list.len()
+            ));
+            return;
+        };
+        let find = |symbol: &str| list.iter().find(|c| c.symbol.as_str() == symbol);
+        let mut verdicts = Vec::new();
+        for (i, (symbol, reason)) in p.picked.iter().enumerate() {
+            if let Some(c) = find(symbol) {
+                verdicts.push(Verdict {
+                    suggestion_id: c.suggestion_id,
+                    symbol: c.symbol.clone(),
+                    pick: true,
+                    rank: Some(i as i32 + 1),
+                    reason: reason.clone(),
+                });
+            }
+        }
+        for (symbol, reason) in &p.passed {
+            if let Some(c) = find(symbol) {
+                verdicts.push(Verdict {
+                    suggestion_id: c.suggestion_id,
+                    symbol: c.symbol.clone(),
+                    pick: false,
+                    rank: None,
+                    reason: reason.clone(),
+                });
+            }
+        }
+        let e = Event::new(Actor::Ai, "PICKS")
+            .env(Self::HENV)
+            .details(&json!({
+                "session": day.to_string(),
+                "candidates": list.len(),
+                "maxPicks": max,
+                "picked": p.picked.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+                "summary": p.summary,
+            }));
+        self.record(e);
+        self.picked.push(Picked {
+            day,
+            summary: p.summary,
+            verdicts,
+        });
     }
 
     async fn morning(&mut self) {
@@ -2234,6 +2408,31 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         }
     }
 
+    /// The closed trades, for a message's results block.
+    fn closed_for_prompt(&self) -> Vec<prompt::ClosedTrade> {
+        self.desk
+            .ledger()
+            .trades()
+            .iter()
+            .filter_map(|t| {
+                let c = t.closed.as_ref()?;
+                let code = t.context.strategy.as_deref()?;
+                Some(prompt::ClosedTrade {
+                    // The ledger keeps the code; the catalogue has one version of each so far.
+                    strategy: self
+                        .catalogue
+                        .specs()
+                        .iter()
+                        .find(|s| s.code == code)
+                        .map_or_else(|| code.to_string(), |s| s.model_code.clone()),
+                    closed_at: c.at,
+                    net_usd: c.net_usd,
+                    cost_usd: t.bought_usd,
+                })
+            })
+            .collect()
+    }
+
     fn user_message(&self, purpose: AiPurpose, universe: &[String], held: &[String]) -> String {
         let held_map = self.desk.held();
         let model_code = |code: &str, version: u32| {
@@ -2299,28 +2498,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 })
             })
             .collect();
-        let closed: Vec<prompt::ClosedTrade> = self
-            .desk
-            .ledger()
-            .trades()
-            .iter()
-            .filter_map(|t| {
-                let c = t.closed.as_ref()?;
-                let code = t.context.strategy.as_deref()?;
-                Some(prompt::ClosedTrade {
-                    // The ledger keeps the code; the catalogue has one version of each so far.
-                    strategy: self
-                        .catalogue
-                        .specs()
-                        .iter()
-                        .find(|s| s.code == code)
-                        .map_or_else(|| code.to_string(), |s| s.model_code.clone()),
-                    closed_at: c.at,
-                    net_usd: c.net_usd,
-                    cost_usd: t.bought_usd,
-                })
-            })
-            .collect();
+        let closed = self.closed_for_prompt();
         let limits = self.desk.limits_in_force();
         prompt::user_message(&prompt::Facts {
             purpose: purpose.db_name(),

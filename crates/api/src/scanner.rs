@@ -10,12 +10,13 @@ use crate::backend::{
     ActionRecorded, ActionWrite, Backend, Decided, Decision, EarningsChange, IdKind,
 };
 use crate::problem::ApiError;
-use crate::routes::{Authed, Body, date_of, env_of, id_of, missing};
+use crate::routes::{Authed, Body, date_of, env_of, id_of, missing, require_pin};
 use crate::server::Api;
 use crate::stocks::{entry_of, needs_monitor, params, refused, universe_full};
 use crate::types::{
     ActionKind, CorporateAction, EarningsDate, EarningsList, Env, NewCorporateAction, NewEarnings,
-    ScannerSettings, Scope, SuggestionApproval, SuggestionsView, UniverseEntry,
+    PickOutcome, PicksDay, PicksReport, PicksSide, ScannerSettings, Scope, SuggestionApproval,
+    SuggestionsView, UniverseEntry,
 };
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
@@ -62,6 +63,108 @@ pub async fn suggestions<B: Backend>(
         suggestions: s.suggestions,
         universe_count: s.universe_count,
         universe_cap: s.universe_cap,
+    }))
+}
+
+/// The most days the picks report covers, and the days it covers unless asked.
+pub const REPORT_MAX_DAYS: u32 = 90;
+pub const REPORT_DAYS: u32 = 30;
+
+/// A stock's move from its day's open to its close, in percent to two places.
+fn move_pct(open: Option<Decimal>, close: Option<Decimal>) -> Option<Decimal> {
+    match (open, close) {
+        (Some(o), Some(c)) if o > Decimal::ZERO => {
+            Some(((c - o) / o * Decimal::ONE_HUNDRED).round_dp(2))
+        }
+        _ => None,
+    }
+}
+
+fn side(moves: &[Option<Decimal>]) -> PicksSide {
+    let measured: Vec<Decimal> = moves.iter().flatten().copied().collect();
+    let n = measured.len();
+    PicksSide {
+        count: moves.len() as u32,
+        measured: n as u32,
+        up: measured.iter().filter(|m| **m > Decimal::ZERO).count() as u32,
+        avg_move_pct: (n > 0)
+            .then(|| (measured.iter().copied().sum::<Decimal>() / Decimal::from(n)).round_dp(2)),
+    }
+}
+
+/// `GET /api/v1/env/{env}/scanner/picks-report?days=`: Claude's picks beside what it passed on, over the last
+/// `days` New York days (30 unless asked, at most 90).
+pub async fn picks_report<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    Path(env): Path<String>,
+    q: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<Json<PicksReport>, ApiError> {
+    let env = env_of(&env)?;
+    let q = params(q)?;
+    let days = match crate::routes::given(q.get("days")) {
+        None => REPORT_DAYS,
+        Some(t) => match t.parse::<u32>() {
+            Ok(n) if (1..=REPORT_MAX_DAYS).contains(&n) => n,
+            _ => {
+                return Err(crate::routes::bad_query(
+                    "days",
+                    format!("days must be a whole number from 1 to {REPORT_MAX_DAYS}, not {t:?}"),
+                ));
+            }
+        },
+    };
+    let snap = st.backend.pick_outcomes(env, days).await?;
+    let mut days_out: Vec<PicksDay> = Vec::new();
+    let (mut all_picked, mut all_passed) = (Vec::new(), Vec::new());
+    for o in &snap.rows {
+        let m = move_pct(o.open, o.close);
+        if o.pick {
+            all_picked.push(m);
+        } else {
+            all_passed.push(m);
+        }
+        if days_out.last().map(|d| d.date) != Some(o.trading_date) {
+            days_out.push(PicksDay {
+                date: o.trading_date,
+                picked: side(&[]),
+                passed: side(&[]),
+                stocks: Vec::new(),
+            });
+        }
+        let day = days_out.last_mut().expect("just pushed");
+        day.stocks.push(PickOutcome {
+            symbol: o.symbol.clone(),
+            verdict: if o.pick { "PICK" } else { "PASS" }.into(),
+            rank: o.rank,
+            status: o.status.clone(),
+            move_pct: m,
+        });
+    }
+    for d in &mut days_out {
+        let of = |pick: bool| -> Vec<Option<Decimal>> {
+            d.stocks
+                .iter()
+                .filter(|s| (s.verdict == "PICK") == pick)
+                .map(|s| s.move_pct)
+                .collect()
+        };
+        (d.picked, d.passed) = (side(&of(true)), side(&of(false)));
+    }
+    days_out.reverse();
+    let (picked, passed) = (side(&all_picked), side(&all_passed));
+    let edge_pct = picked
+        .avg_move_pct
+        .zip(passed.avg_move_pct)
+        .map(|(a, b)| a - b);
+    Ok(Json(PicksReport {
+        env,
+        from: snap.from,
+        to: snap.to,
+        picked,
+        passed,
+        edge_pct,
+        days: days_out,
     }))
 }
 
@@ -154,6 +257,9 @@ fn settings_view(s: &Settings, cap: i32) -> ScannerSettings {
         skip_earnings_within_days: s.skip_earnings_within_days,
         max_suggestions: s.max_suggestions,
         universe_cap: cap,
+        ai_picks: s.ai_picks,
+        ai_max_picks: s.ai_max_picks,
+        pin: None,
     }
 }
 
@@ -208,6 +314,8 @@ pub async fn save_settings<B: Backend>(
         max_atr_pct: req.max_atr_pct.normalize(),
         skip_earnings_within_days: req.skip_earnings_within_days,
         max_suggestions: req.max_suggestions,
+        ai_picks: req.ai_picks,
+        ai_max_picks: req.ai_max_picks,
     };
     let mut problems: Vec<(String, String)> = new
         .problems()
@@ -224,6 +332,11 @@ pub async fn save_settings<B: Backend>(
         return Err(refused(problems));
     }
     let (was, was_cap) = current(&st, env).await?;
+    // Letting Claude approve stocks where a broker account trades loosens a rule, so it takes your PIN, as raising a
+    // limit does. Turning it off, or anything in Virtual, doesn't.
+    if new.ai_picks && !was.ai_picks && env != Env::Virtual {
+        require_pin(&st, &a, req.pin.clone()).await?;
+    }
     if was != new {
         let json = serde_json::to_string(&new).map_err(|e| ApiError::internal(e.to_string()))?;
         st.backend

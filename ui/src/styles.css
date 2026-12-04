@@ -1036,3 +1036,12 @@ button.link {
 .backtest-params label span {
   font-size: 0.75rem;
 }
+
+/* Claude's verdict on a suggestion, under the scanner's own reason. */
+.verdict {
+  margin: 0.25rem 0 0;
+}
+
+.verdict.pick {
+  font-weight: 600;
+}

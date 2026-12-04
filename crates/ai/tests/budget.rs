@@ -277,7 +277,7 @@ fn past_80_percent_virtual_gives_way() {
             "{purpose:?}"
         );
     }
-    for purpose in [Purpose::Morning, Purpose::HoldExit] {
+    for purpose in [Purpose::Morning, Purpose::HoldExit, Purpose::Picks] {
         let p = c
             .permit(call(Env::Virtual, purpose, "0.1"), &both, now)
             .unwrap();
@@ -362,9 +362,15 @@ fn every_purpose_is_one_the_database_takes() {
         "/../../db/V001__baseline.sql"
     ))
     .unwrap();
-    let line = sql
+    // V004 replaced the baseline's list of purposes.
+    let v004 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../db/V004__ai_picks.sql"
+    ))
+    .unwrap();
+    let line = v004
         .lines()
-        .find(|l| l.contains("CK_AiCall_Purpose"))
+        .find(|l| l.contains("ADD CONSTRAINT CK_AiCall_Purpose"))
         .unwrap();
     for p in Purpose::ALL {
         assert!(

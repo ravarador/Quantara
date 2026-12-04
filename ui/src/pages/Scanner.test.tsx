@@ -1,6 +1,7 @@
 // The scanner screen (B52): the morning's list waits for your approval, for its day or standing, with Monitor and Trade;
 // a refusal for the universe cap shows; earnings dates are entered and withdrawn, with a warning when the feed failed;
-// splits and dividends are entered by hand; and the filters save.
+// splits and dividends are entered by hand; the filters save; Claude's picks are switched on (with the PIN outside
+// Virtual), each verdict shows with its reason, and the picks report sets the picks beside the stocks passed on.
 import { beforeEach, expect, test } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
@@ -10,6 +11,7 @@ import type {
   EarningsList,
   NewCorporateAction,
   NewEarnings,
+  PicksReport,
   ScannerSettings,
   StockSearch,
   Suggestion,
@@ -38,6 +40,7 @@ function suggestion(id: number, stock: typeof AAPL, rank: number, status = 'PEND
     status,
     decidedUtc: null,
     createdUtc: '2026-12-01T13:30:00Z',
+    ai: null,
   }
 }
 
@@ -50,6 +53,17 @@ const state = {
   failed: false,
   actions: [] as CorporateAction[],
   settings: null as ScannerSettings | null,
+  report: null as PicksReport | null,
+}
+
+const NO_REPORT: PicksReport = {
+  env: 'virtual',
+  from: '2026-11-02',
+  to: TODAY,
+  picked: { count: 0, measured: 0, up: 0, avgMovePct: null },
+  passed: { count: 0, measured: 0, up: 0, avgMovePct: null },
+  edgePct: null,
+  days: [],
 }
 
 const DEFAULTS: ScannerSettings = {
@@ -63,6 +77,8 @@ const DEFAULTS: ScannerSettings = {
   skipEarningsWithinDays: 2,
   maxSuggestions: 45,
   universeCap: 45,
+  aiPicks: false,
+  aiMaxPicks: 15,
 }
 
 beforeEach(() => {
@@ -76,6 +92,7 @@ beforeEach(() => {
   state.failed = false
   state.actions = []
   state.settings = { ...DEFAULTS }
+  state.report = { ...NO_REPORT }
   server.use(
     http.get(`${BASE}/api/v1/env/:env/scanner/suggestions`, ({ params }) =>
       HttpResponse.json({
@@ -166,13 +183,19 @@ beforeEach(() => {
       return HttpResponse.json(a, { status: 201 })
     }),
     http.get(`${BASE}/api/v1/env/:env/scanner/settings`, () => HttpResponse.json(state.settings)),
-    http.put(`${BASE}/api/v1/env/:env/scanner/settings`, async ({ request }) => {
+    http.put(`${BASE}/api/v1/env/:env/scanner/settings`, async ({ params, request }) => {
       const body = (await request.json()) as ScannerSettings
-      state.calls.push(`settings ${body.minPriceUsd} ${body.universeCap}`)
+      const picks = body.aiPicks !== state.settings?.aiPicks || body.aiMaxPicks !== state.settings.aiMaxPicks
+      state.calls.push(picks ? `picks ${String(params.env)} ${body.aiPicks} ${body.aiMaxPicks} ${body.pin ?? 'no PIN'}` : `settings ${body.minPriceUsd} ${body.universeCap}`)
       if (body.universeCap > 87) return problem(422, 'VALIDATION', 'Bad request', 'The universe cap must be from 1 to 87 stocks.')
-      state.settings = body
-      return HttpResponse.json(body)
+      if (params.env !== 'virtual' && body.aiPicks && !state.settings?.aiPicks && body.pin !== '2468') {
+        return problem(403, 'PIN_INVALID', 'Forbidden', 'Wrong PIN.')
+      }
+      const { pin: _pin, ...kept } = body
+      state.settings = kept
+      return HttpResponse.json(kept)
     }),
+    http.get(`${BASE}/api/v1/env/:env/scanner/picks-report`, () => HttpResponse.json(state.report)),
   )
 })
 
@@ -314,4 +337,112 @@ test('the filters save, and a refusal is shown', async () => {
   expect(await screen.findByText('Saved. The next morning’s scan uses them.')).toBeTruthy()
   expect(state.calls.filter((c) => c.startsWith('settings'))).toEqual(['settings 10 90', 'settings 10 40'])
   expect(state.settings?.universeCap).toBe(40)
+})
+
+test('Claude’s picks are switched on in Virtual without the PIN, and a filter edit doesn’t put the switch back', async () => {
+  await open()
+  const form = await screen.findByRole('form', { name: 'Claude’s picks' })
+  const save = within(form).getByRole('button', { name: 'Save' }) as HTMLButtonElement
+  expect(save.disabled).toBe(true)
+  // A filter edit begun before the switch changes.
+  const filters = screen.getByRole('form', { name: 'Scanner filters' })
+  fireEvent.change(within(filters).getByLabelText('Lowest price (USD)'), { target: { value: '10' } })
+  fireEvent.click(within(form).getByLabelText(/Let Claude approve its picks in Virtual/))
+  fireEvent.change(within(form).getByLabelText('Most picks a day'), { target: { value: '8' } })
+  expect(within(form).queryByLabelText('Your PIN')).toBeNull()
+  fireEvent.click(save)
+  expect(await screen.findByText('Saved. Claude picks Virtual’s stocks from the next list that waits.')).toBeTruthy()
+  fireEvent.click(within(filters).getByRole('button', { name: 'Save filters' }))
+  await waitFor(() => expect(state.calls.filter((c) => /^(picks|settings)/.test(c))).toEqual(['picks virtual true 8 no PIN', 'settings 10 45']))
+  expect(state.settings).toMatchObject({ aiPicks: true, aiMaxPicks: 8, minPriceUsd: '10' })
+})
+
+test('turning Claude’s picks on in Live takes your PIN and warns that it is real money; turning them off doesn’t', async () => {
+  signedIn(true)
+  renderAt('/live/scanner')
+  const form = await screen.findByRole('form', { name: 'Claude’s picks' })
+  const save = within(form).getByRole('button', { name: 'Save' }) as HTMLButtonElement
+  fireEvent.click(within(form).getByLabelText(/Let Claude approve its picks in Live/))
+  expect(screen.getByText('In Live, a stock Claude picks is traded with real money.')).toBeTruthy()
+  expect(save.disabled).toBe(true)
+  fireEvent.change(within(form).getByLabelText('Your PIN'), { target: { value: '1111' } })
+  fireEvent.click(save)
+  expect(await screen.findByText(/Wrong PIN/)).toBeTruthy()
+  expect(state.settings?.aiPicks).toBe(false)
+  fireEvent.change(within(form).getByLabelText('Your PIN'), { target: { value: '2468' } })
+  fireEvent.click(save)
+  expect(await screen.findByText('Saved. Claude picks Live’s stocks from the next list that waits.')).toBeTruthy()
+  expect(within(form).queryByLabelText('Your PIN')).toBeNull()
+  fireEvent.click(within(form).getByLabelText(/Let Claude approve its picks in Live/))
+  expect(within(form).queryByLabelText('Your PIN')).toBeNull()
+  fireEvent.click(save)
+  expect(await screen.findByText('Saved. Every suggestion in Live waits for you.')).toBeTruthy()
+  expect(state.calls).toEqual(['picks live true 15 1111', 'picks live true 15 2468', 'picks live false 15 no PIN'])
+})
+
+test('each of Claude’s verdicts shows with its reason: a pick that was approved, one that wasn’t, and a pass', async () => {
+  const at = '2026-12-01T13:45:10Z'
+  state.suggestions = [
+    { ...suggestion(1, AAPL, 1, 'APPROVED_DAY'), ai: { verdict: 'PICK', rank: 1, reason: 'Steady climb on rising volume.', decidedUtc: at } },
+    { ...suggestion(2, MSFT, 2), ai: { verdict: 'PASS', rank: null, reason: 'Range too tight today.', decidedUtc: at } },
+    { ...suggestion(3, AAPL, 3), ai: { verdict: 'PICK', rank: 2, reason: 'Strong open.', decidedUtc: at } },
+  ]
+  await open()
+  expect(screen.getAllByTestId('verdict').map((v) => v.textContent)).toEqual([
+    'Claude picked it, #1 of its picks: Steady climb on rising volume.',
+    'Claude passed on it: Range too tight today.',
+    'Claude picked it, #2 of its picks, but it wasn’t approved, so it waits for you: Strong open.',
+  ])
+  // A pass and an unapproved pick can still be approved by you; the approved pick has nothing left to decide.
+  const [picked, passed, waiting] = screen.getAllByTestId('suggestion')
+  expect(within(picked!).queryByRole('button')).toBeNull()
+  expect(within(passed!).getByRole('button', { name: `Approve for ${TODAY}` })).toBeTruthy()
+  expect(within(waiting!).getByRole('button', { name: 'Reject' })).toBeTruthy()
+})
+
+test('the picks report is hidden until Claude has judged a stock, then sets its picks beside the stocks passed on', async () => {
+  const view = await open()
+  await screen.findByRole('form', { name: 'Claude’s picks' })
+  expect(screen.queryByRole('heading', { name: 'How Claude’s picks did' })).toBeNull()
+  view.unmount()
+  state.report = {
+    ...NO_REPORT,
+    picked: { count: 3, measured: 2, up: 2, avgMovePct: '1.25' },
+    passed: { count: 4, measured: 3, up: 1, avgMovePct: '-0.4' },
+    edgePct: '1.65',
+    days: [
+      {
+        date: TODAY,
+        picked: { count: 1, measured: 0, up: 0, avgMovePct: null },
+        passed: { count: 1, measured: 0, up: 0, avgMovePct: null },
+        stocks: [
+          { symbol: 'NVDA', verdict: 'PICK', rank: 1, status: 'PENDING', movePct: null },
+          { symbol: 'AMD', verdict: 'PASS', rank: null, status: 'PENDING', movePct: null },
+        ],
+      },
+      {
+        date: '2026-11-30',
+        picked: { count: 2, measured: 2, up: 2, avgMovePct: '1.25' },
+        passed: { count: 3, measured: 3, up: 1, avgMovePct: '-0.4' },
+        stocks: [
+          { symbol: 'AAPL', verdict: 'PICK', rank: 1, status: 'APPROVED_DAY', movePct: '2' },
+          { symbol: 'MSFT', verdict: 'PICK', rank: 2, status: 'APPROVED_DAY', movePct: '0.5' },
+          { symbol: 'TSLA', verdict: 'PASS', rank: null, status: 'EXPIRED', movePct: '-1.7' },
+        ],
+      },
+    ],
+  }
+  await open()
+  await screen.findByRole('heading', { name: 'How Claude’s picks did' })
+  expect(screen.getAllByTestId('picks-side').map((r) => [...r.querySelectorAll('th, td')].map((c) => c.textContent))).toEqual([
+    ['Claude’s picks', '3', '2', '2 of 2', '+1.25%'],
+    ['Passed on', '4', '3', '1 of 3', '−0.40%'],
+  ])
+  expect(screen.getByTestId('picks-edge').textContent).toBe(
+    'So far the picks did 1.65 percentage points better on average than the stocks passed on.',
+  )
+  expect(screen.getAllByTestId('picks-day').map((r) => [...r.querySelectorAll('th, td')].map((c) => c.textContent))).toEqual([
+    [TODAY, 'NVDA not known yet (not approved)', 'AMD not known yet'],
+    ['2026-11-30', 'AAPL +2.00%, MSFT +0.50%', 'TSLA −1.70%'],
+  ])
 })

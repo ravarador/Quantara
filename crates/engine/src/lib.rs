@@ -12,6 +12,7 @@ pub mod engine;
 pub mod entry;
 pub mod live;
 pub mod monitor;
+pub mod picks;
 pub mod prompt;
 pub mod protect;
 pub mod reconcile;

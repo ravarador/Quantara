@@ -30,6 +30,7 @@
 
 use crate::ai_calls::call_row;
 use crate::book::Books;
+use crate::picks::PickList;
 use ai::budget::BudgetPolicy;
 use ai::request::CallSettings;
 use api::recon::{Ask, DeskLink, DeskState};
@@ -41,6 +42,7 @@ use engine::bot::State;
 use engine::bot::Trigger;
 use engine::driver::{self, Input, Shown};
 use engine::engine::{Advisor, Answer, Call, CallRecord, DayReport, Engine, Failure, Restored};
+use engine::picks::{Picked, Verdict};
 use engine::universe::{Approval, CorporateAction};
 use marketdata::earnings::EarningsStore;
 use marketdata::scanner::ScanStore;
@@ -56,6 +58,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use store::scanner::AiApplied;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
@@ -178,6 +181,32 @@ pub trait DayStore: Send + Sync + 'static {
         instrument: u128,
         bars: &[DailyBar],
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// The scanner's suggestions Claude may judge for the bot on `day`, and the Settings for it (V004): off where
+    /// a store keeps none.
+    fn candidates(
+        &self,
+        _bot: u128,
+        _day: NaiveDate,
+    ) -> impl Future<Output = Result<PickList, String>> + Send {
+        async { Ok(PickList::default()) }
+    }
+    /// Keeps one of Claude's verdicts, and approves a pick for its day (`store::scanner::apply_ai_verdict`).
+    fn apply_verdict(
+        &self,
+        _bot: u128,
+        _v: &Verdict,
+    ) -> impl Future<Output = Result<AiApplied, String>> + Send {
+        async { Err("this store keeps no verdicts".to_string()) }
+    }
+    /// The stocks Claude judged on a day from `from` up to, not including, `before`, whose daily bar for that day
+    /// isn't kept yet: the picks report needs them (`store::scanner::ai_outcomes_missing`).
+    fn outcomes_missing(
+        &self,
+        _from: NaiveDate,
+        _before: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<(u128, Symbol)>, String>> + Send {
+        async { Ok(Vec::new()) }
+    }
     /// Saves one AI call's row. Saving the same call again changes nothing.
     fn save_call(
         &self,
@@ -262,9 +291,40 @@ pub trait Reads: Send + Sync + 'static {
         instrument: u128,
         bars: &[DailyBar],
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// The scanner's suggestions Claude may judge for the bot on `day`, and the Settings for it (V004).
+    fn candidates(
+        &self,
+        _bot: u128,
+        _day: NaiveDate,
+    ) -> impl Future<Output = Result<PickList, String>> + Send {
+        async { Ok(PickList::default()) }
+    }
+    /// Keeps one of Claude's verdicts, and approves a pick for its day: the one thing here that writes, beside
+    /// the daily bars.
+    fn apply_verdict(
+        &self,
+        _bot: u128,
+        _v: &Verdict,
+    ) -> impl Future<Output = Result<AiApplied, String>> + Send {
+        async { Err("this store keeps no verdicts".to_string()) }
+    }
 }
 
 impl<T: DayStore> Reads for T {
+    fn candidates(
+        &self,
+        bot: u128,
+        day: NaiveDate,
+    ) -> impl Future<Output = Result<PickList, String>> + Send {
+        DayStore::candidates(self, bot, day)
+    }
+    fn apply_verdict(
+        &self,
+        bot: u128,
+        v: &Verdict,
+    ) -> impl Future<Output = Result<AiApplied, String>> + Send {
+        DayStore::apply_verdict(self, bot, v)
+    }
     fn universe(
         &self,
         bot: u128,
@@ -655,6 +715,8 @@ async fn both_lines(
 #[derive(Debug, Clone)]
 enum Output {
     Call(CallRecord),
+    /// Claude's verdicts on the scanner's list, to keep and apply (V004).
+    Picks(Picked),
     Alert(String),
     Report(DayReport),
     /// The bot's state, and what holds its entries when something does.
@@ -1021,6 +1083,7 @@ where
         let desk = deps.desk.clone();
         let out = out_tx.clone();
         let (mut calls, mut alerts, mut reports) = (0usize, 0usize, 0usize);
+        let mut picked = 0usize;
         let mut state = None;
         let beat = beat.clone();
         let mut books = books.take().expect("made with the engine");
@@ -1057,6 +1120,10 @@ where
                 let _ = out.send(Output::Call(c.clone()));
             }
             calls = e.calls().len();
+            for p in &e.picked()[picked..] {
+                let _ = out.send(Output::Picks(p.clone()));
+            }
+            picked = e.picked().len();
             // Today's events that were due before the day started are one alert, not one each: a restart in the
             // evening would otherwise send a dozen.
             let mut missed = Vec::new();
@@ -1428,7 +1495,7 @@ fn tell<N: Notifier>(notify: &N, o: &Output) {
                 "the Virtual bot's state"
             );
         }
-        Output::Book(_) | Output::Audit(_) => {}
+        Output::Book(_) | Output::Audit(_) | Output::Picks(_) => {}
         Output::Call(c) => {
             info!(
                 event = "AI_CALL",
@@ -1456,6 +1523,15 @@ async fn flush<S: Store, N: Notifier>(
             Output::Call(c) => {
                 let id = call_id(c, bot_id);
                 store.save_call(&call_row(c, id, bot_id, ENV)).await
+            }
+            Output::Picks(p) => {
+                match crate::picks::keep(store.as_ref(), "virtual", bot_id, p).await {
+                    Ok(k) => {
+                        notify.event("trading.virtual", &k.words("Virtual"));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Output::Report(r) => {
                 let details = json!({
@@ -1858,6 +1934,7 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
     let mut loaded: BTreeMap<Symbol, Loaded> = BTreeMap::new();
     let mut slow_at: Option<Instant> = None;
     let mut failing = Quiet::default();
+    let mut candidates = None;
     loop {
         let t = now();
         let today = cal.exchange_date(t);
@@ -1921,6 +1998,19 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
             }
             Ok(_) => {}
             Err(e) => problems.push(format!("simulator settings: {e}")),
+        }
+        if !crate::picks::poll(
+            store.as_ref(),
+            who,
+            setup.bot_id,
+            day,
+            &inputs,
+            &mut candidates,
+            &mut problems,
+        )
+        .await
+        {
+            return;
         }
         let w = approvals
             .as_ref()
@@ -2082,11 +2172,26 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
     let mut fetched: Option<NaiveDate> = None;
     let mut scanned: Option<NaiveDate> = None;
     let mut warned: Option<NaiveDate> = None;
+    let mut measured: Option<NaiveDate> = None;
     loop {
         let t = now();
         let day = cal.exchange_date(t);
         if let Some(session) = session_on(&cal, day) {
             let p = session.plan(&times);
+            // The picks report's bars, an hour into the session, when the morning's own history is long loaded.
+            if measured != Some(day) && t >= p.open + OUTCOMES_AFTER_OPEN && t < p.close {
+                let current = feed.borrow().clone();
+                if let Some(f) = current {
+                    measured = Some(day);
+                    let (kept, failed) = keep_outcomes(store.as_ref(), f.as_ref(), day).await;
+                    if kept + failed > 0 {
+                        info!(
+                            event = "AI_OUTCOMES_KEPT",
+                            kept, failed, "daily bars for the stocks Claude judged"
+                        );
+                    }
+                }
+            }
             if fetched != Some(day) && t >= p.scanner - EARNINGS_BEFORE_SCANNER && t < p.close {
                 fetched = Some(day);
                 match earnings.source().await {
@@ -2164,6 +2269,53 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
             return;
         }
     }
+}
+
+/// How long after the open the picks report's bars are fetched.
+pub const OUTCOMES_AFTER_OPEN: Span = Span::hours(1);
+/// How far back the picks report's bars are fetched, in calendar days.
+pub const OUTCOMES_DAYS_BACK: i64 = 14;
+/// The daily bars asked of IBKR for each: enough to reach the oldest day wanted.
+pub const OUTCOMES_SESSIONS: u32 = 12;
+
+/// Fetches and keeps the daily bars of the stocks Claude judged on an earlier day that the database lacks for
+/// that day: how many stocks were kept, and how many couldn't be. A stock that fails is asked again tomorrow,
+/// while its day is still within reach.
+async fn keep_outcomes<S: DayStore, F: DailyHistory>(
+    store: &S,
+    feed: &F,
+    day: NaiveDate,
+) -> (usize, usize) {
+    let missing = match store
+        .outcomes_missing(day - Span::days(OUTCOMES_DAYS_BACK), day)
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(event = "AI_OUTCOMES_FAILED", detail = %e, "the stocks Claude judged couldn't be read");
+            return (0, 0);
+        }
+    };
+    let (mut kept, mut failed) = (0, 0);
+    for (instrument, symbol) in missing {
+        let bars = match feed.daily_bars(&symbol, OUTCOMES_SESSIONS).await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(event = "AI_OUTCOME_UNAVAILABLE", symbol = symbol.as_str(), detail = %e, "no daily bars from IBKR");
+                failed += 1;
+                continue;
+            }
+        };
+        let bars: Vec<DailyBar> = bars.into_iter().filter(|b| b.date < day).collect();
+        match DayStore::keep_daily_bars(store, instrument, &bars).await {
+            Ok(()) => kept += 1,
+            Err(e) => {
+                warn!(event = "AI_OUTCOME_UNAVAILABLE", symbol = symbol.as_str(), detail = %e, "its daily bars weren't kept");
+                failed += 1;
+            }
+        }
+    }
+    (kept, failed)
 }
 
 /// The service's Database and Disk checks, passed on to the engine while they are fresh.

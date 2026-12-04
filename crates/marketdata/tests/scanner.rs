@@ -263,6 +263,8 @@ fn settings_default_check_and_read() {
         max_atr_pct: d("101"),
         skip_earnings_within_days: 11,
         max_suggestions: 88,
+        ai_picks: true,
+        ai_max_picks: 0,
     };
     let fields: Vec<&str> = bad.problems().iter().map(|(f, _)| *f).collect();
     assert_eq!(
@@ -277,7 +279,8 @@ fn settings_default_check_and_read() {
             "minAtrPct",
             "maxAtrPct",
             "skipEarningsWithinDays",
-            "maxSuggestions"
+            "maxSuggestions",
+            "aiMaxPicks"
         ]
     );
     assert!(

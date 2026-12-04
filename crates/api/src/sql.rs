@@ -116,6 +116,12 @@ fn suggestion_from(s: scanner::Suggestion) -> Res<Suggestion> {
         status: s.status,
         decided_utc: s.decided_utc,
         created_utc: s.created_utc,
+        ai: s.ai.map(|a| crate::types::AiVerdict {
+            verdict: if a.pick { "PICK" } else { "PASS" }.into(),
+            rank: a.rank,
+            reason: a.reason,
+            decided_utc: a.decided_utc,
+        }),
     })
 }
 
@@ -613,6 +619,28 @@ impl Backend for SqlBackend {
             today,
             samples,
             acks_ms,
+        })
+    }
+
+    async fn pick_outcomes(&self, env: Env, days: u32) -> Res<crate::backend::OutcomeSnapshot> {
+        let to = with_conn!(self, c => scanner::today(c))?;
+        let from = to - chrono::Duration::days(i64::from(days.max(1)) - 1);
+        let rows = with_conn!(self, c => scanner::ai_outcomes(c, env.domain().as_str(), from, to))?;
+        Ok(crate::backend::OutcomeSnapshot {
+            from,
+            to,
+            rows: rows
+                .into_iter()
+                .map(|o| crate::backend::StoredOutcome {
+                    trading_date: o.trading_date,
+                    symbol: o.symbol,
+                    pick: o.pick,
+                    rank: o.rank,
+                    status: o.status,
+                    open: o.open,
+                    close: o.close,
+                })
+                .collect(),
         })
     }
 

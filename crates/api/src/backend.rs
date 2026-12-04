@@ -196,6 +196,13 @@ pub trait Backend: Send + Sync + 'static {
         env: Env,
         date: Option<NaiveDate>,
     ) -> impl Future<Output = Res<SuggestionSnapshot>> + Send;
+    /// What Claude judged in the environment over the `days` New York days ending today, each stock with its
+    /// day's open and close when the daily bar is kept (V004).
+    fn pick_outcomes(
+        &self,
+        env: Env,
+        days: u32,
+    ) -> impl Future<Output = Res<OutcomeSnapshot>> + Send;
     /// The environment's shadow rows of orders that ended in the seven New York days ending on `to` (today when
     /// `None`), and the times IBKR took to acknowledge the orders sent in them (Doc 9, 9.10).
     fn shadow(
@@ -549,6 +556,26 @@ pub enum Changed {
     NoSuchEntry,
     /// Monitoring it again would take the day's universe past this many stocks (UNI-5).
     Full(i32),
+}
+
+/// One stock Claude judged, with its day's open and close once the bar is kept ([`Backend::pick_outcomes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOutcome {
+    pub trading_date: NaiveDate,
+    pub symbol: String,
+    pub pick: bool,
+    pub rank: Option<i32>,
+    pub status: String,
+    pub open: Option<Decimal>,
+    pub close: Option<Decimal>,
+}
+
+/// [`Backend::pick_outcomes`]: the window, both days included, and its rows, oldest day first, picks first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeSnapshot {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub rows: Vec<StoredOutcome>,
 }
 
 /// [`Backend::suggestions`].
@@ -942,6 +969,8 @@ pub struct Memory {
     pub universe_cap: Option<i32>,
     /// `trd.ScannerSuggestion`.
     pub suggestions: Vec<StoredSuggestion>,
+    /// `md.BarDaily`, as far as the picks report reads it: a stock's open and close on a day.
+    pub daily_moves: Vec<(Uuid, NaiveDate, Decimal, Decimal)>,
     /// `ref.EarningsEvent`.
     pub earnings: Vec<StoredEarnings>,
     /// The earnings feed's fetches, oldest first: when, and whether each succeeded.
@@ -1932,6 +1961,46 @@ impl Backend for MemoryBackend {
                     .map(|a| a.ms)
                     .collect(),
             })
+        })
+    }
+
+    async fn pick_outcomes(&self, env: Env, days: u32) -> Res<OutcomeSnapshot> {
+        self.with(|m| {
+            let to = crate::review::session_date(now(m));
+            let from = to - chrono::Duration::days(i64::from(days.max(1)) - 1);
+            let mut rows: Vec<StoredOutcome> = m
+                .suggestions
+                .iter()
+                .map(|s| &s.suggestion)
+                .filter(|s| {
+                    (m.ignore_env || s.env == env) && s.trading_date >= from && s.trading_date <= to
+                })
+                .filter_map(|s| {
+                    let ai = s.ai.as_ref()?;
+                    let bar = m
+                        .daily_moves
+                        .iter()
+                        .find(|b| b.0 == s.stock.instrument_id && b.1 == s.trading_date);
+                    Some(StoredOutcome {
+                        trading_date: s.trading_date,
+                        symbol: s.stock.symbol.clone(),
+                        pick: ai.verdict == "PICK",
+                        rank: ai.rank,
+                        status: s.status.clone(),
+                        open: bar.map(|b| b.2),
+                        close: bar.map(|b| b.3),
+                    })
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                (a.trading_date, !a.pick, a.rank, &a.symbol).cmp(&(
+                    b.trading_date,
+                    !b.pick,
+                    b.rank,
+                    &b.symbol,
+                ))
+            });
+            Ok(OutcomeSnapshot { from, to, rows })
         })
     }
 

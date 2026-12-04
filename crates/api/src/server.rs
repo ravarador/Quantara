@@ -306,6 +306,10 @@ fn api_routes<B: Backend>(st: &Api<B>) -> Router {
             post(scanner::reject::<B>),
         )
         .route(
+            "/v1/env/{env}/scanner/picks-report",
+            get(scanner::picks_report::<B>),
+        )
+        .route(
             "/v1/env/{env}/scanner/settings",
             get(scanner::settings::<B>).put(scanner::save_settings::<B>),
         )

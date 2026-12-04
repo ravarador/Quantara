@@ -169,6 +169,18 @@ fn copy_of_db_folder() -> tempfile::TempDir {
     d
 }
 
+/// The repository's whole `db/` top level, every migration: for what a later migration added.
+fn whole_db_folder() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(repo_db()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|x| x == "sql") {
+            std::fs::copy(&path, d.path().join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    d
+}
+
 async fn count(c: &mut store::Client, sql: &str) -> i32 {
     c.simple_query(sql)
         .await
@@ -563,20 +575,26 @@ async fn one_user_with_argon2id_hashes_and_every_change_audited() {
 }
 
 #[test]
-fn the_migration_scan_of_the_repository_finds_v001_to_v003() {
+fn the_migration_scan_of_the_repository_finds_v001_to_v004() {
     let m = migrate::scan(&repo_db()).unwrap();
     assert_eq!(
         m.iter()
             .map(|m| (m.version, m.name.as_str()))
             .collect::<Vec<_>>(),
-        [(1, "baseline"), (2, "engine_restore"), (3, "phase4_tables")]
+        [
+            (1, "baseline"),
+            (2, "engine_restore"),
+            (3, "phase4_tables"),
+            (4, "ai_picks")
+        ]
     );
     assert!(matches!(
         migrate::compare(&m, &[])[..],
         [
             Problem::Pending { version: 1, .. },
             Problem::Pending { version: 2, .. },
-            Problem::Pending { version: 3, .. }
+            Problem::Pending { version: 3, .. },
+            Problem::Pending { version: 4, .. }
         ]
     ));
 }
@@ -1776,7 +1794,7 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
     use store::stocks::{self, Approval, Approved};
 
     let db = TestDb::create("scanner").await;
-    migrate::run(&mut db.admin().await, copy_of_db_folder().path())
+    migrate::run(&mut db.admin().await, whole_db_folder().path())
         .await
         .unwrap();
     db.admin()
@@ -3555,6 +3573,470 @@ INSERT trd.OrderEvent (IntentId, Env, EventType, Source, EventUtc) VALUES
         4
     );
     drop(c);
+    drop(admin);
+    db.drop_db().await;
+}
+
+/// V004 as the service: Claude's verdicts on the scanner's suggestions. A pick is approved for its day with an AI
+/// audit row, a pass still waits, a verdict is kept once, the universe cap holds, and the candidates read are the
+/// ones still waiting. The PICKS purpose is one `ai.[Call]` takes.
+#[tokio::test]
+#[ignore = "needs SQL Server: set TRADING_TEST_SQL_LOGIN"]
+async fn claudes_picks_as_the_service() {
+    type Judged<'a> = (bool, Option<i32>, &'a str);
+    type Outcome<'a> = (&'a str, bool, Option<i32>, &'a str, Option<String>);
+    use store::scanner::{self, AiApplied, Decided, Found, NewSuggestion};
+    use store::stocks;
+
+    let db = TestDb::create("aipicks").await;
+    migrate::run(&mut db.admin().await, whole_db_folder().path())
+        .await
+        .unwrap();
+    db.admin()
+        .await
+        .simple_query(STOCK_FIXTURES)
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let mut e = db.engine_client().await;
+    let uuid = |kind: u32, n: u32| -> u128 {
+        format!("00000000-0000-0000-{kind:04}-{n:012}")
+            .parse::<tiberius::Uuid>()
+            .unwrap()
+            .as_u128()
+    };
+    let (aapl, shop, ab) = (uuid(1, 1), uuid(1, 3), uuid(1, 4));
+    let (vbot, pbot) = (uuid(3, 1), uuid(3, 2));
+    let today = stocks::universe(&mut e, "VIRTUAL", None)
+        .await
+        .unwrap()
+        .today;
+    let nvda = scanner::ensure_instruments(
+        &mut e,
+        &[Found {
+            symbol: "NVDA",
+            primary_exchange: "NASDAQ",
+            con_id: Some(4815747),
+        }],
+    )
+    .await
+    .unwrap()[0]
+        .instrument_id;
+    let sug = |inst: u128, rank: i32| NewSuggestion {
+        instrument_id: inst,
+        scan_code: "HOT_BY_VOLUME".into(),
+        rank,
+        metrics_json: r#"{"lastClose":"104"}"#.into(),
+        reason: format!("HOT_BY_VOLUME #{rank}"),
+    };
+    let list = [sug(aapl, 1), sug(nvda, 2), sug(shop, 3), sug(ab, 4)];
+    scanner::write_suggestions(&mut e, "VIRTUAL", vbot, today, &list)
+        .await
+        .unwrap();
+
+    // Before any verdict: all four wait, none judged, and none carries a verdict.
+    let (waiting, judged) = scanner::ai_candidates(&mut e, vbot, today).await.unwrap();
+    assert_eq!(judged, 0);
+    let names: Vec<&str> = waiting
+        .iter()
+        .map(|s| s.instrument.symbol.as_str())
+        .collect();
+    assert_eq!(names, ["AAPL", "NVDA", "SHOP", "AB"]);
+    assert!(waiting.iter().all(|s| s.ai.is_none()));
+    assert_eq!(waiting[1].reason, "HOT_BY_VOLUME #2");
+    let id = |sym: &str| {
+        waiting
+            .iter()
+            .find(|s| s.instrument.symbol == sym)
+            .unwrap()
+            .suggestion_id
+    };
+    let (s_aapl, s_nvda, s_shop, s_ab) = (id("AAPL"), id("NVDA"), id("SHOP"), id("AB"));
+    // Another bot's candidates are its own.
+    assert!(
+        scanner::ai_candidates(&mut e, pbot, today)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+
+    // You reject SHOP yourself first: Claude's later pick of it is kept and changes nothing else.
+    assert_eq!(
+        scanner::reject_suggestion(&mut e, "trader", "VIRTUAL", s_shop)
+            .await
+            .unwrap(),
+        Decided::Rejected
+    );
+
+    let ai_rows =
+        "SELECT COUNT(*) FROM ops.AuditLog WHERE Actor = 'AI' AND Action = 'UNIVERSE_APPROVED'";
+    assert_eq!(count(&mut e, ai_rows).await, 0);
+
+    // A pick: the verdict, the approval for the day and the AI audit row together.
+    assert_eq!(
+        scanner::apply_ai_verdict(
+            &mut e,
+            "VIRTUAL",
+            vbot,
+            s_nvda,
+            true,
+            Some(1),
+            "above both averages"
+        )
+        .await
+        .unwrap(),
+        AiApplied::Approved("NVDA".into())
+    );
+    assert_eq!(count(&mut e, ai_rows).await, 1);
+    assert_eq!(
+        count(
+            &mut e,
+            "SELECT COUNT(*) FROM trd.UniverseEntry u JOIN ref.Instrument i ON i.InstrumentId = u.InstrumentId
+             WHERE i.Symbol = 'NVDA' AND u.Scope = 'DAY' AND u.CanMonitor = 1 AND u.CanTrade = 1
+               AND u.RevokedUtc IS NULL AND u.SuggestionId IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    let details: String = e
+        .simple_query("SELECT TOP (1) DetailsJson FROM ops.AuditLog WHERE Actor = 'AI' AND Action = 'UNIVERSE_APPROVED' ORDER BY Seq DESC")
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()[0]
+        .get::<&str, _>(0)
+        .unwrap()
+        .to_string();
+    let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+    assert_eq!(details["symbol"], "NVDA");
+    assert_eq!(details["scope"], "DAY");
+    assert_eq!(details["aiRank"], 1);
+    assert_eq!(details["aiReason"], "above both averages");
+    // The same verdict again, or another one for it: nothing changes.
+    for (pick, rank) in [(true, Some(1)), (false, None)] {
+        assert_eq!(
+            scanner::apply_ai_verdict(&mut e, "VIRTUAL", vbot, s_nvda, pick, rank, "again")
+                .await
+                .unwrap(),
+            AiApplied::Already("NVDA".into())
+        );
+    }
+    assert_eq!(count(&mut e, ai_rows).await, 1);
+
+    // A pass: kept, and the suggestion still waits for you.
+    assert_eq!(
+        scanner::apply_ai_verdict(
+            &mut e,
+            "VIRTUAL",
+            vbot,
+            s_aapl,
+            false,
+            Some(9),
+            "earnings in 1 day"
+        )
+        .await
+        .unwrap(),
+        AiApplied::Kept("AAPL".into())
+    );
+    // A pick of the one you rejected: the verdict is kept, your decision stands.
+    assert_eq!(
+        scanner::apply_ai_verdict(
+            &mut e,
+            "VIRTUAL",
+            vbot,
+            s_shop,
+            true,
+            Some(2),
+            "near the 20-day high"
+        )
+        .await
+        .unwrap(),
+        AiApplied::Kept("SHOP".into())
+    );
+    // Another bot's suggestion, or another environment's, isn't this bot's to judge.
+    assert_eq!(
+        scanner::apply_ai_verdict(&mut e, "VIRTUAL", pbot, s_ab, true, Some(3), "x")
+            .await
+            .unwrap(),
+        AiApplied::NoSuchSuggestion
+    );
+    assert_eq!(
+        scanner::apply_ai_verdict(&mut e, "PAPER", vbot, s_ab, true, Some(3), "x")
+            .await
+            .unwrap(),
+        AiApplied::NoSuchSuggestion
+    );
+
+    // The universe cap (UNI-5) holds for Claude too: with room for one stock only, AB stays a suggestion.
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "GLOBAL",
+        "$.universe",
+        r#"{"cap":1}"#,
+        "UNIVERSE_CAP_CHANGED",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scanner::apply_ai_verdict(&mut e, "VIRTUAL", vbot, s_ab, true, Some(3), "tight range")
+            .await
+            .unwrap(),
+        AiApplied::Full("AB".into(), 1)
+    );
+    assert_eq!(count(&mut e, ai_rows).await, 1);
+
+    // What the day's list shows now.
+    let (_, _, s) = scanner::suggestions(&mut e, "VIRTUAL", None).await.unwrap();
+    let shown: Vec<(&str, &str, Option<Judged>)> = s
+        .iter()
+        .map(|x| {
+            (
+                x.instrument.symbol.as_str(),
+                x.status.as_str(),
+                x.ai.as_ref().map(|a| (a.pick, a.rank, a.reason.as_str())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("AAPL", "PENDING", Some((false, None, "earnings in 1 day"))),
+            (
+                "NVDA",
+                "APPROVED_DAY",
+                Some((true, Some(1), "above both averages"))
+            ),
+            (
+                "SHOP",
+                "REJECTED",
+                Some((true, Some(2), "near the 20-day high"))
+            ),
+            ("AB", "PENDING", Some((true, Some(3), "tight range"))),
+        ]
+    );
+    // Nothing is left for Claude to judge today, and the day counts as judged.
+    let (waiting, judged) = scanner::ai_candidates(&mut e, vbot, today).await.unwrap();
+    assert!(waiting.is_empty());
+    assert_eq!(judged, 4);
+    // You can still approve what Claude passed on, once there is room.
+    scanner::save_settings_part(
+        &mut e,
+        "trader",
+        "GLOBAL",
+        "$.universe",
+        r#"{"cap":45}"#,
+        "UNIVERSE_CAP_CHANGED",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        scanner::approve_suggestion(&mut e, "trader", "VIRTUAL", s_aapl, false, true, true)
+            .await
+            .unwrap(),
+        Decided::Approved(_)
+    ));
+
+    // The database's own rules: a verdict is set once, whole, and is PICK or PASS.
+    let mut admin = db.admin().await;
+    for (sql, expect) in [
+        (
+            "UPDATE trd.ScannerSuggestion SET AiReason = N'changed' WHERE AiVerdict = 'PICK'",
+            "TR_Suggestion_AiOnce",
+        ),
+        (
+            "UPDATE trd.ScannerSuggestion SET AiVerdict = NULL, AiRank = NULL, AiReason = NULL, AiDecidedUtc = NULL WHERE AiVerdict = 'PASS'",
+            "TR_Suggestion_AiOnce",
+        ),
+        (
+            "UPDATE trd.ScannerSuggestion SET AiVerdict = 'PASS', AiRank = NULL WHERE AiVerdict = 'PICK'",
+            "TR_Suggestion_AiOnce",
+        ),
+    ] {
+        let err = match admin.simple_query(sql).await {
+            Ok(r) => r
+                .into_results()
+                .await
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(expect), "{sql}: {err}");
+    }
+    let yesterday = today - chrono::Duration::days(1);
+    scanner::write_suggestions(&mut e, "VIRTUAL", vbot, yesterday, &[sug(ab, 1)])
+        .await
+        .unwrap();
+    for (set, expect) in [
+        (
+            "AiVerdict = 'HOLD', AiReason = N'x', AiDecidedUtc = SYSUTCDATETIME()",
+            "CK_Suggestion_AiVerdict",
+        ),
+        (
+            "AiVerdict = 'PICK', AiReason = N'x', AiDecidedUtc = SYSUTCDATETIME()",
+            "CK_Suggestion_Ai",
+        ),
+        (
+            "AiVerdict = 'PICK', AiRank = 0, AiReason = N'x', AiDecidedUtc = SYSUTCDATETIME()",
+            "CK_Suggestion_Ai",
+        ),
+        (
+            "AiVerdict = 'PASS', AiRank = 1, AiReason = N'x', AiDecidedUtc = SYSUTCDATETIME()",
+            "CK_Suggestion_Ai",
+        ),
+        (
+            "AiVerdict = 'PASS', AiReason = N'', AiDecidedUtc = SYSUTCDATETIME()",
+            "CK_Suggestion_Ai",
+        ),
+        ("AiVerdict = 'PASS', AiReason = N'x'", "CK_Suggestion_Ai"),
+        ("AiRank = 1", "CK_Suggestion_Ai"),
+    ] {
+        let sql = format!(
+            "UPDATE trd.ScannerSuggestion SET {set} WHERE TradingDate < '{today}' AND AiVerdict IS NULL"
+        );
+        let err = match admin.simple_query(sql.as_str()).await {
+            Ok(r) => r
+                .into_results()
+                .await
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(expect), "{set}: {err}");
+    }
+    // A pick of a suggestion whose day has passed is kept and approves nothing.
+    let old = scanner::suggestions(&mut e, "VIRTUAL", Some(yesterday))
+        .await
+        .unwrap()
+        .2;
+    assert_eq!(
+        scanner::apply_ai_verdict(
+            &mut e,
+            "VIRTUAL",
+            vbot,
+            old[0].suggestion_id,
+            true,
+            Some(1),
+            "late"
+        )
+        .await
+        .unwrap(),
+        AiApplied::PastDay("AB".into())
+    );
+
+    // The report's rows: what Claude judged, the picks first, each with its day's open and close once the bar is
+    // kept. Until then the stock is one the service still has to fetch.
+    let missing =
+        scanner::ai_outcomes_missing(&mut e, yesterday, today + chrono::Duration::days(1))
+            .await
+            .unwrap();
+    let names: Vec<&str> = missing.iter().map(|m| m.1.as_str()).collect();
+    assert_eq!(names, ["AAPL", "AB", "NVDA", "SHOP"]);
+    let bar = |open: i64, close: i64| scanner::DailyRow {
+        date: today,
+        open: rust_decimal::Decimal::new(open, 0),
+        high: rust_decimal::Decimal::new(open.max(close) + 1, 0),
+        low: rust_decimal::Decimal::new(open.min(close) - 1, 0),
+        close: rust_decimal::Decimal::new(close, 0),
+        volume: rust_decimal::Decimal::new(2_000_000, 0),
+    };
+    scanner::insert_daily(&mut e, nvda, &[bar(100, 104)])
+        .await
+        .unwrap();
+    scanner::insert_daily(&mut e, aapl, &[bar(200, 198)])
+        .await
+        .unwrap();
+    let out = scanner::ai_outcomes(&mut e, "VIRTUAL", today, today)
+        .await
+        .unwrap();
+    let rows: Vec<Outcome> = out
+        .iter()
+        .map(|o| {
+            (
+                o.symbol.as_str(),
+                o.pick,
+                o.rank,
+                o.status.as_str(),
+                o.open
+                    .zip(o.close)
+                    .map(|(a, b)| format!("{} {}", a.normalize(), b.normalize())),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "NVDA",
+                true,
+                Some(1),
+                "APPROVED_DAY",
+                Some("100 104".into())
+            ),
+            ("SHOP", true, Some(2), "REJECTED", None),
+            ("AB", true, Some(3), "PENDING", None),
+            ("AAPL", false, None, "APPROVED_DAY", Some("200 198".into())),
+        ]
+    );
+    assert!(
+        scanner::ai_outcomes(&mut e, "PAPER", yesterday, today)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        scanner::ai_outcomes(&mut e, "VIRTUAL", yesterday, today)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    let missing =
+        scanner::ai_outcomes_missing(&mut e, yesterday, today + chrono::Duration::days(1))
+            .await
+            .unwrap();
+    let names: Vec<&str> = missing.iter().map(|m| m.1.as_str()).collect();
+    assert_eq!(names, ["AB", "SHOP"]);
+    // Asked up to, not including, today: only yesterday's AB.
+    let names: Vec<String> = scanner::ai_outcomes_missing(&mut e, yesterday, today)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.1)
+        .collect();
+    assert_eq!(names, ["AB"]);
+
+    // The PICKS purpose, and still no purpose the list doesn't name.
+    let call = |purpose: &str| {
+        format!(
+            "INSERT ai.[Call] (BotId, Env, Purpose, ModelRequested, Effort, RequestHash, Outcome, StartedUtc)
+             VALUES ('00000000-0000-0000-0003-000000000001', 'VIRTUAL', '{purpose}', 'claude-opus-5-5', 'medium',
+                     HASHBYTES('SHA2_256', '{purpose}'), 'OK', SYSUTCDATETIME());"
+        )
+    };
+    e.simple_query(call("PICKS").as_str())
+        .await
+        .unwrap()
+        .into_results()
+        .await
+        .unwrap();
+    let err = match e.simple_query(call("GUESS").as_str()).await {
+        Ok(r) => r
+            .into_results()
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default(),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("CK_AiCall_Purpose"), "{err}");
+    drop(e);
     drop(admin);
     db.drop_db().await;
 }

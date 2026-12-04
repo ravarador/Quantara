@@ -138,6 +138,28 @@ pub fn answer_schema(
     strict_object(props)
 }
 
+/// The two verdicts of the picks call.
+pub const PICK_VERDICTS: [&str; 2] = ["PICK", "PASS"];
+
+/// The schema for the picks call: every candidate once, PICK or PASS, picks first and most wanted first.
+/// `candidates` must not be empty, because an empty enum isn't a valid schema.
+pub fn picks_schema(candidates: &[String]) -> Json {
+    strict_object(vec![
+        ("summary", summary()),
+        (
+            "picks",
+            list(
+                strict_object(vec![
+                    ("symbol", one_of(normalise_symbols(candidates))),
+                    ("verdict", one_of(PICK_VERDICTS)),
+                    ("explanation", explanation()),
+                ]),
+                Some("Every candidate exactly once. PICK first, most wanted first; then PASS."),
+            ),
+        ),
+    ])
+}
+
 /// The topics of the review's suggestions.
 pub const REVIEW_TOPICS: [&str; 5] = ["UNIVERSE", "PARAMETERS", "LIMITS", "STRATEGY", "OTHER"];
 
@@ -360,6 +382,7 @@ mod tests {
             answer_schema(&cat, &[], &held, true),
             answer_schema(&cat, &universe, &[], false),
             review_schema(&cat),
+            picks_schema(&(0..87).map(|i| format!("P{i:02}")).collect::<Vec<_>>()),
         ] {
             let r = lint(&schema.to_value());
             assert!(r.ok(), "{:?}", r.problems);
