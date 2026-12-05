@@ -98,6 +98,9 @@ pub const MIN_DAILY: usize = 50;
 pub const VOLUME_SESSIONS: usize = strategy::indicators::REL_VOLUME_SESSIONS;
 /// How often a stock whose daily bars couldn't be fetched is tried again.
 pub const HISTORY_RETRY: Duration = Duration::from_secs(5 * 60);
+/// How many stocks' missing 1-minute sessions IBKR is asked for in one pass of the poll: each takes up to
+/// [`VOLUME_SESSIONS`] requests, half a second apart.
+pub const MINUTE_FETCHES_A_PASS: usize = 2;
 /// The earnings fetch runs this long before the scanner: 8:00 ET (Doc 8, 8.11).
 pub const EARNINGS_BEFORE_SCANNER: Span = Span::minutes(30);
 /// The longest back-off between two attempts to connect to the Gateway.
@@ -135,6 +138,10 @@ pub struct History {
     pub daily: Vec<(NaiveDate, Bar)>,
     /// Each earlier session's 1-minute volumes from the open, oldest session first.
     pub volumes: Vec<Vec<Decimal>>,
+    /// The sessions among the last [`VOLUME_SESSIONS`] whose 1-minute bars the database lacks or has only in part,
+    /// each from its open to its close, oldest first: what IBKR's history is asked for, so that a stock approved
+    /// today has its relative volume today.
+    pub minutes_missing: Vec<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
 /// The day's side of the database: SQL Server through `store` in the service ([`crate::day_sql::SqlDayStore`]),
@@ -181,6 +188,14 @@ pub trait DayStore: Send + Sync + 'static {
         instrument: u128,
         bars: &[DailyBar],
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// Keeps 1-minute bars fetched from IBKR's history; returns how many were new. A store that keeps none says 0.
+    fn keep_minute_bars(
+        &self,
+        _instrument: u128,
+        _bars: &[Bar],
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        async { Ok(0) }
+    }
     /// The scanner's suggestions Claude may judge for the bot on `day`, and the Settings for it (V004): off where
     /// a store keeps none.
     fn candidates(
@@ -291,6 +306,13 @@ pub trait Reads: Send + Sync + 'static {
         instrument: u128,
         bars: &[DailyBar],
     ) -> impl Future<Output = Result<(), String>> + Send;
+    fn keep_minute_bars(
+        &self,
+        _instrument: u128,
+        _bars: &[Bar],
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        async { Ok(0) }
+    }
     /// The scanner's suggestions Claude may judge for the bot on `day`, and the Settings for it (V004).
     fn candidates(
         &self,
@@ -365,6 +387,13 @@ impl<T: DayStore> Reads for T {
         bars: &[DailyBar],
     ) -> impl Future<Output = Result<(), String>> + Send {
         DayStore::keep_daily_bars(self, instrument, bars)
+    }
+    fn keep_minute_bars(
+        &self,
+        instrument: u128,
+        bars: &[Bar],
+    ) -> impl Future<Output = Result<u64, String>> + Send {
+        DayStore::keep_minute_bars(self, instrument, bars)
     }
 }
 
@@ -1911,13 +1940,20 @@ struct Loaded {
     session: NaiveDate,
     /// Whether the daily bars reach the last session; false while they wait for IBKR.
     complete: bool,
+    /// Whether every one of the last sessions' 1-minute bars is there, or IBKR has been asked for the rest this
+    /// session: it is asked once, since a minute nobody traded in never comes.
+    minutes: bool,
+    /// How many sessions of volumes the engine was last given.
+    volumes: usize,
     last_try: Option<Instant>,
+    /// When IBKR was last asked for the minutes and couldn't give them.
+    minutes_try: Option<Instant>,
 }
 
 /// The day's view of the database: approvals and limits every [`POLL_EVERY`], earnings dates and corporate actions
 /// every [`SLOW_POLL_EVERY`] and when the approvals change, and each watched stock's history once a session.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
+pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
     store: Arc<S>,
     who: &'static str,
     setup: Setup,
@@ -2049,23 +2085,49 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
             }
         }
         let current = feed.borrow().clone();
+        // IBKR is asked for the minutes of a few stocks a pass, so that a long list never holds the poll up.
+        let mut minute_fetches = MINUTE_FETCHES_A_PASS;
         for (s, id) in &w {
             let due = match loaded.get(s) {
                 None => true,
                 Some(l) if l.session != day => true,
                 Some(l) => {
-                    !l.complete
-                        && current.is_some()
-                        && l.last_try.is_none_or(|t| t.elapsed() >= HISTORY_RETRY)
+                    let again = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() >= HISTORY_RETRY);
+                    current.is_some()
+                        && ((!l.complete && again(l.last_try))
+                            || (!l.minutes && again(l.minutes_try)))
                 }
             };
             if !due {
                 continue;
             }
-            match load_history(store.as_ref(), current.as_deref(), &cal, s, *id, day).await {
-                Ok((h, complete, tried)) => {
-                    let was = loaded.get(s).map(|l| (l.session, l.complete));
-                    if was != Some((day, complete)) {
+            let minutes_done = loaded.get(s).is_some_and(|l| l.session == day && l.minutes);
+            let ask_minutes = !minutes_done && minute_fetches > 0;
+            match load_history(
+                store.as_ref(),
+                current.as_deref(),
+                &cal,
+                s,
+                *id,
+                day,
+                ask_minutes,
+            )
+            .await
+            {
+                Ok(Fetched {
+                    history: h,
+                    complete,
+                    tried,
+                    minutes,
+                    minutes_asked,
+                }) => {
+                    if minutes_asked {
+                        minute_fetches -= 1;
+                    }
+                    let minutes = minutes_done || minutes;
+                    let volumes = h.volumes.len();
+                    let was = loaded.get(s).map(|l| (l.session, l.complete, l.volumes));
+                    if was != Some((day, complete, volumes)) {
                         let daily = h.daily.into_iter().map(|(_, b)| b).collect();
                         if inputs
                             .send(Input::History {
@@ -2084,12 +2146,25 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory>(
                     } else {
                         loaded.get(s).and_then(|l| l.last_try)
                     };
+                    // Minutes that wait for a later pass are asked for on the next one; minutes IBKR couldn't
+                    // give are asked for again after [`HISTORY_RETRY`].
+                    let minutes_try = if minutes_asked && !minutes {
+                        Some(Instant::now())
+                    } else {
+                        loaded
+                            .get(s)
+                            .filter(|l| l.session == day)
+                            .and_then(|l| l.minutes_try)
+                    };
                     loaded.insert(
                         s.clone(),
                         Loaded {
                             session: day,
                             complete,
+                            minutes,
+                            volumes,
                             last_try,
+                            minutes_try,
                         },
                     );
                 }
@@ -2116,46 +2191,105 @@ fn watched(list: &[Watched], day: NaiveDate) -> BTreeMap<Symbol, u128> {
         .collect()
 }
 
-/// A stock's history for `day`, with daily bars fetched from IBKR when the database lacks them: the history, whether
-/// its daily bars reach the last session, and whether IBKR was asked.
-async fn load_history<S: Reads, F: DailyHistory>(
+/// What [`load_history`] read and fetched.
+struct Fetched {
+    history: History,
+    /// The daily bars reach the last session.
+    complete: bool,
+    /// IBKR was asked for daily bars.
+    tried: bool,
+    /// No session's minutes are wanted any more: none was missing, or IBKR answered for each one that was.
+    minutes: bool,
+    /// IBKR was asked for minutes.
+    minutes_asked: bool,
+}
+
+/// A stock's history for `day`, with what the database lacks fetched from IBKR: daily bars, and, when
+/// `ask_minutes`, the 1-minute bars of the last sessions, which relative volume is measured against. Without them
+/// a stock approved today would have no relative volume for its first [`VOLUME_SESSIONS`] sessions, and the
+/// strategies that need it could never enter.
+async fn load_history<S: Reads, F: DailyHistory + HistorySource>(
     store: &S,
     feed: Option<&F>,
     cal: &Calendar,
     s: &Symbol,
     id: u128,
     day: NaiveDate,
-) -> Result<(History, bool, bool), String> {
+    ask_minutes: bool,
+) -> Result<Fetched, String> {
     let last = previous_session(cal, day);
     let enough =
         |h: &History| h.daily.len() >= MIN_DAILY && h.daily.last().map(|(d, _)| *d) >= last;
-    let h = store.history(s, id, day).await?;
-    if enough(&h) {
-        return Ok((h, true, false));
-    }
-    let Some(feed) = feed else {
-        return Ok((h, false, false));
-    };
-    match feed.daily_bars(s, DAILY_SESSIONS).await {
-        Ok(bars) => {
-            let bars: Vec<DailyBar> = bars.into_iter().filter(|b| b.date < day).collect();
-            Reads::keep_daily_bars(store, id, &bars).await?;
-            let h = store.history(s, id, day).await?;
-            let complete = enough(&h);
-            info!(
-                event = "HISTORY_FETCHED",
-                symbol = s.as_str(),
-                daily = h.daily.len(),
-                complete,
-                "daily bars from IBKR"
-            );
-            Ok((h, complete, true))
-        }
-        Err(e) => {
-            warn!(event = "HISTORY_UNAVAILABLE", symbol = s.as_str(), detail = %e, "no daily bars from IBKR yet");
-            Ok((h, false, true))
+    let mut h = store.history(s, id, day).await?;
+    let (mut complete, mut tried) = (enough(&h), false);
+    if !complete && let Some(feed) = feed {
+        tried = true;
+        match feed.daily_bars(s, DAILY_SESSIONS).await {
+            Ok(bars) => {
+                let bars: Vec<DailyBar> = bars.into_iter().filter(|b| b.date < day).collect();
+                Reads::keep_daily_bars(store, id, &bars).await?;
+                h = store.history(s, id, day).await?;
+                complete = enough(&h);
+                info!(
+                    event = "HISTORY_FETCHED",
+                    symbol = s.as_str(),
+                    daily = h.daily.len(),
+                    complete,
+                    "daily bars from IBKR"
+                );
+            }
+            Err(e) => {
+                warn!(event = "HISTORY_UNAVAILABLE", symbol = s.as_str(), detail = %e, "no daily bars from IBKR yet");
+            }
         }
     }
+    let mut minutes = h.minutes_missing.is_empty();
+    let mut minutes_asked = false;
+    if !minutes
+        && ask_minutes
+        && let Some(feed) = feed
+    {
+        minutes_asked = true;
+        let wanted = h.minutes_missing.clone();
+        let (mut kept, mut failed) = (0u64, None);
+        for (from, to) in &wanted {
+            match feed.minute_bars(s, *from, *to).await {
+                Ok(bars) => kept += Reads::keep_minute_bars(store, id, &bars).await?,
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if kept > 0 {
+            h = store.history(s, id, day).await?;
+        }
+        match failed {
+            None => {
+                // Asked once: a session still short has minutes nobody traded in, and asking again won't fill it.
+                minutes = true;
+                info!(
+                    event = "MINUTES_FETCHED",
+                    symbol = s.as_str(),
+                    sessions = wanted.len(),
+                    bars = kept,
+                    volumes = h.volumes.len(),
+                    still_short = h.minutes_missing.len(),
+                    "1-minute bars from IBKR, for relative volume"
+                );
+            }
+            Some(e) => {
+                warn!(event = "MINUTES_UNAVAILABLE", symbol = s.as_str(), bars = kept, detail = %e, "no 1-minute bars from IBKR yet");
+            }
+        }
+    }
+    Ok(Fetched {
+        history: h,
+        complete,
+        tried,
+        minutes,
+        minutes_asked,
+    })
 }
 
 /// The 8:00 earnings fetch and the 8:30 scanner, once each trading day.

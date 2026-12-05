@@ -360,6 +360,48 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         h.volumes,
         [(1000..1005).map(Decimal::from).collect::<Vec<_>>()]
     );
+    // The minutes IBKR's history is wanted for: every one of the last ten sessions, the last one too, since it
+    // stops at its sixth minute.
+    let session = |date: NaiveDate| {
+        let x = cal.day(date).unwrap().session().unwrap().clone();
+        (x.open, x.close)
+    };
+    let last_ten: Vec<_> = dates[55..].iter().map(|d| session(*d)).collect();
+    assert_eq!(h.minutes_missing, last_ten);
+    // The whole last session kept from IBKR's history: the six minutes already there stay as they were, the rest
+    // are new, and that session is no longer wanted. Keeping them again adds nothing.
+    let (_, close) = session(last);
+    let whole: Vec<Bar> = (0..(close - open).num_minutes())
+        .map(|i| Bar {
+            label: PriceLabel::Historical,
+            ..minute(i, 7)
+        })
+        .collect();
+    assert_eq!(whole.len(), 390);
+    assert_eq!(s.keep_minute_bars(AAPL, &whole).await.unwrap(), 384);
+    assert_eq!(s.keep_minute_bars(AAPL, &whole).await.unwrap(), 0);
+    let h = s
+        .history(&Symbol::new("AAPL").unwrap(), AAPL, day())
+        .await
+        .unwrap();
+    assert_eq!(h.volumes.len(), 1);
+    assert_eq!(h.volumes[0].len(), 390);
+    assert_eq!(
+        h.volumes[0][..8],
+        [1000, 1001, 1002, 1003, 1004, 7, 7, 9].map(Decimal::from)
+    );
+    assert_eq!(h.minutes_missing, last_ten[..9]);
+    assert_eq!(
+        text(
+            &mut admin,
+            &format!(
+                "SELECT CAST(COUNT(*) AS VARCHAR(9)) FROM md.Bar1m WHERE InstrumentId = '{}' AND Source = 'IBKR_HIST' AND PriceLabel = 'HISTORICAL'",
+                guid(AAPL)
+            )
+        )
+        .await,
+        ["384"]
+    );
     // A day before the bars: none of them.
     let early = s
         .history(&Symbol::new("AAPL").unwrap(), AAPL, dates[0])

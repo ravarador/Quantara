@@ -329,7 +329,7 @@ where
     O: OrderGateway,
     N: Notifier,
     A: Advisor + 'static,
-    F: DailyHistory + Send + Sync + 'static,
+    F: DailyHistory + ports::HistorySource + Send + Sync + 'static,
 {
     let Shared {
         mut inputs,
@@ -406,7 +406,7 @@ where
     O: OrderGateway,
     N: Notifier,
     A: Advisor + 'static,
-    F: DailyHistory + Send + Sync + 'static,
+    F: DailyHistory + ports::HistorySource + Send + Sync + 'static,
 {
     let Shared {
         mut inputs,

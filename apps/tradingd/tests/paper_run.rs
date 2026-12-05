@@ -504,6 +504,7 @@ impl Reads for Memory {
         Ok(History {
             daily: trend(),
             volumes: vec![vec![Decimal::from(10_000); 390]; 60],
+            minutes_missing: Vec::new(),
         })
     }
     async fn keep_daily_bars(&self, _instrument: u128, _bars: &[DailyBar]) -> Result<(), String> {
@@ -738,6 +739,17 @@ impl DailyHistory for NoFeed {
         _sessions: u32,
     ) -> Result<Vec<DailyBar>, FeedError> {
         Err(FeedError(format!("no history for {symbol}")))
+    }
+}
+
+impl ports::HistorySource for NoFeed {
+    async fn minute_bars(
+        &self,
+        symbol: &Symbol,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<Vec<Bar>, FeedError> {
+        Err(FeedError(format!("no minutes for {symbol}")))
     }
 }
 

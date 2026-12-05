@@ -18,7 +18,7 @@ use marketdata::{Batch, Sink, SinkError, StoreScan, StoreSink};
 use ports::{DailyBar, ScanHit};
 use risk::Limits;
 use rust_decimal::Decimal;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use store::stocks::Interval;
 
@@ -146,6 +146,41 @@ pub fn volumes_of(cal: &Calendar, bars: &[store::stocks::Bar]) -> Vec<Vec<Decima
     }
     let n = out.len().saturating_sub(VOLUME_SESSIONS);
     out.split_off(n)
+}
+
+/// The sessions among the last [`VOLUME_SESSIONS`] before `before` that `bars` doesn't cover minute by minute from
+/// the open to the close, each as its open and close, oldest first.
+pub fn minutes_missing(
+    cal: &Calendar,
+    before: NaiveDate,
+    bars: &[store::stocks::Bar],
+) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut have: BTreeMap<NaiveDate, BTreeSet<DateTime<Utc>>> = BTreeMap::new();
+    for b in bars {
+        have.entry(cal.exchange_date(b.start_utc))
+            .or_default()
+            .insert(b.start_utc);
+    }
+    let mut out = Vec::new();
+    let mut date = before;
+    for _ in 0..VOLUME_SESSIONS {
+        let Some(d) = previous_session(cal, date) else {
+            break;
+        };
+        date = d;
+        let Some(s) = cal.day(d).ok().and_then(|x| x.session().cloned()) else {
+            continue;
+        };
+        let wanted = (s.close - s.open).num_minutes();
+        let there = have.get(&d);
+        let whole =
+            (0..wanted).all(|m| there.is_some_and(|t| t.contains(&(s.open + Span::minutes(m)))));
+        if !whole {
+            out.push((s.open, s.close));
+        }
+    }
+    out.reverse();
+    out
 }
 
 impl DayStore for SqlDayStore {
@@ -327,7 +362,19 @@ impl DayStore for SqlDayStore {
         Ok(History {
             daily,
             volumes: volumes_of(&cal, &minutes),
+            minutes_missing: minutes_missing(&cal, before, &minutes),
         })
+    }
+
+    async fn keep_minute_bars(&self, instrument: u128, bars: &[Bar]) -> Result<u64, String> {
+        let rows: Vec<store::md::BarRow> = bars
+            .iter()
+            .map(|b| marketdata::sink::row(instrument, b))
+            .collect();
+        let mut c = self.conn().await?;
+        store::md::insert_bars_1m(&mut c, &rows, store::md::Source::IbkrHist)
+            .await
+            .map_err(text)
     }
 
     async fn keep_daily_bars(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
