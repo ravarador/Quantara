@@ -118,7 +118,8 @@ pub fn action_of(a: &store::earnings::CorporateAction) -> Option<CorporateAction
 }
 
 /// Each session's 1-minute volumes from its open, until the first missing minute, oldest session first: at most
-/// [`VOLUME_SESSIONS`] of them.
+/// [`VOLUME_SESSIONS`] of them. Bars outside regular hours don't count: a stock watched from before the open has
+/// pre-market bars, and they must not hide the session that follows them.
 pub fn volumes_of(cal: &Calendar, bars: &[store::stocks::Bar]) -> Vec<Vec<Decimal>> {
     let mut by_day: BTreeMap<NaiveDate, Vec<&store::stocks::Bar>> = BTreeMap::new();
     for b in bars {
@@ -129,9 +130,15 @@ pub fn volumes_of(cal: &Calendar, bars: &[store::stocks::Bar]) -> Vec<Vec<Decima
     }
     let mut out = Vec::new();
     for (date, mut day) in by_day {
-        let Some(open) = cal.day(date).ok().and_then(|d| d.session()).map(|s| s.open) else {
+        let Some((open, close)) = cal
+            .day(date)
+            .ok()
+            .and_then(|d| d.session())
+            .map(|s| (s.open, s.close))
+        else {
             continue;
         };
+        day.retain(|b| b.start_utc >= open && b.start_utc < close);
         day.sort_by_key(|b| b.start_utc);
         let mut v = Vec::new();
         for b in day {
@@ -147,6 +154,10 @@ pub fn volumes_of(cal: &Calendar, bars: &[store::stocks::Bar]) -> Vec<Vec<Decima
     let n = out.len().saturating_sub(VOLUME_SESSIONS);
     out.split_off(n)
 }
+
+/// The most 1-minute bars one day can have, from 4:00 AM to 8:00 PM New York time: what the history's read allows
+/// for each session, so that bars outside regular hours never push a session's own minutes out of it.
+pub const MINUTES_A_DAY_KEPT: i64 = 16 * 60;
 
 /// The sessions among the last [`VOLUME_SESSIONS`] before `before` that `bars` doesn't cover minute by minute from
 /// the open to the close, each as its open and close, oldest first.
@@ -355,7 +366,8 @@ impl DayStore for SqlDayStore {
             Interval::OneMinute,
             from,
             end,
-            (VOLUME_SESSIONS as i64) * 400,
+            // Room for the minutes outside regular hours too: a stock watched live has them.
+            (VOLUME_SESSIONS as i64) * MINUTES_A_DAY_KEPT,
         )
         .await
         .map_err(text)?;
@@ -552,5 +564,54 @@ impl Sink for SqlDayStore {
         bars: &[Bar],
     ) -> impl Future<Output = Result<(), SinkError>> + Send {
         self.sink.backfilled(key, bars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar(start: DateTime<Utc>, volume: i64) -> store::stocks::Bar {
+        store::stocks::Bar {
+            start_utc: start,
+            open: Decimal::ONE,
+            high: Decimal::ONE,
+            low: Decimal::ONE,
+            close: Decimal::ONE,
+            volume: Decimal::from(volume),
+            label: "LIVE".into(),
+        }
+    }
+
+    /// Bars before the open and after the close, as a stock watched live from the early morning has them, hide
+    /// neither the session's volumes nor that its minutes are all there.
+    #[test]
+    fn bars_outside_regular_hours_dont_hide_a_session() {
+        let cal = Calendar::nyse();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let s = cal.day(date).unwrap().session().unwrap().clone();
+        let n = (s.close - s.open).num_minutes();
+        let mut bars: Vec<store::stocks::Bar> = (0..n)
+            .map(|m| bar(s.open + Span::minutes(m), 100 + m))
+            .collect();
+        bars.push(bar(s.open - Span::minutes(15), 7));
+        bars.push(bar(s.open - Span::minutes(1), 8));
+        bars.push(bar(s.close, 9));
+        bars.push(bar(s.close + Span::minutes(30), 9));
+        let v = volumes_of(&cal, &bars);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].len(), n as usize);
+        assert_eq!(v[0][0], Decimal::from(100));
+        let next = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let missing = minutes_missing(&cal, next, &bars);
+        assert_eq!(missing.len(), VOLUME_SESSIONS - 1);
+        assert!(!missing.contains(&(s.open, s.close)));
+        // With only the pre-market bars the session has no volumes and is wanted.
+        let v = volumes_of(&cal, &bars[n as usize..]);
+        assert!(v.is_empty());
+        assert_eq!(
+            minutes_missing(&cal, next, &bars[n as usize..]).len(),
+            VOLUME_SESSIONS
+        );
     }
 }
