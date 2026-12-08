@@ -14,8 +14,8 @@ use crate::types::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use store::{
-    Pool, StoreError, alerts, earnings, halts, journal, limits, promotion, recon, scanner, shadow,
-    stocks, tables, views,
+    Pool, StoreError, activity, alerts, earnings, halts, journal, limits, promotion, recon,
+    scanner, shadow, stocks, tables, views,
 };
 use uuid::Uuid;
 
@@ -351,6 +351,45 @@ impl Backend for SqlBackend {
             rows_checked,
             last_hash,
         })
+    }
+
+    async fn open_trades(&self, env: Env) -> Res<Vec<crate::types::OpenTrade>> {
+        let rows = with_conn!(self, c => activity::open_trades(c, env.domain().as_str()))?;
+        Ok(rows
+            .into_iter()
+            .map(|t| crate::types::OpenTrade {
+                trade_id: Uuid::from_u128(t.trade_id),
+                account_name: t.account_name,
+                bot_name: t.bot_name,
+                symbol: t.symbol,
+                currency: t.currency,
+                opened_utc: t.opened_utc,
+                qty: t.qty,
+                avg_entry_price: t.avg_entry_price,
+                entry_reason: t.entry_reason,
+                stop: t.stop,
+                target: t.target,
+            })
+            .collect())
+    }
+
+    async fn assignments(
+        &self,
+        env: Env,
+        since: DateTime<Utc>,
+    ) -> Res<Vec<crate::types::StockAssignment>> {
+        let rows = with_conn!(self, c => activity::assignments(c, env.domain().as_str(), since))?;
+        Ok(rows
+            .into_iter()
+            .map(|a| crate::types::StockAssignment {
+                symbol: a.symbol,
+                strategy: a.strategy,
+                version: a.version.and_then(|v| u32::try_from(v).ok()),
+                confidence: a.confidence,
+                explanation: a.explanation,
+                at_utc: a.at,
+            })
+            .collect())
     }
 
     async fn trades(&self, env: Env, q: &TradeQuery) -> Res<Vec<StoredTrade>> {

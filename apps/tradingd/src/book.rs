@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use store::book as rows;
+use tracing::info;
 
 /// How far the books have been read, and what was last saved of each trade.
 #[derive(Debug, Clone)]
@@ -222,10 +223,23 @@ impl Books {
         self.broker = V::BROKER;
         let ledger = desk.ledger();
         let mut step = rows::Step::default();
+        // Each of these goes to the log as well as the database, so the log alone shows what the bot did.
+        let env = <V::Env as EnvKind>::ENV.as_str();
 
         for b in &desk.booked()[self.booked..] {
             match b {
                 Booked::Risk(r) => {
+                    info!(
+                        event = "RISK_DECISION",
+                        env,
+                        symbol = r.symbol.as_str(),
+                        kind = if r.is_entry { "ENTRY" } else { "EXIT" },
+                        outcome = if r.approved.is_some() { "APPROVE" } else { "REFUSE" },
+                        requested = %r.requested,
+                        approved = %r.approved.unwrap_or_default(),
+                        failed_rule = r.failed_rule.unwrap_or(""),
+                        "the risk check on an order"
+                    );
                     step.risks
                         .push(risk_row(r, self.intent(r.id), &self.engine_version))
                 }
@@ -251,11 +265,24 @@ impl Books {
                 }
                 Booked::Intent(i) => {
                     self.sent.insert(i.intent.id.as_u128());
-                    step.intents.push(intent_row(
+                    let row = intent_row(
                         i,
                         self.intent(i.intent.id.as_u128()),
                         i.parent.map(|p| self.intent(p.as_u128())),
-                    ));
+                    );
+                    info!(
+                        event = "ORDER_SENT",
+                        env,
+                        symbol = row.symbol.as_str(),
+                        purpose = row.purpose,
+                        side = row.side,
+                        qty = %row.qty,
+                        order_type = row.order_type,
+                        limit = %row.limit.map(|p| p.to_string()).unwrap_or_default(),
+                        stop = %row.stop.map(|p| p.to_string()).unwrap_or_default(),
+                        "an order sent"
+                    );
+                    step.intents.push(row);
                 }
             }
         }
@@ -288,6 +315,15 @@ impl Books {
             if V::BROKER && x.commission.is_zero() {
                 self.unpaid.insert(n);
             }
+            info!(
+                event = "FILL",
+                env,
+                symbol = x.symbol.as_str(),
+                side = x.side.as_str(),
+                qty = %x.qty,
+                price = %x.price,
+                "an order filled"
+            );
             step.executions.push(rows::Execution {
                 id: self.execution(&x.exec_id),
                 exec_ref: self.exec_ref(&x.exec_id),
@@ -356,7 +392,33 @@ impl Books {
             if self.trades.get(i) == Some(&now) {
                 continue;
             }
-            step.trades.push(self.trade_row(i, t));
+            let row = self.trade_row(i, t);
+            let before = self.trades.get(i).copied();
+            match &row.closed {
+                None if before.is_none() => info!(
+                    event = "TRADE_OPENED",
+                    env,
+                    symbol = row.symbol.as_str(),
+                    reason = row.entry_reason.as_str(),
+                    qty = %row.max_qty,
+                    avg_entry = %row.avg_entry,
+                    "a trade opened"
+                ),
+                Some(c) if !before.is_some_and(|b| b.1) => info!(
+                    event = "TRADE_CLOSED",
+                    env,
+                    symbol = row.symbol.as_str(),
+                    exit_reason = c.exit_reason,
+                    qty = %row.max_qty,
+                    avg_entry = %row.avg_entry,
+                    avg_exit = %c.avg_exit,
+                    net = %c.net,
+                    net_cad = %c.trading_pnl_cad,
+                    "a trade closed"
+                ),
+                _ => {}
+            }
+            step.trades.push(row);
             if i < self.trades.len() {
                 self.trades[i] = now;
             } else {

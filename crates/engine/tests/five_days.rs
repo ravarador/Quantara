@@ -492,6 +492,19 @@ async fn five_days_on_the_simulator() {
     assert_eq!(count("SUMMARY"), 5);
     assert!(count("RECONCILED") >= 5);
     assert!(count("ASSIGNMENT") >= 3);
+    // Each assignment keeps the model's own reason, which the overview shows beside it.
+    assert!(
+        e.audit()
+            .rows()
+            .iter()
+            .filter(|r| r.event.action == "ASSIGNMENT")
+            .all(|r| r
+                .event
+                .details_json
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+                .is_some_and(|d| d["explanation"].as_str().is_some_and(|e| !e.is_empty())))
+    );
     assert!(e.audit().rows().iter().any(|r| r.event.actor == Actor::Ai));
 
     // 2. The database outage: the trigger, entries suspended with the check behind it, and nothing sent.

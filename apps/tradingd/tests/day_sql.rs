@@ -820,6 +820,40 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
                 .await,
                 ["1"]
             );
+            // The overview's open trades: the one round trip not closed yet, with its shares, stop and target.
+            let open = store::activity::open_trades(&mut admin, "VIRTUAL")
+                .await
+                .unwrap();
+            assert_eq!(open.len(), 1);
+            let o = &open[0];
+            assert_eq!(
+                (
+                    o.symbol.as_str(),
+                    o.currency.as_str(),
+                    o.entry_reason.as_str(),
+                    o.opened_utc,
+                    o.qty.normalize(),
+                    o.avg_entry_price.round_dp(2),
+                    o.stop.map(|p| p.normalize()),
+                    o.target.map(|p| p.normalize()),
+                ),
+                (
+                    "AAPL",
+                    "USD",
+                    "ORB_BREAKOUT",
+                    t(14, 44),
+                    d("119"),
+                    d("149.88"),
+                    Some(d("149.2")),
+                    Some(d("151.21")),
+                )
+            );
+            assert!(
+                store::activity::open_trades(&mut admin, "PAPER")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             // A start now reads the books back and makes the same ledger of them: the position at its exact
             // cost, which the table itself keeps rounded, and the engine's notes as they were saved.
             let saved = s.load_book(acct).await.unwrap();
@@ -1139,6 +1173,100 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         let (first_bad, checked) = store::tables::verify_audit_chain(&mut c).await.unwrap();
         assert_eq!((first_bad, checked), (None, before + 3));
     }
+    // The overview's assignments: each stock's newest ASSIGNMENT row of the environment, with Claude's reason
+    // where the row keeps one. Rows of another shape or environment aren't assignments of this one.
+    assert!(
+        store::activity::open_trades(&mut admin, "VIRTUAL")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the round trip closed since"
+    );
+    let assigned = |n: u32, env: &'static str, details: &str| day::AuditRow {
+        actor: "AI",
+        action: "ASSIGNMENT".into(),
+        env: Some(env),
+        entity: None,
+        details_json: format!(
+            r#"{{{details},"engine":{{"at":"2026-12-01T15:21:02.000Z","row":"19b-{n}"}}}}"#
+        ),
+    };
+    for r in [
+        assigned(
+            1,
+            "VIRTUAL",
+            r#""symbol":"NCLH","strategy":"NO_TRADE","version":null,"params":{},"confidence":"0.5""#,
+        ),
+        assigned(
+            2,
+            "VIRTUAL",
+            r#""symbol":"CMCSA","strategy":"BREAKOUT_SWING","version":1,"params":{"x":"1"},"confidence":"0.600","explanation":"0.88% below its 20-day high""#,
+        ),
+        assigned(
+            3,
+            "VIRTUAL",
+            r#""symbol":"NCLH","strategy":"TREND_PULLBACK","version":1,"params":{},"confidence":"0.4","explanation":"Above MA20 and MA50, RSI2 16""#,
+        ),
+        assigned(
+            4,
+            "PAPER",
+            r#""symbol":"NCLH","strategy":"ORB","version":2,"params":{},"confidence":"0.9","explanation":"paper's own""#,
+        ),
+        assigned(5, "VIRTUAL", r#""note":"no symbol""#),
+    ] {
+        s.save_audit(&r).await.unwrap();
+    }
+    let long_ago = Utc::now() - chrono::Duration::days(1);
+    let got: Vec<_> = store::activity::assignments(&mut admin, "VIRTUAL", long_ago)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| {
+            (
+                a.symbol,
+                a.strategy,
+                a.version,
+                a.confidence.map(|c| c.normalize()),
+                a.explanation,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "CMCSA".to_string(),
+                "BREAKOUT_SWING".to_string(),
+                Some(1),
+                Some(d("0.6")),
+                Some("0.88% below its 20-day high".to_string())
+            ),
+            (
+                "NCLH".to_string(),
+                "TREND_PULLBACK".to_string(),
+                Some(1),
+                Some(d("0.4")),
+                Some("Above MA20 and MA50, RSI2 16".to_string())
+            ),
+        ]
+    );
+    let paper = store::activity::assignments(&mut admin, "PAPER", long_ago)
+        .await
+        .unwrap();
+    assert_eq!(paper.len(), 1);
+    assert_eq!(paper[0].strategy, "ORB");
+    assert!(
+        store::activity::assignments(
+            &mut admin,
+            "VIRTUAL",
+            Utc::now() + chrono::Duration::hours(1)
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "none since a time still to come"
+    );
+
     // A row the table refuses is told apart from an outage, so the writer can drop it and go on.
     let mut bad = row("TRIGGER_RAISED", 4);
     bad.details_json = "not json".into();

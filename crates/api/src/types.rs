@@ -576,6 +576,67 @@ pub struct TradeFilters {
     pub symbol: Option<String>,
 }
 
+/// One round trip that is still open: what the bot holds now. Prices in the stock's currency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct OpenTrade {
+    pub trade_id: Uuid,
+    pub account_name: String,
+    pub bot_name: Option<String>,
+    pub symbol: String,
+    pub currency: String,
+    pub opened_utc: DateTime<Utc>,
+    /// The shares held now.
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub qty: Decimal,
+    #[ts(type = "string")]
+    #[serde(with = "rust_decimal::serde::str")]
+    pub avg_entry_price: Decimal,
+    /// Why it was entered: the strategy's code.
+    pub entry_reason: String,
+    /// The protective stop, when the position has one.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub stop: Option<Decimal>,
+    /// The take-profit limit, when the entry had one.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub target: Option<Decimal>,
+}
+
+/// The strategy a stock was last given, and by Claude's own account why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct StockAssignment {
+    pub symbol: String,
+    /// The strategy's code; `NO_TRADE` when the stock is to be left alone.
+    pub strategy: String,
+    pub version: Option<u32>,
+    /// 0 to 1.
+    #[ts(type = "string | null")]
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub confidence: Option<Decimal>,
+    /// Claude's reason; none on assignments made before the service kept it.
+    pub explanation: Option<String>,
+    pub at_utc: DateTime<Utc>,
+}
+
+/// `GET /api/v1/env/{env}/activity`: what the bot is doing now. `openTrades` are the round trips not yet closed,
+/// oldest first; the journal shows them once they close. `assignments` is each stock's newest assignment since
+/// `sinceUtc`, the stocks with a strategy first, then the ones left alone, each by symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct Activity {
+    pub env: Env,
+    pub open_trades: Vec<OpenTrade>,
+    pub since_utc: DateTime<Utc>,
+    pub assignments: Vec<StockAssignment>,
+}
+
 /// One closed round trip (`trd.Trade`, JRN-1). Prices and P&L in the stock's currency, `netCad` and `feesCad` in CAD
 /// cents at the closing rate (Doc 3, 3.10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

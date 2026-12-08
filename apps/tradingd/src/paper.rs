@@ -1195,11 +1195,8 @@ fn said<E: DayEnv, N: Notifier>(notify: &N, o: &Output) {
                 "an AI call ended"
             );
         }
-        Output::Book(_)
-        | Output::Audit(_)
-        | Output::Run(_)
-        | Output::Shadow(_)
-        | Output::Picks(_) => {}
+        Output::Audit(row) => crate::day::log_assignment(E::DB, row),
+        Output::Book(_) | Output::Run(_) | Output::Shadow(_) | Output::Picks(_) => {}
     }
 }
 

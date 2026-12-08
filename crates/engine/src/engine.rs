@@ -2592,6 +2592,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                         "version": a.strategy.map(|c| c.version),
                         "params": a.params_json(),
                         "confidence": a.confidence.to_string(),
+                        "explanation": a.explanation,
                     }));
                 self.record(e);
             }

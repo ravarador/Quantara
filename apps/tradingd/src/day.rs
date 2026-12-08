@@ -1491,6 +1491,25 @@ async fn writer<S: Store, N: Notifier>(
     }
 }
 
+/// An assignment as one log line: which strategy a stock was given, how sure the model was and why. Other audit
+/// rows have their own lines already or are in the database only.
+pub(crate) fn log_assignment(env: &str, row: &AuditRow) {
+    if row.action != "ASSIGNMENT" {
+        return;
+    }
+    let d: serde_json::Value = serde_json::from_str(&row.details_json).unwrap_or_default();
+    let text = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    info!(
+        event = "ASSIGNMENT",
+        env,
+        symbol = %text("symbol"),
+        strategy = %text("strategy"),
+        confidence = %text("confidence"),
+        why = %text("explanation"),
+        "a stock's strategy changed"
+    );
+}
+
 /// The alerts and the summary, the moment a step adds them.
 fn tell<N: Notifier>(notify: &N, o: &Output) {
     match o {
@@ -1524,7 +1543,8 @@ fn tell<N: Notifier>(notify: &N, o: &Output) {
                 "the Virtual bot's state"
             );
         }
-        Output::Book(_) | Output::Audit(_) | Output::Picks(_) => {}
+        Output::Audit(row) => log_assignment("VIRTUAL", row),
+        Output::Book(_) | Output::Picks(_) => {}
         Output::Call(c) => {
             info!(
                 event = "AI_CALL",

@@ -848,6 +848,59 @@ async fn main() {
         }
         m.suggestions.extend(judged);
     }
+    // The overview's activity: Virtual holds one simulated position and Claude has spoken on three stocks.
+    {
+        let mut m = backend.0.lock().unwrap();
+        let now = chrono::Utc::now();
+        m.open_trades.push((
+            Env::Virtual,
+            api::types::OpenTrade {
+                trade_id: Uuid::from_u128(0x0A01),
+                account_name: "Virtual main".into(),
+                bot_name: Some("Momentum".into()),
+                symbol: "NCLH".into(),
+                currency: "USD".into(),
+                opened_utc: now - chrono::Duration::minutes(40),
+                qty: "5.0000".parse().unwrap(),
+                avg_entry_price: "18.240000".parse().unwrap(),
+                entry_reason: "TREND_PULLBACK".into(),
+                stop: Some("17.010000".parse().unwrap()),
+                target: Some("20.670000".parse().unwrap()),
+            },
+        ));
+        for (symbol, strategy, confidence, why) in [
+            (
+                "NCLH",
+                "TREND_PULLBACK",
+                "0.400",
+                "Above MA20 and MA50, RSI2 16 pullback.",
+            ),
+            (
+                "CMCSA",
+                "BREAKOUT_SWING",
+                "0.600",
+                "0.88% below its 20-day high.",
+            ),
+            (
+                "TSLA",
+                "NO_TRADE",
+                "0.700",
+                "In a downtrend, below its 50-day average.",
+            ),
+        ] {
+            m.assignments.push((
+                Env::Virtual,
+                api::types::StockAssignment {
+                    symbol: symbol.into(),
+                    strategy: strategy.into(),
+                    version: (strategy != "NO_TRADE").then_some(1),
+                    confidence: Some(confidence.parse().unwrap()),
+                    explanation: Some(why.into()),
+                    at_utc: now - chrono::Duration::minutes(90),
+                },
+            ));
+        }
+    }
     // What the scanner test changes, as seeded, so 18760 can put it back between browsers (check.ps1 runs Chrome,
     // then Edge, against this one server).
     let (seeded_suggestions, seeded_entries): (Vec<StoredSuggestion>, Vec<Uuid>) = {

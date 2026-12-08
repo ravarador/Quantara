@@ -9,9 +9,9 @@ use crate::problem::ApiError;
 use crate::review;
 use crate::server::Api;
 use crate::types::{
-    Account, AccountLimits, AuditPage, AuditVerdict, ChangePassword, ChangePin, Env, EquityCurve,
-    GroupBy, Health, Journal, LimitSet, LimitValues, LimitsChange, LimitsSaved, LimitsView,
-    LoginRequest, Me, Order, Review, StatusReport, TradeFilters, TradeRow,
+    Account, AccountLimits, Activity, AuditPage, AuditVerdict, ChangePassword, ChangePin, Env,
+    EquityCurve, GroupBy, Health, Journal, LimitSet, LimitValues, LimitsChange, LimitsSaved,
+    LimitsView, LoginRequest, Me, Order, Review, StatusReport, TradeFilters, TradeRow,
 };
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -818,6 +818,35 @@ pub async fn trades<B: Backend>(
         totals: review::totals(&rows),
         filters,
         trades: rows,
+    }))
+}
+
+/// How far back the overview looks for a stock's newest assignment: a week covers a long weekend, and a stock
+/// nobody has assigned since then isn't one the engine still holds an assignment for.
+pub const ASSIGNMENT_DAYS: i64 = 7;
+
+/// The assignment that leaves a stock alone, as the engine's audit rows spell it.
+pub const NO_TRADE: &str = "NO_TRADE";
+
+/// `GET /api/v1/env/{env}/activity`: what the bot is doing now, the trades still open and each stock's newest
+/// assignment. The stocks with a strategy come first, then the ones left alone.
+pub async fn activity<B: Backend>(
+    State(st): State<Api<B>>,
+    _a: Authed,
+    Path(env): Path<String>,
+) -> Result<Json<Activity>, ApiError> {
+    let env = env_of(&env)?;
+    let since_utc = chrono::Utc::now() - chrono::Duration::days(ASSIGNMENT_DAYS);
+    let open_trades = st.backend.open_trades(env).await?;
+    let mut assignments = st.backend.assignments(env, since_utc).await?;
+    assignments.sort_by(|a, b| {
+        (a.strategy == NO_TRADE, &a.symbol).cmp(&(b.strategy == NO_TRADE, &b.symbol))
+    });
+    Ok(Json(Activity {
+        env,
+        open_trades,
+        since_utc,
+        assignments,
     }))
 }
 

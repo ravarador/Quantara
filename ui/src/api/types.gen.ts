@@ -31,6 +31,13 @@ defaults: LimitValues | null, };
 export type ActionKind = "SPLIT" | "DIVIDEND";
 
 /**
+ * `GET /api/v1/env/{env}/activity`: what the bot is doing now. `openTrades` are the round trips not yet closed,
+ * oldest first; the journal shows them once they close. `assignments` is each stock's newest assignment since
+ * `sinceUtc`, the stocks with a strategy first, then the ones left alone, each by symbol.
+ */
+export type Activity = { env: Env, openTrades: Array<OpenTrade>, sinceUtc: string, assignments: Array<StockAssignment>, };
+
+/**
  * Claude's verdict on a suggestion: a pick is approved for its day without you; a pass still waits for you.
  */
 export type AiVerdict = { 
@@ -751,6 +758,27 @@ export type NewEarnings = { instrumentId: string, date: string, timing: Earnings
 export type NewStock = { symbol: string, exchange: string, currency: string, name?: string, };
 
 /**
+ * One round trip that is still open: what the bot holds now. Prices in the stock's currency.
+ */
+export type OpenTrade = { tradeId: string, accountName: string, botName: string | null, symbol: string, currency: string, openedUtc: string, 
+/**
+ * The shares held now.
+ */
+qty: string, avgEntryPrice: string, 
+/**
+ * Why it was entered: the strategy's code.
+ */
+entryReason: string, 
+/**
+ * The protective stop, when the position has one.
+ */
+stop: string | null, 
+/**
+ * The take-profit limit, when the entry had one.
+ */
+target: string | null, };
+
+/**
  * One order intent (`trd.OrderIntent`), as `GET /api/v1/env/{env}/orders/{intentId}` returns it. Its risk decision
  * and events join it in B42.
  */
@@ -1146,6 +1174,23 @@ export type Stock = { instrumentId: string, symbol: string,
  * The primary exchange, as IBKR names it: `NASDAQ`, `NYSE`, `TSX`…
  */
 exchange: string, currency: string, name: string | null, };
+
+/**
+ * The strategy a stock was last given, and by Claude's own account why.
+ */
+export type StockAssignment = { symbol: string, 
+/**
+ * The strategy's code; `NO_TRADE` when the stock is to be left alone.
+ */
+strategy: string, version: number | null, 
+/**
+ * 0 to 1.
+ */
+confidence: string | null, 
+/**
+ * Claude's reason; none on assignments made before the service kept it.
+ */
+explanation: string | null, atUtc: string, };
 
 /**
  * `GET /api/v1/instruments?q=`: active stocks whose symbol starts with `q` or whose name contains it, ignoring case.
