@@ -4,6 +4,7 @@
 //! Cargo.toml.
 
 pub mod accounts;
+pub mod activity;
 pub mod ai;
 pub mod alerts;
 pub mod backups;

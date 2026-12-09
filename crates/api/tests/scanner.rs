@@ -1186,3 +1186,123 @@ async fn a_database_that_went_away_is_db_unavailable_on_every_scanner_route() {
         );
     }
 }
+
+/// The overview's activity: the trades still open and each stock's newest assignment, the stocks with a strategy
+/// first; each environment its own, and nothing for a signed-out caller.
+#[tokio::test]
+async fn the_activity_shows_open_trades_and_each_stocks_newest_assignment() {
+    use api::types::{Env as E, OpenTrade, StockAssignment};
+    let w = World::new().await;
+    let a = w.ok("/api/v1/env/virtual/activity").await;
+    assert_eq!(a.json["openTrades"], json!([]));
+    assert_eq!(a.json["assignments"], json!([]));
+
+    let now = chrono::Utc::now();
+    let at = |minutes: i64| now - chrono::Duration::minutes(minutes);
+    let assigned =
+        |symbol: &str, strategy: &str, why: Option<&str>, minutes: i64| StockAssignment {
+            symbol: symbol.into(),
+            strategy: strategy.into(),
+            version: (strategy != "NO_TRADE").then_some(1),
+            confidence: Some(rust_decimal::Decimal::new(4, 1)),
+            explanation: why.map(str::to_string),
+            at_utc: at(minutes),
+        };
+    {
+        let mut m = w.b.0.lock().unwrap();
+        m.open_trades.push((
+            E::Virtual,
+            OpenTrade {
+                trade_id: uuid::Uuid::from_u128(7),
+                account_name: "Virtual".into(),
+                bot_name: Some("Momentum".into()),
+                symbol: "NCLH".into(),
+                currency: "USD".into(),
+                opened_utc: at(30),
+                qty: rust_decimal::Decimal::new(5, 0),
+                avg_entry_price: rust_decimal::Decimal::new(1824, 2),
+                entry_reason: "TREND_PULLBACK".into(),
+                stop: Some(rust_decimal::Decimal::new(1701, 2)),
+                target: Some(rust_decimal::Decimal::new(2067, 2)),
+            },
+        ));
+        m.assignments = vec![
+            (E::Virtual, assigned("NCLH", "NO_TRADE", None, 90)),
+            (
+                E::Virtual,
+                assigned("TSLA", "NO_TRADE", Some("downtrend"), 60),
+            ),
+            (
+                E::Virtual,
+                assigned("NCLH", "TREND_PULLBACK", Some("RSI2 16 pullback"), 50),
+            ),
+            (
+                E::Virtual,
+                assigned("CMCSA", "BREAKOUT_SWING", Some("near its 20-day high"), 50),
+            ),
+            (E::Paper, assigned("AMD", "ORB", Some("paper's"), 40)),
+            // Older than the week the overview looks back over.
+            (
+                E::Virtual,
+                assigned("OLD", "ORB", Some("long ago"), 8 * 24 * 60),
+            ),
+        ];
+    }
+    let a = w.ok("/api/v1/env/virtual/activity").await;
+    assert_eq!(a.json["env"], json!("virtual"));
+    let t = &a.json["openTrades"];
+    assert_eq!(t.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (
+            &t[0]["symbol"],
+            &t[0]["qty"],
+            &t[0]["avgEntryPrice"],
+            &t[0]["stop"],
+            &t[0]["target"]
+        ),
+        (
+            &json!("NCLH"),
+            &json!("5"),
+            &json!("18.24"),
+            &json!("17.01"),
+            &json!("20.67")
+        )
+    );
+    assert_eq!(t[0]["entryReason"], json!("TREND_PULLBACK"));
+    let rows: Vec<(&str, &str, Option<&str>)> = a.json["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["symbol"].as_str().unwrap(),
+                x["strategy"].as_str().unwrap(),
+                x["explanation"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("CMCSA", "BREAKOUT_SWING", Some("near its 20-day high")),
+            ("NCLH", "TREND_PULLBACK", Some("RSI2 16 pullback")),
+            ("TSLA", "NO_TRADE", Some("downtrend")),
+        ]
+    );
+    assert_eq!(a.json["assignments"][0]["confidence"], json!("0.4"));
+    assert_eq!(a.json["assignments"][0]["version"], json!(1));
+
+    let a = w.ok("/api/v1/env/paper/activity").await;
+    assert_eq!(a.json["openTrades"], json!([]));
+    assert_eq!(a.json["assignments"].as_array().unwrap().len(), 1);
+    assert_eq!(a.json["assignments"][0]["symbol"], json!("AMD"));
+
+    let a = send(
+        &w.app(),
+        browser("GET", "/api/v1/env/virtual/activity", None, ""),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{}", a.text);
+    let a = w.call("GET", "/api/v1/env/moon/activity", "").await;
+    assert!(a.is(StatusCode::BAD_REQUEST, "VALIDATION"), "{}", a.text);
+}

@@ -7,10 +7,11 @@ import { calibrationHandlers } from './calibration'
 import { handlers } from './fixtures'
 import { haltHandlers } from './halts'
 import { holdHandlers } from './holds'
+import { activityHandlers } from './activity'
 import { journalHandlers } from './journal'
 import { promotionHandlers } from './promotions'
 import { reconciliationHandlers } from './reconciliation'
 import { simulatorHandlers } from './simulator'
 import { stockHandlers } from './stocks'
 
-export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers, ...alertHandlers, ...haltHandlers, ...armingHandlers, ...promotionHandlers, ...backtestHandlers, ...calibrationHandlers, ...reconciliationHandlers, ...holdHandlers, ...simulatorHandlers)
+export const server = setupServer(...handlers, ...journalHandlers, ...stockHandlers, ...alertHandlers, ...haltHandlers, ...armingHandlers, ...promotionHandlers, ...backtestHandlers, ...calibrationHandlers, ...reconciliationHandlers, ...holdHandlers, ...activityHandlers, ...simulatorHandlers)

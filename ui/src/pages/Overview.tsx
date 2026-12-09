@@ -1,7 +1,9 @@
-// The first page of each environment: the holds on its bot that only you can clear, then its accounts.
+// The first page of each environment: the holds on its bot that only you can clear, what the bot is doing now (its
+// open trades and Claude's assignments), then its accounts.
 import { useQuery } from '@tanstack/react-query'
 import type { Account, Env } from '../api/types.gen'
 import { useApi } from '../api/hooks'
+import { Activity } from '../components/Activity'
 import { Holds } from '../components/Holds'
 import { ProblemNote } from '../components/Problem'
 import { ENV_MEANING, ENV_NAME } from '../env'
@@ -29,6 +31,7 @@ export function Overview() {
       <p className="quiet">{ENV_MEANING[env]}.</p>
       {/* The key starts the panel afresh in each environment, so a PIN typed for one is never sent for another. */}
       <Holds key={env} env={env} />
+      <Activity env={env} />
       <h2>Accounts</h2>
       {accounts.isPending ? (
         <p className="quiet">Loading…</p>

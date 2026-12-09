@@ -3,7 +3,8 @@
 
 use crate::types::{
     Account, ActionKind, AuditEntry, BotRef, CorporateAction, EarningsDate, EarningsTiming, Env,
-    Interval, Order, Scope, Stock, Suggestion, UniverseEntry, WatchItem, Watchlist,
+    Interval, OpenTrade, Order, Scope, Stock, StockAssignment, Suggestion, UniverseEntry,
+    WatchItem, Watchlist,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -114,6 +115,14 @@ pub trait Backend: Send + Sync + 'static {
         env: Env,
         q: &TradeQuery,
     ) -> impl Future<Output = Res<Vec<StoredTrade>>> + Send;
+    /// The environment's trades still open, oldest first.
+    fn open_trades(&self, env: Env) -> impl Future<Output = Res<Vec<OpenTrade>>> + Send;
+    /// The newest assignment of each stock in the environment made at or after `since`, by symbol.
+    fn assignments(
+        &self,
+        env: Env,
+        since: DateTime<Utc>,
+    ) -> impl Future<Output = Res<Vec<StockAssignment>>> + Send;
     /// The environment's daily snapshots from `from` to `to`, both included, oldest first.
     fn days(
         &self,
@@ -971,6 +980,10 @@ pub struct Memory {
     pub suggestions: Vec<StoredSuggestion>,
     /// `md.BarDaily`, as far as the picks report reads it: a stock's open and close on a day.
     pub daily_moves: Vec<(Uuid, NaiveDate, Decimal, Decimal)>,
+    /// `trd.Trade` rows with no close, each with its environment.
+    pub open_trades: Vec<(Env, OpenTrade)>,
+    /// `ops.AuditLog`'s ASSIGNMENT rows in `Seq` order, each with its environment.
+    pub assignments: Vec<(Env, StockAssignment)>,
     /// `ref.EarningsEvent`.
     pub earnings: Vec<StoredEarnings>,
     /// The earnings feed's fetches, oldest first: when, and whether each succeeded.
@@ -1467,6 +1480,32 @@ impl Backend for MemoryBackend {
             v.sort_by_key(|t| (t.closed_utc, t.trade_id));
             v.truncate(usize::try_from(q.limit).unwrap_or(0));
             Ok(v)
+        })
+    }
+
+    async fn open_trades(&self, env: Env) -> Res<Vec<OpenTrade>> {
+        self.with(|m| {
+            let mut v: Vec<OpenTrade> = m
+                .open_trades
+                .iter()
+                .filter(|t| m.ignore_env || t.0 == env)
+                .map(|t| t.1.clone())
+                .collect();
+            v.sort_by_key(|t| (t.opened_utc, t.trade_id));
+            Ok(v)
+        })
+    }
+
+    async fn assignments(&self, env: Env, since: DateTime<Utc>) -> Res<Vec<StockAssignment>> {
+        self.with(|m| {
+            // The newest of each stock, as the table's highest Seq would be: the last one pushed.
+            let mut newest: BTreeMap<String, StockAssignment> = BTreeMap::new();
+            for (e, a) in &m.assignments {
+                if (m.ignore_env || *e == env) && a.at_utc >= since {
+                    newest.insert(a.symbol.clone(), a.clone());
+                }
+            }
+            Ok(newest.into_values().collect())
         })
     }
 
