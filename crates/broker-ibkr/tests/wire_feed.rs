@@ -268,6 +268,8 @@ struct Book {
     realtime_cancels: Vec<i32>,
     /// What the stand-in's clock says, in Unix milliseconds, when asked for its time.
     server_ms: i64,
+    /// How out of date each of the next answers to that is, in milliseconds, first asked first; none once used up.
+    server_ages: std::collections::VecDeque<i64>,
 }
 
 struct StandIn {
@@ -477,7 +479,9 @@ async fn serve(
                 OUT_REQ_CURRENT_TIME_IN_MILLIS => send(frame(
                     IN_CURRENT_TIME_IN_MILLIS,
                     &PCurrentTimeInMillis {
-                        current_time_in_millis: Some(b.server_ms),
+                        current_time_in_millis: Some(
+                            b.server_ms - b.server_ages.pop_front().unwrap_or(0),
+                        ),
                     },
                 )),
                 OUT_REQ_HISTORICAL_DATA => {
@@ -649,7 +653,7 @@ async fn it_connects_as_client_12_and_asks_for_one_stream_per_instrument() {
 async fn the_clock_skew_is_ibkr_s_time_against_ours() {
     let s = stand_in().await;
     let (_c, clock) = TestClock::starting(t0());
-    let feed = connect(&s, clock).await;
+    let feed = connect(&s, clock.clone()).await;
     // IBKR's clock 2.5 s ahead of ours.
     s.book.lock().unwrap().server_ms = ms(t0()) + 2_500;
     let skew = feed.clock_skew_ms().await.unwrap();
@@ -658,14 +662,34 @@ async fn the_clock_skew_is_ibkr_s_time_against_ours() {
     s.book.lock().unwrap().server_ms = ms(t0());
     let skew = feed.clock_skew_ms().await.unwrap();
     assert!(skew <= 500, "{skew}");
-    assert!(feed.is_connected());
-    assert!(
+    // IB Gateway's time can be up to about a second old. Asked several times, the freshest answer is believed:
+    // one reading here would have said 900 ms and gone past Degraded with the PC's 231 ms.
+    let asked = |s: &StandIn| {
         s.book
             .lock()
             .unwrap()
             .requests
-            .contains(&OUT_REQ_CURRENT_TIME_IN_MILLIS)
+            .iter()
+            .filter(|r| **r == OUT_REQ_CURRENT_TIME_IN_MILLIS)
+            .count()
+    };
+    let before = asked(&s);
+    {
+        let mut b = s.book.lock().unwrap();
+        // IBKR's clock level with ours now. The stand-in's time stands still, so each later answer is given
+        // the 250 ms that have passed as well: the five are 900, 100, 400, 700 and 900 ms old.
+        b.server_ms = clock();
+        b.server_ages = [900, 100 - 250, 400 - 500, 700 - 750, 900 - 1_000].into();
+    }
+    let skew = feed.clock_skew_ms().await.unwrap();
+    assert_eq!(
+        asked(&s) - before,
+        broker_ibkr::feed::SKEW_READINGS,
+        "asked that many times"
     );
+    assert!(skew <= 400, "the freshest, not the first: {skew}");
+    assert!(feed.is_connected());
+    assert!(asked(&s) > 0);
     s.no_orders();
 }
 

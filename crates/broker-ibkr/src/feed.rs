@@ -204,7 +204,28 @@ impl IbkrFeed {
     }
 
     /// How far this PC's clock is from IBKR's server time, in milliseconds (RISK-3's Clock check, Doc 10, 10.5).
+    ///
+    /// IB Gateway's answer can be up to about a second old: it moves on about once a second, so one reading taken
+    /// at a bad moment makes a PC that is right look a second ahead. So this asks [`SKEW_READINGS`] times,
+    /// [`SKEW_READING_GAP`] apart, and keeps the freshest answer ([`freshest_offset_ms`]). A reading that fails
+    /// after the first is left out; the first failing is the error.
     pub async fn clock_skew_ms(&self) -> Result<u64, GatewayError> {
+        let mut offsets = Vec::with_capacity(SKEW_READINGS);
+        for n in 0..SKEW_READINGS {
+            if n > 0 {
+                tokio::time::sleep(SKEW_READING_GAP).await;
+            }
+            match self.clock_offset_ms().await {
+                Ok(o) => offsets.push(o),
+                Err(e) if offsets.is_empty() => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(freshest_offset_ms(&offsets).unsigned_abs())
+    }
+
+    /// One reading of IBKR's time against this PC's ([`offset_ms`]).
+    async fn clock_offset_ms(&self) -> Result<i64, GatewayError> {
         let sent = (self.clock)();
         let server =
             tokio::time::timeout(Duration::from_secs(10), self.client.server_time_millis())
@@ -214,7 +235,7 @@ impl IbkrFeed {
         let received = (self.clock)();
         let server_ms = i64::try_from(server.unix_timestamp_nanos() / 1_000_000)
             .map_err(|_| GatewayError("IBKR's time is out of range".into()))?;
-        Ok(skew_ms(sent, server_ms, received))
+        Ok(offset_ms(sent, server_ms, received))
     }
 
     /// The same feed asking IBKR for delayed prices where the account has no live ones, and taking them as prices,
@@ -569,13 +590,19 @@ pub fn first_refusal(last: &mut Option<String>, why: &str) -> bool {
     new
 }
 
-/// The skew between this PC's clock and IBKR's, from one request sent at `sent` and answered at `received` (both
-/// this PC's Unix milliseconds) with IBKR's time `server`. IBKR read its clock somewhere in between, so the skew is
-/// how far IBKR's time falls outside the request: a slow answer never looks like skew.
+/// How many times [`IbkrFeed::clock_skew_ms`] asks IBKR for its time, and how long it waits between two. Five
+/// readings over a second catch IB Gateway's time soon after it moved on, wherever in its second the first fell.
+pub const SKEW_READINGS: usize = 5;
+pub const SKEW_READING_GAP: Duration = Duration::from_millis(250);
+
+/// How far IBKR's clock is ahead of this PC's (behind, when negative), from one request sent at `sent` and
+/// answered at `received` (both this PC's Unix milliseconds) with IBKR's time `server`. IBKR read its clock
+/// somewhere in between, so the offset is how far IBKR's time falls outside the request: a slow answer never looks
+/// like skew.
 ///
 /// IB Gateway may answer with a time cut to the whole second, so a time with no milliseconds stands for anywhere in
-/// that second: a PC that is right would otherwise look up to a second behind.
-pub fn skew_ms(sent: i64, server: i64, received: i64) -> u64 {
+/// that second: a PC that is right would otherwise look up to a second ahead.
+pub fn offset_ms(sent: i64, server: i64, received: i64) -> i64 {
     let (sent, received) = (sent.min(received), sent.max(received));
     let (low, high) = if server.rem_euclid(1_000) == 0 {
         (server, server + 999)
@@ -583,12 +610,25 @@ pub fn skew_ms(sent: i64, server: i64, received: i64) -> u64 {
         (server, server)
     };
     if high < sent {
-        (sent - high).unsigned_abs()
+        high - sent
     } else if low > received {
-        (low - received).unsigned_abs()
+        low - received
     } else {
         0
     }
+}
+
+/// [`offset_ms`] without its direction: the skew of one reading.
+pub fn skew_ms(sent: i64, server: i64, received: i64) -> u64 {
+    offset_ms(sent, server, received).unsigned_abs()
+}
+
+/// The offset to believe of several readings ([`offset_ms`]): the largest. The time IBKR gives is never newer
+/// than its clock, only older, by anything up to about a second. An older answer makes IBKR look further behind
+/// than it is (or less far ahead), so the reading that puts IBKR furthest ahead is the one least out of date.
+/// Zero when there are none.
+pub fn freshest_offset_ms(offsets: &[i64]) -> i64 {
+    offsets.iter().copied().max().unwrap_or(0)
 }
 
 /// One of IBKR's 1-minute TRADES bars as ours, labelled historical; `None` if its prices don't fit together.
@@ -658,6 +698,46 @@ mod tests {
         assert_eq!(skew_ms(10_000, 7_550, 10_100), 2_450);
         // A clock that went backwards in between still gives a number.
         assert_eq!(skew_ms(10_100, 12_550, 10_000), 2_450);
+    }
+
+    #[test]
+    fn of_several_readings_the_freshest_answer_is_believed() {
+        // Ravni's PC on 9 Dec: 231 ms ahead of true time, and IB Gateway's time anything up to a second old. One
+        // reading a minute gave 1,020 to 1,256 ms now and then, and the Clock check went to Degraded and back all
+        // day. Five readings 250 ms apart: the PC's clock at each, IBKR's true clock 231 ms behind it, and the
+        // answer that much older again.
+        let at = 1_764_590_400_137_i64;
+        let reading = |n: i64, age: i64| {
+            let pc = at + n * 250;
+            offset_ms(pc, pc - 231 - age, pc + 3)
+        };
+        let seen = [
+            reading(0, 870),
+            reading(1, 120),
+            reading(2, 370),
+            reading(3, 620),
+            reading(4, 870),
+        ];
+        assert_eq!(seen, [-1_101, -351, -601, -851, -1_101]);
+        assert_eq!(freshest_offset_ms(&seen).unsigned_abs(), 351, "not 1,101");
+        // A PC that really is 2.5 s ahead is still seen as that, whatever the answers' age.
+        let ahead = [-3_400, -2_650, -2_900, -3_150, -3_400];
+        assert_eq!(freshest_offset_ms(&ahead).unsigned_abs(), 2_650);
+        // And one 2.5 s behind: old answers make IBKR look less far ahead, and the freshest shows the most.
+        let behind = [1_600, 2_350, 2_100, 1_850, 1_600];
+        assert_eq!(freshest_offset_ms(&behind).unsigned_abs(), 2_350);
+        // Readings on both sides of the request are a clock that agrees.
+        assert_eq!(freshest_offset_ms(&[-400, 0, -150]), 0);
+        assert_eq!(freshest_offset_ms(&[-7]), -7);
+        assert_eq!(freshest_offset_ms(&[]), 0);
+    }
+
+    #[test]
+    fn the_offset_says_which_way_and_the_skew_how_far() {
+        assert_eq!(offset_ms(10_000, 12_550, 10_100), 2_450, "IBKR ahead");
+        assert_eq!(offset_ms(10_000, 7_550, 10_100), -2_450, "IBKR behind");
+        assert_eq!(offset_ms(1_001, 1_501, 2_001), 0);
+        assert_eq!(skew_ms(10_000, 7_550, 10_100), 2_450);
     }
 
     #[test]
