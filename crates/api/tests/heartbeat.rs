@@ -99,6 +99,23 @@ impl Running {
         a.json
     }
 
+    /// The status's heartbeat once it is as `ready` says. The service writes down what a ping did after
+    /// healthchecks.io answers it, so a status read the moment the stand-in took the ping can still be the one
+    /// before: this reads until it shows, and gives the last one read if it never does, for the assertion to tell.
+    async fn heartbeat_when(
+        &self,
+        ready: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let hb = self.status().await["heartbeat"].clone();
+            if ready(&hb) || Instant::now() >= until {
+                return hb;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// The heartbeat's warnings: storing the URL raises the security alert too.
     fn warnings(&self) -> Vec<notify::Alert> {
         self.st
@@ -134,7 +151,7 @@ async fn storing_the_url_pings_at_once_then_every_interval_and_removing_it_stops
         first.body,
         format!("api {} is running", env!("CARGO_PKG_VERSION"))
     );
-    let hb = &r.status().await["heartbeat"];
+    let hb = &r.heartbeat_when(|hb| hb["lastPingUtc"].is_string()).await;
     assert_eq!(hb["configured"], true);
     assert_eq!(hb["answered"], true);
     assert_eq!(hb["failing"], false);
@@ -216,7 +233,7 @@ async fn entries_suspended_long_enough_in_market_hours_ping_fail_with_what_suspe
         "before the fail time the pings are plain: {:?}",
         r.fake.pings()
     );
-    let hb = &r.status().await["heartbeat"];
+    let hb = &r.heartbeat_when(|hb| hb["failing"] == true).await;
     assert_eq!(hb["failing"], true);
     assert_eq!(
         hb["why"],
@@ -228,7 +245,10 @@ async fn entries_suspended_long_enough_in_market_hours_ping_fail_with_what_suspe
     let n = r.fake.pings().len();
     let closed = r.fake.wait_ping(n, 2, |_| true).await;
     assert_eq!(closed.path, PATH);
-    assert_eq!(r.status().await["heartbeat"]["failing"], false);
+    assert_eq!(
+        r.heartbeat_when(|hb| hb["failing"] == false).await["failing"],
+        false
+    );
     r.open.store(true, Ordering::SeqCst);
     let n = r.fake.pings().len();
     assert_eq!(r.fake.wait_ping(n, 2, |_| true).await.path, FAIL);
@@ -240,7 +260,7 @@ async fn entries_suspended_long_enough_in_market_hours_ping_fail_with_what_suspe
     let back = r.fake.wait_ping(n, 2, |_| true).await;
     assert_eq!(back.path, PATH);
     assert!(back.body.ends_with(" is running"), "{}", back.body);
-    let hb = &r.status().await["heartbeat"];
+    let hb = &r.heartbeat_when(|hb| hb["failing"] == false).await;
     assert_eq!(hb["failing"], false);
     assert_eq!(hb["why"], json!([]));
 }
@@ -306,7 +326,9 @@ async fn a_check_healthchecks_io_doesnt_know_warns_the_dashboard_at_once_and_oth
         None,
         "the dashboard's warning, never Telegram's"
     );
-    let hb = &r.status().await["heartbeat"];
+    let hb = &r
+        .heartbeat_when(|hb| hb["answered"] == false && hb["problem"].is_string())
+        .await;
     assert_eq!(hb["configured"], true);
     assert_eq!(hb["answered"], false);
     assert!(hb["problem"].as_str().unwrap().contains("(404)"), "{hb}");
