@@ -610,7 +610,8 @@ button.link {
   margin-top: 28px;
 }
 .stocks form.inline,
-.stock form.inline {
+.stock form.inline,
+.scanner form.inline {
   display: flex;
   flex-wrap: wrap;
   align-items: end;
@@ -619,10 +620,22 @@ button.link {
 }
 .stocks form.inline label,
 .stock form.inline label,
+.scanner form.inline label,
 .approve label.field {
   display: grid;
   gap: 2px;
   font-size: 0.9rem;
+}
+/* A checkbox keeps its words beside it, lined up with the other fields' boxes. */
+.scanner form.inline label:has(> input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 2.2em;
+}
+.scanner input[aria-invalid='true'],
+.scanner select[aria-invalid='true'] {
+  border-color: var(--bad);
 }
 .stocks input[aria-invalid='true'],
 .stocks select[aria-invalid='true'] {
