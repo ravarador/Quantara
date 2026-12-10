@@ -39,7 +39,9 @@ export function watchForErrors(page: Page): string[] {
   page.on('console', (m) => {
     if (m.type() !== 'error') return
     const rateLimited = /status of 429 \(Too Many Requests\)/.test(m.text()) && m.location().url.startsWith(`${DASH}/api/`)
-    if (!rateLimited) errors.push(m.text())
+    // The price socket's handshake is one more request under the same rate; the page opens it again a second later.
+    const socketLimited = /^WebSocket connection to 'ws:\/\/127\.0\.0\.1:18740\/api\/v1\/ws' failed: .*Unexpected response code: 429$/.test(m.text())
+    if (!rateLimited && !socketLimited) errors.push(m.text())
   })
   page.on('pageerror', (e) => errors.push(e.message))
   return errors

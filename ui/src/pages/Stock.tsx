@@ -46,9 +46,14 @@ export function StockPage() {
   // Prices as they come: each quote is the newest price, and each complete minute bar means the stored bars have
   // grown, so the chart asks again a moment later, once the service has written it.
   const qc = useQueryClient()
-  const live = useLivePrice(symbol, () => {
-    setTimeout(() => void qc.invalidateQueries({ queryKey: ['bars', symbol] }), BAR_SETTLE_MS)
-  })
+  const live = useLivePrice(
+    symbol,
+    () => {
+      setTimeout(() => void qc.invalidateQueries({ queryKey: ['bars', symbol] }), BAR_SETTLE_MS)
+    },
+    // A price that came while the socket was not yet following (or was down) is only on the quote route.
+    () => void qc.invalidateQueries({ queryKey: ['quote', symbol] }),
+  )
   const price = newer(quote.data?.price ?? null, live.price)
   // How the chart is drawn is the reader's choice, kept while the page is open.
   const [draw, setDraw] = useState<'line' | 'candles'>('line')

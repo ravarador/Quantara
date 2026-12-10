@@ -28,13 +28,22 @@ export function newer(a: LivePrice | null, b: LivePrice | null): LivePrice | nul
 
 /**
  * Follows `symbol` while the page is open. `price` is the newest quote received, `connected` whether the socket is
- * open now, and `onBar` runs when one of the symbol's 1-minute bars is complete.
+ * open now, and `onBar` runs when one of the symbol's 1-minute bars is complete. `onOpen` runs each time the socket
+ * has opened and followed the symbol: a price that came before that moment was not sent here, so the page asks the
+ * quote route for the newest one.
  */
-export function useLivePrice(symbol: string, onBar: () => void, origin: string = window.location.origin): { price: LivePrice | null; connected: boolean } {
+export function useLivePrice(
+  symbol: string,
+  onBar: () => void,
+  onOpen: () => void = () => {},
+  origin: string = window.location.origin,
+): { price: LivePrice | null; connected: boolean } {
   const [price, setPrice] = useState<LivePrice | null>(null)
   const [connected, setConnected] = useState(false)
   const bar = useRef(onBar)
   bar.current = onBar
+  const opened = useRef(onOpen)
+  opened.current = onOpen
 
   useEffect(() => {
     setPrice(null)
@@ -51,6 +60,7 @@ export function useLivePrice(symbol: string, onBar: () => void, origin: string =
         wait = RETRY_MS
         setConnected(true)
         ws.send(JSON.stringify({ op: 'subscribe', symbols: [symbol] } satisfies WsClientMessage))
+        opened.current()
       }
       ws.onmessage = (e) => {
         let m: WsMessage

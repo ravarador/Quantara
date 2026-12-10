@@ -265,6 +265,16 @@ test('a dropped connection is opened again and follows the symbol again', async 
   expect((await screen.findByTestId('live-price')).textContent).toBe('159.5 USD')
 })
 
+test('a price that came while the connection was down shows once it is open again, from the quote route', async () => {
+  await open('/paper/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
+  await waitFor(() => expect(followed).toEqual(['AAPL']))
+  expect(await screen.findByTestId('quote')).toBeTruthy()
+  // The service took a price that no page was sent.
+  server.use(http.get(`${BASE}/api/v1/market/:symbol/quote`, () => HttpResponse.json({ stock: AAPL, available: true, reason: null, price: PRICE } satisfies Quote)))
+  dropSockets()
+  await waitFor(() => expect(screen.getByTestId('live-price').textContent).toBe('159.5 USD'), { timeout: 4000 })
+})
+
 test('the socket’s address follows the page’s, and the newer of two prices wins', () => {
   expect(socketUrl('http://127.0.0.1:8740')).toBe('ws://127.0.0.1:8740/api/v1/ws')
   expect(socketUrl('https://trading.example')).toBe('wss://trading.example/api/v1/ws')
