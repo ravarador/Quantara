@@ -56,6 +56,7 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::scanner::AiApplied;
@@ -78,6 +79,9 @@ pub const SLOW_POLL_EVERY: Duration = Duration::from_secs(15 * 60);
 pub const JOBS_EVERY: Duration = Duration::from_secs(20);
 /// How often the clock's skew against IBKR's is measured.
 pub const SKEW_EVERY: Duration = Duration::from_secs(60);
+
+/// A measurement of the clock's skew still on its way ([`Gateway::skew_ms`]).
+type Measuring<'a> = Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>>;
 /// How often the database's and the disk's health are passed on to the engine.
 pub const HEALTH_EVERY: Duration = Duration::from_secs(2);
 /// How long a heartbeat's result counts: the Database check's time to live (Doc 10, 10.5).
@@ -1870,6 +1874,7 @@ async fn market_data<G: Gateway, S: Store, N: Notifier>(
         skew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let ended = gateway.ended(&feed);
         tokio::pin!(ended);
+        let mut measuring: Option<Measuring<'_>> = None;
         let why = loop {
             tokio::select! {
                 biased;
@@ -1899,16 +1904,26 @@ async fn market_data<G: Gateway, S: Store, N: Notifier>(
                         break None;
                     }
                 }
-                _ = skew.tick() => match gateway.skew_ms(&feed).await {
-                    Ok(ms) => {
-                        notify.health(Check::Clock, skew_status(ms));
-                        let _ = inputs.send(Input::Skew(ms)).await;
+                // The measurement takes about a second (several readings of IBKR's clock), so it runs beside the
+                // prices instead of holding them up; a tick that comes while one still runs is left out.
+                _ = skew.tick() => {
+                    if measuring.is_none() {
+                        measuring = Some(Box::pin(gateway.skew_ms(&feed)));
                     }
-                    Err(e) => {
-                        warn!(event = "CLOCK_UNMEASURED", detail = %e, "can't read IBKR's clock");
-                        notify.health(Check::Clock, Status::Degraded(format!("not measured: {e}")));
+                }
+                measured = async { measuring.as_mut().expect("checked").await }, if measuring.is_some() => {
+                    measuring = None;
+                    match measured {
+                        Ok(ms) => {
+                            notify.health(Check::Clock, skew_status(ms));
+                            let _ = inputs.send(Input::Skew(ms)).await;
+                        }
+                        Err(e) => {
+                            warn!(event = "CLOCK_UNMEASURED", detail = %e, "can't read IBKR's clock");
+                            notify.health(Check::Clock, Status::Degraded(format!("not measured: {e}")));
+                        }
                     }
-                },
+                }
             }
         };
         feed_tx.send_replace(None);
