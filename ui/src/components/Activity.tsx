@@ -8,6 +8,7 @@ import { useApi } from '../api/hooks'
 import { ProblemNote } from './Problem'
 import { ENV_NAME } from '../env'
 import { groupDigits, newYork } from '../format'
+import { StockLink } from './StockLink'
 
 export const ACTIVITY_POLL_MS = 15_000
 export const NO_TRADE = 'NO_TRADE'
@@ -74,14 +75,14 @@ export function Activity({ env }: { env: Env }) {
           {assigned.length === 0 ? (
             <p data-testid="none-assigned">No stock has a strategy right now: Claude left every one alone.</p>
           ) : (
-            <Assignments rows={assigned} />
+            <Assignments env={env} rows={assigned} />
           )}
           {left.length > 0 && (
             <details data-testid="left-alone">
               <summary>
                 {left.length} {left.length === 1 ? 'stock' : 'stocks'} left alone (no trade)
               </summary>
-              <Assignments rows={left} />
+              <Assignments env={env} rows={left} />
             </details>
           )}
         </>
@@ -118,7 +119,7 @@ function OpenTrades({ env, rows }: { env: Env; rows: OpenTrade[] }) {
           {rows.map((t) => (
             <tr key={t.tradeId} data-testid="open-trade">
               <th scope="row">
-                {t.symbol}
+                <StockLink env={env} stock={t} />
                 {env === 'virtual' && <span className="tag">simulated</span>}
               </th>
               <td className="nowrap">{minute(t.openedUtc)}</td>
@@ -141,7 +142,7 @@ function OpenTrades({ env, rows }: { env: Env; rows: OpenTrade[] }) {
   )
 }
 
-function Assignments({ rows }: { rows: StockAssignment[] }) {
+function Assignments({ env, rows }: { env: Env; rows: StockAssignment[] }) {
   return (
     <div className="scroll">
       <table className="grid">
@@ -159,7 +160,9 @@ function Assignments({ rows }: { rows: StockAssignment[] }) {
         <tbody>
           {rows.map((a) => (
             <tr key={a.symbol} data-testid="assignment">
-              <th scope="row">{a.symbol}</th>
+              <th scope="row">
+                <StockLink env={env} stock={a} />
+              </th>
               <td className="nowrap">{a.strategy === NO_TRADE ? <span className="quiet">No trade</span> : strategyName(a.strategy)}</td>
               <td className="number">{confidence(a.confidence)}</td>
               <td className="nowrap">{minute(a.atUtc)}</td>

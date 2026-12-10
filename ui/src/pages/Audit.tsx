@@ -6,6 +6,7 @@ import type { AuditEntry, AuditPage, AuditVerdict } from '../api/types.gen'
 import { useApi } from '../api/hooks'
 import { ProblemNote } from '../components/Problem'
 import { ENV_NAME } from '../env'
+import { codeWords, detailPairs, keyWords } from '../audit'
 import { shortHash, when } from '../format'
 import { useEnv, usePageTitle } from '../page'
 
@@ -34,15 +35,56 @@ function Row({ r, bad }: { r: AuditEntry; bad: boolean }) {
         {r.seq}
       </th>
       <td>{when(r.occurredUtc)}</td>
-      <td>{r.actor}</td>
-      <td>{r.action}</td>
+      <td>{codeWords(r.actor)}</td>
+      <td>
+        <Code code={r.action} />
+      </td>
       <td>{r.env === null ? 'All' : ENV_NAME[r.env]}</td>
-      <td>{r.entityType ?? ''}</td>
-      <td className="details">{r.details ?? ''}</td>
+      <td>{r.entityType === null ? '' : keyWords(r.entityType)}</td>
+      <td className="details">
+        <Details details={r.details} />
+      </td>
       <td className="hash" title={r.rowHash}>
         <code>{shortHash(r.rowHash)}</code>
       </td>
     </tr>
+  )
+}
+
+/** A code in words, with the code as stored under it, as the logs and the 5:00 PM summary spell it. */
+function Code({ code }: { code: string }) {
+  const words = codeWords(code)
+  if (words === code) return <>{code}</>
+  return (
+    <>
+      <span className="said">{words}</span>
+      <code className="code">{code}</code>
+    </>
+  )
+}
+
+/** A row's details as "what: value" pairs, with the JSON as stored a click away. */
+function Details({ details }: { details: string | null }) {
+  if (details === null) return null
+  const pairs = detailPairs(details)
+  if (pairs === null) return <span className="raw">{details}</span>
+  return (
+    <>
+      {pairs.length > 0 && (
+        <dl className="pairs">
+          {pairs.map((p, i) => (
+            <div key={i}>
+              <dt>{p.key}</dt>
+              <dd>{p.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      <details className="raw-json">
+        <summary>As stored</summary>
+        <code>{details}</code>
+      </details>
+    </>
   )
 }
 

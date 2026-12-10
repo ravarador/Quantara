@@ -143,6 +143,13 @@ test('the audit page shows this run’s sign-ins, and the chain checks out', asy
   const newest = page.locator('[data-testid^="audit-row-"]').first()
   await expect(newest).toContainText('SIGN_IN')
   await expect(newest).toContainText('"via":"dashboard"')
+  // In plain words too: the action, and the details as pairs with the JSON as stored a click away.
+  await expect(newest).toContainText('Sign in')
+  await expect(newest.locator('dl.pairs')).toContainText('Via')
+  await expect(newest.locator('dl.pairs')).toContainText('dashboard')
+  await expect(newest.locator('details.raw-json code')).toBeHidden()
+  await newest.getByText('As stored').click()
+  await expect(newest.locator('details.raw-json code')).toBeVisible()
   const full = await newest.locator('td.hash').getAttribute('title')
   expect(full).toMatch(/^[0-9A-F]{64}$/)
   await expect(newest.locator('td.hash')).toHaveText(full!.slice(0, 16))

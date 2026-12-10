@@ -83,7 +83,7 @@ MUTANTS = [
     ('P68 a fall in the rising colour', 'src/pages/Stock.tsx', "last.change.startsWith('-') ? 'pnl-down' : 'pnl-up'", "last.change.startsWith('-') ? 'pnl-up' : 'pnl-up'"),
     ('P69 a rise without its plus', 'src/components/Charts.tsx', "  const plus = (v: string) => (v.startsWith('-') ? v : `+${v}`)\n", '  const plus = (v: string) => v\n'),
     ('P70 the quote note shown once quotes come', 'src/pages/Stock.tsx', '  if (quote === undefined || quote.available) return null\n', '  if (quote === undefined) return null\n'),
-    ('P71 candles drawn however thin', 'src/components/Charts.tsx', '  const candles = band >= 3\n', '  const candles = true\n'),
+    ('P71 candles drawn however thin', 'src/components/Charts.tsx', "  const candles = draw !== 'line' && band >= 3\n", "  const candles = draw !== 'line'\n"),
     ('P72 a missing average drawn as zero', 'src/components/Charts.tsx', '      .filter((p): p is { i: number; v: string } => p.v !== null)\n', '      .filter((p): p is { i: number; v: string } => true)\n'),
     ("P73 minute bars at UTC's time", 'src/components/Charts.tsx', "  return interval === '1d' ? utc.slice(0, 10) : newYork(utc).slice(0, interval === '5s' ? 19 : 16)", "  return interval === '1d' ? utc.slice(0, 10) : utc.replace('T', ' ').slice(0, interval === '5s' ? 19 : 16)"),
     ('P74 a stock added by hand not searched for', 'src/pages/Stocks.tsx', '<AddByHand onAdded={(s) => setText(s.symbol)} />', '<AddByHand onAdded={() => undefined} />'),
@@ -91,7 +91,7 @@ MUTANTS = [
     ('P76 every search result offered as a listing', 'src/pages/Stock.tsx', '  const same = (found.data?.stocks ?? []).filter((s) => s.symbol === symbol)\n', '  const same = found.data?.stocks ?? []\n'),
     ("P77 the chart's first day not asked for", 'src/pages/Stock.tsx', "  if (from !== '') ask.set('from', from)\n", ''),
     ('P78 more matches never said', 'src/pages/Stocks.tsx', '{found.data.more && <p className="quiet">More stocks match.', '{false && <p className="quiet">More stocks match.'),
-    ("P79 the scale left out of the stock's price", 'src/pages/Stock.tsx', '          {groupDigits(last.close)} {data.stock.currency}\n', '          {groupDigits(last.close)}\n'),
+    ("P79 the scale left out of the stock's price", 'src/pages/Stock.tsx', '            {groupDigits(last.close)} <span className="unit">{data.stock.currency}</span>\n', '            {groupDigits(last.close)}\n'),
     ("P80 a renamed list's old name kept in the box after Cancel", 'src/pages/Stocks.tsx', '              setRenaming(false)\n              setName(list.name)\n', '              setRenaming(false)\n'),
     # Reads turned away by the API's request rate (the criterion 10 browser test on a fast PC).
     ("P81 a read turned away for the request rate not asked again", "src/api/hooks.tsx", "retry: (count, e) => (brieflyLimited(e) ? count < 3 : !(e instanceof ApiError) && count < 2),", "retry: (count, e) => !(e instanceof ApiError) && count < 2,"),
@@ -235,6 +235,14 @@ MUTANTS = [
     ("P210 the open differences under another heading", 'src/pages/Reconciliation.tsx', "      <h2>Open differences</h2>", "      <h2>Differences</h2>"),
     ("P211 the page waits 5 seconds to show what an action did", 'src/pages/Reconciliation.tsx', "      void qc.invalidateQueries({ queryKey: key })\n", ""),
     ("P212 the page never asks faster after an action", 'src/pages/Reconciliation.tsx', "      fastUntil.current = Date.now() + RECON_FAST_MS\n", ""),
+    # The audit page's plain words, the stock links and the stock page's stretches (PR 56).
+    ("P213 an audit row's details left as raw JSON", 'src/audit.ts', "  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null\n", "  return null\n"),
+    ("P214 the JSON as stored dropped from an audit row", 'src/pages/Audit.tsx', "        <code>{details}</code>\n", "        <code />\n"),
+    ("P215 a journal symbol's chart link loses its environment", 'src/components/StockLink.tsx', "  return `/${env}/stocks/${encodeURIComponent(s.symbol)}${text === '' ? '' : `?${text}`}`\n", "  return `/virtual/stocks/${encodeURIComponent(s.symbol)}${text === '' ? '' : `?${text}`}`\n"),
+    ("P216 a falling stretch drawn in the rising colour", 'src/components/Charts.tsx', "  const rising = Number(bars[bars.length - 1]?.close ?? 0) >= Number(bars[0]?.close ?? 0)\n", "  const rising = true\n"),
+    ("P217 a delayed bar labelled as stored", 'src/pages/Stock.tsx', "  DELAYED: { text: 'Delayed', cls: 'badge-delayed' },\n", "  DELAYED: { text: 'Stored', cls: 'badge-stored' },\n"),
+    ("P218 dates of your own light the year", 'src/stocks.ts', "  if (to !== '') return null\n", ""),
+    ("P219 the averages drawn though switched off", 'src/pages/Stock.tsx', " draw={draw} averages={averages} volume={volume} />", " draw={draw} volume={volume} />"),
 ]
 def run():
     out = ""

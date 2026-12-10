@@ -311,9 +311,51 @@ select {
 }
 
 .audit .details {
+  font-size: 0.9rem;
+  min-width: 14em;
+}
+.audit .details .raw,
+.audit .raw-json code {
   font-family: ui-monospace, Consolas, monospace;
   font-size: 0.8rem;
   word-break: break-all;
+}
+.audit dl.pairs {
+  margin: 0;
+  display: grid;
+  gap: 1px;
+}
+.audit dl.pairs div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+}
+.audit dl.pairs dt {
+  color: var(--quiet);
+}
+.audit dl.pairs dt::after {
+  content: ':';
+}
+.audit dl.pairs dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.audit .raw-json summary {
+  color: var(--quiet);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.audit .raw-json code {
+  display: block;
+  margin-top: 2px;
+}
+.audit td .said {
+  display: block;
+}
+.audit td code.code {
+  display: block;
+  color: var(--quiet);
+  font-size: 0.75rem;
 }
 .audit .hash code {
   font-size: 0.85rem;
@@ -531,6 +573,28 @@ button.link {
   stroke: #ffffff;
   stroke-width: 2;
 }
+.chart .close-plain {
+  stroke: var(--series-1);
+}
+.chart .close-up {
+  stroke: var(--good);
+}
+.chart .close-down {
+  stroke: var(--bad);
+}
+.chart .dot-plain {
+  fill: var(--series-1);
+}
+.chart .dot-up,
+.chart .fill-up {
+  fill: var(--good);
+  stop-color: var(--good);
+}
+.chart .dot-down,
+.chart .fill-down {
+  fill: var(--bad);
+  stop-color: var(--bad);
+}
 .chart .hit {
   fill: transparent;
 }
@@ -610,7 +674,8 @@ button.link {
   margin-top: 28px;
 }
 .stocks form.inline,
-.stock form.inline {
+.stock form.inline,
+.scanner form.inline {
   display: flex;
   flex-wrap: wrap;
   align-items: end;
@@ -619,10 +684,22 @@ button.link {
 }
 .stocks form.inline label,
 .stock form.inline label,
+.scanner form.inline label,
 .approve label.field {
   display: grid;
   gap: 2px;
   font-size: 0.9rem;
+}
+/* A checkbox keeps its words beside it, lined up with the other fields' boxes. */
+.scanner form.inline label:has(> input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 2.2em;
+}
+.scanner input[aria-invalid='true'],
+.scanner select[aria-invalid='true'] {
+  border-color: var(--bad);
 }
 .stocks input[aria-invalid='true'],
 .stocks select[aria-invalid='true'] {
@@ -1044,4 +1121,113 @@ button.link {
 
 .verdict.pick {
   font-weight: 600;
+}
+
+/* The stock page's price, its one-tap stretches and how the chart is drawn. */
+.stock .hero {
+  margin: 12px 0 4px;
+}
+.stock .hero p {
+  margin: 0;
+}
+.stock .hero .price {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: 2.4rem;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.stock .hero .unit {
+  font-size: 1.1rem;
+  font-weight: 500;
+  color: var(--quiet);
+}
+.stock .hero .move {
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+.stock .hero .since {
+  font-size: 0.9rem;
+  font-weight: 400;
+}
+.stock .hero .as-of {
+  margin-top: 6px;
+  font-size: 0.9rem;
+}
+.badge {
+  display: inline-block;
+  border-radius: 12px;
+  padding: 2px 10px;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.badge-live {
+  background: #e6f4ea;
+  color: #155f2c;
+}
+.badge-delayed {
+  background: #fff4e0;
+  color: #7a4a00;
+}
+.badge-stored {
+  background: #eef0f3;
+  color: #3d4652;
+}
+.ranges,
+.segmented {
+  display: inline-flex;
+  gap: 2px;
+  background: #eef0f3;
+  border-radius: 18px;
+  padding: 2px;
+}
+.stock .price-chart {
+  max-width: none;
+}
+.chart-controls .segmented {
+  margin-left: auto;
+}
+.ranges a,
+.segmented button {
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--ink);
+  padding: 6px 14px;
+  min-width: 2.6em;
+  text-align: center;
+  text-decoration: none;
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+.ranges a[aria-current='page'],
+.segmented button[aria-pressed='true'] {
+  background: var(--ink);
+  color: #ffffff;
+  font-weight: 600;
+}
+.chart-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 12px 0 4px;
+  font-size: 0.9rem;
+}
+.chart-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.custom-dates {
+  margin: 8px 0;
+}
+.custom-dates summary {
+  cursor: pointer;
+  color: var(--quiet);
+  font-size: 0.9rem;
 }

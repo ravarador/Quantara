@@ -10,9 +10,9 @@ import { useApi } from '../api/hooks'
 import { barTime, PriceChart, signedChange } from '../components/Charts'
 import { ProblemNote } from '../components/Problem'
 import { ENV_NAME } from '../env'
-import { groupDigits } from '../format'
+import { groupDigits, newYork } from '../format'
 import { useEnv, usePageTitle } from '../page'
-import { INTERVALS, intervalFrom, listing, stockPath } from '../stocks'
+import { intervalFrom, listing, RANGES, rangeOf, stockPath } from '../stocks'
 
 export function StockPage() {
   const env = useEnv()
@@ -42,6 +42,12 @@ export function StockPage() {
     queryFn: () => api.get<Quote>(`/api/v1/market/${encodeURIComponent(symbol)}/quote?${which.toString()}`),
   })
   const stock = bars.data?.stock ?? quote.data?.stock
+  // How the chart is drawn is the reader's choice, kept while the page is open.
+  const [draw, setDraw] = useState<'line' | 'candles'>('line')
+  const [averages, setAverages] = useState(false)
+  const [volume, setVolume] = useState(true)
+  const today = newYork(new Date().toISOString()).slice(0, 10)
+  const range = rangeOf(interval, from, to, today)
   const choose = (next: Record<string, string>) => {
     const p = new URLSearchParams(params)
     for (const [k, v] of Object.entries(next)) {
@@ -50,6 +56,22 @@ export function StockPage() {
     }
     setParams(p)
   }
+
+  const ranges = (
+    <nav className="ranges" aria-label="Range">
+      {RANGES.map((r) => {
+        const q = new URLSearchParams(which)
+        if (r.interval !== '1d') q.set('interval', r.interval)
+        const since = r.since?.(today)
+        if (since !== undefined) q.set('from', since)
+        return (
+          <Link key={r.key} to={`?${q.toString()}`} aria-current={r.key === range ? 'page' : undefined} title={r.title}>
+            {r.label}
+          </Link>
+        )
+      })}
+    </nav>
+  )
 
   return (
     <section className="stock">
@@ -64,27 +86,37 @@ export function StockPage() {
         <Listings symbol={symbol} env={env} detail={bars.error.problem.detail} />
       ) : (
         <>
-          <QuoteNote quote={quote.data} error={quote.error} />
-          <nav className="intervals" aria-label="Bar size">
-            {INTERVALS.map((i) => (
-              <Link
-                key={i.key}
-                to={stock === undefined ? `?${new URLSearchParams({ ...Object.fromEntries(which), interval: i.key }).toString()}` : stockPath(env, stock, i.key)}
-                aria-current={i.key === interval ? 'page' : undefined}
-              >
-                {i.label}
-              </Link>
-            ))}
-          </nav>
-          <DateRange key={`${from}|${to}`} from={from} to={to} onChange={(f, t) => choose({ from: f, to: t })} />
           {bars.isPending ? (
-            <p className="quiet">Loading…</p>
+            <>
+              {ranges}
+              <p className="quiet">Loading…</p>
+            </>
           ) : bars.isError ? (
-            <ProblemNote error={bars.error} />
+            <>
+              {ranges}
+              <ProblemNote error={bars.error} />
+            </>
           ) : (
             <div className={bars.isPlaceholderData ? 'refreshing' : undefined}>
               <Latest data={bars.data} />
-              <PriceChart bars={bars.data.bars} interval={bars.data.interval} currency={bars.data.stock.currency} />
+              <div className="chart-controls">
+                {ranges}
+                <div className="segmented" role="group" aria-label="Chart type">
+                  <button type="button" aria-pressed={draw === 'line'} onClick={() => setDraw('line')}>
+                    Line
+                  </button>
+                  <button type="button" aria-pressed={draw === 'candles'} onClick={() => setDraw('candles')}>
+                    Candles
+                  </button>
+                </div>
+                <label>
+                  <input type="checkbox" checked={averages} onChange={(e) => setAverages(e.target.checked)} /> Averages
+                </label>
+                <label>
+                  <input type="checkbox" checked={volume} onChange={(e) => setVolume(e.target.checked)} /> Volume
+                </label>
+              </div>
+              <PriceChart bars={bars.data.bars} interval={bars.data.interval} currency={bars.data.stock.currency} draw={draw} averages={averages} volume={volume} />
               {bars.data.more && (
                 <p className="quiet">
                   These are the newest {bars.data.bars.length} bars of the dates. Choose shorter dates to see the ones before them.
@@ -92,6 +124,11 @@ export function StockPage() {
               )}
             </div>
           )}
+          <details className="custom-dates" open={range === null}>
+            <summary>Custom dates</summary>
+            <DateRange key={`${from}|${to}`} from={from} to={to} onChange={(f, t) => choose({ from: f, to: t })} />
+          </details>
+          <QuoteNote quote={quote.data} error={quote.error} />
         </>
       )}
     </section>
@@ -108,35 +145,60 @@ function QuoteNote({ quote, error }: { quote: Quote | undefined; error: unknown 
   )
 }
 
+/** What the newest bar's label means to the reader. */
+const LABELS: Record<string, { text: string; cls: string }> = {
+  LIVE: { text: 'Live', cls: 'badge-live' },
+  DELAYED: { text: 'Delayed', cls: 'badge-delayed' },
+  HISTORICAL: { text: 'Stored', cls: 'badge-stored' },
+}
+
 function Latest({ data }: { data: Bars }) {
   const last = data.bars[data.bars.length - 1]
   if (last === undefined) return null
   const cls = last.change === null || last.change === '0' ? '' : last.change.startsWith('-') ? 'pnl-down' : 'pnl-up'
+  const label = LABELS[last.label] ?? { text: last.label.toLowerCase(), cls: 'badge-stored' }
+  const daily = data.interval === '1d'
   return (
-    <dl className="tiles" data-testid="latest">
-      <div className="tile">
-        <dt>Last stored close</dt>
-        <dd data-testid="last-close">
-          {groupDigits(last.close)} {data.stock.currency}
-        </dd>
+    <div className="latest" data-testid="latest">
+      <div className="hero">
+        <p className="price">
+          <span data-testid="last-close">
+            {groupDigits(last.close)} <span className="unit">{data.stock.currency}</span>
+          </span>{' '}
+          <span className={`move ${cls}`.trim()} data-testid="last-change">
+            {signedChange(last)}
+          </span>{' '}
+          <span className="quiet since">{daily ? 'from the day before' : 'from the bar before'}</span>
+        </p>
+        <p className="as-of">
+          <span className={`badge ${label.cls}`} data-testid="price-label">
+            {label.text}
+          </span>{' '}
+          <span className="quiet">
+            {daily ? 'Close of' : 'Bar starting'} {barTime(last.startUtc, data.interval)}
+            {!daily && ' New York'}
+          </span>
+        </p>
       </div>
-      <div className="tile">
-        <dt>Change from the bar before</dt>
-        <dd className={cls} data-testid="last-change">
-          {signedChange(last)}
-        </dd>
-      </div>
-      <div className="tile">
-        <dt>Volume</dt>
-        <dd>{groupDigits(last.volume)}</dd>
-      </div>
-      <div className="tile">
-        <dt>{data.interval === '1d' ? 'Day' : 'Bar (New York)'}</dt>
-        <dd>
-          {barTime(last.startUtc, data.interval)} <span className="tag">{last.label.toLowerCase()}</span>
-        </dd>
-      </div>
-    </dl>
+      <dl className="tiles">
+        <div className="tile">
+          <dt>Open</dt>
+          <dd>{groupDigits(last.open)}</dd>
+        </div>
+        <div className="tile">
+          <dt>High</dt>
+          <dd>{groupDigits(last.high)}</dd>
+        </div>
+        <div className="tile">
+          <dt>Low</dt>
+          <dd>{groupDigits(last.low)}</dd>
+        </div>
+        <div className="tile">
+          <dt>Volume</dt>
+          <dd>{groupDigits(last.volume)}</dd>
+        </div>
+      </dl>
+    </div>
   )
 }
 

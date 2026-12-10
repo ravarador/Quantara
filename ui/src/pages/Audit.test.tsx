@@ -30,7 +30,11 @@ test('a row shows who did what, where, and the first 16 digits of its hash with 
   renderAt('/paper/audit')
   const row = await screen.findByTestId('audit-row-120')
   const cells = [...row.querySelectorAll('th, td')].map((c) => c.textContent)
-  expect(cells).toEqual(['120', '2026-11-28 09:02:00', 'USER', 'SIGN_IN', 'All', '', '{"username":"trader","via":"dashboard"}', '0078ABABABABABAB'])
+  expect(cells).toEqual(['120', '2026-11-28 09:02:00', 'User', 'Sign inSIGN_IN', 'All', '', 'UsernametraderViadashboardAs stored{"username":"trader","via":"dashboard"}', '0078ABABABABABAB'])
+  // The details read as pairs, and the JSON as stored is one click away.
+  const pairs = [...row.querySelectorAll('dl.pairs > div')].map((d) => [d.querySelector('dt')!.textContent, d.querySelector('dd')!.textContent])
+  expect(pairs).toEqual([['Username', 'trader'], ['Via', 'dashboard']])
+  expect(within(row).getByText('As stored').closest('details')!.open).toBe(false)
   expect(within(row).getByText('0078ABABABABABAB').closest('td')!.getAttribute('title')).toBe(AUDIT[119]!.rowHash)
 })
 

@@ -11,6 +11,7 @@ import { ENV_NAME } from '../env'
 import { groupDigits, money, newYork } from '../format'
 import { useEnv, usePageTitle } from '../page'
 import { appliedFilters, cad, describeFilters, filtersFrom, held, queryOf, sign, signed, trades, withQuery } from '../trades'
+import { StockLink } from '../components/StockLink'
 
 /** Rows shown at first, and added by each "Show more". */
 export const JOURNAL_PAGE = 100
@@ -121,7 +122,9 @@ function TradeTable({ env, rows }: { env: Env; rows: TradeRow[] }) {
                   <td>
                     <span className="nowrap">{t.sessionDate}</span> <span className="quiet nowrap">{newYork(t.closedUtc).slice(11, 16)}</span>
                   </td>
-                  <th scope="row">{t.symbol}</th>
+                  <th scope="row">
+                    <StockLink env={env} stock={t} />
+                  </th>
                   <td className="nowrap">{t.strategy === null ? <span className="quiet">None</span> : `${t.strategy} v${t.strategyVersion ?? '?'}`}</td>
                   <td>
                     <span className="nowrap">{t.accountName}</span>
