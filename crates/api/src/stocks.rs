@@ -643,8 +643,8 @@ pub async fn bars<B: Backend>(
     }))
 }
 
-/// What the quote route says until there is market data.
-pub const NO_QUOTES: &str = "Quotes come from IBKR's market data, which is connected in Phase 3. The chart shows the stored bars.";
+/// What the quote route says while the market data session has sent no price for the symbol.
+pub const NO_QUOTES: &str = "No price has come from IBKR's market data for this stock since the service started: it streams the stocks it is watching, while the Gateway is connected. The chart shows the stored bars.";
 
 /// `GET /api/v1/market/{symbol}/quote`: the latest quote with its age, once there is market data (UNI-6).
 pub async fn quote<B: Backend>(
@@ -655,10 +655,12 @@ pub async fn quote<B: Backend>(
 ) -> Result<Json<Quote>, ApiError> {
     let q = params(q)?;
     let stock = listing_of(&st, &symbol, &q).await?;
+    let price = st.hub.last_price(&stock.symbol);
     Ok(Json(Quote {
+        available: price.is_some(),
+        reason: price.is_none().then(|| NO_QUOTES.into()),
+        price,
         stock,
-        available: false,
-        reason: Some(NO_QUOTES.into()),
     }))
 }
 

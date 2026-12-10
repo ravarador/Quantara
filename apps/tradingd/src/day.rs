@@ -446,6 +446,14 @@ pub trait Notifier: Send + Sync + 'static {
     }
     /// A health check's state (Doc 10, 10.5).
     fn health(&self, check: Check, status: Status);
+    /// A stock's quote as the market data hub passed it on, for the dashboard's open pages to show.
+    fn quote(&self, quote: &domain::Quote) {
+        let _ = quote;
+    }
+    /// A stock's complete 1-minute bar, for the same pages.
+    fn bar(&self, bar: &Bar) {
+        let _ = bar;
+    }
 }
 
 /// What the service's own checks last found, for the engine: the heartbeat's Database result and the Disk check's
@@ -1897,6 +1905,13 @@ async fn market_data<G: Gateway, S: Store, N: Notifier>(
                             other => other.clone(),
                         };
                         notify.health(Check::MarketData, page);
+                    }
+                    // The dashboard's open pages see each stock's prices as they come. The engine's input below
+                    // is untouched by it.
+                    match &e {
+                        HubEvent::Quote(q) if q.symbol.as_str() != FX => notify.quote(q),
+                        HubEvent::Bar(b) if b.symbol.as_str() != FX => notify.bar(b),
+                        _ => {}
                     }
                     if let Some(i) = bridge.input(e)
                         && inputs.send(i).await.is_err()

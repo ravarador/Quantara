@@ -144,6 +144,7 @@ impl World {
     fn app(&self) -> Router {
         let mut fresh = Api::new(self.b.clone(), config());
         fresh.sessions = self.st.sessions.clone();
+        fresh.hub = self.st.hub.clone();
         app(&fresh)
     }
 
@@ -1159,6 +1160,38 @@ async fn a_chart_shows_the_newest_stored_bars_with_their_moving_averages() {
         (&json!(false), &json!("MSFT"))
     );
     assert_eq!(a.json["reason"], api::stocks::NO_QUOTES);
+    assert_eq!(a.json["price"], json!(null));
+    // Once the market data session has sent a price, the route gives the newest, with its label and time.
+    let price = |bid: &str, at: &str, label: &str| api::types::LivePrice {
+        symbol: "MSFT".into(),
+        bid: bid.parse().unwrap(),
+        ask: "410.20".parse().unwrap(),
+        last: Some("410.15".parse().unwrap()),
+        at_utc: at.parse().unwrap(),
+        label: label.into(),
+    };
+    w.st.hub
+        .price(price("410.10", "2026-11-27T15:00:05Z", "DELAYED"));
+    w.st.hub
+        .price(price("409.00", "2026-11-27T15:00:01Z", "LIVE"));
+    let a = w.ok("/api/v1/market/msft/quote").await;
+    assert_eq!(
+        (&a.json["available"], &a.json["reason"]),
+        (&json!(true), &json!(null))
+    );
+    assert_eq!(
+        a.json["price"],
+        json!({ "symbol": "MSFT", "bid": "410.10", "ask": "410.20", "last": "410.15", "atUtc": "2026-11-27T15:00:05Z", "label": "DELAYED" }),
+        "an older price never replaces a newer one"
+    );
+    let a = w
+        .ok("/api/v1/market/AAPL/quote?exchange=NASDAQ&currency=USD")
+        .await;
+    assert_eq!(
+        a.json["available"],
+        json!(false),
+        "one stock's price is not another's"
+    );
     let a = w.call("GET", "/api/v1/market/SHOP/quote", "").await;
     refused(&a, &["exchange", "currency"]);
     let a = send(

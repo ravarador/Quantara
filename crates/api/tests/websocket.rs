@@ -224,3 +224,50 @@ async fn another_session_signing_out_leaves_this_socket_open() {
     .await;
     sync(&mut ws).await;
 }
+
+#[tokio::test]
+async fn a_price_and_a_bar_from_the_market_data_reach_only_the_pages_following_the_symbol() {
+    let (st, _) = setup();
+    let (mut ws, _, _) = open(&st).await;
+    ws.send(Message::Text(
+        r#"{"op":"subscribe","symbols":["AAPL"]}"#.into(),
+    ))
+    .await
+    .unwrap();
+    sync(&mut ws).await;
+    let price = |symbol: &str| api::types::LivePrice {
+        symbol: symbol.into(),
+        bid: "297.28".parse().unwrap(),
+        ask: "297.30".parse().unwrap(),
+        last: None,
+        at_utc: "2026-11-27T15:00:05Z".parse().unwrap(),
+        label: "LIVE".into(),
+    };
+    st.hub.price(price("NVDA"));
+    st.hub.price(price("AAPL"));
+    st.hub.bar(api::types::LiveBar {
+        symbol: "NVDA".into(),
+        start_utc: "2026-11-27T15:00:00Z".parse().unwrap(),
+        label: "LIVE".into(),
+    });
+    st.hub.bar(api::types::LiveBar {
+        symbol: "AAPL".into(),
+        start_utc: "2026-11-27T15:00:00Z".parse().unwrap(),
+        label: "DELAYED".into(),
+    });
+    let q = next_json(&mut ws).await;
+    assert_eq!(q["type"], "quote", "{q}");
+    assert_eq!(
+        q["data"],
+        serde_json::json!({ "symbol": "AAPL", "bid": "297.28", "ask": "297.30", "last": null, "atUtc": "2026-11-27T15:00:05Z", "label": "LIVE" })
+    );
+    let b = next_json(&mut ws).await;
+    assert_eq!(b["type"], "bar", "{b}");
+    assert_eq!(
+        b["data"],
+        serde_json::json!({ "symbol": "AAPL", "startUtc": "2026-11-27T15:00:00Z", "label": "DELAYED" })
+    );
+    // The route keeps the newest price of every symbol, followed or not.
+    assert_eq!(st.hub.last_price("NVDA").unwrap().bid.to_string(), "297.28");
+    assert!(st.hub.last_price("MSFT").is_none());
+}

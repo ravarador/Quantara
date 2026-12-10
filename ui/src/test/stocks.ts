@@ -1,7 +1,7 @@
 // The stand-in's stocks, watchlists, approvals and bars, with the API's rules: search by symbol then name, names unique
 // ignoring case, trading only with monitoring, and each environment's approvals its own. Tests read what was asked in
 // `stockCalls`.
-import { http, HttpResponse, type HttpHandler } from 'msw'
+import { http, HttpResponse, ws, type HttpHandler, type WebSocketHandler } from 'msw'
 import type {
   BarRow,
   Bars,
@@ -17,6 +17,23 @@ import type {
   Watchlist,
 } from '../api/types.gen'
 import { BASE, needsSession, problem } from './fixtures'
+
+/** The stand-in's WebSocket, the symbols the pages asked to follow, and the open connections. */
+const socket = ws.link('ws://127.0.0.1:8740/api/v1/ws')
+export const followed: string[] = []
+const sockets = new Set<{ send: (data: string) => void; close: () => void }>()
+let pushed = 1
+
+/** Sends a message to every open page, as the service does: `quote` and `bar` carry a symbol in their data. */
+export function push(type: 'quote' | 'bar', data: unknown) {
+  for (const c of sockets) c.send(JSON.stringify({ type, env: null, seq: pushed++, ts: '2026-03-01T15:00:00Z', data }))
+}
+
+/** Drops every connection, as a restart of the service does. */
+export function dropSockets() {
+  for (const c of [...sockets]) c.close()
+}
+
 
 export const TODAY = '2026-11-30'
 
@@ -86,6 +103,9 @@ export const stockCalls: string[] = []
 export function resetStocks() {
   s = fresh()
   stockCalls.length = 0
+  followed.length = 0
+  sockets.clear()
+  pushed = 1
 }
 
 export function setWatchlists(lists: Watchlist[]) {
@@ -144,7 +164,7 @@ function listingOf(symbol: string, url: URL): Stock | Response {
   return all[0]!
 }
 
-export const stockHandlers: HttpHandler[] = [
+export const stockHandlers: (HttpHandler | WebSocketHandler)[] = [
   http.get(`${BASE}/api/v1/instruments`, ({ request }) => {
     const url = new URL(request.url)
     const q = url.searchParams.get('q') ?? ''
@@ -264,6 +284,16 @@ export const stockHandlers: HttpHandler[] = [
       } satisfies Bars)
     )
   }),
+  // The service's one WebSocket: it says hello, notes what each page follows, and sends what a test pushes.
+  socket.addEventListener('connection', ({ client }) => {
+    sockets.add(client)
+    client.send(JSON.stringify({ type: 'hello', env: null, seq: 0, ts: '2026-03-01T15:00:00Z', data: {} }))
+    client.addEventListener('message', (e) => {
+      const m = JSON.parse(String(e.data)) as { op: string; symbols?: string[] }
+      if (m.op === 'subscribe') followed.push(...(m.symbols ?? []))
+    })
+    client.addEventListener('close', () => sockets.delete(client))
+  }),
   http.get(`${BASE}/api/v1/market/:symbol/quote`, ({ params, request }) => {
     const found = listingOf(String(params.symbol), new URL(request.url))
     if (found instanceof Response) return needsSession() ?? found
@@ -272,7 +302,8 @@ export const stockHandlers: HttpHandler[] = [
       HttpResponse.json({
         stock: found,
         available: false,
-        reason: "Quotes come from IBKR's market data, which is connected in Phase 3. The chart shows the stored bars.",
+        reason: "No price has come from IBKR's market data for this stock since the service started.",
+        price: null,
       } satisfies Quote)
     )
   }),

@@ -142,6 +142,8 @@ impl Earnings for VaultEarnings {
 pub struct ApiNotifier {
     pub alerts: notify::Center,
     pub monitor: api::Monitor,
+    /// The dashboard's open pages, which show the prices as they come.
+    pub hub: api::ws::Hub,
 }
 
 impl Notifier for ApiNotifier {
@@ -155,5 +157,34 @@ impl Notifier for ApiNotifier {
 
     fn health(&self, check: Check, status: Status) {
         self.monitor.report(check, status);
+    }
+
+    fn quote(&self, q: &domain::Quote) {
+        self.hub.price(api::types::LivePrice {
+            symbol: q.symbol.as_str().to_owned(),
+            bid: q.bid.normalize(),
+            ask: q.ask.normalize(),
+            last: q.last.map(|l| l.normalize()),
+            at_utc: q.at,
+            label: label_text(q.label).to_owned(),
+        });
+    }
+
+    fn bar(&self, b: &domain::Bar) {
+        self.hub.bar(api::types::LiveBar {
+            symbol: b.symbol.as_str().to_owned(),
+            start_utc: b.start,
+            label: label_text(b.label).to_owned(),
+        });
+    }
+}
+
+/// A price's label as the dashboard and the stored bars spell it.
+fn label_text(l: domain::PriceLabel) -> &'static str {
+    match l {
+        domain::PriceLabel::Live => "LIVE",
+        domain::PriceLabel::Delayed => "DELAYED",
+        domain::PriceLabel::Historical => "HISTORICAL",
+        domain::PriceLabel::Simulated => "SIMULATED",
     }
 }

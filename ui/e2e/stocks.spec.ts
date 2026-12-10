@@ -156,7 +156,7 @@ test('Apple’s chart draws its stored bars under the Content-Security-Policy, w
   await page.getByTestId('result').first().getByRole('link', { name: 'AAPL' }).click()
   await expect(page).toHaveURL(`${DASH}/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD`)
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('AAPL Apple Inc')
-  await expect(page.getByTestId('quote')).toContainText('Quotes are not available yet.')
+  await expect(page.getByTestId('quote')).toContainText('No live price yet.')
   const chart = page.getByTestId('price-chart')
   // First the close as a filled line in the rising colour, with the newest bar's label beside the price.
   await expect(chart).toHaveAttribute('data-drawn', 'line')
@@ -227,4 +227,38 @@ test('at phone width neither stock page scrolls sideways or cuts off a control',
   // The chart is drawn at 640 px until it has measured its box, so wait for the redraw at the phone's width.
   const tick = page.getByTestId('price-chart').locator('text.tick').first()
   await expect.poll(async () => (await tick.boundingBox())?.height ?? 0).toBeGreaterThan(9)
+})
+
+test('a stock’s price follows the market data as it comes, labelled delayed or live, and the chart asks again on a new bar', async ({ page }) => {
+  const CONTROL = 'http://127.0.0.1:18760'
+  await signIn(page)
+  const errors = watchForErrors(page)
+  const barsAsked: string[] = []
+  page.on('request', (r) => {
+    if (r.url().includes('/api/v1/market/MSFT/bars')) barsAsked.push(r.url())
+  })
+  await page.goto(`${DASH}/paper/stocks/MSFT?exchange=NASDAQ&currency=USD`)
+  await expect(page.getByRole('heading', { level: 1 })).toContainText('MSFT')
+  await expect(page.getByTestId('quote')).toContainText('No live price yet.')
+  await expect(page.getByTestId('streaming')).toHaveCount(0)
+  await expect.poll(() => barsAsked.length).toBe(1)
+  const post = (path: string, data: unknown) => page.request.post(`${CONTROL}${path}`, { data })
+  // Another stock's price never shows here.
+  expect((await post('/market/price', { symbol: 'AAPL', bid: '1', ask: '2', last: '1.5', atUtc: '2026-12-09T15:00:00Z', label: 'LIVE' })).status()).toBe(204)
+  expect((await post('/market/price', { symbol: 'MSFT', bid: '410.10', ask: '410.20', last: '410.15', atUtc: '2026-12-09T15:00:05Z', label: 'DELAYED' })).status()).toBe(204)
+  await expect(page.getByTestId('live-price')).toHaveText('410.15 USD')
+  await expect(page.getByTestId('price-label')).toHaveText('Delayed')
+  await expect(page.getByTestId('streaming')).toContainText('bid 410.10 · ask 410.20')
+  await expect(page.getByTestId('streaming')).toContainText('Last trade at 10:00:05 New York')
+  await expect(page.getByTestId('quote')).toHaveCount(0)
+  await post('/market/price', { symbol: 'MSFT', bid: '411.00', ask: '411.04', last: '411.02', atUtc: '2026-12-09T15:00:06Z', label: 'LIVE' })
+  await expect(page.getByTestId('live-price')).toHaveText('411.02 USD')
+  await expect(page.getByTestId('price-label')).toHaveText('Live')
+  // A complete minute bar: the chart asks for its bars again, once.
+  await post('/market/bar', { symbol: 'MSFT', startUtc: '2026-12-09T15:00:00Z', label: 'LIVE' })
+  await expect.poll(() => barsAsked.length, { timeout: 8000 }).toBe(2)
+  // A page opened later has the newest price at once, from the quote route.
+  await page.reload()
+  await expect(page.getByTestId('live-price')).toHaveText('411.02 USD')
+  expect(errors).toEqual([])
 })
