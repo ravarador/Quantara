@@ -1107,6 +1107,37 @@ pub struct Quote {
     pub available: bool,
     /// Why there is no quote.
     pub reason: Option<String>,
+    /// The newest price the market data session has sent for this symbol; none until it sends one.
+    pub price: Option<LivePrice>,
+}
+
+/// A symbol's newest price from the market data session: the body of a `quote` WebSocket message and the quote
+/// route's `price`. For the page to show, never to trade on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LivePrice {
+    pub symbol: String,
+    #[ts(type = "string")]
+    pub bid: Decimal,
+    #[ts(type = "string")]
+    pub ask: Decimal,
+    /// The last trade's price, where the feed sends one.
+    #[ts(type = "string | null")]
+    pub last: Option<Decimal>,
+    pub at_utc: DateTime<Utc>,
+    /// `LIVE` or `DELAYED`, as the feed labelled it (`SIMULATED` in the tests' made-up days).
+    pub label: String,
+}
+
+/// The body of a `bar` WebSocket message: a 1-minute bar of this symbol is complete, so its chart can ask again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "types.gen.ts")]
+pub struct LiveBar {
+    pub symbol: String,
+    pub start_utc: DateTime<Utc>,
+    pub label: String,
 }
 
 /// How serious an alert is (Doc 10, 10.9).

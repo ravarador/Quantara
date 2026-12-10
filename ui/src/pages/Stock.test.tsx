@@ -4,12 +4,15 @@
 import { expect, test } from 'vitest'
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
-import type { Env, Quote, StockSearch } from '../api/types.gen'
+import type { Env, LivePrice, Quote, StockSearch } from '../api/types.gen'
 import { renderAt } from '../test/render'
 import { server } from '../test/server'
 import { BASE, signedIn } from '../test/fixtures'
-import { AAPL, dayBars, SHOP_CA, SHOP_US, setBars, stockCalls } from '../test/stocks'
+import { AAPL, dayBars, dropSockets, followed, push, SHOP_CA, SHOP_US, setBars, stockCalls } from '../test/stocks'
+import { newer, socketUrl } from '../live'
 import { daysBefore, rangeOf } from '../stocks'
+
+const PRICE: LivePrice = { symbol: 'AAPL', bid: '159.4', ask: '159.6', last: '159.5', atUtc: '2026-03-02T15:00:05Z', label: 'DELAYED' }
 
 async function open(path: string, symbol: string) {
   signedIn(true)
@@ -39,7 +42,7 @@ test('a stock shows its newest stored bars, the latest close and change, and no 
     ['Volume', '60,000'],
   ])
   expect(screen.getByTestId('last-change').className).toBe('move pnl-up')
-  expect((await screen.findByTestId('quote')).textContent).toMatch(/^Quotes are not available yet\. Quotes come from IBKR's market data/)
+  expect((await screen.findByTestId('quote')).textContent).toMatch(/^No live price yet\. No price has come from IBKR's market data/)
   // The close as a filled line at first, without the averages; candles and the averages are a click away.
   const chart = screen.getByTestId('price-chart')
   expect(chart.getAttribute('data-drawn')).toBe('line')
@@ -149,7 +152,7 @@ test('once quotes are available the note about them goes', async () => {
   server.use(
     http.get(`${BASE}/api/v1/market/:symbol/quote`, () => {
       asked = true
-      return HttpResponse.json({ stock: AAPL, available: true, reason: null } satisfies Quote)
+      return HttpResponse.json({ stock: AAPL, available: true, reason: null, price: PRICE } satisfies Quote)
     }),
   )
   await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
@@ -209,4 +212,66 @@ test('a delayed or live newest bar says so beside the price', async () => {
   await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
   expect((await screen.findByTestId('price-label')).textContent).toBe('Delayed')
   expect(screen.getByTestId('price-label').className).toBe('badge badge-delayed')
+})
+
+test('the price the quote route has is shown with its label and time, over the newest stored bar', async () => {
+  server.use(http.get(`${BASE}/api/v1/market/:symbol/quote`, () => HttpResponse.json({ stock: AAPL, available: true, reason: null, price: PRICE } satisfies Quote)))
+  await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
+  expect((await screen.findByTestId('live-price')).textContent).toBe('159.5 USD')
+  expect(screen.getByTestId('price-label').textContent).toBe('Delayed')
+  expect(screen.getByTestId('streaming').textContent).toBe('159.5 USD bid 159.4 · ask 159.6Delayed Last trade at 10:00:05 New York')
+  // The stored bar still reads beneath it, with its own label.
+  expect(screen.getByTestId('last-close').textContent).toBe('159 USD')
+  expect(screen.getByTestId('bar-label').textContent).toBe('Stored')
+  expect(screen.queryByTestId('quote')).toBeNull()
+})
+
+test('the page follows its symbol: a newer quote replaces the price, and another stock’s or an older one doesn’t', async () => {
+  await open('/paper/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
+  await screen.findByTestId('price-chart')
+  await waitFor(() => expect(followed).toEqual(['AAPL']))
+  expect(screen.queryByTestId('streaming')).toBeNull()
+  expect(screen.getByTestId('quote')).toBeTruthy()
+  push('quote', { ...PRICE, last: null, label: 'LIVE' })
+  expect((await screen.findByTestId('live-price')).textContent).toBe('159.4 USD')
+  expect(screen.getByTestId('price-label').textContent).toBe('Live')
+  expect(screen.getByTestId('streaming').textContent).toContain('Bid at 10:00:05 New York')
+  expect(screen.queryByTestId('quote')).toBeNull()
+  push('quote', { ...PRICE, symbol: 'MSFT', last: '410', atUtc: '2026-03-02T15:00:09Z' })
+  push('quote', { ...PRICE, last: '150', atUtc: '2026-03-02T15:00:01Z' })
+  push('quote', { ...PRICE, last: '160.25', atUtc: '2026-03-02T15:00:07Z', label: 'LIVE' })
+  await waitFor(() => expect(screen.getByTestId('live-price').textContent).toBe('160.25 USD'))
+})
+
+test('a complete minute bar makes the chart ask for its bars again, and only this stock’s', async () => {
+  await open('/paper/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
+  await screen.findByTestId('price-chart')
+  await waitFor(() => expect(followed).toEqual(['AAPL']))
+  const asked = () => stockCalls.filter((c) => c.startsWith('bars')).length
+  expect(asked()).toBe(1)
+  push('bar', { symbol: 'MSFT', startUtc: '2026-03-02T15:00:00Z', label: 'LIVE' })
+  push('bar', { symbol: 'AAPL', startUtc: '2026-03-02T15:00:00Z', label: 'LIVE' })
+  await waitFor(() => expect(asked()).toBe(2), { timeout: 4000 })
+  await new Promise((done) => setTimeout(done, 300))
+  expect(asked()).toBe(2)
+})
+
+test('a dropped connection is opened again and follows the symbol again', async () => {
+  await open('/paper/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
+  await waitFor(() => expect(followed).toEqual(['AAPL']))
+  dropSockets()
+  await waitFor(() => expect(followed).toEqual(['AAPL', 'AAPL']), { timeout: 4000 })
+  push('quote', PRICE)
+  expect((await screen.findByTestId('live-price')).textContent).toBe('159.5 USD')
+})
+
+test('the socket’s address follows the page’s, and the newer of two prices wins', () => {
+  expect(socketUrl('http://127.0.0.1:8740')).toBe('ws://127.0.0.1:8740/api/v1/ws')
+  expect(socketUrl('https://trading.example')).toBe('wss://trading.example/api/v1/ws')
+  const later = { ...PRICE, atUtc: '2026-03-02T15:00:09Z' }
+  expect(newer(PRICE, later)).toBe(later)
+  expect(newer(later, PRICE)).toBe(later)
+  expect(newer(null, PRICE)).toBe(PRICE)
+  expect(newer(PRICE, null)).toBe(PRICE)
+  expect(newer(null, null)).toBeNull()
 })

@@ -720,6 +720,25 @@ dbNowUtc: string,
  */
 coolingOffMs: number, fields: Array<LimitField>, accounts: Array<AccountLimits>, };
 
+/**
+ * The body of a `bar` WebSocket message: a 1-minute bar of this symbol is complete, so its chart can ask again.
+ */
+export type LiveBar = { symbol: string, startUtc: string, label: string, };
+
+/**
+ * A symbol's newest price from the market data session: the body of a `quote` WebSocket message and the quote
+ * route's `price`. For the page to show, never to trade on.
+ */
+export type LivePrice = { symbol: string, bid: string, ask: string, 
+/**
+ * The last trade's price, where the feed sends one.
+ */
+last: string | null, atUtc: string, 
+/**
+ * `LIVE` or `DELAYED`, as the feed labelled it (`SIMULATED` in the tests' made-up days).
+ */
+label: string, };
+
 export type LoginRequest = { username: string, password: string, };
 
 /**
@@ -924,7 +943,11 @@ export type Quote = { stock: Stock, available: boolean,
 /**
  * Why there is no quote.
  */
-reason: string | null, };
+reason: string | null, 
+/**
+ * The newest price the market data session has sent for this symbol; none until it sends one.
+ */
+price: LivePrice | null, };
 
 /**
  * The account a reconciliation screen is about.

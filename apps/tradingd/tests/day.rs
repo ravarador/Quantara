@@ -412,9 +412,19 @@ struct Board {
     now: day::Now,
     events: Mutex<Vec<(DateTime<Utc>, String, String)>>,
     health: Mutex<Vec<(DateTime<Utc>, Check, Status)>>,
+    /// The symbols of the quotes and complete bars passed on for the dashboard's pages to show.
+    shown: Mutex<(Vec<Symbol>, Vec<Symbol>)>,
 }
 
 impl Notifier for Board {
+    fn quote(&self, q: &domain::Quote) {
+        self.shown.lock().unwrap().0.push(q.symbol.clone());
+    }
+
+    fn bar(&self, b: &domain::Bar) {
+        self.shown.lock().unwrap().1.push(b.symbol.clone());
+    }
+
     fn event(&self, key: &str, message: &str) {
         self.events
             .lock()
@@ -1056,6 +1066,7 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         now: now.clone(),
         events: Mutex::new(Vec::new()),
         health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
     });
     let taps = day::Taps::new();
     let (_halts_tx, halts) = watch::channel(HaltSet::new());
@@ -1640,6 +1651,18 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     assert_eq!(engine.bot().state(), engine::bot::State::Stopped);
     assert!(stopped_in <= Span::seconds(30), "{stopped_in}");
     assert!(engine.audit().verify().is_whole());
+    // The dashboard's pages were shown the stocks' quotes and minute bars as they came, and never the currency
+    // pair's, which is the engine's rate and no stock.
+    let shown = board.shown.lock().unwrap();
+    let fx = sym(day::FX);
+    assert!(
+        shown.0.len() > 100 && shown.1.len() > 100,
+        "{} quotes, {} bars",
+        shown.0.len(),
+        shown.1.len()
+    );
+    assert!(shown.0.contains(&sym("AAPL")) && shown.1.contains(&sym("AAPL")));
+    assert!(!shown.0.contains(&fx) && !shown.1.contains(&fx));
 }
 
 /// Stage 5, B54 part 2: the service stops at 10:00 with AAPL held and starts again a minute later. The account
@@ -1676,6 +1699,7 @@ async fn a_restart_with_a_position_open_carries_the_account_on_from_its_books() 
         now: now.clone(),
         events: Mutex::new(Vec::new()),
         health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
     });
     let taps = day::Taps::new();
     let (_halts_tx, halts) = watch::channel(HaltSet::new());
@@ -1882,6 +1906,7 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
         now: now.clone(),
         events: Mutex::new(Vec::new()),
         health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
     });
     let taps = day::Taps::new();
     let (_halts_tx, halts) = watch::channel(HaltSet::new());
@@ -2115,6 +2140,7 @@ async fn the_hold_panel_clears_the_virtual_days_drawdown_hold() {
         now: now.clone(),
         events: Mutex::new(Vec::new()),
         health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
     });
     let taps = day::Taps::new();
     let (_halts_tx, halts) = watch::channel(HaltSet::new());
@@ -2226,6 +2252,7 @@ async fn the_simulator_settings_saved_before_the_start_are_in_force_all_day() {
         now: now.clone(),
         events: Mutex::new(Vec::new()),
         health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
     });
     let taps = day::Taps::new();
     let (_halts_tx, halts) = watch::channel(HaltSet::new());
@@ -2326,6 +2353,7 @@ async fn claudes_picks_are_approved_before_the_morning_call_only_where_settings_
             now: now.clone(),
             events: Mutex::new(Vec::new()),
             health: Mutex::new(Vec::new()),
+            shown: Mutex::default(),
         });
         let taps = day::Taps::new();
         let (_halts_tx, halts) = watch::channel(HaltSet::new());
@@ -2513,6 +2541,7 @@ async fn a_newly_approved_stocks_minutes_come_from_ibkr_once() {
         now: now.clone(),
         events: Mutex::new(Vec::new()),
         health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
     });
     let taps = day::Taps::new();
     let (_halts_tx, halts) = watch::channel(HaltSet::new());

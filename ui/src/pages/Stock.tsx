@@ -2,15 +2,16 @@
 // latest stored bar's close and change, and where its quote will be once there is market data (Phase 3). Every
 // figure is the API's; the page only draws them.
 import { useState, type FormEvent } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams, useSearchParams } from 'react-router'
-import type { Bars, Quote, StockSearch } from '../api/types.gen'
+import type { Bars, LivePrice, Quote, StockSearch } from '../api/types.gen'
 import { isProblem } from '../api/client'
 import { useApi } from '../api/hooks'
 import { barTime, PriceChart, signedChange } from '../components/Charts'
 import { ProblemNote } from '../components/Problem'
 import { ENV_NAME } from '../env'
 import { groupDigits, newYork } from '../format'
+import { newer, useLivePrice } from '../live'
 import { useEnv, usePageTitle } from '../page'
 import { intervalFrom, listing, RANGES, rangeOf, stockPath } from '../stocks'
 
@@ -42,6 +43,13 @@ export function StockPage() {
     queryFn: () => api.get<Quote>(`/api/v1/market/${encodeURIComponent(symbol)}/quote?${which.toString()}`),
   })
   const stock = bars.data?.stock ?? quote.data?.stock
+  // Prices as they come: each quote is the newest price, and each complete minute bar means the stored bars have
+  // grown, so the chart asks again a moment later, once the service has written it.
+  const qc = useQueryClient()
+  const live = useLivePrice(symbol, () => {
+    setTimeout(() => void qc.invalidateQueries({ queryKey: ['bars', symbol] }), BAR_SETTLE_MS)
+  })
+  const price = newer(quote.data?.price ?? null, live.price)
   // How the chart is drawn is the reader's choice, kept while the page is open.
   const [draw, setDraw] = useState<'line' | 'candles'>('line')
   const [averages, setAverages] = useState(false)
@@ -98,7 +106,7 @@ export function StockPage() {
             </>
           ) : (
             <div className={bars.isPlaceholderData ? 'refreshing' : undefined}>
-              <Latest data={bars.data} />
+              <Latest data={bars.data} price={price} />
               <div className="chart-controls">
                 {ranges}
                 <div className="segmented" role="group" aria-label="Chart type">
@@ -128,7 +136,7 @@ export function StockPage() {
             <summary>Custom dates</summary>
             <DateRange key={`${from}|${to}`} from={from} to={to} onChange={(f, t) => choose({ from: f, to: t })} />
           </details>
-          <QuoteNote quote={quote.data} error={quote.error} />
+          {price === null && <QuoteNote quote={quote.data} error={quote.error} />}
         </>
       )}
     </section>
@@ -140,7 +148,7 @@ function QuoteNote({ quote, error }: { quote: Quote | undefined; error: unknown 
   if (quote === undefined || quote.available) return null
   return (
     <p className="note" data-testid="quote">
-      <strong>Quotes are not available yet.</strong> {quote.reason}
+      <strong>No live price yet.</strong> {quote.reason}
     </p>
   )
 }
@@ -149,18 +157,48 @@ function QuoteNote({ quote, error }: { quote: Quote | undefined; error: unknown 
 const LABELS: Record<string, { text: string; cls: string }> = {
   LIVE: { text: 'Live', cls: 'badge-live' },
   DELAYED: { text: 'Delayed', cls: 'badge-delayed' },
+  SIMULATED: { text: 'Simulated', cls: 'badge-stored' },
   HISTORICAL: { text: 'Stored', cls: 'badge-stored' },
 }
 
-function Latest({ data }: { data: Bars }) {
+/** How long after a bar's event the chart asks for the bars again: the service writes them in batches. */
+export const BAR_SETTLE_MS = 2_000
+
+/** The price as it comes from the market data session: the last trade, or the bid where the feed sends no trades. */
+function Streaming({ price, currency }: { price: LivePrice; currency: string }) {
+  const label = LABELS[price.label] ?? { text: price.label.toLowerCase(), cls: 'badge-stored' }
+  return (
+    <div className="hero" data-testid="streaming">
+      <p className="price">
+        <span data-testid="live-price">
+          {groupDigits(price.last ?? price.bid)} <span className="unit">{currency}</span>
+        </span>{' '}
+        <span className="quiet since">
+          bid {groupDigits(price.bid)} · ask {groupDigits(price.ask)}
+        </span>
+      </p>
+      <p className="as-of">
+        <span className={`badge ${label.cls}`} data-testid="price-label">
+          {label.text}
+        </span>{' '}
+        <span className="quiet">
+          {price.last === null ? 'Bid' : 'Last trade'} at {newYork(price.atUtc).slice(11)} New York
+        </span>
+      </p>
+    </div>
+  )
+}
+
+function Latest({ data, price }: { data: Bars; price: LivePrice | null }) {
   const last = data.bars[data.bars.length - 1]
-  if (last === undefined) return null
+  if (last === undefined) return price === null ? null : <Streaming price={price} currency={data.stock.currency} />
   const cls = last.change === null || last.change === '0' ? '' : last.change.startsWith('-') ? 'pnl-down' : 'pnl-up'
   const label = LABELS[last.label] ?? { text: last.label.toLowerCase(), cls: 'badge-stored' }
   const daily = data.interval === '1d'
   return (
     <div className="latest" data-testid="latest">
-      <div className="hero">
+      {price !== null && <Streaming price={price} currency={data.stock.currency} />}
+      <div className={price === null ? 'hero' : 'hero hero-stored'}>
         <p className="price">
           <span data-testid="last-close">
             {groupDigits(last.close)} <span className="unit">{data.stock.currency}</span>
@@ -171,7 +209,7 @@ function Latest({ data }: { data: Bars }) {
           <span className="quiet since">{daily ? 'from the day before' : 'from the bar before'}</span>
         </p>
         <p className="as-of">
-          <span className={`badge ${label.cls}`} data-testid="price-label">
+          <span className={`badge ${label.cls}`} data-testid={price === null ? 'price-label' : 'bar-label'}>
             {label.text}
           </span>{' '}
           <span className="quiet">

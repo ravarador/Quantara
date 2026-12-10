@@ -1231,3 +1231,11 @@ button.link {
   color: var(--quiet);
   font-size: 0.9rem;
 }
+/* Under a price as it comes, the newest stored bar reads smaller. */
+.stock .hero-stored .price {
+  font-size: 1.2rem;
+}
+.stock .hero-stored .unit,
+.stock .hero-stored .move {
+  font-size: 1rem;
+}

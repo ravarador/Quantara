@@ -321,6 +321,7 @@ fn start_day(
     let notify = std::sync::Arc::new(day_ibkr::ApiNotifier {
         alerts: api.alerts.clone(),
         monitor: api.monitor.clone(),
+        hub: api.hub.clone(),
     });
     let deps = day::Deps {
         store: std::sync::Arc::new(store),

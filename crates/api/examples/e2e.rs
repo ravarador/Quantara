@@ -17,6 +17,8 @@
 //! - 127.0.0.1:18780: a stand-in for healthchecks.io, the one the API tests use. The service's real heartbeat sends
 //!   every ping here, keeping the stored URL's path. On 18760, `GET /healthchecks/pings` lists the pings and
 //!   `POST /healthchecks/answer` sets what it answers (B43 part 3).
+//!   `POST /market/price` and `POST /market/bar` on 18760 are a price and a complete minute bar from the market data
+//!   session, which the stock page shows as they come.
 //! - The backups' copy status file, in the same temporary folder as the secrets, as the scheduled copy writes it: it
 //!   says a copy finished a minute ago as the server starts, and `POST /backup/status` on 18760 writes another, which
 //!   the service reads every second here instead of every minute.
@@ -1001,6 +1003,7 @@ async fn main() {
     tokio::spawn(virtual_day(guarded.desks.simulated.clone(), virtual_resets));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let gateway_alerts = guarded.alerts.clone();
+    let (prices, minutes) = (guarded.hub.clone(), guarded.hub.clone());
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),
         record,
@@ -1032,6 +1035,22 @@ async fn main() {
             "/healthchecks/answer",
             axum::routing::post(move |Json(a): Json<Answer>| async move {
                 healthchecks.answer(a.code);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            // A price from the market data session, as the service's day passes each one on.
+            "/market/price",
+            axum::routing::post(move |Json(p): Json<api::types::LivePrice>| async move {
+                prices.price(p);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            // A complete 1-minute bar.
+            "/market/bar",
+            axum::routing::post(move |Json(b): Json<api::types::LiveBar>| async move {
+                minutes.bar(b);
                 axum::http::StatusCode::NO_CONTENT
             }),
         )

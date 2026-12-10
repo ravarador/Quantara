@@ -3,11 +3,11 @@
 //! the symbols on screen, at most 4 a second each. The connection closes with 1008 when its session ends.
 
 use crate::auth::Sessions;
-use crate::types::{Env, WsClientMessage, WsMessage, WsType};
+use crate::types::{Env, LiveBar, LivePrice, WsClientMessage, WsMessage, WsType};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
@@ -43,12 +43,15 @@ pub struct Event {
 #[derive(Clone)]
 pub struct Hub {
     tx: broadcast::Sender<Event>,
+    /// Each symbol's newest price, for the quote route: a page that opens between two quotes still has one.
+    prices: Arc<Mutex<HashMap<String, LivePrice>>>,
 }
 
 impl Default for Hub {
     fn default() -> Self {
         Hub {
             tx: broadcast::channel(BUFFER).0,
+            prices: Arc::default(),
         }
     }
 }
@@ -57,6 +60,46 @@ impl Hub {
     /// Sends to every open connection; nobody listening is fine.
     pub fn publish(&self, ev: Event) {
         let _ = self.tx.send(ev);
+    }
+
+    /// A symbol's newest price from the market data session: kept for the quote route and sent to the pages that
+    /// follow the symbol. An older price than the one kept is dropped.
+    pub fn price(&self, p: LivePrice) {
+        {
+            let mut prices = self.prices.lock().expect("the prices lock");
+            if prices
+                .get(&p.symbol)
+                .is_some_and(|had| had.at_utc > p.at_utc)
+            {
+                return;
+            }
+            prices.insert(p.symbol.clone(), p.clone());
+        }
+        self.publish(Event {
+            kind: WsType::Quote,
+            env: None,
+            symbol: Some(p.symbol.clone()),
+            data: serde_json::to_value(&p).expect("a price serializes"),
+        });
+    }
+
+    /// A complete 1-minute bar, for the pages that follow its symbol: their chart asks for its bars again.
+    pub fn bar(&self, b: LiveBar) {
+        self.publish(Event {
+            kind: WsType::Bar,
+            env: None,
+            symbol: Some(b.symbol.clone()),
+            data: serde_json::to_value(&b).expect("a bar serializes"),
+        });
+    }
+
+    /// The newest price kept for a symbol.
+    pub fn last_price(&self, symbol: &str) -> Option<LivePrice> {
+        self.prices
+            .lock()
+            .expect("the prices lock")
+            .get(symbol)
+            .cloned()
     }
 
     pub fn connections(&self) -> usize {
