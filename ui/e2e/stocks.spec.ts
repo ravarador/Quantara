@@ -151,6 +151,8 @@ test('revoking in Live asks first', async ({ page }) => {
 test('Apple’s chart draws its stored bars under the Content-Security-Policy, with a tooltip on the pointer', async ({ page }) => {
   await signIn(page)
   const errors = watchForErrors(page)
+  // No price has come: one server serves every browser's run, and it keeps the newest price of each stock.
+  expect((await page.request.post('http://127.0.0.1:18760/market/forget')).status()).toBe(204)
   await page.setViewportSize({ width: 1200, height: 1400 })
   await page.goto(`${DASH}/virtual/stocks?q=AAPL`)
   await page.getByTestId('result').first().getByRole('link', { name: 'AAPL' }).click()
@@ -237,6 +239,7 @@ test('a stock’s price follows the market data as it comes, labelled delayed or
   page.on('request', (r) => {
     if (r.url().includes('/api/v1/market/MSFT/bars')) barsAsked.push(r.url())
   })
+  expect((await page.request.post(`${CONTROL}/market/forget`)).status()).toBe(204)
   await page.goto(`${DASH}/paper/stocks/MSFT?exchange=NASDAQ&currency=USD`)
   await expect(page.getByRole('heading', { level: 1 })).toContainText('MSFT')
   await expect(page.getByTestId('quote')).toContainText('No live price yet.')
@@ -261,4 +264,5 @@ test('a stock’s price follows the market data as it comes, labelled delayed or
   await page.reload()
   await expect(page.getByTestId('live-price')).toHaveText('411.02 USD')
   expect(errors).toEqual([])
+  await post('/market/forget', undefined)
 })

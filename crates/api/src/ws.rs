@@ -102,6 +102,11 @@ impl Hub {
             .cloned()
     }
 
+    /// Forgets every kept price, so the next page sees none until one comes. The browser tests start from this.
+    pub fn forget_prices(&self) {
+        self.prices.lock().expect("the prices lock").clear();
+    }
+
     pub fn connections(&self) -> usize {
         self.tx.receiver_count()
     }

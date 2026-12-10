@@ -18,7 +18,7 @@
 //!   every ping here, keeping the stored URL's path. On 18760, `GET /healthchecks/pings` lists the pings and
 //!   `POST /healthchecks/answer` sets what it answers (B43 part 3).
 //!   `POST /market/price` and `POST /market/bar` on 18760 are a price and a complete minute bar from the market data
-//!   session, which the stock page shows as they come.
+//!   session, which the stock page shows as they come, and `POST /market/forget` forgets every price kept.
 //! - The backups' copy status file, in the same temporary folder as the secrets, as the scheduled copy writes it: it
 //!   says a copy finished a minute ago as the server starts, and `POST /backup/status` on 18760 writes another, which
 //!   the service reads every second here instead of every minute.
@@ -1003,7 +1003,11 @@ async fn main() {
     tokio::spawn(virtual_day(guarded.desks.simulated.clone(), virtual_resets));
     let unguarded = Api::new(backend, config(UNGUARDED)).with_monitor(monitor);
     let gateway_alerts = guarded.alerts.clone();
-    let (prices, minutes) = (guarded.hub.clone(), guarded.hub.clone());
+    let (prices, minutes, forgets) = (
+        guarded.hub.clone(),
+        guarded.hub.clone(),
+        guarded.hub.clone(),
+    );
     let guarded = api::router(guarded, true).layer(middleware::from_fn_with_state(
         (log.clone(), GUARDED),
         record,
@@ -1043,6 +1047,14 @@ async fn main() {
             "/market/price",
             axum::routing::post(move |Json(p): Json<api::types::LivePrice>| async move {
                 prices.price(p);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            // No price has come yet: a test that shows prices starts and ends here, so the next sees none.
+            "/market/forget",
+            axum::routing::post(move || async move {
+                forgets.forget_prices();
                 axum::http::StatusCode::NO_CONTENT
             }),
         )
