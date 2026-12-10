@@ -311,9 +311,51 @@ select {
 }
 
 .audit .details {
+  font-size: 0.9rem;
+  min-width: 14em;
+}
+.audit .details .raw,
+.audit .raw-json code {
   font-family: ui-monospace, Consolas, monospace;
   font-size: 0.8rem;
   word-break: break-all;
+}
+.audit dl.pairs {
+  margin: 0;
+  display: grid;
+  gap: 1px;
+}
+.audit dl.pairs div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+}
+.audit dl.pairs dt {
+  color: var(--quiet);
+}
+.audit dl.pairs dt::after {
+  content: ':';
+}
+.audit dl.pairs dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.audit .raw-json summary {
+  color: var(--quiet);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.audit .raw-json code {
+  display: block;
+  margin-top: 2px;
+}
+.audit td .said {
+  display: block;
+}
+.audit td code.code {
+  display: block;
+  color: var(--quiet);
+  font-size: 0.75rem;
 }
 .audit .hash code {
   font-size: 0.85rem;

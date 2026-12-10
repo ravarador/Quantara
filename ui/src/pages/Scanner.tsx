@@ -28,6 +28,7 @@ import { ENV_NAME } from '../env'
 import { pinRefusal } from '../pin'
 import { useEnv, usePageTitle } from '../page'
 import { listing } from '../stocks'
+import { StockLink } from '../components/StockLink'
 
 export const TIMING_LABEL: Record<EarningsTiming, string> = {
   BMO: 'Before the open',
@@ -147,7 +148,7 @@ function Row({ env, s, past }: { env: Env; s: Suggestion; past: boolean }) {
   return (
     <tr data-testid="suggestion">
       <th scope="row">
-        {s.stock.symbol} <span className="quiet">{listing(s.stock)}</span>
+        <StockLink env={env} stock={s.stock} /> <span className="quiet">{listing(s.stock)}</span>
       </th>
       <td>{s.botName}</td>
       <td>
@@ -402,6 +403,7 @@ function Note({ error }: { error: unknown }) {
 }
 
 function Earnings() {
+  const env = useEnv()
   const api = useApi()
   const qc = useQueryClient()
   const list = useQuery({ queryKey: ['earnings'], queryFn: () => api.get<EarningsList>('/api/v1/earnings') })
@@ -465,7 +467,9 @@ function Earnings() {
                 {list.data.dates.map((d) => (
                   <tr key={`${d.stock.instrumentId}-${d.date}`} data-testid="earnings">
                     <td>{d.date}</td>
-                    <th scope="row">{d.stock.symbol}</th>
+                    <th scope="row">
+                      <StockLink env={env} stock={d.stock} />
+                    </th>
                     <td>{TIMING_LABEL[d.timing]}</td>
                     <td>{d.source === 'MANUAL' ? 'You' : 'Alpha Vantage'}</td>
                     <td>
@@ -512,6 +516,7 @@ function Earnings() {
 }
 
 function Actions() {
+  const env = useEnv()
   const api = useApi()
   const qc = useQueryClient()
   const list = useQuery({ queryKey: ['corporate-actions'], queryFn: () => api.get<CorporateAction[]>('/api/v1/corporate-actions') })
@@ -567,7 +572,9 @@ function Actions() {
             {list.data.map((a) => (
               <tr key={a.actionId} data-testid="action">
                 <td>{a.exDate}</td>
-                <th scope="row">{a.stock.symbol}</th>
+                <th scope="row">
+                  <StockLink env={env} stock={a.stock} />
+                </th>
                 <td>
                   {a.kind === 'SPLIT'
                     ? `Split: ${a.splitRatio ?? ''} new shares for each old one`

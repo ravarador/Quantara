@@ -20,6 +20,7 @@ import { ENV_NAME } from '../env'
 import { groupDigits, when } from '../format'
 import { useEnv, usePageTitle } from '../page'
 import { pinRefusal } from '../pin'
+import { StockLink } from '../components/StockLink'
 
 export const RECON_POLL_MS = 5_000
 /** After an action the day carries it out a moment later, so for this long the page asks every second. */
@@ -306,7 +307,9 @@ function Screen({ env }: { env: Env }) {
           <tbody>
             {v.holdings.map((h) => (
               <tr key={h.symbol} data-testid={`holding-${h.symbol}`}>
-                <th scope="row">{h.symbol}</th>
+                <th scope="row">
+                  <StockLink env={env} stock={h} />
+                </th>
                 <td className="number">{groupDigits(h.qty)}</td>
                 <td>{h.note ?? ''}</td>
                 <td>

@@ -234,3 +234,16 @@ test('at phone width neither page scrolls sideways, and the chart text stays rea
   const tick = page.getByTestId('daily-chart').locator('text.tick').first()
   await expect.poll(async () => (await tick.boundingBox())?.height ?? 0).toBeGreaterThan(9)
 })
+
+test('a stock’s symbol in the journal opens its chart page', async ({ page }) => {
+  await signIn(page)
+  const errors = watchForErrors(page)
+  await page.goto(`${DASH}/paper/journal`)
+  const first = page.getByTestId('trade').first()
+  const symbol = (await first.locator('th a.stock-link').textContent()) ?? ''
+  expect(symbol).toMatch(/^[A-Z]+$/)
+  await first.locator('th a.stock-link').click()
+  await expect(page).toHaveURL(new RegExp(`/paper/stocks/${symbol}\\?currency=`))
+  await expect(page.getByRole('heading', { level: 1 })).toContainText(symbol)
+  expect(errors).toEqual([])
+})
