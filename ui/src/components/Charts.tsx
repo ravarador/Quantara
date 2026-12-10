@@ -359,14 +359,29 @@ export function barTime(utc: string, interval: Interval): string {
 }
 
 /** A stock's stored bars: candles (or the close as a line, when they'd be thinner than 3 pixels) with the 20- and
- * 50-bar moving averages over the price, and the volume in a panel of its own below it, each on its own scale. */
-export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; interval: Interval; currency: string }) {
+ * 50-bar moving averages over the price, and the volume in a panel of its own below it, each on its own scale.
+ * `draw` asks for the close as a filled line, or for candles where they fit; `averages` and `volume` leave those out. */
+export function PriceChart({
+  bars,
+  interval,
+  currency,
+  draw,
+  averages = true,
+  volume = true,
+}: {
+  bars: BarRow[]
+  interval: Interval
+  currency: string
+  draw?: 'line' | 'candles'
+  averages?: boolean
+  volume?: boolean
+}) {
   const id = useId()
   const [at, setAt] = useState<number | null>(null)
   const [plot, W] = useWidth()
   if (bars.length === 0) return <p className="quiet">No stored bars for these dates.</p>
-  const H = PRICE_H + GAP + VOLUME_H
-  const prices = bars.flatMap((b) => [Number(b.low), Number(b.high), ...[b.sma20, b.sma50].filter((v): v is string => v !== null).map(Number)])
+  const H = volume ? PRICE_H + GAP + VOLUME_H : PRICE_H + 20
+  const prices = bars.flatMap((b) => [Number(b.low), Number(b.high), ...(averages ? [b.sma20, b.sma50] : []).filter((v): v is string => v !== null).map(Number)])
   const [lo, hi] = [Math.min(...prices), Math.max(...prices)]
   const pad = (hi - lo) * 0.05 || hi * 0.01 || 1
   const yTicks = ticks(lo - pad, hi + pad)
@@ -376,7 +391,10 @@ export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; inter
   const vy = (v: number) => H - 4 - (v / vMax) * (VOLUME_H - 8)
   const band = (W - PAD.left - PAD.right) / bars.length
   const cx = (i: number) => PAD.left + band * (i + 0.5)
-  const candles = band >= 3
+  const candles = draw !== 'line' && band >= 3
+  // The filled line takes the colour of the whole stretch: up when its last close is at or above its first.
+  const filled = draw === 'line'
+  const rising = Number(bars[bars.length - 1]?.close ?? 0) >= Number(bars[0]?.close ?? 0)
   const body = Math.max(1, Math.min(8, band - 2))
   const line = (pick: (b: BarRow) => string | null) =>
     bars
@@ -393,10 +411,14 @@ export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; inter
   const first = bars[0]
   const last = bars[bars.length - 1]
   const tickText = (t: number) => groupDigits(String(Number(t.toPrecision(10))))
-  const series = [
-    { key: 'sma20', label: '20-bar average', color: 'var(--series-2)', d: line((b) => b.sma20) },
-    { key: 'sma50', label: '50-bar average', color: 'var(--series-3)', d: line((b) => b.sma50) },
-  ]
+  const series = averages
+    ? [
+        { key: 'sma20', label: '20-bar average', color: 'var(--series-2)', d: line((b) => b.sma20) },
+        { key: 'sma50', label: '50-bar average', color: 'var(--series-3)', d: line((b) => b.sma50) },
+      ]
+    : []
+  const closeLine = line((b) => b.close)
+  const floor = PRICE_H - PAD.bottom + 16
 
   return (
     <figure className="chart price-chart">
@@ -412,7 +434,7 @@ export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; inter
           ) : (
             <>
               <svg width="16" height="4" aria-hidden="true">
-                <line x1="0" y1="2" x2="16" y2="2" stroke="var(--series-1)" strokeWidth="2" />
+                <line x1="0" y1="2" x2="16" y2="2" className={filled ? (rising ? 'close-up' : 'close-down') : 'close-plain'} strokeWidth="2" />
               </svg>
               close
             </>
@@ -442,7 +464,8 @@ export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; inter
           data-drawn={candles ? 'candles' : 'line'}
         >
           <title id={`${id}-title`}>
-            Price in {currency} and volume, {barTime(first?.startUtc ?? '', interval)} to {barTime(last?.startUtc ?? '', interval)}
+            Price in {currency}
+            {volume && ' and volume'}, {barTime(first?.startUtc ?? '', interval)} to {barTime(last?.startUtc ?? '', interval)}
           </title>
           {yTicks.map((t) => (
             <g key={t}>
@@ -452,10 +475,23 @@ export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; inter
               </text>
             </g>
           ))}
-          <text className="tick" x={PAD.left - 8} y={vTop + 10} textAnchor="end">
-            Volume
-          </text>
-          <line className="baseline" x1={PAD.left} x2={W - PAD.right} y1={H - 4} y2={H - 4} />
+          {volume && (
+            <text className="tick" x={PAD.left - 8} y={vTop + 10} textAnchor="end">
+              Volume
+            </text>
+          )}
+          {filled && (
+            <defs>
+              <linearGradient id={`${id}-fill`} x1="0" x2="0" y1="0" y2="1">
+                <stop offset="0" className={rising ? 'fill-up' : 'fill-down'} stopOpacity="0.22" />
+                <stop offset="1" className={rising ? 'fill-up' : 'fill-down'} stopOpacity="0" />
+              </linearGradient>
+            </defs>
+          )}
+          {filled && bars.length > 1 && (
+            <path d={`${closeLine} L${cx(bars.length - 1).toFixed(1)},${floor} L${cx(0).toFixed(1)},${floor} Z`} fill={`url(#${id}-fill)`} data-testid="area" />
+          )}
+          {volume && <line className="baseline" x1={PAD.left} x2={W - PAD.right} y1={H - 4} y2={H - 4} />}
           {[0, bars.length - 1].filter((v, i, all) => all.indexOf(v) === i).map((i) => (
             <text key={i} className="tick" x={cx(i)} y={PRICE_H + 12} textAnchor={i === 0 && bars.length > 1 ? 'start' : 'end'}>
               {barTime(bars[i]?.startUtc ?? '', interval)}
@@ -479,16 +515,16 @@ export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; inter
                     />
                   </>
                 )}
-                {v > 0 && (
+                {volume && v > 0 && (
                   <rect className="volume" x={cx(i) - Math.max(1, band - 1) / 2} width={Math.max(1, band - 1)} y={vy(v)} height={H - 4 - vy(v)} />
                 )}
               </g>
             )
           })}
-          {!candles && <path d={line((b) => b.close)} fill="none" stroke="var(--series-1)" strokeWidth="2" strokeLinejoin="round" />}
+          {!candles && <path d={closeLine} fill="none" className={filled ? (rising ? 'close-up' : 'close-down') : 'close-plain'} strokeWidth="2" strokeLinejoin="round" data-testid="close-line" />}
           {series.map((s) => s.d !== '' && <path key={s.key} d={s.d} fill="none" stroke={s.color} strokeWidth="2" strokeLinejoin="round" data-testid={s.key} />)}
           {hovered !== null && at !== null && !candles && (
-            <circle className="end-dot" cx={cx(at)} cy={y(Number(hovered.close))} r="4" fill="var(--series-1)" />
+            <circle className={`end-dot ${filled ? (rising ? 'dot-up' : 'dot-down') : 'dot-plain'}`} cx={cx(at)} cy={y(Number(hovered.close))} r="4" />
           )}
         </svg>
         {hovered !== null && at !== null && (
@@ -505,7 +541,7 @@ export function PriceChart({ bars, interval, currency }: { bars: BarRow[]; inter
               open {groupDigits(hovered.open)} · high {groupDigits(hovered.high)} · low {groupDigits(hovered.low)}
             </div>
             <div className="quiet">volume {groupDigits(hovered.volume)}</div>
-            {(hovered.sma20 !== null || hovered.sma50 !== null) && (
+            {averages && (hovered.sma20 !== null || hovered.sma50 !== null) && (
               <div className="quiet">
                 averages {hovered.sma20 === null ? '—' : groupDigits(hovered.sma20)} (20) · {hovered.sma50 === null ? '—' : groupDigits(hovered.sma50)} (50)
               </div>

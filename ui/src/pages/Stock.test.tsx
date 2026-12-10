@@ -9,6 +9,7 @@ import { renderAt } from '../test/render'
 import { server } from '../test/server'
 import { BASE, signedIn } from '../test/fixtures'
 import { AAPL, dayBars, SHOP_CA, SHOP_US, setBars, stockCalls } from '../test/stocks'
+import { daysBefore, rangeOf } from '../stocks'
 
 async function open(path: string, symbol: string) {
   signedIn(true)
@@ -27,16 +28,32 @@ test('a stock shows its newest stored bars, the latest close and change, and no 
   expect(await screen.findByRole('heading', { level: 1, name: 'AAPL Apple Inc' })).toBeTruthy()
   expect(await screen.findByText('NASDAQ · USD')).toBeTruthy()
   await screen.findByTestId('latest')
+  expect(screen.getByTestId('last-close').textContent).toBe('159 USD')
+  expect(screen.getByTestId('last-change').textContent).toBe('+1 (+0.63 %)')
+  expect(screen.getByTestId('price-label').textContent).toBe('Stored')
+  expect(screen.getByTestId('latest').querySelector('.as-of')!.textContent).toBe('Stored Close of 2026-03-01')
   expect(tiles()).toEqual([
-    ['Last stored close', '159 USD'],
-    ['Change from the bar before', '+1 (+0.63 %)'],
+    ['Open', '158'],
+    ['High', '160'],
+    ['Low', '157'],
     ['Volume', '60,000'],
-    ['Day', '2026-03-01 historical'],
   ])
-  expect(screen.getByTestId('last-change').className).toBe('pnl-up')
+  expect(screen.getByTestId('last-change').className).toBe('move pnl-up')
   expect((await screen.findByTestId('quote')).textContent).toMatch(/^Quotes are not available yet\. Quotes come from IBKR's market data/)
+  // The close as a filled line at first, without the averages; candles and the averages are a click away.
   const chart = screen.getByTestId('price-chart')
+  expect(chart.getAttribute('data-drawn')).toBe('line')
+  expect(chart.querySelector('[data-testid="area"]')).not.toBeNull()
+  expect(chart.querySelector('[data-testid="close-line"]')!.getAttribute('class')).toBe('close-up')
+  expect(chart.querySelector('[data-testid="sma20"]')).toBeNull()
+  expect(chart.querySelectorAll('rect.volume')).toHaveLength(60)
+  fireEvent.click(screen.getByLabelText('Volume'))
+  expect(chart.querySelectorAll('rect.volume')).toHaveLength(0)
+  fireEvent.click(screen.getByLabelText('Volume'))
+  fireEvent.click(within(screen.getByRole('group', { name: 'Chart type' })).getByRole('button', { name: 'Candles' }))
+  fireEvent.click(screen.getByLabelText('Averages'))
   expect(chart.getAttribute('data-drawn')).toBe('candles')
+  expect(chart.querySelector('[data-testid="area"]')).toBeNull()
   expect(chart.querySelectorAll('rect:not(.volume)')).toHaveLength(60)
   expect(chart.querySelector('[data-testid="sma20"]')?.getAttribute('d')?.split('L')).toHaveLength(41)
   expect(chart.querySelector('[data-testid="sma50"]')?.getAttribute('d')?.split('L')).toHaveLength(11)
@@ -60,6 +77,7 @@ test('a stock shows its newest stored bars, the latest close and change, and no 
 test('the tooltip follows the keys and shows every figure of the bar', async () => {
   await open('/paper/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
   const chart = await screen.findByTestId('price-chart')
+  fireEvent.click(screen.getByLabelText('Averages'))
   fireEvent.focus(chart)
   const tip = await screen.findByRole('status')
   expect(tip.textContent).toBe('2026-03-01159 USD +1 (+0.63 %)open 158 · high 160 · low 157volume 60,000averages 149.5 (20) · 134.5 (50)')
@@ -72,12 +90,17 @@ test('the tooltip follows the keys and shows every figure of the bar', async () 
 test('the bar size and the dates are in the address, and a size with no stored bars says so', async () => {
   const { router } = await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
   await screen.findByTestId('price-chart')
-  const sizes = screen.getByRole('navigation', { name: 'Bar size' })
-  expect(within(sizes).getByRole('link', { name: 'Days' }).getAttribute('aria-current')).toBe('page')
-  fireEvent.click(within(sizes).getByRole('link', { name: 'Minutes' }))
+  const sizes = screen.getByRole('navigation', { name: 'Range' })
+  expect(within(sizes).getAllByRole('link').map((l) => l.textContent)).toEqual(['1H', '1D', '1M', '3M', '1Y'])
+  expect(within(sizes).getByRole('link', { name: '1Y' }).getAttribute('aria-current')).toBe('page')
+  expect((screen.getByText('Custom dates').closest('details') as HTMLDetailsElement).open).toBe(false)
+  // A month and three months are days from a date; the hour and the day are the shorter bars.
+  expect(within(sizes).getByRole('link', { name: '1M' }).getAttribute('href')).toMatch(/\?exchange=NASDAQ&currency=USD&from=\d{4}-\d\d-\d\d$/)
+  expect(within(sizes).getByRole('link', { name: '1H' }).getAttribute('href')).toMatch(/interval=5s$/)
+  fireEvent.click(within(sizes).getByRole('link', { name: '1D' }))
   expect(await screen.findByText('No stored bars for these dates.')).toBeTruthy()
   expect(router.state.location.search).toBe('?exchange=NASDAQ&currency=USD&interval=1m')
-  expect(within(sizes).getByRole('link', { name: 'Minutes' }).getAttribute('aria-current')).toBe('page')
+  expect(within(sizes).getByRole('link', { name: '1D' }).getAttribute('aria-current')).toBe('page')
   const dates = screen.getByRole('form', { name: 'Dates' })
   fireEvent.change(within(dates).getByLabelText('From'), { target: { value: '2026-11-27' } })
   fireEvent.change(within(dates).getByLabelText('To'), { target: { value: '2026-11-27' } })
@@ -88,12 +111,20 @@ test('the bar size and the dates are in the address, and a size with no stored b
   await waitFor(() => expect(router.state.location.search).toBe('?exchange=NASDAQ&currency=USD&interval=1m'))
 })
 
+test('dates of your own light no stretch and keep the date boxes open', async () => {
+  await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD&from=2026-01-05&to=2026-02-01', 'AAPL')
+  await screen.findByTestId('price-chart')
+  const sizes = screen.getByRole('navigation', { name: 'Range' })
+  expect(within(sizes).getAllByRole('link').filter((l) => l.getAttribute('aria-current') === 'page')).toEqual([])
+  expect((screen.getByText('Custom dates').closest('details') as HTMLDetailsElement).open).toBe(true)
+})
+
 test('a bar size the page doesn’t know is a day chart', async () => {
   await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD&interval=1h', 'AAPL')
   await screen.findByTestId('price-chart')
   expect(stockCalls.filter((c) => c.startsWith('bars'))).toEqual(['bars AAPL exchange=NASDAQ&currency=USD&interval=1d'])
-  const sizes = screen.getByRole('navigation', { name: 'Bar size' })
-  expect(within(sizes).getByRole('link', { name: 'Days' }).getAttribute('aria-current')).toBe('page')
+  const sizes = screen.getByRole('navigation', { name: 'Range' })
+  expect(within(sizes).getByRole('link', { name: '1Y' }).getAttribute('aria-current')).toBe('page')
 })
 
 test('a fall reads in the falling colour', async () => {
@@ -101,14 +132,16 @@ test('a fall reads in the falling colour', async () => {
   setBars(AAPL, [...bars.slice(0, 2), { ...bars[2]!, close: '99.5', change: '-1.5', changePct: '-1.49' }])
   await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
   expect((await screen.findByTestId('last-change')).textContent).toBe('-1.5 (-1.49 %)')
-  expect(screen.getByTestId('last-change').className).toBe('pnl-down')
+  expect(screen.getByTestId('last-change').className).toBe('move pnl-down')
+  // And the stretch's line, whose last close is under its first.
+  expect(screen.getByTestId('close-line').getAttribute('class')).toBe('close-down')
 })
 
 test('a first bar with nothing before it reads as no change', async () => {
   setBars(AAPL, dayBars(1))
   await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
   expect((await screen.findByTestId('last-change')).textContent).toBe('—')
-  expect(screen.getByTestId('last-change').className).toBe('')
+  expect(screen.getByTestId('last-change').className).toBe('move')
 })
 
 test('once quotes are available the note about them goes', async () => {
@@ -156,4 +189,24 @@ test('a symbol nobody has stored says so', async () => {
   renderAt('/virtual/stocks/ZZZ')
   await waitFor(() => expect(screen.getAllByRole('alert').map((a) => a.textContent)).toContain('No such stock'))
   expect(screen.getByRole('link', { name: 'All Virtual stocks' }).getAttribute('href')).toBe('/virtual/stocks')
+})
+
+test('a stretch is found from the address, and a month back is a date', () => {
+  expect(daysBefore('2026-03-01', 30)).toBe('2026-01-30')
+  expect(daysBefore('2026-01-01', 1)).toBe('2025-12-31')
+  expect(rangeOf('1d', '', '', '2026-03-01')).toBe('1y')
+  expect(rangeOf('1d', '2026-01-30', '', '2026-03-01')).toBe('1m')
+  expect(rangeOf('1d', '2025-11-30', '', '2026-03-01')).toBe('3m')
+  expect(rangeOf('1m', '', '', '2026-03-01')).toBe('1d')
+  expect(rangeOf('5s', '', '', '2026-03-01')).toBe('1h')
+  expect(rangeOf('1d', '2026-01-30', '2026-02-10', '2026-03-01')).toBeNull()
+  expect(rangeOf('1m', '2026-02-27', '', '2026-03-01')).toBeNull()
+})
+
+test('a delayed or live newest bar says so beside the price', async () => {
+  const bars = dayBars(3)
+  setBars(AAPL, [...bars.slice(0, 2), { ...bars[2]!, label: 'DELAYED' }])
+  await open('/virtual/stocks/AAPL?exchange=NASDAQ&currency=USD', 'AAPL')
+  expect((await screen.findByTestId('price-label')).textContent).toBe('Delayed')
+  expect(screen.getByTestId('price-label').className).toBe('badge badge-delayed')
 })
