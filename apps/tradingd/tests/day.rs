@@ -3043,7 +3043,7 @@ async fn a_newly_approved_stocks_minutes_come_from_ibkr_once() {
 }
 
 /// What a morning of its own needs: a script, the database's rows, and an approval of NVDA for the day at 8:50. The
-/// Gateway is up from 8:05, and the service stops at `until`.
+/// service starts at `from` and stops at `until`, and the Gateway is up from 8:05.
 struct Morning {
     memory: Arc<Memory>,
     board: Arc<Board>,
@@ -3051,11 +3051,10 @@ struct Morning {
     engine: engine::engine::Engine<day::Beating<SlowClaude>>,
 }
 
-async fn morning(script: Script, until: DateTime<Utc>) -> Morning {
+async fn morning(script: Script, from: DateTime<Utc>, until: DateTime<Utc>) -> Morning {
     let start = tokio::time::Instant::now();
-    let t0 = et(7, 50);
     let now: day::Now =
-        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+        Arc::new(move || from + Span::from_std(tokio::time::Instant::now() - start).unwrap());
     let never = (et(23, 0), et(23, 0));
     let feed_log = Arc::new(Mutex::new(Vec::new()));
     let gateway = Arc::new(ScriptGateway {
@@ -3147,7 +3146,7 @@ async fn a_strong_stock_in_a_pullback_is_suggested_before_the_list_and_bought_on
     let mut script = script();
     script.market.push((sym("NVDA"), 468_000_000));
     script.daily.insert("NVDA".into(), pulled_back());
-    let m = morning(script, et(12, 0)).await;
+    let m = morning(script, et(7, 50), et(12, 0)).await;
     let rows = m.memory.rows.lock().unwrap();
     let list: Vec<(&str, &str, i32)> = (rows.suggestions.iter())
         .map(|(_, _, p)| (p.symbol.as_str(), p.scan_code.as_str(), p.rank))
@@ -3194,6 +3193,24 @@ async fn a_strong_stock_in_a_pullback_is_suggested_before_the_list_and_bought_on
     assert_eq!(*m.board.events.lock().unwrap(), []);
 }
 
+/// When the service starts late, the list for your approval comes at once, as it did before there was a wide search,
+/// and the strong stocks minutes later.
+#[tokio::test(start_paused = true)]
+async fn on_a_late_start_the_list_doesnt_wait_for_the_wide_search() {
+    let mut script = script();
+    script.market.push((sym("AAPL"), 468_000_000));
+    script.daily.insert("AAPL".into(), pulled_back());
+    let m = morning(script, et(9, 10), et(9, 40)).await;
+    let rows = m.memory.rows.lock().unwrap();
+    let list: Vec<(&str, &str)> = (rows.suggestions.iter())
+        .map(|(_, _, p)| (p.symbol.as_str(), p.scan_code.as_str()))
+        .collect();
+    assert_eq!(
+        list,
+        [("AMD", "HOT_BY_VOLUME"), ("AAPL", "STRONG_PULLBACK")]
+    );
+}
+
 /// Where the scans find too few stocks to rank, the search is tried again, but never while the 8:30 list is due: once
 /// the Gateway is up, once the list is made, and twice more ten minutes apart. You are told once. No stock has a
 /// strength, so the one in a pullback isn't bought.
@@ -3202,7 +3219,7 @@ async fn a_search_that_finds_too_few_stocks_is_tried_four_times_and_told_once() 
     let mut script = script();
     script.market.clear();
     script.daily.insert("NVDA".into(), pulled_back());
-    let m = morning(script, et(12, 0)).await;
+    let m = morning(script, et(7, 50), et(12, 0)).await;
     let log = m.feed_log.lock().unwrap();
     let tried: Vec<String> = (log.iter())
         .filter(|(_, l)| l == "daily NVDA 127")
