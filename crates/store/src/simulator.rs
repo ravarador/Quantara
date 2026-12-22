@@ -1,12 +1,13 @@
-//! The simulator's settings (Doc 9, 9.10): the fill model's four settings and the regulatory fee rates, as one part
-//! of Virtual's settings (`ops.SettingsVersion`, scope `VIRTUAL`, `$.sim`), versioned and audited like every other
-//! part ([`crate::scanner::save_settings_part`]). Until it is set the simulator runs on its built-in defaults,
-//! version `sim-1`. Paper's and Live's shadow simulators use the same model, so their predictions are the ones
-//! Virtual would have made.
+//! The simulator's settings (Doc 9, 9.10): the fill model's four settings, the regulatory fee rates and IBKR's price
+//! plan, as one part of Virtual's settings (`ops.SettingsVersion`, scope `VIRTUAL`, `$.sim`), versioned and audited
+//! like every other part ([`crate::scanner::save_settings_part`]). Until it is set the simulator runs on its built-in
+//! defaults, version `sim-2`. Paper's and Live's shadow simulators use the same model, so their predictions are the
+//! ones Virtual would have made, and the price plan is the one every environment's cost check counts on.
 
 use crate::{Client, StoreError};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
+use sim::costs::Plan;
 use sim::model::Model;
 
 /// Where the settings live in Virtual's settings.
@@ -29,6 +30,7 @@ pub fn to_json(m: &Model) -> String {
         "tafPerShare": r.taf_per_share.normalize().to_string(),
         "tafMax": r.taf_max.map(|t| t.normalize().to_string()),
         "catPerShare": r.cat_per_share.normalize().to_string(),
+        "plan": m.plan.code(),
     })
     .to_string()
 }
@@ -94,6 +96,14 @@ pub fn parse(part: Option<&str>) -> Result<Model, String> {
     if let Some(c) = dec(part, "catPerShare")? {
         m.reg.cat_per_share = c;
     }
+    match part.get("plan") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            m.plan = v.as_str().and_then(Plan::from_code).ok_or_else(|| {
+                format!("the simulator's plan {v} can't be used: must be FIXED or TIERED")
+            })?;
+        }
+    }
     match m.problems().first() {
         Some((name, why)) => Err(format!("the simulator's {name} can't be used: {why}")),
         None => Ok(m),
@@ -131,12 +141,13 @@ mod tests {
         m.params.arrival_ms = 180;
         m.reg.taf_per_share = d("0.000195");
         m.reg.taf_max = Some(d("9.79"));
+        m.plan = Plan::Fixed;
         let back = parse(Some(&to_json(&m))).unwrap();
         assert_eq!(back, m);
         assert_eq!(back.version(), m.version());
         assert_eq!(
             to_json(&Model::default()),
-            r#"{"arrivalMs":300,"catPerShare":"0.000003","impactTicks":1,"queueFraction":"1","secRate":"0.0000206","stopMs":250,"tafMax":null,"tafPerShare":"0"}"#
+            r#"{"arrivalMs":300,"catPerShare":"0.000003","impactTicks":1,"plan":"TIERED","queueFraction":"1","secRate":"0.0000206","stopMs":250,"tafMax":null,"tafPerShare":"0"}"#
         );
     }
 
@@ -165,6 +176,8 @@ mod tests {
             (r#"{"queueFraction":"1.5"}"#, "queueFraction can't be used"),
             (r#"{"impactTicks":-1}"#, "impactTicks -1 can't be used"),
             (r#"{"stopMs":20000}"#, "stopMs can't be used"),
+            (r#"{"plan":"tiered"}"#, "plan \"tiered\" can't be used"),
+            (r#"{"plan":1}"#, "plan 1 can't be used"),
         ] {
             let e = parse(Some(text)).unwrap_err();
             assert!(e.contains(says), "{text}: {e}");

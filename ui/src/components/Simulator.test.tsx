@@ -34,7 +34,7 @@ test('each setting is checked against the service’s ranges', () => {
 
 test('virtual shows the defaults, and the top-of-book preset with the PIN saves a new version', async () => {
   const card = await open()
-  expect(screen.getByTestId('simulator-version').textContent).toBe('Version sim-1: the built-in defaults.')
+  expect(screen.getByTestId('simulator-version').textContent).toBe('Version sim-2: the built-in defaults.')
   expect(within(screen.getByTestId('sim-tafMax')).getByText('No cap')).toBeTruthy()
   expect(within(screen.getByTestId('sim-impactTicks')).getByText('1')).toBeTruthy()
   expect(within(card).queryByRole('form')).toBeNull()
@@ -67,18 +67,39 @@ test('virtual shows the defaults, and the top-of-book preset with the PIN saves 
     tafPerShare: '0',
     tafMax: '9.79',
     catPerShare: '0.000003',
+    plan: 'TIERED',
     pin: PIN,
   })
 
-  // The built-in defaults again: back to sim-1.
+  // The built-in defaults again: back to sim-2.
   fireEvent.click(within(card).getByRole('button', { name: 'Change the settings' }))
   const again = within(card).getByRole('form', { name: 'Simulator settings' })
   fireEvent.click(within(again).getByRole('button', { name: 'Built-in defaults' }))
   expect(input(again, 'FINRA TAF cap (USD a trade)').value).toBe('')
   fireEvent.change(input(again, 'Your PIN'), { target: { value: PIN } })
   fireEvent.click(within(again).getByRole('button', { name: 'Save' }))
-  await waitFor(() => expect(screen.getByTestId('simulator-version').textContent).toBe('Version sim-1: the built-in defaults.'))
+  await waitFor(() => expect(screen.getByTestId('simulator-version').textContent).toBe('Version sim-2: the built-in defaults.'))
   expect(simulator.puts[2]?.tafMax).toBeNull()
+})
+
+test('the price plan is Tiered until you pick Fixed', async () => {
+  const card = await open()
+  expect(within(screen.getByTestId('sim-plan')).getByText('Tiered')).toBeTruthy()
+  fireEvent.click(within(card).getByRole('button', { name: 'Change the settings' }))
+  const form = within(card).getByRole('form', { name: 'Simulator settings' })
+  const plan = within(form).getByLabelText('IBKR price plan') as HTMLSelectElement
+  expect(plan.value).toBe('TIERED')
+  fireEvent.change(plan, { target: { value: 'FIXED' } })
+  fireEvent.change(input(form, 'Your PIN'), { target: { value: PIN } })
+  fireEvent.click(within(form).getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(within(screen.getByTestId('sim-plan')).getByText('Fixed')).toBeTruthy())
+  expect(simulator.puts[0]?.plan).toBe('FIXED')
+
+  // The built-in defaults put it back.
+  fireEvent.click(within(card).getByRole('button', { name: 'Change the settings' }))
+  const again = within(card).getByRole('form', { name: 'Simulator settings' })
+  fireEvent.click(within(again).getByRole('button', { name: 'Built-in defaults' }))
+  expect((within(again).getByLabelText('IBKR price plan') as HTMLSelectElement).value).toBe('TIERED')
 })
 
 test('what cannot be used, or no PIN, sends nothing, and a refusal marks its setting', async () => {
@@ -103,7 +124,7 @@ test('what cannot be used, or no PIN, sends nothing, and a refusal marks its set
   expect(await within(form).findByText('The service refused this value.')).toBeTruthy()
   expect(within(card).getByRole('alert').textContent).toContain('arrivalMs must be 0 to 10000 milliseconds')
   expect(simulator.puts.length).toBe(1)
-  expect(simulator.view.version).toBe('sim-1')
+  expect(simulator.view.version).toBe('sim-2')
   fireEvent.change(input(form, 'Order arrival (ms)'), { target: { value: '400' } })
   expect(within(form).queryByText('The service refused this value.')).toBeNull()
   fireEvent.click(within(form).getByRole('button', { name: 'Cancel' }))

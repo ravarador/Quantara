@@ -1666,6 +1666,142 @@ async fn an_account_taken_back_at_a_start_carries_on_as_if_it_had_never_stopped(
     );
 }
 
+fn rows_of(e: &Engine<Ai>, action: &str) -> Vec<Value> {
+    e.audit()
+        .rows()
+        .iter()
+        .filter(|r| r.event.action == action)
+        .map(|r| serde_json::from_str(r.event.details_json.as_deref().unwrap()).unwrap())
+        .collect()
+}
+
+/// A start in the evening finds the day's balance, review and summary done: it leaves them alone, and the account is
+/// worth what it was at the close. One that finds the close missed saves the day at the last rate and prices the run
+/// before it knew, never at a rate of 1 or at what the shares cost.
+#[tokio::test]
+async fn a_start_after_the_close_keeps_the_days_balance_and_its_rate() {
+    let limits = Limits::virtual_defaults(Decimal::from(100_000));
+    let dates = sessions();
+    let specs = specs();
+    let t0 = et(dates[0], 7, 0);
+    let nvda = sym("NVDA");
+    let mono = |t: DateTime<Utc>| (t - t0).num_milliseconds() as Millis;
+
+    let mut e = started(limits.clone(), dates[0]);
+    for day in 0..2 {
+        let (mid, ask) = rate(day);
+        e.set_fx(mid, ask);
+        drive_day(&mut e, t0, dates[day], specs[day].clone(), (8, 0), (17, 10)).await;
+    }
+    let saved = e.snapshots()[1].clone();
+    assert_eq!((saved.as_of, saved.usd_cad), (dates[1], rate(1).0));
+    let close = e.desk().last_close(&nvda).unwrap();
+    let qty = e.desk().ledger().position(&nvda).unwrap().qty;
+    assert_eq!(saved.market_value_usd, qty * close, "valued at the close");
+
+    // Seven in the evening. No price and no rate has come yet.
+    let evening = et(dates[1], 19, 0);
+    let mut e2 = taken_back(&e, limits.clone(), t0, evening, 1).await;
+    for m in 0..3 {
+        let t = evening + Duration::minutes(m);
+        e2.tick(t, mono(t)).await;
+    }
+    assert_eq!(e2.snapshots().len(), 1);
+    assert_eq!(e2.snapshots()[0].equity_cad, saved.equity_cad);
+    assert!(e2.reports().is_empty(), "no second report of the day");
+    assert!(e2.calls().is_empty(), "no second review is paid for");
+    assert_eq!(rows_of(&e2, "SUMMARY"), Vec::<Value>::new());
+    let now = e2.figures();
+    assert_eq!(
+        (now.equity_cad, now.trading_pnl_cad, now.fx_pnl_cad),
+        (saved.equity_cad, Decimal::ZERO, Decimal::ZERO)
+    );
+
+    // The third day stops at two in the afternoon, and the next start is at nine in the evening.
+    let (mid, ask) = rate(2);
+    e2.set_fx(mid, ask);
+    drive_day(&mut e2, t0, dates[2], specs[2].clone(), (8, 0), (14, 0)).await;
+    let at_two = e2.figures();
+    assert!(e2.desk().held().contains_key(&nvda));
+    let night = et(dates[2], 21, 0);
+    let mut e3 = taken_back(&e2, limits, t0, night, 2).await;
+    e3.tick(night, mono(night)).await;
+    let late = e3.snapshots().last().unwrap().clone();
+    assert_eq!((late.as_of, late.usd_cad), (dates[2], mid));
+    let gap = (late.equity_cad - at_two.equity_cad).abs();
+    assert!(
+        gap <= at_two.equity_cad * d("0.002"),
+        "{} at two, {} saved",
+        at_two.equity_cad,
+        late.equity_cad
+    );
+    assert_ne!(late.unrealized_usd, Decimal::ZERO, "not valued at cost");
+    assert_eq!(e3.reports().len(), 1);
+
+    // Notes from before the rate was kept: the last fill's or conversion's rate stands in for it.
+    let mut old: Value = serde_json::from_str(&e.kept()).unwrap();
+    old.as_object_mut().unwrap().remove("values").unwrap();
+    old.as_object_mut().unwrap().remove("refused").unwrap();
+    let ledger = Ledger::replay(e.desk().ledger().past().unwrap()).unwrap();
+    let last = ledger.executions().last().unwrap().usd_cad;
+    let s = settings(Limits::virtual_defaults(Decimal::from(100_000)));
+    let restored = Restored::read(&s, evening, ledger, &old.to_string())
+        .await
+        .unwrap();
+    let ai: Ai = Box::new(advisor(Arc::new(Mutex::new(Vec::new()))));
+    let e4 = Engine::restore(s, ai, evening, mono(evening), restored).unwrap();
+    assert_eq!(e4.figures().usd_cad, last);
+}
+
+/// Each entry that is refused is written down with its reason and the trade it would have been, and the day's summary
+/// counts them.
+#[tokio::test]
+async fn a_refused_entry_is_written_down_and_counted_in_the_summary() {
+    let dates = sessions();
+    let t0 = et(dates[0], 7, 0);
+    // An order of 300 CAD is one share of AAPL, whose costs are too much of its planned profit.
+    let mut limits = Limits::virtual_defaults(Decimal::from(100_000));
+    limits.max_order_value_cad = d("300");
+    let mut e = started(limits, dates[0]);
+    let (mid, ask) = rate(0);
+    e.set_fx(mid, ask);
+    drive_day(&mut e, t0, dates[0], specs()[0].clone(), (8, 0), (17, 10)).await;
+    let rows = rows_of(&e, "ENTRY_REFUSED");
+    let aapl = rows
+        .iter()
+        .find(|r| r["symbol"] == "AAPL")
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(aapl["strategy"], "ORB");
+    assert_eq!(aapl["rule"], "S03_COSTS_TOO_HIGH");
+    assert!(
+        aapl["why"]
+            .as_str()
+            .unwrap()
+            .starts_with("getting in and out of 1 costs USD 0.7"),
+        "{aapl}"
+    );
+    let price = |k: &str| d(aapl[k].as_str().unwrap());
+    assert!(price("stop_usd") < price("limit_usd") && price("limit_usd") < price("target_usd"));
+    let costs = rows
+        .iter()
+        .filter(|r| r["rule"] == "S03_COSTS_TOO_HIGH")
+        .count();
+    let words = format!(
+        ", {} {} refused ({costs} for costs), drawdown ",
+        rows.len(),
+        if rows.len() == 1 { "entry" } else { "entries" }
+    );
+    let summary = &e.reports()[0].summary;
+    assert!(summary.contains(&words), "{summary}");
+
+    // A day with none says nothing of them.
+    let mut e = started(Limits::virtual_defaults(Decimal::from(100_000)), dates[0]);
+    e.set_fx(mid, ask);
+    drive_day(&mut e, t0, dates[0], specs()[0].clone(), (8, 0), (17, 10)).await;
+    assert_eq!(rows_of(&e, "ENTRY_REFUSED"), Vec::<Value>::new());
+    assert!(!e.reports()[0].summary.contains("refused"));
+}
+
 /// Stage 5, B54: every order's history, as `trd.OrderEvent` will hold it. Each order is requested, then accepted
 /// or refused; nothing follows its end; and its fills are the ledger's.
 #[tokio::test]
@@ -1748,7 +1884,7 @@ async fn new_simulator_settings_wait_for_the_next_open_once_a_session_has_booked
     let mut e = started(Limits::virtual_defaults(Decimal::from(100_000)), dates[0]);
     let (mid, ask) = rate(0);
     e.set_fx(mid, ask);
-    assert_eq!(e.sim_version(), "sim-1");
+    assert_eq!(e.sim_version(), "sim-2");
     let rows = |e: &Engine<Ai>| -> Vec<(String, Value)> {
         e.audit()
             .rows()
@@ -1885,7 +2021,7 @@ async fn new_simulator_settings_wait_for_the_next_open_once_a_session_has_booked
     );
     assert_eq!(
         r[0].1,
-        json!({ "version": a.version(), "was": "sim-1", "when": "outside a session" })
+        json!({ "version": a.version(), "was": "sim-2", "when": "outside a session" })
     );
     assert_eq!(
         r[1].1,

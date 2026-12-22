@@ -2,7 +2,7 @@
 //! the spend counter from what this month's rows cost (B54 wires both into the day).
 
 use engine::engine::CallRecord;
-use store::ai::CallRow;
+use store::ai::{CallRow, SnapshotRow};
 
 /// The row for one call. `call_id` is new for each call; `env` is `VIRTUAL`, `PAPER` or `LIVE`.
 pub fn call_row(rec: &CallRecord, call_id: u128, bot_id: u128, env: &str) -> CallRow {
@@ -13,6 +13,12 @@ pub fn call_row(rec: &CallRecord, call_id: u128, bot_id: u128, env: &str) -> Cal
         env: env.to_string(),
         purpose: rec.purpose.db_name().to_string(),
         trigger_note: (!rec.trigger.is_empty()).then(|| rec.trigger.clone()),
+        snapshot: rec.market.as_ref().map(|m| SnapshotRow {
+            at: m.at,
+            regime: m.regime.code().to_string(),
+            features_json: m.to_json().to_string(),
+            classifier: engine::regime::VERSION.to_string(),
+        }),
         model_requested: rec.model_requested.clone(),
         model_returned: ex.and_then(|x| x.model_returned.clone()),
         effort: rec.effort.clone(),
@@ -64,6 +70,7 @@ mod tests {
             request_json: exchange.as_ref().map(|_| "{}".to_string()),
             exchange,
             note: None,
+            market: None,
         }
     }
 
@@ -140,6 +147,29 @@ mod tests {
         // A call with no trigger note has none in its row, not an empty one.
         let mut blank = record(None, "SKIPPED_BUDGET");
         blank.trigger.clear();
-        assert_eq!(call_row(&blank, 9, 9, "VIRTUAL").trigger_note, None);
+        let row = call_row(&blank, 9, 9, "VIRTUAL");
+        assert_eq!((row.trigger_note, row.snapshot), (None, None));
+    }
+
+    #[test]
+    fn a_calls_row_has_the_market_its_message_told() {
+        use engine::regime::{Breadth, Fund, read};
+        let mut rec = record(None, "SKIPPED_BUDGET");
+        let (fund, nobody) = (Fund::default(), Breadth { above: 0, of: 0 });
+        let market = read(rec.at, false, None, &fund, &fund, nobody);
+        rec.market = Some(Box::new(market));
+        let s = call_row(&rec, 10, 9, "VIRTUAL")
+            .snapshot
+            .expect("a snapshot");
+        assert_eq!(
+            (s.at, s.regime.as_str(), s.classifier.as_str()),
+            (rec.at, "UNKNOWN", "regime-v1")
+        );
+        assert!(
+            s.features_json
+                .contains("\"missing\":\"SPY has 0 daily bars"),
+            "{}",
+            s.features_json
+        );
     }
 }

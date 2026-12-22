@@ -15,7 +15,7 @@ use execution::ledger::{
 use execution::{BROKER_INBOX, SimAdapter};
 use ports::{BrokerEvent, BrokerStatus, ExecutionAdapter};
 use rust_decimal::{Decimal, RoundingStrategy};
-use sim::costs::{Fixed, RegFees, Segment, reg_fees};
+use sim::costs::{Plan, RegFees, Schedule, Segment, reg_fees};
 use sim::engine::Input;
 use std::collections::{BTreeMap, HashMap};
 use testkit::{DaySpec, SymbolSpec};
@@ -105,9 +105,10 @@ impl Bot {
                         Side::Sell => sim::engine::Side::Sell,
                     };
                     // Commission plus regulatory fees, rounded up to 4 places (Doc 9, 9.5).
-                    let commission = (seg.execution(&Fixed::default(), x.qty, x.price)
-                        + reg_fees(&RegFees::default(), sim_side, x.qty, x.price))
-                    .round_dp_with_strategy(4, RoundingStrategy::ToPositiveInfinity);
+                    let commission =
+                        (seg.execution(&Schedule::of(Plan::default()), x.qty, x.price)
+                            + reg_fees(&RegFees::default(), sim_side, x.qty, x.price))
+                        .round_dp_with_strategy(4, RoundingStrategy::ToPositiveInfinity);
                     self.commissions += commission;
                     let why = match o.purpose {
                         Purpose::Entry => Why::Entry(EntryContext {

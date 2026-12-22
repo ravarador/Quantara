@@ -662,6 +662,7 @@ where
             &json!({ "account": uuid(setup.account_id), "bot": uuid(setup.bot_id) }).to_string(),
         )
         .await;
+    engine.wait_for_prices();
     engine.report(Check::Database, Status::Healthy, mono_now);
     engine.set_yours(symbols(&loaded.yours));
 

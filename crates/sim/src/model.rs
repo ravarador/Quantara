@@ -1,24 +1,29 @@
 //! The simulator's settings as one model, and the version its fills are written down under (Doc 9, 9.10).
 //!
 //! The settings you tune from the calibration report are the fill model's four ([`Params`]: arrival, stop, impact
-//! and queue) and the regulatory fee rates ([`RegFees`]), which change during the year. IBKR's Fixed commission and
-//! the automatic conversion's cost are published prices, not tuned, so they stay built in.
+//! and queue) and the regulatory fee rates ([`RegFees`]), which change during the year. Beside them is the price
+//! plan your IBKR account is on ([`Plan`]). The plans' own prices and the automatic conversion's cost are published
+//! prices, not tuned, so they stay built in.
 //!
-//! The built-in defaults are version `sim-1`, the version every fill was written under before the settings could be
-//! changed. Any other set of values is `sim-` and eight hex digits of a hash of the values, so the same values
-//! always give the same version, and saving them again starts no new one.
+//! The built-in defaults are version `sim-2`. `sim-1` is the same settings on IBKR's Fixed plan: the only plan there
+//! was, and the version every fill was written under, before the plan could be picked. Any other set of values is
+//! `sim-` and eight hex digits of a hash of the values, so the same values always give the same version, and saving
+//! them again starts no new one.
 
-use crate::costs::RegFees;
+use crate::costs::{Plan, RegFees};
 use crate::engine::Params;
 use rust_decimal::Decimal;
 
 /// The version of the built-in defaults.
-pub const DEFAULT_VERSION: &str = "sim-1";
+pub const DEFAULT_VERSION: &str = "sim-2";
+/// The version of the built-in defaults on IBKR's Fixed plan.
+pub const FIXED_VERSION: &str = "sim-1";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub params: Params,
     pub reg: RegFees,
+    pub plan: Plan,
 }
 
 /// The highest value each setting takes. Each is far above anything IBKR's pages or a calibration report could
@@ -32,18 +37,24 @@ pub const MAX_TAF: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
 impl Model {
     /// The model's version, for `trd.Execution.SimModelVersion` and `trd.SimShadow`: 16 characters at most.
     pub fn version(&self) -> String {
-        if *self == Model::default() {
-            return DEFAULT_VERSION.to_string();
+        let built_in = Model::default();
+        if self.params == built_in.params && self.reg == built_in.reg {
+            return match self.plan {
+                Plan::Fixed => FIXED_VERSION,
+                Plan::Tiered => DEFAULT_VERSION,
+            }
+            .to_string();
         }
         format!("sim-{:08x}", fnv1a(self.canonical().as_bytes()) as u32)
     }
 
-    /// The values in one fixed order and form, with each decimal normalized, so equal models read the same.
+    /// The values in one fixed order and form, with each decimal normalized, so equal models read the same. The
+    /// plan is named only when it isn't Fixed, so settings saved before there was a choice keep their version.
     fn canonical(&self) -> String {
         let p = &self.params;
         let r = &self.reg;
         format!(
-            "arrival={};stop={};impact={};queue={};tick={};sec={};taf={};taf_max={};cat={}",
+            "arrival={};stop={};impact={};queue={};tick={};sec={};taf={};taf_max={};cat={}{}",
             p.arrival_ms,
             p.stop_ms,
             p.impact_ticks,
@@ -54,6 +65,10 @@ impl Model {
             r.taf_max
                 .map_or("none".to_string(), |m| m.normalize().to_string()),
             r.cat_per_share.normalize(),
+            match self.plan {
+                Plan::Fixed => "",
+                Plan::Tiered => ";plan=TIERED",
+            },
         )
     }
 
@@ -115,15 +130,15 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_sim_1_and_any_change_is_a_version_of_its_own() {
+    fn the_defaults_are_sim_2_and_any_change_is_a_version_of_its_own() {
         let m = Model::default();
-        assert_eq!(m.version(), "sim-1");
+        assert_eq!(m.version(), "sim-2");
         assert!(m.problems().is_empty());
         let mut paper_like = m.clone();
         paper_like.params = Params::top_of_book();
         let v = paper_like.version();
         assert!(v.starts_with("sim-") && v.len() == 12, "{v}");
-        assert_ne!(v, "sim-1");
+        assert_ne!(v, "sim-2");
         // The same values, however they are written, are the same version.
         let mut again = paper_like.clone();
         again.params.queue_fraction = d("0.000");
@@ -131,18 +146,38 @@ mod tests {
         let mut slower = m.clone();
         slower.params.arrival_ms = 301;
         assert_ne!(slower.version(), v);
-        assert_ne!(slower.version(), "sim-1");
+        assert_ne!(slower.version(), "sim-2");
         let mut fee = m.clone();
         fee.reg.taf_max = Some(d("8.30"));
-        assert_ne!(fee.version(), "sim-1");
+        assert_ne!(fee.version(), "sim-2");
         assert_ne!(fee.version(), slower.version());
         assert!(fee.version().len() <= 16);
+    }
+
+    /// Fills are already written down under these versions, so the values they stand for must never change.
+    #[test]
+    fn what_was_saved_on_the_fixed_plan_keeps_its_version() {
+        let mut m = Model {
+            plan: Plan::Fixed,
+            ..Model::default()
+        };
+        assert_eq!(m.version(), "sim-1");
+        assert_eq!(
+            m.canonical(),
+            "arrival=300;stop=250;impact=1;queue=1;tick=0.01;sec=0.0000206;taf=0;taf_max=none;cat=0.000003"
+        );
+        m.params = Params::top_of_book();
+        assert_eq!(m.version(), "sim-de0a6771");
+        let fixed = m.version();
+        m.plan = Plan::Tiered;
+        assert_ne!(m.version(), fixed);
     }
 
     #[test]
     fn a_change_to_any_one_setting_is_a_version_of_its_own() {
         let base = Model::default();
-        let changes: [fn(&mut Model); 9] = [
+        let changes: [fn(&mut Model); 10] = [
+            |m| m.plan = Plan::Fixed,
             |m| m.params.arrival_ms += 1,
             |m| m.params.stop_ms += 1,
             |m| m.params.impact_ticks += 1,

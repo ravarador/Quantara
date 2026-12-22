@@ -2,9 +2,7 @@
 //! scanner's, the earnings job's and the market data hub's own stores beside it on the same pool.
 
 use crate::day::BookError;
-use crate::day::{
-    DAILY_SESSIONS, DayStore, ENV, History, VOLUME_SESSIONS, Watched, previous_session,
-};
+use crate::day::{DayStore, ENV, History, VOLUME_SESSIONS, Watched, previous_session};
 use ai::budget::{BudgetPolicy, month_bounds};
 use calendar::Calendar;
 use calendar::earnings::Release;
@@ -21,6 +19,9 @@ use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use store::stocks::Interval;
+
+/// Where each of the market's funds ([`engine::regime::FUNDS`]) is listed.
+const FUND_LISTINGS: [&str; 2] = ["ARCA", "NASDAQ"];
 
 /// SQL Server's error numbers for a duplicate key.
 pub(crate) const DUPLICATE: [u32; 2] = [2627, 2601];
@@ -307,11 +308,32 @@ impl DayStore for SqlDayStore {
         Ok(rows.iter().filter_map(action_of).collect())
     }
 
+    async fn market_funds(&self) -> Result<Vec<(Symbol, u128)>, String> {
+        let found: Vec<store::scanner::Found<'_>> = engine::regime::FUNDS
+            .into_iter()
+            .zip(FUND_LISTINGS)
+            .map(|(symbol, primary_exchange)| store::scanner::Found {
+                symbol,
+                primary_exchange,
+                con_id: None,
+            })
+            .collect();
+        let mut c = self.conn().await?;
+        let rows = store::scanner::ensure_instruments(&mut c, &found, "market")
+            .await
+            .map_err(text)?;
+        Ok(rows
+            .iter()
+            .filter_map(|i| Some((Symbol::new(&i.symbol).ok()?, i.instrument_id)))
+            .collect())
+    }
+
     async fn history(
         &self,
         symbol: &Symbol,
         instrument: u128,
         before: NaiveDate,
+        sessions: u32,
     ) -> Result<History, String> {
         let cal = Calendar::nyse();
         let mut c = self.conn().await?;
@@ -320,9 +342,9 @@ impl DayStore for SqlDayStore {
             &mut c,
             instrument,
             Interval::OneDay,
-            end - Span::days(i64::from(DAILY_SESSIONS) * 2 + 30),
+            end - Span::days(i64::from(sessions) * 2 + 30),
             end,
-            i64::from(DAILY_SESSIONS),
+            i64::from(sessions),
         )
         .await
         .map_err(text)?;
@@ -422,6 +444,46 @@ impl DayStore for SqlDayStore {
     async fn record_event(&self, event: &str, details: &str) -> Result<(), String> {
         let mut c = self.conn().await?;
         store::tables::record_event(&mut c, event, Some(self.env), Some(details))
+            .await
+            .map_err(text)
+    }
+
+    async fn list_strategies(&self) -> Result<u64, String> {
+        let listed: Vec<store::strategies::Listed> = strategy::catalogue()
+            .iter()
+            .map(|i| store::strategies::Listed {
+                code: i.code.to_string(),
+                version: i32::try_from(i.version).unwrap_or(i32::MAX),
+                horizon: i.horizon_db(),
+                description: i.description.to_string(),
+                envelope_json: i.envelope_json(),
+                default_params_json: i.default_params.to_string(),
+                code_hash: i.code_hash,
+            })
+            .collect();
+        let mut c = self.conn().await?;
+        let changed = store::strategies::list(&mut c, &listed)
+            .await
+            .map_err(text)?;
+        if !changed.is_empty() {
+            tracing::warn!(
+                event = "STRATEGY_CODE_CHANGED",
+                strategies = changed.join(", "),
+                "the database lists these strategy versions with other code: the change should have come with a new version"
+            );
+        }
+        store::strategies::file_trades(&mut c, &strategy::ENTRY_REASONS)
+            .await
+            .map_err(text)
+    }
+
+    async fn balances(
+        &self,
+        account: u128,
+        since: NaiveDate,
+    ) -> Result<store::balances::Saved, String> {
+        let mut c = self.conn().await?;
+        store::balances::load(&mut c, account, since)
             .await
             .map_err(text)
     }

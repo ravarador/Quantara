@@ -49,19 +49,24 @@ Rules
 - HOLD_EXIT: list every open position once, the ones to keep first, most wanted first. Anything you hold must still fit the overnight exposure limit; the bot exits the lowest-ranked holds if it does not.
 
 Stock features (from closed bars; percentages are percent, not fractions)
-last: last price in USD. chg_pct: change from the previous close. gap_pct: today's open, or the pre-market price before the open, against the previous close. rvol: volume against the same minutes over the last 10 sessions. atr_pct: 14-day ATR as a percent of price. rsi2, rsi14: RSI over 2 and 14 days. vwap_dist_pct: distance from today's VWAP. ma20_dist_pct, ma50_dist_pct: distance from the 20- and 50-day averages. high20_dist_pct: distance from the 20-day high. earn_days: trading days to the next earnings date, -1 if unknown. spread_bps: bid-ask spread in basis points. current: the strategy assigned now. A blank field is not known yet: before the open there is no VWAP, relative volume or open, and a new stock may lack the history.
+last: last price in USD. chg_pct: change from the previous close. gap_pct: today's open, or the pre-market price before the open, against the previous close. rvol: volume against the same minutes over the last 10 sessions. atr_pct: 14-day ATR as a percent of price. rsi2, rsi14: RSI over 2 and 14 days. vwap_dist_pct: distance from today's VWAP. ma20_dist_pct, ma50_dist_pct: distance from the 20- and 50-day averages. high20_dist_pct: distance from the 20-day high. earn_days: trading days to the next earnings date, -1 if unknown. spread_bps: bid-ask spread in basis points. min_target_pct, widest_stop_pct: see Costs. current: the strategy assigned now. A blank field is not known yet: before the open there is no VWAP, relative volume or open, and a new stock may lack the history.
+
+Costs
+The account is small, so fees decide which setups are worth taking. min_target_pct: the smallest profit target, in percent of the price, that keeps this stock's fees and spread within a fifth of the planned profit at the size the bot would buy; before the open the spread isn't counted. Code refuses an entry planned for less. The planned profit is target_r times the stop distance, or twice the stop distance for a strategy with no target. Choose a strategy and parameters that can reach min_target_pct with a target the stock can plausibly reach in the time the strategy holds: atr_pct is about one day's move. If none can, choose NO_TRADE. A min_target_pct of none means the bot can't buy even one share. widest_stop_pct: the widest stop, in percent of the price, at which one share stays within the risk of a trade; code refuses a wider one. Code also refuses an entry whose max_days is over max_holding_days in the limits.
 
 Positions
 days_held: sessions held, the entry day as 1. unrealized_r: the gain from the average cost in units of the entry's initial risk. stop_dist_pct, target_dist_pct: the stop and the target from the last price. pct_of_equity: the position's value against the account's equity.
 
 Performance: each strategy's last closed trades in this environment. win_pct: the share that made money after costs. avg_return_pct: the average net result as a percent of the money put in.
 
-Market regimes (set by code from SPY, QQQ and the breadth of the approved stocks)
-TREND_UP, TREND_DOWN, RANGE, HIGH_VOL, RISK_OFF, UNKNOWN (data missing or stale: prefer NO_TRADE).
+Market (set by code from SPY, the S&P 500's fund, QQQ, the Nasdaq-100's, and the approved stocks)
+regime: the first of these that holds. UNKNOWN: SPY's or QQQ's prices or history are missing or out of date. RISK_OFF: SPY is down 1.5% or more and fewer than 20% of the approved stocks are above VWAP. HIGH_VOL: SPY's vol30_pct is 30 or more, or its range_x is 2 or more. TREND_UP: SPY is above VWAP and above a rising 20-day average. TREND_DOWN: SPY is below VWAP and below a falling 20-day average. RANGE: none of these. Before the open there is no VWAP, so the label goes by the pre-market price, the daily averages and the last session's range.
+breadth: how many of the approved stocks are above VWAP, or before the open above their last close. ma20_slope_pct: the 20-day average against itself five sessions ago. ma200_dist_pct: distance from the 200-day average. vol30_pct: volatility over the last 30 minutes, as a yearly rate. range_x: today's range so far, or before the open the last session's, against the average of the 20 sessions before it.
+The bot only buys, so a falling or violent market works against every entry. In TREND_DOWN, HIGH_VOL and RISK_OFF, enter only on strong evidence from the stock itself, and otherwise choose NO_TRADE. In UNKNOWN, judge each stock on its own figures.
 ";
 
 /// Recorded at the top of every system prompt, so each stored request shows which prompt it used.
-pub const PROMPT_VERSION: &str = "prompt-v2";
+pub const PROMPT_VERSION: &str = "prompt-v3";
 
 /// The stable part of the prompt. It changes only with the catalogue or the prompt version, so it is where a
 /// cache breakpoint goes when caching is turned on.
@@ -321,7 +326,7 @@ mod tests {
             assert!(!p.contains(w), "{w}");
         }
         assert!(p.contains("orb_v1") && p.contains("breakeven_r: 0.5 to 2 in steps of 0.5 or 0"));
-        assert!(p.starts_with("prompt version: prompt-v2"));
+        assert!(p.starts_with("prompt version: prompt-v3"));
     }
 
     #[test]

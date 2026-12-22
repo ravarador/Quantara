@@ -62,6 +62,8 @@ pub struct Books {
     /// each of those trades, in the ledger's order.
     old_executions: BTreeMap<String, u128>,
     old_trades: Vec<u128>,
+    /// Daily balances of earlier days, put right at the start, for the first step to save.
+    corrected: Vec<rows::Snapshot>,
 }
 
 impl Books {
@@ -89,7 +91,15 @@ impl Books {
             kept: None,
             old_executions: BTreeMap::new(),
             old_trades: Vec::new(),
+            corrected: Vec::new(),
         }
+    }
+
+    /// Daily balances of earlier days put right ([`crate::balances`]): the next step saves them, with the engine's
+    /// notes that go with them.
+    pub fn correct(&mut self, days: impl IntoIterator<Item = engine::snapshot::Snapshot>) {
+        self.corrected
+            .extend(days.into_iter().map(|s| snapshot_row(&s)));
     }
 
     /// The books of a run that took the account back: everything in `e`'s ledger now is in the database already,
@@ -447,26 +457,9 @@ impl Books {
             );
         }
 
-        for s in &snapshots[self.snapshots..] {
-            step.snapshots.push(rows::Snapshot {
-                as_of: s.as_of,
-                cash_cad: s.cash_cad,
-                cash_usd: s.cash_usd,
-                market_value_usd: s.market_value_usd,
-                usd_cad: s.usd_cad,
-                rate_source: s.rate_source.db_name(),
-                equity_cad: s.equity_cad,
-                realized_trading_pnl_cad: s.realized_trading_pnl_cad,
-                unrealized_pnl_cad: s.unrealized_pnl_cad,
-                fx_pnl_cad: s.fx_pnl_cad,
-                fees_cad: s.fees_cad,
-                high_water_mark_cad: s.high_water_mark_cad,
-                drawdown_pct: s.drawdown_pct,
-                open_positions: i32::try_from(s.open_positions).unwrap_or(i32::MAX),
-                trades_closed: i32::try_from(s.trades_closed).unwrap_or(i32::MAX),
-                calc_version: CALC_VERSION.to_string(),
-            });
-        }
+        step.snapshots.append(&mut self.corrected);
+        step.snapshots
+            .extend(snapshots[self.snapshots..].iter().map(snapshot_row));
         self.snapshots = snapshots.len();
 
         if self.kept.as_deref() != Some(kept.as_str()) {
@@ -487,6 +480,7 @@ impl Books {
             symbol: t.symbol.as_str().to_string(),
             strategy: t.context.strategy.clone(),
             regime: t.context.regime.clone(),
+            features: t.context.features.clone(),
             opened_at: t.opened_at,
             max_qty: t.max_qty,
             avg_entry,
@@ -506,6 +500,28 @@ impl Books {
                 mfe_pct: c.mfe_pct,
             }),
         }
+    }
+}
+
+/// A daily balance as its row has it.
+pub fn snapshot_row(s: &engine::snapshot::Snapshot) -> rows::Snapshot {
+    rows::Snapshot {
+        as_of: s.as_of,
+        cash_cad: s.cash_cad,
+        cash_usd: s.cash_usd,
+        market_value_usd: s.market_value_usd,
+        usd_cad: s.usd_cad,
+        rate_source: s.rate_source.db_name(),
+        equity_cad: s.equity_cad,
+        realized_trading_pnl_cad: s.realized_trading_pnl_cad,
+        unrealized_pnl_cad: s.unrealized_pnl_cad,
+        fx_pnl_cad: s.fx_pnl_cad,
+        fees_cad: s.fees_cad,
+        high_water_mark_cad: s.high_water_mark_cad,
+        drawdown_pct: s.drawdown_pct,
+        open_positions: i32::try_from(s.open_positions).unwrap_or(i32::MAX),
+        trades_closed: i32::try_from(s.trades_closed).unwrap_or(i32::MAX),
+        calc_version: CALC_VERSION.to_string(),
     }
 }
 
@@ -685,6 +701,12 @@ pub fn rebuild(saved: &rows::Saved, bot: u128) -> Result<Rebuilt, String> {
         .state
         .clone()
         .ok_or("the engine's own notes were never saved with these books (they are from an earlier version)")?;
+    let ledger = Ledger::replay(past(saved, bot)?).map_err(|e| e.to_string())?;
+    checked(ledger, saved, kept)
+}
+
+/// What the rows say happened to the account since it last began, oldest first.
+pub fn past(saved: &rows::Saved, bot: u128) -> Result<Vec<Past>, String> {
     let fills: HashMap<u128, &rows::ExecutionRow> =
         saved.executions.iter().map(|x| (x.id, x)).collect();
     let conversions: HashMap<u128, &rows::FxRow> =
@@ -742,6 +764,7 @@ pub fn rebuild(saved: &rows::Saved, bot: u128) -> Result<Rebuilt, String> {
                         strategy: trade.and_then(|t| t.strategy.clone()),
                         ai_decision: None,
                         regime: trade.and_then(|t| t.regime.clone()),
+                        features: None,
                         reason: trade.map(|t| t.entry_reason.clone()).unwrap_or_default(),
                     }),
                     // Only the fill that closes the trade uses it, and that fill is the one it was written for.
@@ -787,8 +810,7 @@ pub fn rebuild(saved: &rows::Saved, bot: u128) -> Result<Rebuilt, String> {
             }
         }
     }
-    let ledger = Ledger::replay(past).map_err(|e| e.to_string())?;
-    checked(ledger, saved, kept)
+    Ok(past)
 }
 
 /// The fill a BUY or SELL cash row was written for, as the ledger takes it, with `commission`.
@@ -815,6 +837,7 @@ fn fill_of(
             strategy: trade.and_then(|t| t.strategy.clone()),
             ai_decision: None,
             regime: trade.and_then(|t| t.regime.clone()),
+            features: None,
             reason: trade.map(|t| t.entry_reason.clone()).unwrap_or_default(),
         }),
         Side::Sell => Why::Exit(

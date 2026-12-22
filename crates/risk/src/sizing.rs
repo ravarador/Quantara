@@ -4,12 +4,15 @@
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// IBKR Pro Fixed style schedule for US stocks: per share, with a minimum and a cap as a share of trade value.
-#[derive(Debug, Clone, Copy)]
+/// What one order for a US stock costs on an IBKR price plan: per share, with a minimum and a cap as a share of
+/// trade value, and on Tiered the exchange and clearing fees that come on top of all three.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Commission {
     pub per_share_usd: Decimal,
     pub min_usd: Decimal,
     pub max_pct_of_value: Decimal,
+    /// Fees the plan passes on, per share: zero on Fixed, which includes them.
+    pub passed_on_per_share_usd: Decimal,
 }
 
 impl Commission {
@@ -18,14 +21,14 @@ impl Commission {
             per_share_usd: Decimal::new(5, 3),
             min_usd: Decimal::ONE,
             max_pct_of_value: Decimal::ONE,
+            passed_on_per_share_usd: Decimal::ZERO,
         }
     }
-    /// One side of a trade: max(per share x qty, minimum), never above the cap.
+    /// One side of a trade: max(per share x qty, minimum), never above the cap, and what is passed on.
     pub fn one_side(&self, qty: Decimal, price: Decimal) -> Decimal {
         let by_share = (self.per_share_usd * qty).max(self.min_usd);
         let cap = self.max_pct_of_value * qty * price / Decimal::ONE_HUNDRED;
-        by_share
-            .min(cap)
+        (by_share.min(cap) + self.passed_on_per_share_usd * qty)
             .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
     }
 }
@@ -80,8 +83,8 @@ pub fn size(i: &SizingInput) -> Sizing {
     })
 }
 
-fn size_unguarded(i: &SizingInput) -> Sizing {
-    let positive = [
+fn inputs_are_positive(i: &SizingInput) -> bool {
+    [
         i.equity_cad,
         i.usd_cad,
         i.entry_usd,
@@ -89,27 +92,21 @@ fn size_unguarded(i: &SizingInput) -> Sizing {
         i.risk_per_trade_pct,
         i.max_position_pct,
         i.max_order_value_cad,
-    ];
-    if positive.iter().any(|v| *v <= Decimal::ZERO) {
-        return Sizing::Reject {
-            rule: "S00_BAD_INPUT",
-            detail: "inputs must be positive".into(),
-        };
-    }
-    let per_share_risk = i.entry_usd - i.stop_usd;
-    if per_share_risk <= Decimal::ZERO {
-        return Sizing::Reject {
-            rule: "S01_STOP_NOT_BELOW_ENTRY",
-            detail: format!("stop {} is not below entry {}", i.stop_usd, i.entry_usd),
-        };
-    }
+    ]
+    .iter()
+    .all(|v| *v > Decimal::ZERO)
+}
+
+/// What one trade may lose, in USD.
+fn risk_budget_usd(i: &SizingInput) -> Decimal {
+    i.equity_cad * i.risk_per_trade_pct / Decimal::ONE_HUNDRED / i.usd_cad
+}
+
+/// The most shares every cap allows, and the cap that said so. `by_risk` is how many the risk of a trade allows,
+/// where the stop is known.
+fn most_shares(i: &SizingInput, by_risk: Option<Decimal>) -> (Decimal, &'static str) {
     let hundred = Decimal::ONE_HUNDRED;
-    let risk_budget_usd = i.equity_cad * i.risk_per_trade_pct / hundred / i.usd_cad;
-    let caps: [(&'static str, Decimal); 5] = [
-        (
-            "risk per trade",
-            floor_shares(risk_budget_usd / per_share_risk),
-        ),
+    let caps: [(&'static str, Decimal); 4] = [
         (
             "max position",
             floor_shares(i.equity_cad * i.max_position_pct / hundred / i.usd_cad / i.entry_usd),
@@ -124,11 +121,10 @@ fn size_unguarded(i: &SizingInput) -> Sizing {
         ),
         ("share of volume", floor_shares(i.liquidity_cap_shares)),
     ];
-    let (binding, mut qty) = caps[0];
-    let mut binding = binding;
-    for (name, cap) in caps.iter().skip(1) {
-        if *cap < qty {
-            qty = *cap;
+    let (mut binding, mut qty) = ("risk per trade", by_risk.unwrap_or(Decimal::MAX));
+    for (name, cap) in caps {
+        if cap < qty {
+            qty = cap;
             binding = name;
         }
     }
@@ -149,6 +145,77 @@ fn size_unguarded(i: &SizingInput) -> Sizing {
         qty = lo;
         binding = "available cash";
     }
+    (qty, binding)
+}
+
+/// Getting in at the entry and out at `exit_usd`: both commissions and the spread.
+fn round_trip_usd(i: &SizingInput, qty: Decimal, exit_usd: Decimal) -> Decimal {
+    i.commission.one_side(qty, i.entry_usd)
+        + i.commission.one_side(qty, exit_usd)
+        + i.spread_usd * qty
+}
+
+/// What an account's size leaves for one stock, before a strategy has named a stop and a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// The smallest target, in percent over the entry, at which costs stay within their share of the profit.
+    pub min_target_pct: Decimal,
+    /// The widest stop, in percent under the entry, at which one share stays within the risk of a trade.
+    pub widest_stop_pct: Decimal,
+}
+
+/// [`size`]'s caps and cost check turned round, at the most shares the caps allow: `i`'s stop and target aren't
+/// looked at. Both are rounded to a tenth, to the safe side. None when the caps allow no share at all.
+pub fn room(i: &SizingInput) -> Option<Room> {
+    catch_unwind(AssertUnwindSafe(|| room_unguarded(i))).unwrap_or(None)
+}
+
+fn room_unguarded(i: &SizingInput) -> Option<Room> {
+    if !inputs_are_positive(i) || i.max_cost_share_of_reward_pct <= Decimal::ZERO {
+        return None;
+    }
+    let (qty, _) = most_shares(i, None);
+    if qty < Decimal::ONE {
+        return None;
+    }
+    // The commission's cap grows with the exit's price, so the target that pays for it moves a little too: each
+    // round adds what the one before it left out, until a target pays for itself.
+    let mut target = i.entry_usd;
+    for _ in 0..20 {
+        let costs = round_trip_usd(i, qty, target);
+        let pays =
+            i.entry_usd + costs * Decimal::ONE_HUNDRED / i.max_cost_share_of_reward_pct / qty;
+        if pays <= target {
+            break;
+        }
+        target = pays;
+    }
+    let pct = |usd: Decimal| usd / i.entry_usd * Decimal::ONE_HUNDRED;
+    Some(Room {
+        min_target_pct: pct(target - i.entry_usd)
+            .round_dp_with_strategy(1, RoundingStrategy::ToPositiveInfinity),
+        widest_stop_pct: pct(risk_budget_usd(i))
+            .round_dp_with_strategy(1, RoundingStrategy::ToZero),
+    })
+}
+
+fn size_unguarded(i: &SizingInput) -> Sizing {
+    if !inputs_are_positive(i) {
+        return Sizing::Reject {
+            rule: "S00_BAD_INPUT",
+            detail: "inputs must be positive".into(),
+        };
+    }
+    let per_share_risk = i.entry_usd - i.stop_usd;
+    if per_share_risk <= Decimal::ZERO {
+        return Sizing::Reject {
+            rule: "S01_STOP_NOT_BELOW_ENTRY",
+            detail: format!("stop {} is not below entry {}", i.stop_usd, i.entry_usd),
+        };
+    }
+    let hundred = Decimal::ONE_HUNDRED;
+    let by_risk = floor_shares(risk_budget_usd(i) / per_share_risk);
+    let (qty, binding) = most_shares(i, Some(by_risk));
     if qty < Decimal::ONE {
         return Sizing::Reject {
             rule: "S02_SIZE_BELOW_ONE_SHARE",
@@ -159,17 +226,16 @@ fn size_unguarded(i: &SizingInput) -> Sizing {
         .target_usd
         .unwrap_or(i.entry_usd + per_share_risk * Decimal::TWO);
     let reward_usd = (target - i.entry_usd) * qty;
-    let exit_price = target;
-    let round_trip_cost_usd = i.commission.one_side(qty, i.entry_usd)
-        + i.commission.one_side(qty, exit_price)
-        + i.spread_usd * qty;
+    let round_trip_cost_usd = round_trip_usd(i, qty, target);
     if reward_usd <= Decimal::ZERO
         || round_trip_cost_usd * hundred > i.max_cost_share_of_reward_pct * reward_usd
     {
         return Sizing::Reject {
             rule: "S03_COSTS_TOO_HIGH",
             detail: format!(
-                "costs {round_trip_cost_usd} USD against a planned profit of {reward_usd} USD"
+                "getting in and out of {qty} costs USD {round_trip_cost_usd}, over {}% of the planned profit of USD {}",
+                i.max_cost_share_of_reward_pct.normalize(),
+                reward_usd.round_dp(2)
             ),
         };
     }
@@ -277,6 +343,59 @@ mod tests {
         ));
     }
 
+    /// A practice account of CAD 1,000 on Tiered, with orders of at most CAD 200.
+    fn small() -> SizingInput {
+        SizingInput {
+            equity_cad: d("1000"),
+            entry_usd: d("100"),
+            max_position_pct: d("25"),
+            max_order_value_cad: d("200"),
+            available_usd: d("714"),
+            commission: Commission {
+                per_share_usd: d("0.0035"),
+                min_usd: d("0.35"),
+                passed_on_per_share_usd: d("0.0032"),
+                ..Commission::ibkr_fixed_us()
+            },
+            ..example()
+        }
+    }
+
+    #[test]
+    fn a_small_accounts_room_is_worked_out_from_its_order_size() {
+        // CAD 200 is USD 142.86: one share. USD 0.35 each way and 0.02 of spread are USD 0.72, a fifth of 3.60.
+        // One share may lose CAD 10, which is USD 7.14.
+        let r = room(&small()).unwrap();
+        assert_eq!((r.min_target_pct, r.widest_stop_pct), (d("3.6"), d("7.1")));
+        // Fourteen shares at USD 10 cost 0.39 each way (0.35 and 14 x 0.0032) and 14 x 0.02: USD 1.06, a fifth
+        // of 5.30, which is 3.79% of 140.
+        let cheap = SizingInput {
+            entry_usd: d("10"),
+            ..small()
+        };
+        let r = room(&cheap).unwrap();
+        assert_eq!((r.min_target_pct, r.widest_stop_pct), (d("3.8"), d("71.4")));
+        // On Fixed the same share needs 10.1%: USD 1 each way and the spread.
+        let fixed = SizingInput {
+            commission: Commission::ibkr_fixed_us(),
+            ..small()
+        };
+        assert_eq!(room(&fixed).unwrap().min_target_pct, d("10.1"));
+        // One share costs more than an order may be.
+        let dear = SizingInput {
+            entry_usd: d("142.90"),
+            ..small()
+        };
+        assert_eq!(room(&dear), None);
+        // The stop and the target aren't looked at.
+        let named = SizingInput {
+            stop_usd: d("99"),
+            target_usd: Some(d("100.50")),
+            ..small()
+        };
+        assert_eq!(room(&named), room(&small()));
+    }
+
     #[test]
     fn stop_at_or_above_entry_is_rejected() {
         let mut i = example();
@@ -309,6 +428,16 @@ mod tests {
         assert_eq!(c.one_side(d("7"), d("187.25")), d("1.00")); // minimum
         assert_eq!(c.one_side(d("1000"), d("50")), d("5.00")); // per share
         assert_eq!(c.one_side(d("1"), d("50")), d("0.50")); // 1% cap below the minimum
+        // Fees passed on come on top of the minimum and of the cap.
+        let t = Commission {
+            per_share_usd: d("0.0035"),
+            min_usd: d("0.35"),
+            passed_on_per_share_usd: d("0.0032"),
+            ..c
+        };
+        assert_eq!(t.one_side(d("7"), d("187.25")), d("0.37"));
+        assert_eq!(t.one_side(d("1000"), d("50")), d("6.70"));
+        assert_eq!(t.one_side(d("10"), d("2")), d("0.23"));
     }
 
     /// Guards against a vacuous property test: most generated cases must produce a size.
@@ -364,6 +493,46 @@ mod tests {
                 proptest::prop_assert!(value_usd * i.usd_cad <= i.max_order_value_cad);
                 proptest::prop_assert!(value_usd + i.commission.one_side(qty, entry) <= i.available_usd);
                 proptest::prop_assert!(qty <= i.liquidity_cap_shares);
+            }
+        }
+
+        /// What [`room`] says is what [`size`] does: a target it calls large enough passes the cost check, one well
+        /// under it doesn't, and one share fits the risk at the widest stop and not beyond it.
+        #[test]
+        fn room_and_size_agree(equity in 500u32..500_000, entry_c in 200u32..100_000, order in 100u32..5_000,
+                               spread_c in 0u32..20, tiered in proptest::bool::ANY) {
+            let i = SizingInput {
+                equity_cad: Decimal::from(equity),
+                entry_usd: Decimal::from(entry_c) / d("100"),
+                max_position_pct: d("100"),
+                max_order_value_cad: Decimal::from(order),
+                available_usd: Decimal::from(1_000_000),
+                liquidity_cap_shares: Decimal::from(1_000_000),
+                spread_usd: Decimal::from(spread_c) / d("100"),
+                commission: if tiered { small().commission } else { Commission::ibkr_fixed_us() },
+                ..example()
+            };
+            let one = |stop: Decimal, target: Option<Decimal>| {
+                size(&SizingInput { stop_usd: stop, target_usd: target, ..i.clone() })
+            };
+            let at = |pct: Decimal| i.entry_usd * (Decimal::ONE + pct / d("100"));
+            let Some(r) = room(&i) else {
+                // No share fits, whatever the stop.
+                let s = one(i.entry_usd - d("0.01"), None);
+                proptest::prop_assert!(matches!(s, Sizing::Reject { rule: "S02_SIZE_BELOW_ONE_SHARE", .. }), "{s:?}");
+                return Ok(());
+            };
+            // A stop so close that the risk of a trade allows more shares than the other caps.
+            let near = i.entry_usd - d("0.0001");
+            let enough = one(near, Some(at(r.min_target_pct + d("0.1"))));
+            proptest::prop_assert!(matches!(enough, Sizing::Size { .. }), "{r:?} {enough:?}");
+            let short = one(near, Some(at(r.min_target_pct - d("0.2"))));
+            proptest::prop_assert!(matches!(short, Sizing::Reject { rule: "S03_COSTS_TOO_HIGH", .. }), "{r:?} {short:?}");
+            if r.widest_stop_pct > Decimal::ZERO && r.widest_stop_pct < d("90") {
+                let far = one(at(-r.widest_stop_pct), None);
+                proptest::prop_assert!(!matches!(far, Sizing::Reject { rule: "S02_SIZE_BELOW_ONE_SHARE", .. }), "{far:?}");
+                let beyond = one(at(-r.widest_stop_pct - d("0.2")), None);
+                proptest::prop_assert!(matches!(beyond, Sizing::Reject { rule: "S02_SIZE_BELOW_ONE_SHARE", .. }), "{beyond:?}");
             }
         }
     }

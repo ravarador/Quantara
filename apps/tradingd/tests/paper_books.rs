@@ -1541,6 +1541,12 @@ async fn the_paper_day_reads_and_writes_sql_server_as_the_service() {
         env: "PAPER".into(),
         purpose: "MORNING".into(),
         trigger_note: None,
+        snapshot: Some(store::ai::SnapshotRow {
+            at: now,
+            regime: "UNKNOWN".into(),
+            features_json: "{\"missing\":\"no price for SPY has come in\"}".into(),
+            classifier: "regime-v1".into(),
+        }),
         model_requested: "claude-opus-5-5".into(),
         model_returned: Some("claude-opus-5-5".into()),
         effort: "medium".into(),

@@ -232,6 +232,23 @@ impl Calendar {
         }
     }
 
+    /// The last session before `date`: the one a day's daily bars must reach.
+    pub fn previous_session(&self, date: NaiveDate) -> Result<&Session, CalendarError> {
+        let mut d = date;
+        loop {
+            d = d
+                .checked_sub_days(Days::new(1))
+                .ok_or(CalendarError::NoCalendar {
+                    date: d,
+                    first: self.first,
+                    last: self.last,
+                })?;
+            if let Day::Open(s) = self.day(d)? {
+                return Ok(s);
+            }
+        }
+    }
+
     /// Whether a new entry may be sent at `at` (SES-2, SES-3): only inside a session and before its entry cutoff.
     /// A date the calendar doesn't cover allows none.
     pub fn entries_allowed(&self, at: DateTime<Utc>, schedule: &Schedule) -> bool {

@@ -120,7 +120,7 @@ pub async fn universe_size(
     Ok((n(0)?, n(1)?))
 }
 
-/// A listing the scanner found.
+/// A listing the scanner found, or one the service needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found<'a> {
     pub symbol: &'a str,
@@ -129,12 +129,14 @@ pub struct Found<'a> {
     pub con_id: Option<i64>,
 }
 
-/// The `ref.Instrument` row for each listing the scanner found, adding the ones not there yet (`INSTRUMENT_ADDED`,
-/// by the system). A listing is the same stock when it has the same IBKR contract id, or, with no contract id known,
-/// the one active US-dollar stock with that symbol. A listing IBKR names no exchange for goes in as `SMART`.
+/// The `ref.Instrument` row for each listing, adding the ones not there yet (`INSTRUMENT_ADDED`, by the system, with
+/// `via` for what needed it, such as `scanner`). A listing is the same stock when it has the same IBKR contract id,
+/// or, with no contract id known, the one active US-dollar stock with that symbol. A listing IBKR names no exchange
+/// for goes in as `SMART`.
 pub async fn ensure_instruments(
     c: &mut Client,
     found: &[Found<'_>],
+    via: &str,
 ) -> Result<Vec<Instrument>, StoreError> {
     let sql = format!(
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
@@ -151,7 +153,7 @@ pub async fn ensure_instruments(
              INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, SecType, IbkrConId)
              VALUES (@id, @P1, @P2, 'USD', 'STK', @P3);
              DECLARE @d NVARCHAR(MAX) = (SELECT @P1 AS symbol, @P2 AS exchange, 'USD' AS currency, @P3 AS conId,
-                 'scanner' AS via FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES);
+                 @P4 AS via FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES);
              EXEC ops.usp_AppendAudit @Actor = 'SYSTEM', @Action = 'INSTRUMENT_ADDED', @EntityType = 'Instrument',
                  @EntityId = @id, @DetailsJson = @d;
          END
@@ -167,10 +169,10 @@ pub async fn ensure_instruments(
         } else {
             f.primary_exchange
         };
-        let p: [&dyn ToSql; 3] = [&f.symbol, &exchange, &f.con_id];
+        let p: [&dyn ToSql; 4] = [&f.symbol, &exchange, &f.con_id, &via];
         let r = one(c, &sql, &p)
             .await?
-            .ok_or(StoreError::Shape("the scanner's instrument"))?;
+            .ok_or(StoreError::Shape("the listing's instrument"))?;
         out.push(stock(&r, 0)?);
     }
     Ok(out)

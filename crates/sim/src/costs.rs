@@ -1,8 +1,10 @@
 //! What Virtual charges, from IBKR Canada's published prices (Doc 9).
 //!
-//! - Fixed pricing for US stocks: USD 0.005 a share, at least USD 1.00 and at most 1% of the
-//!   trade value an order; when the maximum is below the minimum, the maximum applies.
-//! - Regulatory fees on top: the SEC fee on the value of sales, FINRA's Trading Activity Fee on
+//! - Two price plans for US stocks ([`Plan`]), each with a price a share, a minimum an order and a maximum of 1% of
+//!   the trade value; when the maximum is below the minimum, the maximum applies. Fixed is USD 0.005 a share and at
+//!   least USD 1.00, with exchange and clearing fees included. Tiered is USD 0.0035 a share (up to 300,000 shares a
+//!   month) and at least USD 0.35, with those fees on top.
+//! - Regulatory fees on top of either: the SEC fee on the value of sales, FINRA's Trading Activity Fee on
 //!   shares sold, and the CAT fee on shares traded. They change during the year, so they are
 //!   settings, not constants.
 //! - A modified order, and an order still open the next day, count as new orders for the
@@ -12,30 +14,89 @@
 use crate::engine::Side;
 use rust_decimal::{Decimal, RoundingStrategy};
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Fixed {
-    pub per_share: Decimal,
-    pub min: Decimal,
-    pub max_rate: Decimal,
+/// Which of IBKR's two price plans the account is on. You pick it in IBKR's own settings; here it says what Virtual
+/// charges and what the cost check counts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Plan {
+    Fixed,
+    #[default]
+    Tiered,
 }
 
-impl Default for Fixed {
-    fn default() -> Self {
-        Fixed {
-            per_share: Decimal::new(5, 3),
-            min: Decimal::ONE,
-            max_rate: Decimal::new(1, 2),
+impl Plan {
+    /// Its name in the settings and on the API.
+    pub fn code(self) -> &'static str {
+        match self {
+            Plan::Fixed => "FIXED",
+            Plan::Tiered => "TIERED",
         }
+    }
+
+    pub fn from_code(s: &str) -> Option<Plan> {
+        [Plan::Fixed, Plan::Tiered]
+            .into_iter()
+            .find(|p| p.code() == s)
     }
 }
 
-/// The commission for an order's total shares and value.
-pub fn fixed_commission(f: &Fixed, qty: Decimal, value: Decimal) -> Decimal {
-    (qty * f.per_share).max(f.min).min(value * f.max_rate)
+/// What an order pays under a plan, regulatory fees aside.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Schedule {
+    /// IBKR's commission: a price a share, the least an order pays, and the most as a share of its value.
+    pub per_share: Decimal,
+    pub min: Decimal,
+    pub max_rate: Decimal,
+    /// The exchange's fee, per share. Every fill is charged as one that takes the displayed price, at the highest
+    /// fee an exchange may ask, and none gets the rebate for adding to the book, so the real cost is at most this.
+    pub exchange_per_share: Decimal,
+    /// The clearing house's fee (NSCC and DTC), per share, and the most as a share of the order's value.
+    pub clearing_per_share: Decimal,
+    pub clearing_max_rate: Decimal,
+    /// NYSE's and FINRA's fees that IBKR passes on, times its commission.
+    pub pass_through: Decimal,
+}
+
+impl Schedule {
+    /// The plan's prices on IBKR Canada's stock commissions page, read on 22 Dec 2026. The exchange fee is the cap in
+    /// the SEC's Rule 610(c), USD 0.0030 a share, which a lower one replaces in November 2027.
+    pub fn of(plan: Plan) -> Schedule {
+        let none = Decimal::ZERO;
+        match plan {
+            Plan::Fixed => Schedule {
+                per_share: Decimal::new(5, 3),
+                min: Decimal::ONE,
+                max_rate: Decimal::new(1, 2),
+                exchange_per_share: none,
+                clearing_per_share: none,
+                clearing_max_rate: none,
+                pass_through: none,
+            },
+            Plan::Tiered => Schedule {
+                per_share: Decimal::new(35, 4),
+                min: Decimal::new(35, 2),
+                max_rate: Decimal::new(1, 2),
+                exchange_per_share: Decimal::new(3, 3),
+                clearing_per_share: Decimal::new(2, 4),
+                clearing_max_rate: Decimal::new(5, 3),
+                // NYSE 0.000175 and FINRA 0.000563.
+                pass_through: Decimal::new(738, 6),
+            },
+        }
+    }
+
+    /// What an order pays for its total shares and value.
+    pub fn order(&self, qty: Decimal, value: Decimal) -> Decimal {
+        let commission = (qty * self.per_share)
+            .max(self.min)
+            .min(value * self.max_rate);
+        commission * (Decimal::ONE + self.pass_through)
+            + qty * self.exchange_per_share
+            + (qty * self.clearing_per_share).min(value * self.clearing_max_rate)
+    }
 }
 
 /// One order for the minimum: the same order id, version and trading day. Each execution pays
-/// the rise in the order's commission so far, so partial fills add up to the whole order's.
+/// the rise in the order's cost so far, so partial fills add up to the whole order's.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Segment {
     qty: Decimal,
@@ -44,10 +105,10 @@ pub struct Segment {
 }
 
 impl Segment {
-    pub fn execution(&mut self, f: &Fixed, qty: Decimal, price: Decimal) -> Decimal {
+    pub fn execution(&mut self, s: &Schedule, qty: Decimal, price: Decimal) -> Decimal {
         self.qty += qty;
         self.value += qty * price;
-        let total = fixed_commission(f, self.qty, self.value);
+        let total = s.order(self.qty, self.value);
         let c = total - self.charged;
         self.charged = total;
         c
@@ -115,9 +176,9 @@ mod tests {
     }
 
     #[test]
-    fn fixed_commission_matches_ibkrs_rules_and_example() {
-        let f = Fixed::default();
-        let c = |qty: &str, price: &str| fixed_commission(&f, d(qty), d(qty) * d(price));
+    fn the_fixed_plan_matches_ibkrs_rules_and_example() {
+        let f = Schedule::of(Plan::Fixed);
+        let c = |qty: &str, price: &str| f.order(d(qty), d(qty) * d(price));
         // IBKR's example: 10 shares of a USD 0.20 stock pay USD 0.02.
         assert_eq!(c("10", "0.20"), d("0.02"));
         assert_eq!(c("100", "50"), d("1.00"));
@@ -126,8 +187,37 @@ mod tests {
     }
 
     #[test]
+    fn the_tiered_plan_has_a_lower_minimum_and_the_exchanges_fees_on_top() {
+        let t = Schedule::of(Plan::Tiered);
+        let c = |qty: &str, price: &str| t.order(d(qty), d(qty) * d(price));
+        // 4 shares at USD 35: the USD 0.35 minimum, 0.000738 of it passed on, 4 x 0.0030 and 4 x 0.0002.
+        assert_eq!(c("4", "35"), d("0.35") + d("0.0002583") + d("0.0128"));
+        // 1,000 shares at USD 5: 0.0035 a share, so 3.50, and 3.20 of exchange and clearing fees.
+        assert_eq!(c("1000", "5"), d("3.50") + d("0.002583") + d("3.2"));
+        // One share at USD 20: 1% of the value is below the minimum.
+        assert_eq!(c("1", "20"), d("0.20") + d("0.0001476") + d("0.0032"));
+        // A stock under 4 cents: clearing is at most half a percent of the value.
+        assert_eq!(
+            c("1000", "0.02"),
+            d("0.20") + d("0.0001476") + d("3") + d("0.1")
+        );
+        // At this account's size an order costs about a third of what it does on Fixed.
+        let fixed = Schedule::of(Plan::Fixed).order(d("4"), d("140"));
+        assert!(c("4", "35") * d("2.7") < fixed);
+    }
+
+    #[test]
+    fn a_plans_name_reads_back() {
+        for p in [Plan::Fixed, Plan::Tiered] {
+            assert_eq!(Plan::from_code(p.code()), Some(p));
+        }
+        assert_eq!(Plan::from_code("tiered"), None);
+        assert_eq!(Plan::default(), Plan::Tiered);
+    }
+
+    #[test]
     fn partial_fills_of_one_order_pay_the_minimum_once() {
-        let f = Fixed::default();
+        let f = Schedule::of(Plan::Fixed);
         let mut s = Segment::default();
         let paid: Vec<Decimal> = [50, 50, 300]
             .iter()
@@ -137,6 +227,11 @@ mod tests {
         // A modified order is a new segment, so it pays the minimum again.
         let mut after_modify = Segment::default();
         assert_eq!(after_modify.execution(&f, d("50"), d("20")), d("1.00"));
+        // On Tiered the second fill pays its exchange and clearing fees, and no second minimum.
+        let t = Schedule::of(Plan::Tiered);
+        let mut s = Segment::default();
+        assert_eq!(s.execution(&t, d("3"), d("35")), d("0.3598583"));
+        assert_eq!(s.execution(&t, d("1"), d("35")), d("0.0032"));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use crate::hub::{Backfill, GapKey, Hub, HubEvent, Out, Settings, TooManyLines, Write};
 use domain::{Bar, MarketEvent, Symbol};
 use ports::{HistorySource, MarketDataFeed};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -91,7 +91,12 @@ pub type Clock = Arc<dyn Fn() -> (i64, bool) + Send + Sync>;
 #[derive(Debug)]
 pub enum Command {
     /// Follow this universe: subscribe what's new, unsubscribe what's gone. Refused whole if it needs too many lines.
-    Universe(Vec<Symbol>, oneshot::Sender<Result<Followed, TooManyLines>>),
+    Universe {
+        symbols: Vec<Symbol>,
+        /// Followed beside them; one that is among them too counts like the rest.
+        aside: Vec<Symbol>,
+        reply: oneshot::Sender<Result<Followed, TooManyLines>>,
+    },
 }
 
 /// What a universe change did.
@@ -121,13 +126,22 @@ pub struct Handle {
 
 impl Handle {
     pub async fn universe(&self, symbols: Vec<Symbol>) -> Result<Followed, TooManyLines> {
-        let (tx, rx) = oneshot::channel();
-        if self
-            .commands
-            .send(Command::Universe(symbols, tx))
-            .await
-            .is_err()
-        {
+        self.universe_and(symbols, Vec::new()).await
+    }
+
+    /// The same with other instruments aside, which nobody trades: the feed's state never waits for their prices.
+    pub async fn universe_and(
+        &self,
+        symbols: Vec<Symbol>,
+        aside: Vec<Symbol>,
+    ) -> Result<Followed, TooManyLines> {
+        let (reply, rx) = oneshot::channel();
+        let command = Command::Universe {
+            symbols,
+            aside,
+            reply,
+        };
+        if self.commands.send(command).await.is_err() {
             return Ok(Followed::default());
         }
         rx.await.unwrap_or_else(|_| Ok(Followed::default()))
@@ -195,8 +209,8 @@ impl<F: MarketDataFeed, H: HistorySource, S: Sink> Runner<F, H, S> {
             let outs = tokio::select! {
                 biased;
                 c = commands.recv() => match c {
-                    Some(Command::Universe(symbols, reply)) => {
-                        let r = self.universe(symbols, &events_tx).await;
+                    Some(Command::Universe { symbols, aside, reply }) => {
+                        let r = self.universe(symbols, aside, &events_tx).await;
                         let _ = reply.send(r);
                         Vec::new()
                     }
@@ -237,10 +251,14 @@ impl<F: MarketDataFeed, H: HistorySource, S: Sink> Runner<F, H, S> {
 
     async fn universe(
         &mut self,
-        symbols: Vec<Symbol>,
+        mut symbols: Vec<Symbol>,
+        aside: Vec<Symbol>,
         events: &mpsc::Sender<MarketEvent>,
     ) -> Result<Followed, TooManyLines> {
+        let aside: BTreeSet<Symbol> = aside.into_iter().filter(|s| !symbols.contains(s)).collect();
+        symbols.extend(aside.iter().cloned());
         let plan = self.hub.plan(&symbols)?;
+        self.hub.set_aside(aside);
         let mut f = Followed::default();
         for s in plan.remove {
             self.hub.unsubscribe(&s);

@@ -2417,6 +2417,7 @@ async fn the_scanner_earnings_and_corporate_action_routes_on_real_rows_as_the_se
     let a = call("POST", "/api/v1/audit/verify".into(), String::new()).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.text);
     assert_eq!(a.json["firstBadSeq"], serde_json::Value::Null, "{}", a.text);
+    db.drop_db().await;
 }
 
 const PROMOTION_WORLD: &str = "
@@ -2810,9 +2811,9 @@ async fn the_calibration_report_on_real_rows_keeps_paper_and_live_apart() {
         &mut db.admin().await,
         "INSERT trd.SimShadow (IntentId, Env, SimModelVersion, PredictedFirstFillUtc, PredictedQty, PredictedAvgPrice, PredictedBasis,
             ActualFirstFillUtc, ActualQty, ActualAvgPrice, CreatedUtc) VALUES
- ('00000000-0000-0000-0007-000000000002', 'PAPER', 'sim-1', '2026-12-02T15:00:00.300', 10, 231.40, 'Marketable',
+ ('00000000-0000-0000-0007-000000000002', 'PAPER', 'sim-2', '2026-12-02T15:00:00.300', 10, 231.40, 'Marketable',
   '2026-12-02T15:00:00.420', 10, 231.45, '2026-12-02T15:00:06'),
- ('00000000-0000-0000-0007-000000000003', 'LIVE', 'sim-1', NULL, 0, NULL, NULL, '2026-12-09T15:00:01', 4, 231.50, '2026-12-09T15:00:06');
+ ('00000000-0000-0000-0007-000000000003', 'LIVE', 'sim-2', NULL, 0, NULL, NULL, '2026-12-09T15:00:01', 4, 231.50, '2026-12-09T15:00:06');
 INSERT trd.OrderEvent (IntentId, Env, EventType, Source, EventUtc) VALUES
  ('00000000-0000-0000-0007-000000000002', 'PAPER', 'SUBMIT_REQUESTED', 'SYSTEM', '2026-12-02T15:00:00.000'),
  ('00000000-0000-0000-0007-000000000002', 'PAPER', 'ACKNOWLEDGED', 'BROKER', '2026-12-02T15:00:00.280'),

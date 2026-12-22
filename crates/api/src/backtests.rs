@@ -26,6 +26,7 @@ use calendar::Calendar;
 use chrono::{DateTime, NaiveDate, Utc};
 use domain::{Bar, PriceLabel, Symbol};
 use engine::backtest::{self, Assignment, DayData, History, Outcome, Plan};
+use engine::regime::Regime;
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
 use store::journal::TradeQuery;
@@ -456,7 +457,8 @@ pub fn rows_of(outcome: &Outcome, stocks: &[Chosen]) -> (Vec<TradeRow>, u32) {
             currency: "USD".into(),
             strategy: strategy.map(|(code, _)| code.to_string()),
             strategy_version: strategy.and_then(|(_, v)| i32::try_from(v).ok()),
-            regime: t.context.regime.clone(),
+            // The market's label is read from SPY and QQQ: a run without them has none.
+            regime: (t.context.regime.clone()).filter(|r| r != Regime::Unknown.code()),
             opened_utc: t.opened_at,
             closed_utc: c.at,
             max_qty: t.max_qty,

@@ -18,7 +18,7 @@ use execution::ledger::{
 use execution::{AccountActor, PlaceError, SimAdapter};
 use ports::{AdapterError, BracketAdapter, BrokerEvent, ExecutionAdapter};
 use rust_decimal::{Decimal, RoundingStrategy};
-use sim::costs::{Fixed, RegFees, Segment, reg_fees};
+use sim::costs::{Plan, RegFees, Schedule, Segment, reg_fees};
 use sim::engine::{Input, Ms, Params};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -367,7 +367,8 @@ fn single_orders_only() -> AdapterError {
 pub struct SimVenue {
     pub(crate) actor: AccountActor<Virtual, SimAdapter>,
     segments: HashMap<IntentId, Segment>,
-    fixed: Fixed,
+    plan: Plan,
+    schedule: Schedule,
     reg: RegFees,
 }
 
@@ -377,16 +378,18 @@ impl SimVenue {
         SimVenue {
             actor: AccountActor::new(account, SimAdapter::with_events(events)),
             segments: HashMap::new(),
-            fixed: Fixed::default(),
+            plan: Plan::default(),
+            schedule: Schedule::of(Plan::default()),
             reg: RegFees::default(),
         }
     }
 
-    /// The simulator's settings in use: its fill model and its regulatory fee rates.
+    /// The simulator's settings in use: its fill model, its regulatory fee rates and its price plan.
     pub fn model(&self) -> sim::model::Model {
         sim::model::Model {
             params: self.actor.adapter().params(),
             reg: self.reg.clone(),
+            plan: self.plan,
         }
     }
 }
@@ -406,6 +409,8 @@ impl Venue for SimVenue {
 
     fn set_model(&mut self, model: &sim::model::Model) {
         self.reg = model.reg.clone();
+        self.plan = model.plan;
+        self.schedule = Schedule::of(model.plan);
         self.actor.adapter().set_params(model.params.clone());
     }
 
@@ -446,7 +451,7 @@ impl Venue for SimVenue {
             Side::Buy => sim::engine::Side::Buy,
             Side::Sell => sim::engine::Side::Sell,
         };
-        (seg.execution(&self.fixed, qty, price) + reg_fees(&self.reg, sim_side, qty, price))
+        (seg.execution(&self.schedule, qty, price) + reg_fees(&self.reg, sim_side, qty, price))
             .round_dp_with_strategy(4, RoundingStrategy::ToPositiveInfinity)
     }
 

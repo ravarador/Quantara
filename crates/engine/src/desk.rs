@@ -13,11 +13,14 @@
 //! and from the fourth try 1% below the bid.
 
 use crate::entry::Outcome;
+use crate::prompt::{StockFacts, stock_row};
 use crate::reconcile;
 use crate::reconciler::Action;
+use crate::regime::{self, Breadth, Fund, Market};
 use crate::runner::Step;
 use crate::venue::{SimVenue, Venue};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use chrono_tz::America::New_York;
 use domain::{
     AccountId, Bar, BotId, Env, EnvKind, Horizon, IntentId, OrderIntent, OrderSpec, OrderType,
     PositionView, Purpose, Quote, RiskDecisionId, Side, Signal, Symbol, TimeInForce, Virtual,
@@ -30,7 +33,9 @@ use execution::ledger::{
 use ops::arming::Arming;
 use ports::{BrokerEvent, BrokerStatus};
 use risk::Limits;
+use risk::sizing::Room;
 use rust_decimal::{Decimal, RoundingStrategy};
+use sim::costs::{Plan as PricePlan, Schedule, reg_fees};
 use sim::engine::{Input, Ms};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -93,10 +98,16 @@ pub enum Block {
 /// What the desk did, for the audit trail, the dashboard and the tests.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Note {
-    /// An entry the risk check refused, with the rule that failed.
+    /// An entry that sizing or the risk check refused: the rule that failed and why, and the trade it would have
+    /// been.
     Rejected {
         symbol: Symbol,
+        strategy: &'static str,
         rule: &'static str,
+        why: String,
+        limit: Decimal,
+        stop: Decimal,
+        target: Option<Decimal>,
         at: DateTime<Utc>,
     },
     Entered {
@@ -155,6 +166,13 @@ pub enum Note {
         waited_ms: ops::Millis,
         action: StopCheck,
     },
+    /// IBKR charged a fill well over what the price plan in Settings can cost ([`Desk::plan`]).
+    Overcharged {
+        symbol: Symbol,
+        qty: Decimal,
+        charged: Decimal,
+        at_most: Decimal,
+    },
     /// Something the ledger or the simulator refused, which should never happen: the engine suspends the account.
     Fault(String),
 }
@@ -198,6 +216,8 @@ pub struct Context {
     pub close: DateTime<Utc>,
     pub hold_or_exit: DateTime<Utc>,
     pub entry_cutoff: DateTime<Utc>,
+    /// The session before this one: the last that daily bars can reach.
+    pub last_session: Option<NaiveDate>,
     pub break_before_next_session: bool,
     /// The bot is Running, no trigger is active, and every check an entry needs is fresh and up.
     pub entries_open: bool,
@@ -210,6 +230,8 @@ pub struct Context {
     pub health: risk::Health,
     /// The stocks an approval in force lets the bot trade today.
     pub universe: BTreeSet<Symbol>,
+    /// The stocks an approval in force has the bot watch today, those above among them.
+    pub watched: BTreeSet<Symbol>,
     /// Whether each stock reports before the next open (Doc 8, 8.11); a stock with no known date isn't here.
     pub earnings_before_next_open: BTreeMap<Symbol, bool>,
     pub start_of_day_equity_cad: Decimal,
@@ -379,6 +401,16 @@ pub struct Held {
     pub entry_reason: &'static str,
 }
 
+/// A working entry: what its position will be, and what held as it went, for the trade's row.
+#[derive(Debug, Clone)]
+struct Pending {
+    held: Held,
+    /// The market's label (`trd.Trade.RegimeAtEntry`).
+    regime: Option<String>,
+    /// The stock's and the market's figures, as JSON (`trd.Trade.FeaturesAtEntryJson`).
+    features: Option<String>,
+}
+
 /// A stock's bars, all oldest first.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct History<'a> {
@@ -400,6 +432,8 @@ struct Stock {
     today: Vec<Bar>,
     features: Option<Features>,
     quote: Option<Quote>,
+    /// When its last bar or quote came, by the desk's own clock: a delayed price carries an old time.
+    seen: Option<DateTime<Utc>>,
     /// A closed bar's signals, waiting for a quote from the bar's close: an order is never priced from an old one.
     waiting: Vec<(Signal, Bar)>,
     blocks: BTreeSet<Block>,
@@ -425,6 +459,7 @@ impl Stock {
             today: Vec::new(),
             features: None,
             quote: None,
+            seen: None,
             waiting: Vec::new(),
             blocks: BTreeSet::new(),
             fresh_bars: 0,
@@ -462,7 +497,7 @@ pub struct Desk<V: Venue = SimVenue> {
     entries_today: u32,
     notes: Vec<Note>,
     /// What each working entry's position will be, until the entry ends.
-    pending_held: HashMap<IntentId, Held>,
+    pending_held: HashMap<IntentId, Pending>,
     /// The shares the account already held when this desk took it back at a start: the actor and the simulator
     /// of this run never saw them bought.
     baseline: BTreeMap<Symbol, Decimal>,
@@ -485,6 +520,10 @@ pub struct Desk<V: Venue = SimVenue> {
     stop_watch: crate::protect::StopWatch,
     /// The orders the desk asked to cancel: a stop among them is no longer waited for.
     cancels: HashSet<IntentId>,
+    /// The simulator's settings in force (Doc 9, 9.10), the price plan the cost check counts on among them.
+    model: sim::model::Model,
+    /// The session in which the broker charged more than that plan can cost.
+    overcharged: Option<NaiveDate>,
 }
 
 /// The first 10 Live sessions allow 2 positions and 3 entries a day (Stage 5; Doc 12, 12.8).
@@ -700,6 +739,8 @@ impl<V: Venue> Desk<V> {
             first_sessions: false,
             stop_watch: crate::protect::StopWatch::new(),
             cancels: HashSet::new(),
+            model: sim::model::Model::default(),
+            overcharged: None,
         })
     }
 
@@ -727,14 +768,16 @@ impl<V: Venue> Desk<V> {
             .filter(|_| V::BROKER)
             .filter_map(|(s, st)| {
                 let e = st.entry.as_ref()?;
-                let h = self.pending_held.get(&e.intent)?;
+                let p = self.pending_held.get(&e.intent)?;
                 let params = st
                     .runner
                     .as_ref()
-                    .filter(|r| r.code() == h.strategy)
+                    .filter(|r| r.code() == p.held.strategy)
                     .map(|r| r.params_json());
-                let mut v = held_json(h, params);
+                let mut v = held_json(&p.held, params);
                 v["symbol"] = serde_json::Value::from(s.as_str());
+                v["regime"] = serde_json::Value::from(p.regime.clone());
+                v["features"] = serde_json::Value::from(p.features.clone());
                 Some((e.intent.to_string(), v))
             })
             .collect();
@@ -850,11 +893,23 @@ impl<V: Venue> Desk<V> {
                         filled: o.filled,
                         cancelling: false,
                     });
-                    if let Some((h, runner)) = from_pending {
+                    if let Some((held, runner)) = from_pending {
                         if st.runner.is_none() {
                             st.runner = runner;
                         }
-                        desk.pending_held.insert(id, h);
+                        let text = |k: &str| {
+                            let v = pending.get(&id.to_string())?.get(k)?;
+                            v.as_str().map(str::to_string)
+                        };
+                        let (regime, features) = (text("regime"), text("features"));
+                        desk.pending_held.insert(
+                            id,
+                            Pending {
+                                held,
+                                regime,
+                                features,
+                            },
+                        );
                     }
                 }
                 Purpose::Target | Purpose::Stop => {
@@ -1011,6 +1066,27 @@ impl<V: Venue> Desk<V> {
         self.limits = limits;
     }
 
+    /// The simulator's settings from now on (Doc 9, 9.10).
+    pub fn set_model(&mut self, model: sim::model::Model) {
+        self.venue.set_model(&model);
+        self.model = model;
+    }
+
+    /// The simulator's settings in force: Virtual's fills, or a broker account's shadow predictions.
+    pub fn model(&self) -> &sim::model::Model {
+        &self.model
+    }
+
+    /// The price plan the cost check counts on: the one in Settings, or Fixed for the rest of a session in which
+    /// the broker charged more than that one can cost.
+    pub fn plan(&self) -> PricePlan {
+        if self.overcharged == Some(self.session) {
+            PricePlan::Fixed
+        } else {
+            self.model.plan
+        }
+    }
+
     /// The limits the risk check uses: Settings' own, with the first Live sessions' cap where it holds. A lower
     /// figure in Settings wins.
     pub fn limits_in_force(&self) -> Limits {
@@ -1084,13 +1160,81 @@ impl<V: Venue> Desk<V> {
         st.today.last().or(st.daily.last()).map(|b| b.close)
     }
 
-    /// A stock's bars so far: what the AI's features are made from.
+    /// A stock's bars so far.
     pub fn history(&self, s: &Symbol) -> Option<History<'_>> {
         self.stocks.get(s).map(|st| History {
             daily: &st.daily,
             today: &st.today,
             volumes: &st.volumes,
         })
+    }
+
+    /// What is known of a stock at `cx.now`, for the AI's features: the sessions before, today's minutes since the
+    /// open, and its last quote if it is from today. Until the open the desk still has the session before's
+    /// minutes, and that session's last quote for a stock that hasn't traded since: neither is today's.
+    pub fn facts<'a>(&'a self, s: &'a Symbol, cx: &Context) -> StockFacts<'a> {
+        let known = self.stocks.get(s);
+        let today = known.map_or(&[][..], |st| &st.today);
+        let is_today = |q: &&Quote| q.at.with_timezone(&New_York).date_naive() == cx.session;
+        StockFacts {
+            symbol: s.as_str(),
+            daily: known.map_or(&[], |st| &st.daily),
+            today: &today[today.partition_point(|b| b.start < cx.open)..],
+            volumes: known.map_or(&[], |st| &st.volumes),
+            quote: known.and_then(|st| st.quote.as_ref()).filter(is_today),
+            ..StockFacts::default()
+        }
+    }
+
+    /// What the account's size leaves for a stock with these facts ([`crate::entry::room_at`]); the account is
+    /// looked at once for a whole list. A pre-market spread says nothing about the session's, so it isn't counted.
+    pub fn rooms(&self, cx: &Context) -> impl Fn(&StockFacts) -> Option<Room> + use<V> {
+        let (account, limits, plan) = (self.account_view(cx), self.limits_in_force(), self.plan());
+        let open = cx.now >= cx.open;
+        move |f| {
+            let spread = f
+                .quote
+                .filter(|_| open)
+                .map_or(Decimal::ZERO, Quote::spread);
+            crate::entry::room_at(&account, &limits, plan, f.price()?, spread)
+        }
+    }
+
+    /// The market at `cx.now` (Doc 6, 6.3): the two funds' prices, which come in like any stock's and are never
+    /// traded for it, and how many of the watched stocks are up.
+    pub fn market_now(&self, cx: &Context) -> Market {
+        let open = cx.now >= cx.open;
+        let up: Vec<bool> = cx
+            .watched
+            .iter()
+            .filter_map(|s| {
+                let r = stock_row(&self.facts(s, cx));
+                let by = if open { r.vwap_dist_pct } else { r.chg_pct };
+                by.map(|pct| pct > Decimal::ZERO)
+            })
+            .collect();
+        let breadth = Breadth {
+            above: up.iter().filter(|u| **u).count(),
+            of: up.len(),
+        };
+        let [spy, qqq] = regime::FUNDS.map(|f| Symbol::new(f).expect("a fund's symbol"));
+        let fund = |s| {
+            let f = self.facts(s, cx);
+            Fund {
+                daily: f.daily,
+                today: f.today,
+                quote: f.quote,
+                seen: self.stocks.get(s).and_then(|st| st.seen),
+            }
+        };
+        regime::read(
+            cx.now,
+            open,
+            cx.last_session,
+            &fund(&spy),
+            &fund(&qqq),
+            breadth,
+        )
     }
 
     /// Entries made today, against the limit on trades a day.
@@ -1139,8 +1283,16 @@ impl<V: Venue> Desk<V> {
         self.next_id
     }
 
+    /// A held stock's price from before this run, until the session marks it ([`Ledger::value_at`]).
+    pub fn value_at(&mut self, s: &Symbol, price: Decimal) {
+        self.ledger.value_at(s, price);
+    }
+
     /// Earlier sessions for a stock: daily bars, oldest first, and each session's 1-minute volumes.
     pub fn seed_history(&mut self, s: &Symbol, daily: Vec<Bar>, volumes: Vec<Vec<Decimal>>) {
+        if let Some(last) = daily.last() {
+            self.ledger.value_at(s, last.close);
+        }
         let st = self.stocks.entry(s.clone()).or_insert_with(Stock::new);
         st.daily = daily;
         st.volumes = volumes;
@@ -1246,7 +1398,8 @@ impl<V: Venue> Desk<V> {
         }
     }
 
-    /// The session closes: its Day orders expire in the simulator, and its bars become history.
+    /// The session closes: its Day orders expire in the simulator, its bars become history, and the positions are
+    /// worth their last regular price until the next open ([`Desk::quote`]).
     pub async fn close(&mut self, at: DateTime<Utc>) {
         self.now = at;
         if let Some(first) = self.stocks.keys().next().cloned() {
@@ -1266,6 +1419,7 @@ impl<V: Venue> Desk<V> {
                     volume: st.today.iter().map(|b| b.volume).sum(),
                     label: first.label,
                 };
+                self.ledger.mark(&day.symbol, day.close);
                 st.daily.push(day);
                 st.volumes.push(st.today.iter().map(|b| b.volume).collect());
             }
@@ -1282,19 +1436,26 @@ impl<V: Venue> Desk<V> {
         self.settle().await;
     }
 
-    /// A closed 1-minute bar: the simulator sees the trade, then the stock's strategy decides.
+    /// A closed 1-minute bar: the simulator sees the trade, then the stock's strategy decides. A stock trades before
+    /// the open and after the close too, and those minutes only show that its prices are coming in. A strategy counts
+    /// its minutes from the open, and one bar from before it would be taken into the opening range, which then never
+    /// has the length it must have for an entry.
     pub async fn bar(&mut self, bar: &Bar, cx: &Context) {
         self.now = cx.now;
         let s = bar.symbol.clone();
         let st = self.stocks.entry(s.clone()).or_insert_with(Stock::new);
-        st.today.push(bar.clone());
-        let total: Decimal = st.today.iter().map(|b| b.volume).sum();
+        st.seen = Some(cx.now);
         if st.blocks.contains(&Block::Stale) {
             st.fresh_bars += 1;
             if st.fresh_bars >= 2 {
                 st.blocks.remove(&Block::Stale);
             }
         }
+        if bar.start < cx.open || bar.end() > cx.close {
+            return;
+        }
+        st.today.push(bar.clone());
+        let total: Decimal = st.today.iter().map(|b| b.volume).sum();
         let t = self.feed_ms(bar.end());
         self.market(
             &s,
@@ -1568,24 +1729,34 @@ impl<V: Venue> Desk<V> {
             settings: &self.settings,
             account: &account,
             stock: &stock,
+            plan: self.plan(),
             cx,
             now: self.now,
         });
+        let refused = |rule: &'static str, why: String| Note::Rejected {
+            symbol: s.clone(),
+            strategy: code,
+            rule,
+            why,
+            limit: crate::entry::limit(&q, bar.close),
+            stop: cent_down(stop),
+            target: target.map(cent_down),
+            at: self.now,
+        };
         let plan = match outcome {
             Outcome::Approved(plan) => plan,
-            Outcome::Unsized { rule } => {
-                self.notes.push(Note::Rejected {
-                    symbol: s.clone(),
-                    rule,
-                    at: self.now,
-                });
+            Outcome::Unsized { rule, why } => {
+                let note = refused(rule, why);
+                self.notes.push(note);
                 return;
             }
             Outcome::Refused {
                 rule,
+                why,
                 requested,
                 checks_json,
             } => {
+                let note = refused(rule, why);
                 let id = self.id();
                 self.booked.push(Booked::Risk(RiskRow {
                     id,
@@ -1597,19 +1768,12 @@ impl<V: Venue> Desk<V> {
                     checks_json,
                     at: self.now,
                 }));
-                self.notes.push(Note::Rejected {
-                    symbol: s.clone(),
-                    rule,
-                    at: self.now,
-                });
+                self.notes.push(note);
                 return;
             }
             Outcome::Closed => {
-                self.notes.push(Note::Rejected {
-                    symbol: s.clone(),
-                    rule: "R01_SYSTEM_HEALTHY",
-                    at: self.now,
-                });
+                let note = refused("R01_SYSTEM_HEALTHY", "new entries are closed".into());
+                self.notes.push(note);
                 return;
             }
         };
@@ -1622,6 +1786,12 @@ impl<V: Venue> Desk<V> {
             commission,
             checks_json,
         } = plan;
+        let market = self.market_now(cx);
+        let features = serde_json::json!({
+            "stock": stock_row(&self.facts(s, cx)).to_json(),
+            "market": market.to_json(),
+        })
+        .to_string();
         let id = IntentId::from_u128(self.id());
         self.booked.push(Booked::Risk(RiskRow {
             id: id.as_u128(),
@@ -1692,19 +1862,24 @@ impl<V: Venue> Desk<V> {
             strategy: code,
             at: self.now,
         });
+        let held = Held {
+            strategy: code,
+            version,
+            horizon,
+            entry_session: self.session,
+            sessions: 1,
+            stop,
+            target,
+            one_r: limit - stop,
+            ai_decision: ai,
+            entry_reason: reason,
+        };
         self.pending_held.insert(
             id,
-            Held {
-                strategy: code,
-                version,
-                horizon,
-                entry_session: self.session,
-                sessions: 1,
-                stop,
-                target,
-                one_r: limit - stop,
-                ai_decision: ai,
-                entry_reason: reason,
+            Pending {
+                held,
+                regime: Some(market.regime.code().to_string()),
+                features: Some(features),
             },
         );
         self.settle().await;
@@ -2172,6 +2347,42 @@ impl<V: Venue> Desk<V> {
                 c.exec_id
             )));
         }
+        self.check_plan(&c);
+    }
+
+    /// A commission half as much again as the plan in Settings can cost for the fill, fees and all, says the
+    /// account is on IBKR's other plan. The cost check then counts on Fixed for the rest of the session, so no
+    /// entry goes out that can't pay for itself, and the engine tells you.
+    fn check_plan(&mut self, c: &ports::Commission) {
+        if self.plan() == PricePlan::Fixed {
+            return;
+        }
+        let Some(x) = self
+            .ledger
+            .executions()
+            .iter()
+            .rev()
+            .find(|x| x.exec_id == c.exec_id)
+        else {
+            return;
+        };
+        let side = match x.side {
+            Side::Buy => sim::engine::Side::Buy,
+            Side::Sell => sim::engine::Side::Sell,
+        };
+        let at_most = Schedule::of(self.model.plan).order(x.qty, x.qty * x.price)
+            + reg_fees(&self.model.reg, side, x.qty, x.price);
+        if c.amount * Decimal::TWO <= at_most * Decimal::from(3) {
+            return;
+        }
+        let (symbol, qty) = (x.symbol.clone(), x.qty);
+        self.overcharged = Some(self.session);
+        self.notes.push(Note::Overcharged {
+            symbol,
+            qty,
+            charged: c.amount,
+            at_most,
+        });
     }
 
     /// Everything the venue has reported since the last look. A broker reports when it will, so the engine asks
@@ -2200,11 +2411,13 @@ impl<V: Venue> Desk<V> {
             .map(|w| w.reason);
         let why = match o.purpose {
             Purpose::Entry => {
-                let h = self.pending_held.get(&x.intent);
+                let p = self.pending_held.get(&x.intent);
+                let h = p.map(|p| &p.held);
                 Why::Entry(EntryContext {
                     strategy: h.map(|h| h.strategy.to_string()),
                     ai_decision: h.and_then(|h| h.ai_decision),
-                    regime: None,
+                    regime: p.and_then(|p| p.regime.clone()),
+                    features: p.and_then(|p| p.features.clone()),
                     reason: h.map(|h| h.entry_reason.to_string()).unwrap_or_default(),
                 })
             }
@@ -2259,7 +2472,7 @@ impl<V: Venue> Desk<V> {
         let left = self.ledger.position(&s).map_or(Decimal::ZERO, |p| p.qty);
         match o.purpose {
             Purpose::Entry => {
-                let pending = self.pending_held.get(&x.intent).cloned();
+                let pending = self.pending_held.get(&x.intent).map(|p| p.held.clone());
                 let st = self.stocks.get_mut(&s).expect("known");
                 if let Some(e) = &mut st.entry {
                     e.filled += x.qty;
@@ -3085,14 +3298,14 @@ impl<V: Venue> Desk<V> {
         }
     }
 
-    /// A new quote: the simulator sees it, positions are marked, and working orders are looked after.
+    /// A new quote: the simulator sees it, positions are marked in regular hours, when a quote is a price they
+    /// could be sold at, and working orders are looked after.
     pub async fn quote(&mut self, q: &Quote, cx: &Context) {
         self.now = cx.now;
         let s = q.symbol.clone();
-        self.stocks
-            .entry(s.clone())
-            .or_insert_with(Stock::new)
-            .quote = Some(q.clone());
+        let st = self.stocks.entry(s.clone()).or_insert_with(Stock::new);
+        st.quote = Some(q.clone());
+        st.seen = Some(cx.now);
         let t = self.feed_ms(q.at);
         self.market(
             &s,
@@ -3107,7 +3320,9 @@ impl<V: Venue> Desk<V> {
             },
         )
         .await;
-        self.ledger.mark(&s, q.mid());
+        if q.at >= cx.open && q.at < cx.close {
+            self.ledger.mark(&s, q.mid());
+        }
         let waiting = std::mem::take(&mut self.stocks.get_mut(&s).expect("added above").waiting);
         for (sig, bar) in waiting {
             if self.fresh_quote(&s, bar.end()) {

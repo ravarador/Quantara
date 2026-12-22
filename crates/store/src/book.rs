@@ -174,6 +174,8 @@ pub struct Trade {
     /// `ref.Strategy`'s code; the trade is filed under its latest version.
     pub strategy: Option<String>,
     pub regime: Option<String>,
+    /// The stock's and the market's figures as the entry went, as JSON. Kept with the first save only.
+    pub features: Option<String>,
     pub opened_at: DateTime<Utc>,
     pub max_qty: Decimal,
     pub avg_entry: Decimal,
@@ -665,10 +667,10 @@ async fn trade(c: &mut Client, env: Env, a: Uuid, b: Uuid, t: &Trade) -> Result<
     let sql = format!(
         "IF NOT EXISTS (SELECT 1 FROM trd.Trade WHERE TradeId = @P1)
              INSERT trd.Trade (TradeId, AccountId, Env, BotId, InstrumentId, EntryStrategyId, RegimeAtEntry, Currency,
-                 OpenedUtc, MaxQty, AvgEntryPrice, EntryReason)
+                 OpenedUtc, MaxQty, AvgEntryPrice, EntryReason, FeaturesAtEntryJson)
              SELECT @P1, @P2, 'VIRTUAL', @P3, {instrument},
                  (SELECT TOP (1) StrategyId FROM ref.Strategy WHERE Code = @P5 ORDER BY Version DESC), @P6, 'USD', @P7,
-                 @P8, @P9, @P10;
+                 @P8, @P9, @P10, @P11;
          ELSE
              UPDATE trd.Trade SET MaxQty = @P8, AvgEntryPrice = @P9 WHERE TradeId = @P1 AND ClosedUtc IS NULL;",
         instrument = instrument("@P4")
@@ -686,6 +688,7 @@ async fn trade(c: &mut Client, env: Env, a: Uuid, b: Uuid, t: &Trade) -> Result<
             &t.max_qty,
             &t.avg_entry,
             &t.entry_reason,
+            &t.features,
         ],
     )
     .await?;

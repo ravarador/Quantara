@@ -99,6 +99,7 @@ pub fn task(
          - PICK a stock whose numbers fit one of the catalogue's strategies today. PASS on the rest.\n\
          - PASS when the data is thin, conflicting or stale, when earnings are due within two trading days \
          (earn_days 0 to 2), or when the stock adds little to what is approved or held already.\n\
+         - PASS when min_target_pct is none, or more than the stock can plausibly gain while a strategy holds it.\n\
          - A few good picks beat many weak ones. Picking none is acceptable.\n\
          - Give every candidate exactly one verdict. List the picks first, most wanted first, then the passes.\n\
          - Before the open there is no VWAP, relative volume, gap or spread: blank columns are unknown, not zero. \

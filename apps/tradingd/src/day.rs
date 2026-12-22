@@ -98,6 +98,9 @@ pub const INPUT_QUEUE: usize = 1 << 16;
 pub const DAILY_SESSIONS: u32 = 60;
 /// Fewer daily bars than this, or none from the last session, and they are fetched from IBKR.
 pub const MIN_DAILY: usize = 50;
+/// The same two for the market's funds: enough for the 200-day average.
+pub const FUND_SESSIONS: u32 = 220;
+pub const FUND_MIN_DAILY: usize = 200;
 /// Sessions of 1-minute volumes a stock's history holds: what relative volume averages over.
 pub const VOLUME_SESSIONS: usize = strategy::indicators::REL_VOLUME_SESSIONS;
 /// How often a stock whose daily bars couldn't be fetched is tried again.
@@ -164,7 +167,7 @@ pub trait DayStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send;
     /// The account's limits in effect now; `None` when it has none.
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send;
-    /// Virtual's simulator settings saved now: the defaults ("sim-1") while none are saved.
+    /// Virtual's simulator settings saved now: the defaults ("sim-2") while none are saved.
     fn sim_model(&self) -> impl Future<Output = Result<sim::model::Model, String>> + Send {
         async { Ok(sim::model::Model::default()) }
     }
@@ -179,12 +182,18 @@ pub trait DayStore: Send + Sync + 'static {
         &self,
         from: NaiveDate,
     ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send;
-    /// A stock's sessions before `before`: [`DAILY_SESSIONS`] daily bars and [`VOLUME_SESSIONS`] of volumes.
+    /// The funds the market's label is read from (Doc 6, 6.3) with their instruments, added the first time. A store
+    /// that keeps none has none, and the label stays unknown.
+    fn market_funds(&self) -> impl Future<Output = Result<Vec<(Symbol, u128)>, String>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// A stock's sessions before `before`: the last `sessions` daily bars and [`VOLUME_SESSIONS`] of volumes.
     fn history(
         &self,
         symbol: &Symbol,
         instrument: u128,
         before: NaiveDate,
+        sessions: u32,
     ) -> impl Future<Output = Result<History, String>> + Send;
     /// Keeps daily bars fetched from IBKR.
     fn keep_daily_bars(
@@ -237,6 +246,19 @@ pub trait DayStore: Send + Sync + 'static {
         event: &str,
         details: &str,
     ) -> impl Future<Output = Result<(), String>> + Send;
+    /// At a start: the strategies this build trades with are listed in `ref.Strategy`, and the trades saved before
+    /// they were are filed under theirs (`store::strategies`). Returns how many trades were.
+    fn list_strategies(&self) -> impl Future<Output = Result<u64, String>> + Send {
+        async { Ok(0) }
+    }
+    /// At a start: the account's daily balances from `since` on, to check ([`crate::balances`]).
+    fn balances(
+        &self,
+        _account: u128,
+        _since: NaiveDate,
+    ) -> impl Future<Output = Result<store::balances::Saved, String>> + Send {
+        async { Ok(store::balances::Saved::default()) }
+    }
     /// At a start: the account's books since it last began, for the engine to take the account back from
     /// (`store::book::load`).
     fn load_book(
@@ -299,11 +321,15 @@ pub trait Reads: Send + Sync + 'static {
         &self,
         from: NaiveDate,
     ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send;
+    fn market_funds(&self) -> impl Future<Output = Result<Vec<(Symbol, u128)>, String>> + Send {
+        async { Ok(Vec::new()) }
+    }
     fn history(
         &self,
         symbol: &Symbol,
         instrument: u128,
         before: NaiveDate,
+        sessions: u32,
     ) -> impl Future<Output = Result<History, String>> + Send;
     fn keep_daily_bars(
         &self,
@@ -377,13 +403,17 @@ impl<T: DayStore> Reads for T {
     ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send {
         DayStore::actions(self, from)
     }
+    fn market_funds(&self) -> impl Future<Output = Result<Vec<(Symbol, u128)>, String>> + Send {
+        DayStore::market_funds(self)
+    }
     fn history(
         &self,
         symbol: &Symbol,
         instrument: u128,
         before: NaiveDate,
+        sessions: u32,
     ) -> impl Future<Output = Result<History, String>> + Send {
-        DayStore::history(self, symbol, instrument, before)
+        DayStore::history(self, symbol, instrument, before, sessions)
     }
     fn keep_daily_bars(
         &self,
@@ -821,11 +851,9 @@ async fn hold_asks(
     }
 }
 
-/// The session before `date`, within the last two weeks.
+/// The session before `date`.
 pub fn previous_session(cal: &Calendar, date: NaiveDate) -> Option<NaiveDate> {
-    (1..=14)
-        .map(|n| date - Span::days(n))
-        .find(|d| session_on(cal, *d).is_some())
+    cal.previous_session(date).ok().map(|s| s.date)
 }
 
 /// Whether `now` is in the hours the day watches the Gateway closely: from the earnings fetch to an hour after the
@@ -1007,8 +1035,20 @@ where
     let started = now();
     let saved = read_books(deps.store.as_ref(), setup.account_id, &mut stop).await?;
     let mut taken_back = None;
+    let mut corrected = Vec::new();
     if !saved.cash.is_empty() {
-        let rebuilt = match crate::book::rebuild(&saved, setup.bot_id) {
+        let mut rebuilt = crate::book::rebuild(&saved, setup.bot_id);
+        if let Ok(r) = &mut rebuilt {
+            match check_balances(deps.store.as_ref(), &setup, &saved, r).await {
+                Ok(days) => corrected = days,
+                Err(e) => warn!(
+                    event = "BALANCES_UNCHECKED",
+                    detail = %e,
+                    "the saved daily balances couldn't be checked; the next start tries again"
+                ),
+            }
+        }
+        let rebuilt = match rebuilt {
             Ok(r) => match Restored::read(&settings, started, r.ledger.clone(), &r.kept).await {
                 Ok(restored) => Ok((r, restored)),
                 Err(e) => Err(e),
@@ -1036,11 +1076,19 @@ where
     let mono_now = driver::Clock::mono(&clock);
     let (made, mut books, book_begun) = match taken_back {
         Some((rebuilt, restored)) => {
-            let made = Engine::restore(settings, advisor, started, mono_now, restored);
-            let books = made
+            let mut made = Engine::restore(settings, advisor, started, mono_now, restored);
+            let mut books = made
                 .as_ref()
                 .ok()
                 .map(|e| Books::resumed(setup.bot_id, started, ENGINE_VERSION, e, &rebuilt));
+            if let (Ok(e), Some(b)) = (&mut made, &mut books) {
+                let days: Vec<_> = corrected
+                    .iter()
+                    .map(|(was, is)| (was.as_of, was.equity_cad, is.equity_cad))
+                    .collect();
+                e.balances_corrected(&days);
+                b.correct(corrected.into_iter().map(|(_, is)| is));
+            }
             if let Ok(e) = &made {
                 let ledger = e.desk().ledger();
                 let held: Vec<String> = ledger
@@ -1077,6 +1125,7 @@ where
             return None;
         }
     };
+    engine.wait_for_prices();
     // The engine's own health checks start healthy where nothing else reports them: the account's actor is the
     // engine itself.
     engine.report(
@@ -1417,6 +1466,41 @@ async fn account_health<N: Notifier>(
     }
 }
 
+/// The account's saved daily balances against its books: the ones that were saved wrong, each with what it should
+/// say ([`crate::balances`]). The engine's notes in `books` get the last of them, which the next day is worked out
+/// from.
+pub async fn check_balances<S: DayStore>(
+    store: &S,
+    setup: &Setup,
+    saved: &store::book::Saved,
+    books: &mut crate::book::Rebuilt,
+) -> Result<Vec<(store::balances::Balance, engine::snapshot::Snapshot)>, String> {
+    let calendar = Calendar::nyse();
+    let Some(first) = saved.cash.first() else {
+        return Ok(Vec::new());
+    };
+    let since = calendar.exchange_date(first.at);
+    let days = store.balances(setup.account_id, since).await?;
+    let mut kept: serde_json::Value =
+        serde_json::from_str(&books.kept).map_err(|e| format!("the engine's notes: {e}"))?;
+    let last = kept
+        .get("snapshot")
+        .filter(|s| !s.is_null())
+        .map(engine::snapshot::from_kept)
+        .transpose()?;
+    let past = crate::book::past(saved, setup.bot_id)?;
+    let taken = last.as_ref().map(|s| (s.as_of, s.taken_at));
+    let c = crate::balances::corrected(&past, &days, taken, &calendar)?;
+    if let (Some(now), Some(before)) = (&c.last, &last)
+        && now.as_of == before.as_of
+        && now != before
+    {
+        kept["snapshot"] = engine::snapshot::to_kept(now);
+        books.kept = kept.to_string();
+    }
+    Ok(c.days)
+}
+
 /// The account's books at a start, tried again while the database is away. `None` when the service stops first.
 async fn read_books<S: DayStore>(
     store: &S,
@@ -1426,6 +1510,17 @@ async fn read_books<S: DayStore>(
     let mut failing = Quiet::default();
     let mut backoff = Duration::from_secs(1);
     loop {
+        match store.list_strategies().await {
+            Ok(0) => {}
+            Ok(n) => info!(
+                event = "TRADES_FILED",
+                trades = n,
+                "trades saved without their strategy are filed under it"
+            ),
+            Err(e) => {
+                warn!(event = "STRATEGIES_NOT_LISTED", detail = %e, "the strategies couldn't be listed in the database")
+            }
+        }
         match store.load_book(account).await {
             Ok(saved) => return Some(saved),
             Err(e) => {
@@ -1958,9 +2053,15 @@ async fn market_data<G: Gateway, S: Store, N: Notifier>(
     }
 }
 
-/// Tells the hub the lines the approvals need.
+/// Tells the hub the lines the approvals need, with the market's funds aside: the stocks never wait for a fund's
+/// prices, and the funds give way where the hub hasn't the lines for all.
 async fn follow<N: Notifier>(handle: &marketdata::Handle, symbols: Vec<Symbol>, notify: &N) {
-    match handle.universe(symbols).await {
+    let funds = engine::regime::FUNDS.map(|f| Symbol::new(f).expect("a fund's symbol"));
+    let mut followed = handle.universe_and(symbols.clone(), funds.to_vec()).await;
+    if followed.is_err() {
+        followed = handle.universe(symbols).await;
+    }
+    match followed {
         Ok(f) => {
             if !(f.added.is_empty() && f.removed.is_empty() && f.refused.is_empty()) {
                 info!(
@@ -1985,6 +2086,44 @@ async fn follow<N: Notifier>(handle: &marketdata::Handle, symbols: Vec<Symbol>, 
     }
 }
 
+/// A stock whose history the day needs, and how much of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wanted {
+    instrument: u128,
+    /// Daily bars to load, and the fewest that do.
+    sessions: u32,
+    least: usize,
+    /// Its last sessions' minutes too, which relative volume is measured against.
+    minutes: bool,
+}
+
+/// The watched stocks, and the market's funds: those need a longer history, and no minutes unless they are watched
+/// too.
+fn wanted(watched: &BTreeMap<Symbol, u128>, funds: &[(Symbol, u128)]) -> BTreeMap<Symbol, Wanted> {
+    let mut all: BTreeMap<Symbol, Wanted> = watched
+        .iter()
+        .map(|(s, id)| {
+            let w = Wanted {
+                instrument: *id,
+                sessions: DAILY_SESSIONS,
+                least: MIN_DAILY,
+                minutes: true,
+            };
+            (s.clone(), w)
+        })
+        .collect();
+    for (s, id) in funds {
+        let w = Wanted {
+            instrument: *id,
+            sessions: FUND_SESSIONS,
+            least: FUND_MIN_DAILY,
+            minutes: watched.contains_key(s),
+        };
+        all.insert(s.clone(), w);
+    }
+    all
+}
+
 /// Each stock's history, loaded once a session.
 struct Loaded {
     session: NaiveDate,
@@ -2001,7 +2140,8 @@ struct Loaded {
 }
 
 /// The day's view of the database: approvals and limits every [`POLL_EVERY`], earnings dates and corporate actions
-/// every [`SLOW_POLL_EVERY`] and when the approvals change, and each watched stock's history once a session.
+/// every [`SLOW_POLL_EVERY`] and when the approvals change, and the history of each watched stock and of the market's
+/// funds once a session.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
     store: Arc<S>,
@@ -2018,9 +2158,11 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
     let mut limits: Option<Limits> = Some(setup.limits.clone());
     let mut sim: Option<sim::model::Model> = None;
     let mut loaded: BTreeMap<Symbol, Loaded> = BTreeMap::new();
+    let mut funds: Option<Vec<(Symbol, u128)>> = None;
     let mut slow_at: Option<Instant> = None;
     let mut failing = Quiet::default();
     let mut candidates = None;
+    let mut all_read = false;
     loop {
         let t = now();
         let today = cal.exchange_date(t);
@@ -2134,10 +2276,17 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
                 slow_at = Some(Instant::now());
             }
         }
+        if funds.is_none() {
+            match store.market_funds().await {
+                Ok(f) => funds = Some(f),
+                Err(e) => problems.push(format!("the market's funds: {e}")),
+            }
+        }
+        let w = wanted(&w, funds.as_deref().unwrap_or_default());
         let current = feed.borrow().clone();
         // IBKR is asked for the minutes of a few stocks a pass, so that a long list never holds the poll up.
         let mut minute_fetches = MINUTE_FETCHES_A_PASS;
-        for (s, id) in &w {
+        for (s, want) in &w {
             let due = match loaded.get(s) {
                 None => true,
                 Some(l) if l.session != day => true,
@@ -2145,20 +2294,20 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
                     let again = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() >= HISTORY_RETRY);
                     current.is_some()
                         && ((!l.complete && again(l.last_try))
-                            || (!l.minutes && again(l.minutes_try)))
+                            || (want.minutes && !l.minutes && again(l.minutes_try)))
                 }
             };
             if !due {
                 continue;
             }
             let minutes_done = loaded.get(s).is_some_and(|l| l.session == day && l.minutes);
-            let ask_minutes = !minutes_done && minute_fetches > 0;
+            let ask_minutes = want.minutes && !minutes_done && minute_fetches > 0;
             match load_history(
                 store.as_ref(),
                 current.as_deref(),
                 &cal,
                 s,
-                *id,
+                *want,
                 day,
                 ask_minutes,
             )
@@ -2222,6 +2371,22 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
             }
         }
         loaded.retain(|s, _| w.contains_key(s));
+        // Said once: Claude's first calls wait for it. A stock whose bars aren't all in the database counts once
+        // IBKR has been asked for them.
+        if !all_read
+            && approvals.is_some()
+            && funds.is_some()
+            && w.keys().all(|s| {
+                loaded
+                    .get(s)
+                    .is_some_and(|l| l.complete || l.last_try.is_some())
+            })
+        {
+            all_read = true;
+            if inputs.send(Input::HistoryRead).await.is_err() {
+                return;
+            }
+        }
         if problems.is_empty() {
             failing.reset();
         } else if failing.due() {
@@ -2263,22 +2428,23 @@ async fn load_history<S: Reads, F: DailyHistory + HistorySource>(
     feed: Option<&F>,
     cal: &Calendar,
     s: &Symbol,
-    id: u128,
+    want: Wanted,
     day: NaiveDate,
     ask_minutes: bool,
 ) -> Result<Fetched, String> {
     let last = previous_session(cal, day);
     let enough =
-        |h: &History| h.daily.len() >= MIN_DAILY && h.daily.last().map(|(d, _)| *d) >= last;
-    let mut h = store.history(s, id, day).await?;
+        |h: &History| h.daily.len() >= want.least && h.daily.last().map(|(d, _)| *d) >= last;
+    let id = want.instrument;
+    let mut h = store.history(s, id, day, want.sessions).await?;
     let (mut complete, mut tried) = (enough(&h), false);
     if !complete && let Some(feed) = feed {
         tried = true;
-        match feed.daily_bars(s, DAILY_SESSIONS).await {
+        match feed.daily_bars(s, want.sessions).await {
             Ok(bars) => {
                 let bars: Vec<DailyBar> = bars.into_iter().filter(|b| b.date < day).collect();
                 Reads::keep_daily_bars(store, id, &bars).await?;
-                h = store.history(s, id, day).await?;
+                h = store.history(s, id, day, want.sessions).await?;
                 complete = enough(&h);
                 info!(
                     event = "HISTORY_FETCHED",
@@ -2312,7 +2478,7 @@ async fn load_history<S: Reads, F: DailyHistory + HistorySource>(
             }
         }
         if kept > 0 {
-            h = store.history(s, id, day).await?;
+            h = store.history(s, id, day, want.sessions).await?;
         }
         match failed {
             None => {
@@ -2711,6 +2877,7 @@ mod tests {
             request_json: None,
             exchange: None,
             note: None,
+            market: None,
         };
         assert_eq!(call_id(&rec(1), 9), call_id(&rec(1), 9));
         assert_ne!(call_id(&rec(1), 9), call_id(&rec(2), 9));

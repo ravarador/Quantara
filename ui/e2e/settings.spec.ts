@@ -98,11 +98,11 @@ test('the cash plan amount is set for Paper with the PIN, shows on the audit pag
   await expect(page.getByRole('region', { name: 'Cash plan' })).toHaveCount(0)
 })
 
-test('the simulator settings are saved with the PIN as a new version, the calibration report starts from them, and the defaults are sim-1 again', async ({ page }) => {
+test('the simulator settings are saved with the PIN as a new version, the calibration report starts from them, and the defaults are sim-2 again', async ({ page }) => {
   await signIn(page)
   await page.goto(`${DASH}/virtual/settings`)
   const card = page.getByRole('region', { name: 'Simulator' })
-  await expect(card.getByTestId('simulator-version')).toHaveText('Version sim-1: the built-in defaults.')
+  await expect(card.getByTestId('simulator-version')).toHaveText('Version sim-2: the built-in defaults.')
   await card.getByRole('button', { name: 'Change the settings' }).click()
   await card.getByRole('button', { name: 'Fill from the top of the book' }).click()
   await card.getByLabel('Order arrival (ms)').fill('120')
@@ -125,14 +125,14 @@ test('the simulator settings are saved with the PIN as a new version, the calibr
   await expect(newest).toContainText('SIM_SETTINGS_CHANGED')
   await expect(newest).toContainText('"arrivalMs":120')
 
-  // Back to the built-in defaults: sim-1 again, so the other tests see the report as it was.
+  // Back to the built-in defaults: sim-2 again, so the other tests see the report as it was.
   await page.goto(`${DASH}/virtual/settings`)
   const again = page.getByRole('region', { name: 'Simulator' })
   await again.getByRole('button', { name: 'Change the settings' }).click()
   await again.getByRole('button', { name: 'Built-in defaults' }).click()
   await again.getByLabel('Your PIN').fill(PIN)
   await again.getByRole('button', { name: 'Save' }).click()
-  await expect(again.getByTestId('simulator-version')).toHaveText('Version sim-1: the built-in defaults.')
+  await expect(again.getByTestId('simulator-version')).toHaveText('Version sim-2: the built-in defaults.')
   await page.goto(`${DASH}/paper/settings`)
   await expect(page.getByRole('heading', { level: 1, name: 'Paper settings' })).toBeVisible()
   await expect(page.getByRole('region', { name: 'Simulator' })).toHaveCount(0)

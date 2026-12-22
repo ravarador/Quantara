@@ -52,6 +52,35 @@ fn the_catalogue_fits_ref_strategy() {
     );
 }
 
+/// A trade saved without its strategy is filed by the reason its entry gave, so each strategy's own code must give
+/// the reason listed for it, and no other strategy the same.
+#[test]
+fn each_strategys_entry_reason_is_the_one_its_code_gives() {
+    let source = |code: &str| match code {
+        "ORB" => include_str!("../src/strategies/orb.rs"),
+        "VWAP_RECLAIM" => include_str!("../src/strategies/vwap_reclaim.rs"),
+        "TREND_PULLBACK" => include_str!("../src/strategies/trend_pullback.rs"),
+        "BREAKOUT_SWING" => include_str!("../src/strategies/breakout_swing.rs"),
+        other => panic!("{other} has no source here"),
+    };
+    let trading: Vec<&str> = strategy::catalogue()
+        .iter()
+        .map(|i| i.code)
+        .filter(|c| *c != "NO_TRADE")
+        .collect();
+    let codes: Vec<&str> = strategy::ENTRY_REASONS.iter().map(|(_, c)| *c).collect();
+    assert_eq!(codes, trading);
+    for (reason, code) in strategy::ENTRY_REASONS {
+        for other in &trading {
+            // The last argument of `entry(...)`, on a line of its own.
+            let gives = source(other)
+                .lines()
+                .any(|l| l.trim() == format!("\"{reason}\","));
+            assert_eq!(gives, *other == code, "{reason} in {other}");
+        }
+    }
+}
+
 /// The hash of each version's code. When this fails, the code changed: if what the strategy does changed, raise
 /// its VERSION (Doc 5, 5.7), then put the new hash here. A change to the shared code changes every hash.
 const PINNED: &[(&str, u32, &str)] = &[

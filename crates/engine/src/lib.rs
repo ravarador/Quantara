@@ -17,6 +17,7 @@ pub mod prompt;
 pub mod protect;
 pub mod reconcile;
 pub mod reconciler;
+pub mod regime;
 pub mod runner;
 pub mod schedule;
 pub mod shadow;

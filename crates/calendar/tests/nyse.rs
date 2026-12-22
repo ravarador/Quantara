@@ -342,6 +342,34 @@ fn the_next_session_skips_weekends_and_holidays() {
 }
 
 #[test]
+fn the_session_before_skips_weekends_and_holidays() {
+    let cal = Calendar::nyse();
+    let before = |s: &str| cal.previous_session(d(s)).map(|s| s.date);
+    assert_eq!(before("2026-12-01"), Ok(d("2026-11-30")));
+    assert_eq!(
+        before("2026-11-30"),
+        Ok(d("2026-11-27")),
+        "a weekend skipped, and Friday's early close counts"
+    );
+    assert_eq!(
+        before("2026-11-27"),
+        Ok(d("2026-11-25")),
+        "Thanksgiving skipped"
+    );
+    // A day without a session has one before it too.
+    assert_eq!(before("2026-12-25"), Ok(d("2026-12-24")));
+    assert_eq!(
+        before("2027-01-04"),
+        Ok(d("2026-12-31")),
+        "a weekend and New Year's Day"
+    );
+    assert!(
+        before("2026-01-02").is_err(),
+        "the session before is ahead of the file"
+    );
+}
+
+#[test]
 fn the_rows_fit_ref_trading_session() {
     let cal = Calendar::nyse();
     let rows = cal.rows();

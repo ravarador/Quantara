@@ -296,6 +296,24 @@ async fn the_universe_is_followed_and_prices_reach_the_engines_and_bars_the_stor
     assert_eq!(writes[0].bars_5s.len(), 12);
     assert_eq!(writes[0].bars_1m, vec![bar("AAPL", 0, 60)]);
 
+    // One followed aside takes a line, and one that is a stock too takes no second.
+    let f = r
+        .handle
+        .universe_and(
+            vec![sym("AAPL"), sym("MSFT")],
+            vec![sym("SPY"), sym("AAPL")],
+        )
+        .await
+        .unwrap();
+    assert_eq!((f.added, f.removed), (vec![sym("SPY")], vec![]));
+    let f = r
+        .handle
+        .universe(vec![sym("AAPL"), sym("MSFT")])
+        .await
+        .unwrap();
+    assert_eq!(f.removed, vec![sym("SPY")]);
+    r.feed.unsubscribed.lock().unwrap().clear();
+
     // A smaller universe gives MSFT's line back; a bigger one than the budget is refused whole.
     let f = r.handle.universe(vec![sym("AAPL")]).await.unwrap();
     assert_eq!(f.removed, vec![sym("MSFT")]);

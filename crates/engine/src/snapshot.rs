@@ -341,6 +341,7 @@ mod tests {
                     strategy: Some("ORB".into()),
                     ai_decision: None,
                     regime: None,
+                    features: None,
                     reason: "test".into(),
                 }),
                 Side::Sell => Why::Exit(ExitReason::Target),

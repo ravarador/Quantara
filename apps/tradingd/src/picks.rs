@@ -84,7 +84,10 @@ pub(crate) async fn poll<S: Reads>(
             }
         }
         for w in &list.waiting {
-            match store.history(&w.symbol, w.instrument_id, day).await {
+            match store
+                .history(&w.symbol, w.instrument_id, day, crate::day::DAILY_SESSIONS)
+                .await
+            {
                 Ok(h) => out.push(Candidate {
                     suggestion_id: w.suggestion_id,
                     symbol: w.symbol.clone(),

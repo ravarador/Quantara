@@ -177,6 +177,7 @@ async fn a_backtest_gives_the_engines_trades_for_the_stored_bars() {
         assert_eq!(dec(&row["fxRateAtClose"]), d("1.4"));
         assert_eq!(row["exitReason"], json!(c.reason.db_name()));
         assert_eq!(row["heldOvernight"], json!(c.held_overnight));
+        assert_eq!(row["regime"], Value::Null, "a run has no market to read");
         assert_eq!(
             (&row["accountName"], &row["simulated"]),
             (&json!("Backtest"), &json!(true))

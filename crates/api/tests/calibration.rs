@@ -53,7 +53,7 @@ fn row(
 
 /// The scripted Paper week: seven orders on Wednesday, worked out by hand in the test below.
 fn scripted() -> Vec<StoredShadow> {
-    let p = |buy, predicted, actual| row(Env::Paper, wednesday(), "sim-1", buy, predicted, actual);
+    let p = |buy, predicted, actual| row(Env::Paper, wednesday(), "sim-2", buy, predicted, actual);
     vec![
         // 1. Buy 100: predicted 10.00 at 300 ms, IBKR 10.02 at 450 ms. 150 ms late, 0.02 worse, 2.00 USD.
         p(
@@ -130,9 +130,9 @@ async fn on_scripted_paper_fills_the_reports_figures_match_a_hand_calculation() 
             "from": "2026-11-28",
             "to": "2026-12-04",
             "today": "2026-12-04",
-            "simModelVersion": "sim-1",
+            "simModelVersion": "sim-2",
             "versions": [{
-                "version": "sim-1",
+                "version": "sim-2",
                 "current": true,
                 // Seven orders: 1 to 4 both filled, 5 the simulator only, 6 IBKR only, 7 neither.
                 "orders": 7, "both": 4, "simOnly": 1, "brokerOnly": 1, "neither": 1,
@@ -182,7 +182,7 @@ async fn twenty_stops_suggest_a_stop_ms() {
             row(
                 Env::Paper,
                 wednesday(),
-                "sim-1",
+                "sim-2",
                 false,
                 Some((fill(i * 60_000, 10, "10"), Basis::Stop)),
                 Some(fill(i * 60_000 + 80 + i, 10, "10")),
@@ -226,12 +226,12 @@ async fn the_week_is_seven_new_york_days_and_each_environment_reads_its_own_rows
     let ms = Duration::milliseconds(1);
     let rows = vec![
         one(Env::Paper, week_start - ms, "sim-0"), // Friday 27 November, the last moment
-        one(Env::Paper, week_start, "sim-1"),      // the week's first moment
-        one(Env::Paper, week_end - ms, "sim-1"),   // the week's last moment
-        one(Env::Paper, week_end, "sim-1"),        // Saturday 5 December
-        one(Env::Live, wednesday(), "sim-1"),
-        one(Env::Live, wednesday(), "sim-1"),
-        one(Env::Live, wednesday(), "sim-1"),
+        one(Env::Paper, week_start, "sim-2"),      // the week's first moment
+        one(Env::Paper, week_end - ms, "sim-2"),   // the week's last moment
+        one(Env::Paper, week_end, "sim-2"),        // Saturday 5 December
+        one(Env::Live, wednesday(), "sim-2"),
+        one(Env::Live, wednesday(), "sim-2"),
+        one(Env::Live, wednesday(), "sim-2"),
     ];
     let ack = |env, sent, ms| StoredAck {
         env,

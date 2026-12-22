@@ -208,6 +208,8 @@ struct Outage {
 pub struct Hub {
     settings: Settings,
     instruments: BTreeMap<Symbol, Instrument>,
+    /// The ones followed aside: their prices come like any other's, but the feed's state never waits for them.
+    aside: BTreeSet<Symbol>,
     gaps: BTreeMap<GapKey, OpenGap>,
     next_gap: u64,
     outage: Option<Outage>,
@@ -218,6 +220,7 @@ impl Hub {
         Hub {
             settings,
             instruments: BTreeMap::new(),
+            aside: BTreeSet::new(),
             gaps: BTreeMap::new(),
             next_gap: 1,
             outage: None,
@@ -267,6 +270,19 @@ impl Hub {
     /// Gives back `symbol`'s line. Its open gaps are still backfilled.
     pub fn unsubscribe(&mut self, symbol: &Symbol) -> bool {
         self.instruments.remove(symbol).is_some()
+    }
+
+    /// Which instruments are followed aside from now on. Nobody trades them, so one whose prices don't come, for
+    /// want of a subscription, say, must not hold the entries of the stocks that have theirs.
+    pub fn set_aside(&mut self, aside: BTreeSet<Symbol>) {
+        self.aside = aside;
+    }
+
+    /// The instruments the feed's state is told by.
+    fn counted(&self) -> impl Iterator<Item = (&Symbol, &Instrument)> {
+        self.instruments
+            .iter()
+            .filter(|(s, _)| !self.aside.contains(*s))
     }
 
     pub fn lines(&self) -> usize {
@@ -409,8 +425,7 @@ impl Hub {
     }
 
     fn follow_outage(&mut self) {
-        let all_stale =
-            !self.instruments.is_empty() && self.instruments.values().all(|st| st.stale);
+        let all_stale = self.counted().next().is_some() && self.counted().all(|(_, st)| st.stale);
         match self.outage {
             None if all_stale => {
                 self.outage = Some(Outage {
@@ -437,10 +452,9 @@ impl Hub {
     fn outage_cleared(&self, o: Outage) -> bool {
         // A stock that stays stale on its own (halted, say) is blocked by itself; it doesn't hold the whole feed.
         let bars = self
-            .instruments
-            .values()
-            .filter(|st| !st.stale)
-            .all(|st| st.bar_since_outage);
+            .counted()
+            .filter(|(_, st)| !st.stale)
+            .all(|(_, st)| st.bar_since_outage);
         bars && self.outage_gaps(o) == 0
     }
 
@@ -451,9 +465,11 @@ impl Hub {
         self.gaps
             .range(o.first_gap..)
             .filter(|(_, g)| {
-                self.instruments
-                    .get(&g.symbol)
-                    .is_none_or(|st| !st.on_delayed)
+                !self.aside.contains(&g.symbol)
+                    && self
+                        .instruments
+                        .get(&g.symbol)
+                        .is_none_or(|st| !st.on_delayed)
             })
             .count()
     }
@@ -461,7 +477,8 @@ impl Hub {
     /// The MarketData check: `Down` while nothing is subscribed or the whole feed is out or catching up; `Degraded`
     /// while some instruments are blocked, which stops only their own entries.
     pub fn health(&self) -> Status {
-        if self.instruments.is_empty() {
+        let counted = self.counted().count();
+        if counted == 0 {
             return Status::Down("no instruments subscribed".into());
         }
         match self.outage {
@@ -471,9 +488,8 @@ impl Hub {
             Some(o) => {
                 let gaps = self.outage_gaps(o);
                 let waiting = self
-                    .instruments
-                    .values()
-                    .filter(|st| !st.stale && !st.bar_since_outage)
+                    .counted()
+                    .filter(|(_, st)| !st.stale && !st.bar_since_outage)
                     .count();
                 return Status::Down(format!(
                     "prices are back; waiting for {waiting} instruments' first bar and {gaps} gaps to be backfilled"
@@ -482,25 +498,22 @@ impl Hub {
             None => {}
         }
         let blocked: Vec<&str> = self
-            .instruments
-            .iter()
+            .counted()
             .filter(|(_, st)| st.blocked())
             .map(|(s, _)| s.as_str())
             .collect();
-        let on_delayed = self.instruments.values().filter(|st| st.on_delayed).count();
+        let on_delayed = self.counted().filter(|(_, st)| st.on_delayed).count();
         let mut parts = Vec::new();
         if on_delayed > 0 {
             parts.push(format!(
-                "{on_delayed} of {} instruments on DELAYED prices, about 15 minutes old: for Virtual only \
-                 ([virtual] delayed_prices)",
-                self.instruments.len()
+                "{on_delayed} of {counted} instruments on DELAYED prices, about 15 minutes old: for Virtual only \
+                 ([virtual] delayed_prices)"
             ));
         }
         if !blocked.is_empty() {
             parts.push(format!(
-                "{} of {} instruments stale or waiting for a backfill: {}",
+                "{} of {counted} instruments stale or waiting for a backfill: {}",
                 blocked.len(),
-                self.instruments.len(),
                 blocked.join(", ")
             ));
         }
@@ -915,6 +928,44 @@ mod tests {
         h.on_event(quote("USD.CAD", PriceLabel::Live), T0 + 120_000);
         h.on_event(bar("AAPL", 1, 60, PriceLabel::Live), T0 + 120_000);
         assert_eq!(health(&h.on_clock(T0 + 120_500, true)), Status::Healthy);
+    }
+
+    #[test]
+    fn one_followed_aside_never_holds_the_feed_and_says_itself_when_it_is_stale() {
+        let mut h = hub(&["AAPL", "SPY"]);
+        h.set_aside(BTreeSet::from([sym("SPY")]));
+        h.on_event(quote("AAPL", PriceLabel::Live), T0 + 9_000);
+        // No price of SPY's ever comes, for want of a subscription: the engine hears it, the feed is well.
+        let out = h.on_clock(T0 + 10_000, true);
+        assert!(out.contains(&Out::Event(HubEvent::Stale(sym("SPY")))));
+        assert_eq!(health(&out), Status::Healthy);
+        // Its prices alone aren't a feed: AAPL's outage is one all the same.
+        h.on_event(quote("SPY", PriceLabel::Live), T0 + 20_000);
+        assert!(matches!(
+            health(&h.on_clock(T0 + 20_000, true)),
+            Status::Down(m) if m.contains("every instrument is stale")
+        ));
+        // AAPL is back with its bar; SPY is stale, on delayed prices nobody allowed, and with a gap that is never
+        // filled.
+        h.on_event(quote("SPY", PriceLabel::Delayed), T0 + 21_000);
+        h.on_event(gap("SPY", 0, 2), T0 + 21_000);
+        h.on_event(quote("AAPL", PriceLabel::Live), T0 + 119_000);
+        h.on_event(bar("AAPL", 1, 60, PriceLabel::Live), T0 + 120_000);
+        assert_eq!(health(&h.on_clock(T0 + 120_500, true)), Status::Healthy);
+        // Once it is a stock you trade it counts like any other.
+        h.set_aside(BTreeSet::new());
+        assert!(matches!(
+            health(&h.on_clock(T0 + 121_000, true)),
+            Status::Degraded(m) if m.contains("1 of 2 instruments stale or waiting for a backfill: SPY")
+        ));
+        // Nothing but one aside is no feed at all.
+        let mut h = hub(&["SPY"]);
+        h.set_aside(BTreeSet::from([sym("SPY")]));
+        h.on_event(quote("SPY", PriceLabel::Live), T0);
+        assert_eq!(
+            health(&h.on_clock(T0 + 500, true)),
+            Status::Down("no instruments subscribed".into())
+        );
     }
 
     #[test]

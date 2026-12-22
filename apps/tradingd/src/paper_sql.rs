@@ -126,13 +126,17 @@ impl<E: DayEnv> Reads for SqlPaperStore<E> {
     ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send {
         Reads::actions(&self.reads, from)
     }
+    fn market_funds(&self) -> impl Future<Output = Result<Vec<(Symbol, u128)>, String>> + Send {
+        Reads::market_funds(&self.reads)
+    }
     fn history(
         &self,
         symbol: &Symbol,
         instrument: u128,
         before: NaiveDate,
+        sessions: u32,
     ) -> impl Future<Output = Result<History, String>> + Send {
-        Reads::history(&self.reads, symbol, instrument, before)
+        Reads::history(&self.reads, symbol, instrument, before, sessions)
     }
     fn keep_daily_bars(
         &self,

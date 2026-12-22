@@ -137,6 +137,7 @@ impl World {
             close: at(390),
             hold_or_exit: at(380),
             entry_cutoff: at(375),
+            last_session: None,
             break_before_next_session: false,
             entries_open: self.entries_open,
             sending_open: self.sending_open,
@@ -145,6 +146,7 @@ impl World {
             bot_status: risk::BotStatus::Running,
             health,
             universe: self.universe.clone(),
+            watched: self.universe.clone(),
             earnings_before_next_open: BTreeMap::new(),
             start_of_day_equity_cad: Decimal::from(100_000),
             day_trading_pnl_cad: Decimal::ZERO,
@@ -846,9 +848,18 @@ async fn an_entry_too_small_to_size_is_dropped_before_the_risk_check() {
     );
     w.minute("AAPL", "100").await;
     let notes = w.notes();
-    assert!(
-        matches!(notes[..], [Note::Rejected { .. }]),
-        "one refusal: {notes:?}"
+    assert_eq!(
+        notes,
+        [Note::Rejected {
+            symbol: sym("AAPL"),
+            strategy: "ORB",
+            rule: "S02_SIZE_BELOW_ONE_SHARE",
+            why: "limited by max order value".into(),
+            limit: d("100.06"),
+            stop: d("99"),
+            target: Some(d("102")),
+            at: at(1),
+        }]
     );
     assert!(w.sent().is_empty());
     assert!(
@@ -856,4 +867,72 @@ async fn an_entry_too_small_to_size_is_dropped_before_the_risk_check() {
         "sizing's refusal is no risk decision: {:?}",
         w.desk.booked()
     );
+}
+
+#[tokio::test]
+async fn the_cost_check_counts_on_the_price_plan_in_settings() {
+    // 14 shares at 10.02, all that an order of 200 CAD buys, for 8.12 USD at the target. In and out costs 1.06 USD
+    // on Tiered, with the spread, and 2.28 USD on Fixed: over a fifth of the profit.
+    for plan in [PricePlan::Tiered, PricePlan::Fixed] {
+        let mut w = World::new(&["AAPL"]).await;
+        let mut limits = w.desk.limits().clone();
+        limits.max_order_value_cad = d("200");
+        w.desk.set_limits(limits);
+        w.desk.set_model(sim::model::Model {
+            plan,
+            ..Default::default()
+        });
+        w.desk.assign(
+            &sym("AAPL"),
+            Script::new(vec![(0, enter("9.70", Some("10.60")))]),
+            None,
+        );
+        w.minute("AAPL", "10").await;
+        w.quote("AAPL", d("9.99"), d("10.01"), d("500"), 1).await;
+        let notes = w.notes();
+        match plan {
+            PricePlan::Tiered => {
+                assert_eq!(w.qty("AAPL"), d("14"), "{notes:?}");
+                // 0.35, then 14 shares at 0.0032 for the exchange and the clearing, and a hundredth of a cent more.
+                let fees = w.desk.ledger().trades()[0].fees_usd;
+                assert!(fees >= d("0.3948") && fees < d("0.3960"), "{fees}");
+            }
+            PricePlan::Fixed => {
+                assert_eq!(w.qty("AAPL"), Decimal::ZERO);
+                let [Note::Rejected { rule, why, .. }] = &notes[..] else {
+                    panic!("one refusal: {notes:?}");
+                };
+                assert_eq!(*rule, "S03_COSTS_TOO_HIGH");
+                assert_eq!(
+                    why,
+                    "getting in and out of 14 costs USD 2.28, over 20% of the planned profit of USD 8.12"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_position_is_worth_its_last_regular_price_after_the_close() {
+    let mut w = entered(&["AAPL"]).await;
+    let qty = w.qty("AAPL");
+    w.now = at(388);
+    w.minute("AAPL", "101").await;
+    assert_eq!(w.desk.ledger().market_value_usd(), qty * d("101"));
+    // At the close the last bar's price counts, not the quote after it.
+    w.minute_quoted("AAPL", "101.50", d("90"), d("100")).await;
+    assert_eq!(w.now, at(390));
+    assert_eq!(w.desk.ledger().market_value_usd(), qty * d("101"));
+    w.desk.close(at(390)).await;
+    let value = qty * d("101.50");
+    assert_eq!(w.desk.ledger().market_value_usd(), value, "at the close");
+    w.quote("AAPL", d("80"), d("100"), d("500"), 60).await;
+    assert_eq!(w.desk.ledger().market_value_usd(), value, "after the close");
+    // The next day's quotes before the open change nothing either, and from the open on they count.
+    w.now = at(-1);
+    w.quote("AAPL", d("89"), d("91"), d("500"), 0).await;
+    assert_eq!(w.desk.ledger().market_value_usd(), value, "before the open");
+    w.now = at(2);
+    w.quote("AAPL", d("99"), d("101"), d("500"), 0).await;
+    assert_eq!(w.desk.ledger().market_value_usd(), qty * d("100"));
 }

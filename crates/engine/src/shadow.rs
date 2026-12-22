@@ -600,7 +600,7 @@ mod tests {
                     avg_price: d("100.00"),
                 }),
                 ended_ms: 1_300,
-                version: "sim-1".into(),
+                version: "sim-2".into(),
             }]
         );
         // Handed back once; the children are still followed.
@@ -633,7 +633,7 @@ mod tests {
             .iter()
             .map(|r| (r.intent, r.version.as_str()))
             .collect();
-        assert_eq!(by, vec![(id(10), "sim-1"), (id(20), "sim-0000abcd")]);
+        assert_eq!(by, vec![(id(10), "sim-2"), (id(20), "sim-0000abcd")]);
     }
 
     #[test]

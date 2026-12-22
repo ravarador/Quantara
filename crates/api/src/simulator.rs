@@ -1,9 +1,10 @@
 //! The simulator's settings on the API (Doc 9, 9.10): the fill model's four settings and the regulatory fee rates
-//! that Virtual's fills, and Paper's and Live's shadow predictions, are made with.
+//! that Virtual's fills, and Paper's and Live's shadow predictions, are made with, and the IBKR price plan that
+//! Virtual's commissions and every environment's cost check count on.
 //!
 //! * **Reading** needs a session. **Changing** takes the PIN: a change starts a new simulator version, and the
 //!   promotion check counts only the Virtual sessions on the newest version (Doc 9, 9.11).
-//! * Until you save any, the simulator runs on its built-in defaults, version `sim-1`.
+//! * Until you save any, the simulator runs on its built-in defaults, version `sim-2`.
 //! * A change is a new version of Virtual's settings with its audit row ([`store::simulator::CHANGED`]); saving
 //!   the values already in force writes nothing. The trading day reads them every few seconds and uses them at
 //!   once if Virtual hasn't sent an order yet in this run of the service, otherwise from the next open, so one
@@ -16,9 +17,10 @@ use crate::backend::Backend;
 use crate::problem::ApiError;
 use crate::routes::{Authed, Body, require_pin};
 use crate::server::Api;
-use crate::types::{SimulatorRequest, SimulatorView};
+use crate::types::{PricePlan, SimulatorRequest, SimulatorView};
 use axum::Json;
 use axum::extract::State;
+use sim::costs::Plan;
 use sim::model::{DEFAULT_VERSION, Model};
 use store::simulator::{CHANGED, PATH, SCOPE, parse, to_json};
 
@@ -42,6 +44,10 @@ pub fn view(m: &Model) -> SimulatorView {
         taf_per_share: r.taf_per_share.normalize(),
         taf_max: r.taf_max.map(|t| t.normalize()),
         cat_per_share: r.cat_per_share.normalize(),
+        plan: match m.plan {
+            Plan::Fixed => PricePlan::Fixed,
+            Plan::Tiered => PricePlan::Tiered,
+        },
     }
 }
 
@@ -68,6 +74,10 @@ pub async fn put<B: Backend>(
     new.reg.taf_per_share = req.taf_per_share;
     new.reg.taf_max = req.taf_max;
     new.reg.cat_per_share = req.cat_per_share;
+    new.plan = match req.plan {
+        PricePlan::Fixed => Plan::Fixed,
+        PricePlan::Tiered => Plan::Tiered,
+    };
     let problems = new.problems();
     if let Some((name, why)) = problems.first() {
         return Err(ApiError::fields(

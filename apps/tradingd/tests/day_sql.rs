@@ -104,6 +104,7 @@ fn call(id: u128, bot: u128, cost: &str, at: DateTime<Utc>) -> store::ai::CallRo
         env: "VIRTUAL".into(),
         purpose: "MORNING".into(),
         trigger_note: None,
+        snapshot: None,
         model_requested: "claude-opus-5-5".into(),
         model_returned: Some("claude-opus-5-5".into()),
         effort: "medium".into(),
@@ -197,7 +198,7 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
     store::simulator::save(&mut admin, "ravni", &sim::model::Model::default())
         .await
         .unwrap();
-    assert_eq!(s.sim_model().await.unwrap().version(), "sim-1");
+    assert_eq!(s.sim_model().await.unwrap().version(), "sim-2");
 
     // The account as add-virtual makes it: CAD 25,000, its bot CREATED, the defaults in effect.
     let limits = risk::Limits::virtual_defaults(Decimal::from(25_000));
@@ -344,7 +345,12 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
     .await
     .unwrap();
     let h = s
-        .history(&Symbol::new("AAPL").unwrap(), AAPL, day())
+        .history(
+            &Symbol::new("AAPL").unwrap(),
+            AAPL,
+            day(),
+            day::DAILY_SESSIONS,
+        )
         .await
         .unwrap();
     assert_eq!(h.daily.len(), day::DAILY_SESSIONS as usize);
@@ -381,7 +387,12 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
     assert_eq!(s.keep_minute_bars(AAPL, &whole).await.unwrap(), 384);
     assert_eq!(s.keep_minute_bars(AAPL, &whole).await.unwrap(), 0);
     let h = s
-        .history(&Symbol::new("AAPL").unwrap(), AAPL, day())
+        .history(
+            &Symbol::new("AAPL").unwrap(),
+            AAPL,
+            day(),
+            day::DAILY_SESSIONS,
+        )
         .await
         .unwrap();
     assert_eq!(h.volumes.len(), 1);
@@ -404,10 +415,53 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
     );
     // A day before the bars: none of them.
     let early = s
-        .history(&Symbol::new("AAPL").unwrap(), AAPL, dates[0])
+        .history(
+            &Symbol::new("AAPL").unwrap(),
+            AAPL,
+            dates[0],
+            day::DAILY_SESSIONS,
+        )
         .await
         .unwrap();
     assert!(early.daily.is_empty() && early.volumes.is_empty());
+
+    // The market's funds go in as instruments the first time they are asked for, and are the same ones after that.
+    // Their history is as long as the 200-day average wants it.
+    let funds = s.market_funds().await.unwrap();
+    assert_eq!(s.market_funds().await.unwrap(), funds);
+    let names: Vec<&str> = funds.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(names, ["SPY", "QQQ"]);
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT i.Symbol + ' ' + i.PrimaryExchange + ' ' + i.Currency + ' ' + a.Actor + ' '
+                 + JSON_VALUE(a.DetailsJson, '$.via')
+             FROM ref.Instrument i JOIN ops.AuditLog a ON a.EntityId = CAST(i.InstrumentId AS NVARCHAR(64))
+             WHERE a.Action = 'INSTRUMENT_ADDED' ORDER BY i.PrimaryExchange"
+        )
+        .await,
+        ["SPY ARCA USD SYSTEM market", "QQQ NASDAQ USD SYSTEM market"]
+    );
+    let (spy, id) = &funds[0];
+    let dates = sessions_before(225);
+    let daily: Vec<DailyBar> = dates
+        .iter()
+        .map(|date| DailyBar {
+            date: *date,
+            open: d("600"),
+            high: d("603"),
+            low: d("598"),
+            close: d("601"),
+            volume: Decimal::from(50_000_000),
+        })
+        .collect();
+    s.keep_daily_bars(*id, &daily).await.unwrap();
+    let h = s
+        .history(spy, *id, day(), day::FUND_SESSIONS)
+        .await
+        .unwrap();
+    let got: Vec<NaiveDate> = h.daily.iter().map(|(date, _)| *date).collect();
+    assert_eq!(got, dates[5..]);
 
     // 5. A call's row saved again, as after a lost answer, is still one row.
     let row = call(0x13, bot, "0.10", now);
@@ -534,7 +588,8 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         id: 0x7001,
         symbol: "AAPL".into(),
         strategy: Some("ORB".into()),
-        regime: None,
+        regime: Some("TREND_UP".into()),
+        features: Some("{\"stock\":{\"last\":\"149.88\"}}".into()),
         opened_at: t(14, 44),
         max_qty: d("119"),
         avg_entry: d("149.88159663865546218487394958"),
@@ -771,7 +826,7 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
             )],
             positions: Some(Vec::new()),
             state: Some(r#"{"v":1,"held":"nothing"}"#.into()),
-            // The exit is of simulator settings you saved; the other fills give none, so they are sim-1's.
+            // The exit is of simulator settings you saved; the other fills give none, so they are of the defaults.
             sim_model: Some("sim-0a1b2c3d".into()),
             ..Step::default()
         },
@@ -917,8 +972,8 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         )
         .await,
         [
-            "SIMULATED sim-1",
-            "SIMULATED sim-1",
+            "SIMULATED sim-2",
+            "SIMULATED sim-2",
             "SIMULATED sim-0a1b2c3d"
         ]
     );
@@ -966,6 +1021,15 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         )
         .await,
         ["STOP -111.0360 -154.8952 37 148.968403"]
+    );
+    // What held at its entry is as the first save had it.
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(RegimeAtEntry, ' ', JSON_VALUE(FeaturesAtEntryJson, '$.stock.last')) FROM trd.Trade"
+        )
+        .await,
+        ["TREND_UP 149.88"]
     );
     assert_eq!(
         text(

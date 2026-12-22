@@ -1,11 +1,25 @@
 //! `ai.[Call]` (Doc 3; Doc 6, 6.9): one row per call to the AI, written when the call ends, skipped calls
-//! included, and this month's spend read back for the spend counter when the service starts. The table is
-//! append-only: the service may insert, never update or delete. And `ai.BudgetPolicy`, the cap in force.
+//! included, with the market as its message told it (`ai.RegimeSnapshot`), and this month's spend read back for the
+//! spend counter when the service starts. Both tables are append-only: the service may insert, never update or
+//! delete. And `ai.BudgetPolicy`, the cap in force.
 
 use crate::{Client, StoreError};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
 use tiberius::{Row, Uuid};
+
+/// The market as a call's message told it: an `ai.RegimeSnapshot` row under the call's own id (Doc 6, 6.3). The
+/// database works out whether its label is a change from the last one kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRow {
+    pub at: DateTime<Utc>,
+    /// `TREND_UP`, `TREND_DOWN`, `RANGE`, `HIGH_VOL`, `RISK_OFF` or `UNKNOWN`.
+    pub regime: String,
+    pub features_json: String,
+    /// The version of the rules that set the label.
+    pub classifier: String,
+}
 
 /// One `ai.[Call]` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +31,8 @@ pub struct CallRow {
     /// `MORNING`, `HOURLY`, `EVENT`, `HOLD_EXIT` or `DAILY_REVIEW`.
     pub purpose: String,
     pub trigger_note: Option<String>,
+    /// None for a call that isn't about the market, such as the daily review.
+    pub snapshot: Option<SnapshotRow>,
     pub model_requested: String,
     pub model_returned: Option<String>,
     pub effort: String,
@@ -44,7 +60,7 @@ fn clip(s: &Option<String>, max: usize) -> Option<String> {
     s.as_ref().map(|s| s.chars().take(max).collect())
 }
 
-/// Saves one call. Saving the same id again, after an answer that was lost, changes nothing.
+/// Saves one call with its snapshot. Saving the same id again, after an answer that was lost, changes nothing.
 pub async fn save_call(c: &mut Client, r: &CallRow) -> Result<(), StoreError> {
     let id = Uuid::from_u128(r.call_id);
     let bot = Uuid::from_u128(r.bot_id);
@@ -57,13 +73,26 @@ pub async fn save_call(c: &mut Client, r: &CallRow) -> Result<(), StoreError> {
     let returned = clip(&r.model_returned, 64);
     let stop = clip(&r.stop_reason, 24);
     let request_id = clip(&r.provider_request_id, 64);
+    let seen = r.snapshot.as_ref();
+    let seen_at = seen.map(|s| s.at.naive_utc());
+    let seen_hash = seen.map(|s| Sha256::digest(s.features_json.as_bytes()).to_vec());
     c.execute(
-        "IF NOT EXISTS (SELECT 1 FROM ai.[Call] WHERE AiCallId = @P1)
-             INSERT ai.[Call] (AiCallId, BotId, Env, Purpose, TriggerNote, ModelRequested, ModelReturned, Effort,
-                 RequestHash, InputTokens, OutputTokens, CacheReadTokens, CacheWriteTokens, CostUsd, HttpStatus,
-                 StopReason, ProviderRequestId, Outcome, RequestJson, ResponseJson, StartedUtc, FinishedUtc)
-             VALUES (@P1, @P2, @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10, @P11, @P12, @P13, @P14, @P15, @P16, @P17,
-                 @P18, @P19, @P20, @P21, @P22);",
+        "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
+         IF NOT EXISTS (SELECT 1 FROM ai.[Call] WHERE AiCallId = @P1)
+         BEGIN
+             IF @P24 IS NOT NULL
+                 INSERT ai.RegimeSnapshot (SnapshotId, SnapshotUtc, Regime, FeaturesJson, FeaturesHash,
+                     IsMaterialChange, ClassifierVersion)
+                 SELECT @P1, @P23, @P24, @P25, @P26, CASE WHEN @P24 = (SELECT TOP (1) Regime
+                     FROM ai.RegimeSnapshot ORDER BY Seq DESC) THEN 0 ELSE 1 END, @P27;
+             INSERT ai.[Call] (AiCallId, BotId, Env, Purpose, TriggerNote, SnapshotId, ModelRequested, ModelReturned,
+                 Effort, RequestHash, InputTokens, OutputTokens, CacheReadTokens, CacheWriteTokens, CostUsd,
+                 HttpStatus, StopReason, ProviderRequestId, Outcome, RequestJson, ResponseJson, StartedUtc,
+                 FinishedUtc)
+             VALUES (@P1, @P2, @P3, @P4, @P5, CASE WHEN @P24 IS NULL THEN NULL ELSE @P1 END, @P6, @P7, @P8, @P9,
+                 @P10, @P11, @P12, @P13, @P14, @P15, @P16, @P17, @P18, @P19, @P20, @P21, @P22);
+         END;
+         COMMIT TRANSACTION;",
         &[
             &id,
             &bot,
@@ -87,6 +116,11 @@ pub async fn save_call(c: &mut Client, r: &CallRow) -> Result<(), StoreError> {
             &r.response_json.as_deref(),
             &started,
             &finished,
+            &seen_at,
+            &seen.map(|s| s.regime.as_str()),
+            &seen.map(|s| s.features_json.as_str()),
+            &seen_hash.as_deref(),
+            &seen.map(|s| s.classifier.as_str()),
         ],
     )
     .await?;
@@ -113,10 +147,12 @@ pub async fn calls_between(
 ) -> Result<Vec<CallRow>, StoreError> {
     let rows = c
         .query(
-            "SELECT AiCallId, BotId, Env, Purpose, TriggerNote, ModelRequested, ModelReturned, Effort, RequestHash,
-                    InputTokens, OutputTokens, CacheReadTokens, CacheWriteTokens, CostUsd, HttpStatus, StopReason,
-                    ProviderRequestId, Outcome, RequestJson, ResponseJson, StartedUtc, FinishedUtc
-             FROM ai.[Call] WHERE StartedUtc >= @P1 AND StartedUtc < @P2 ORDER BY Seq;",
+            "SELECT c.AiCallId, c.BotId, c.Env, c.Purpose, c.TriggerNote, c.ModelRequested, c.ModelReturned, c.Effort,
+                    c.RequestHash, c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheWriteTokens, c.CostUsd,
+                    c.HttpStatus, c.StopReason, c.ProviderRequestId, c.Outcome, c.RequestJson, c.ResponseJson,
+                    c.StartedUtc, c.FinishedUtc, s.SnapshotUtc, s.Regime, s.FeaturesJson, s.ClassifierVersion
+             FROM ai.[Call] c LEFT JOIN ai.RegimeSnapshot s ON s.SnapshotId = c.SnapshotId
+             WHERE c.StartedUtc >= @P1 AND c.StartedUtc < @P2 ORDER BY c.Seq;",
             &[&from.naive_utc(), &to.naive_utc()],
         )
         .await?
@@ -139,6 +175,14 @@ pub async fn calls_between(
                 env: text(r, 2).ok_or(StoreError::Shape("Env"))?,
                 purpose: text(r, 3).ok_or(StoreError::Shape("Purpose"))?,
                 trigger_note: text(r, 4),
+                snapshot: r.get::<NaiveDateTime, _>(22).map(utc).and_then(|at| {
+                    Some(SnapshotRow {
+                        at,
+                        regime: text(r, 23)?,
+                        features_json: text(r, 24)?,
+                        classifier: text(r, 25)?,
+                    })
+                }),
                 model_requested: text(r, 5).ok_or(StoreError::Shape("ModelRequested"))?,
                 model_returned: text(r, 6),
                 effort: text(r, 7).ok_or(StoreError::Shape("Effort"))?,

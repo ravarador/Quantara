@@ -52,6 +52,8 @@ pub enum Input {
         daily: Vec<domain::Bar>,
         volumes: Vec<Vec<Decimal>>,
     },
+    /// The approvals and the history of each of their stocks have been read since the start.
+    HistoryRead,
     /// Today's USD.CAD: the mid, and the ask a conversion pays.
     Fx {
         mid: Decimal,
@@ -207,6 +209,7 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                     Input::History { symbol, daily, volumes } => {
                         engine.seed_history(&symbol, daily, volumes)
                     }
+                    Input::HistoryRead => engine.history_read(),
                     Input::Fx { mid, ask } => engine.set_fx(mid, ask),
                     Input::Limits(l) => engine.set_limits(l, now),
                     Input::CashPlan(usd) => engine.set_cash_plan(usd),

@@ -7,7 +7,7 @@ import { BASE, needsSession, problem } from './fixtures'
 
 export function defaultSimulator(): SimulatorView {
   return {
-    version: 'sim-1',
+    version: 'sim-2',
     isDefault: true,
     arrivalMs: 300,
     stopMs: 250,
@@ -17,6 +17,7 @@ export function defaultSimulator(): SimulatorView {
     tafPerShare: '0',
     tafMax: null,
     catPerShare: '0.000003',
+    plan: 'TIERED',
   }
 }
 
@@ -64,6 +65,7 @@ export const simulatorHandlers: HttpHandler[] = [
       tafPerShare: n(body.tafPerShare),
       tafMax: body.tafMax === null ? null : n(body.tafMax),
       catPerShare: n(body.catPerShare),
+      plan: body.plan === 'FIXED' ? 'FIXED' : 'TIERED',
     }
     if (same(next, defaultSimulator())) simulator.view = defaultSimulator()
     else if (!same(next, simulator.view)) simulator.view = { ...next, version: 'sim-0a1b2c3d' }

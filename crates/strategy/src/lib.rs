@@ -73,6 +73,14 @@ fn info<S: Strategy>(source: &str) -> Info {
     }
 }
 
+/// The reason each strategy gives with an entry, and its code: what a saved trade's `EntryReason` says of it.
+pub const ENTRY_REASONS: [(&str, &str); 4] = [
+    ("ORB_BREAKOUT", Orb::CODE),
+    ("VWAP_RECLAIM", VwapReclaim::CODE),
+    ("TREND_PULLBACK", TrendPullback::CODE),
+    ("BREAKOUT", BreakoutSwing::CODE),
+];
+
 /// Every strategy, in the order the dashboard lists them.
 pub fn catalogue() -> Vec<Info> {
     vec![
