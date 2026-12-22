@@ -1886,7 +1886,7 @@ CASES = {
         case('E15 a trigger that clears by itself may be resolved', [(EENG, '        if t.clears_by_itself() {\n            return Err(format!("{} clears by itself", t.code()));', '        if false {\n            return Err(format!("{} clears by itself", t.code()));')], ENGINE_TEST),
         case("E16 a trigger that isn't raised may be resolved", [(EENG, '        if !self.bot.triggers().contains(&t) {\n            return Err(format!("{} is not raised", t.code()));', '        if false {\n            return Err(format!("{} is not raised", t.code()));')], ENGINE_TEST),
         case('E17 the spend cap alerts at every skip', [(EENG, '                    first: true,\n                    cap_usd,', '                    first: _,\n                    cap_usd,')], ENGINE_TEST),
-        case('E18 the hourly call every hour', [(EENG, '        if moved.is_empty() && self.approved_since_last_call.is_empty() {', '        if moved.is_empty() && self.approved_since_last_call.is_empty() && false {')], ENGINE_TEST),
+        case('E18 the hourly call every hour', [(EENG, '        if !why.is_empty() {\n            self.reevaluate(AiPurpose::Hourly', '        if true {\n            self.reevaluate(AiPurpose::Hourly')], ENGINE_TEST),
         case("E19 the retry doesn't say what was wrong", [(EENG, '                    fix.take(),\n                    attempt,\n                    trigger.clone(),', '                    None,\n                    attempt,\n                    trigger.clone(),')], ENGINE_TEST),
         case('E20 no retry for a bad answer', [(EENG, '                Err(r) => {\n                    self.outcome(attempt, r.outcome());\n                    fix = Some(correction(&r));\n                }\n            }\n        }\n        None\n    }\n\n    fn apply_assignments', '                Err(r) => {\n                    self.outcome(attempt, r.outcome());\n                    fix = None;\n                    let _ = correction(&r);\n                }\n            }\n        }\n        None\n    }\n\n    fn apply_assignments')], ENGINE_TEST),
         case('E21 a failed hold-or-exit call exits everything', [(EENG, '                        ranks.insert(s.clone(), i as u32 + 1);', '                        let _ = i;\n                        exits.push((s.clone(), ExitReason::Risk, "NO_VALID_ANSWER".into(), Actor::System));')], ENGINE_TEST),
@@ -2798,6 +2798,8 @@ CASES = {
         case("LH47 an earlier trade filed under the latest version", [(CM_STRATEGIES, "\"SELECT StrategyId FROM ref.Strategy WHERE Code = @P1 AND Version = @P2;\"", "\"SELECT TOP (1) StrategyId FROM ref.Strategy WHERE Code = @P1 AND @P2 > 0 ORDER BY Version DESC;\"")], CM_BALANCES_SQL_TEST),
         case("LH48 a backtest of it offered", [(ABT, "    !i.envelope.is_empty() && !i.needs_backdrop\n", "    !i.envelope.is_empty()\n")], ABT_TEST),
         case("LH49 a new Virtual account may not hold that long", [(RL, "            max_holding_days: 60,\n", "            max_holding_days: 5,\n")], RISK_TEST),
+        case("LH50 strengths that come in after the morning call never told", [(EENG, "                .retain(|s| strengths.contains_key(s));\n", "                .retain(|_| false);\n")], LH_TEST),
+        case("LH51 asked about the same strengths again and again", [(EENG, "            self.ranked_since_last_call.clear();\n", "")], LH_TEST),
     ],
     "wide-search": [
         # The morning's search for the most traded stocks, their strength, and the strong ones in a pullback.
@@ -2840,6 +2842,7 @@ CASES = {
         case("WS37 told of each try that failed", [(TDD, "        !worked && self.next.is_none()\n", "        !worked\n")], WS_DAY_TEST),
         case("WS38 no search the next day", [(TDD, "        if self.day != Some(day) {\n            *self = WideSearch {", "        if self.day.is_none() {\n            *self = WideSearch {")], WS_DAY_TEST),
         case("WS39 the market's trend read the wrong way round", [(TDD, "    engine::regime::long_run_up(&daily, Some(last_session))\n", "    engine::regime::long_run_up(&daily, Some(last_session)).map(|up| !up)\n")], WS_DAY_TEST),
+        case("WS40 the list waits for the search on a late start", [(TDD, "            if scanned != Some(day) && t >= p.scanner && t < p.hold_or_exit {\n", "            if scanned != Some(day) && wide.tries > 0 && t >= p.scanner && t < p.hold_or_exit {\n")], WS_DAY_TEST),
     ],
     "sim-settings": [
         case("SM1 every set of values is the built-in one", [(SIM_MODEL, "        if self.params == built_in.params && self.reg == built_in.reg {", "        if self.params == built_in.params || self.reg == built_in.reg {")], SIM_UNIT_TEST),

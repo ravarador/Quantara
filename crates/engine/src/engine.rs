@@ -270,6 +270,9 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     approvals: Vec<Approval>,
     /// Stocks approved since the last morning, hourly or event call.
     approved_since_last_call: BTreeSet<Symbol>,
+    /// Approved stocks whose strength came in since then. After a late start the morning call goes out before the
+    /// wide search is done, and shows none.
+    ranked_since_last_call: BTreeSet<Symbol>,
     /// When the last event call started.
     last_event_call: Option<DateTime<Utc>>,
     /// Each stock's earnings dates as `ref.EarningsEvent` keeps them (Doc 8, 8.11).
@@ -769,6 +772,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             system,
             approvals: Vec::new(),
             approved_since_last_call: BTreeSet::new(),
+            ranked_since_last_call: BTreeSet::new(),
             last_event_call: None,
             earnings: BTreeMap::new(),
             actions: Vec::new(),
@@ -987,6 +991,11 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     /// Where `day`'s wide search ranked each stock's six-month gain, in percent, 100 the strongest
     /// ([`Desk::set_strengths`]).
     pub fn set_strengths(&mut self, day: NaiveDate, strengths: BTreeMap<Symbol, Decimal>) {
+        if day == self.trading_day() {
+            self.ranked_since_last_call = self.approved();
+            self.ranked_since_last_call
+                .retain(|s| strengths.contains_key(s));
+        }
         self.desk.set_strengths(day, strengths);
     }
 
@@ -2275,7 +2284,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     }
 
     /// The hourly check calls the AI only when it is needed (Doc 6): a position moved more than 1R since the last
-    /// call, or a stock was approved since then.
+    /// call, or something came in since then ([`Engine::news`]).
     async fn hourly(&mut self) {
         if self
             .today
@@ -2298,27 +2307,34 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             })
             .map(|(s, _)| s.as_str())
             .collect();
-        if moved.is_empty() && self.approved_since_last_call.is_empty() {
-            return;
-        }
         let mut why = Vec::new();
         if !moved.is_empty() {
             why.push(format!("moved more than 1R: {}", moved.join(", ")));
         }
-        if !self.approved_since_last_call.is_empty() {
-            why.push(format!(
-                "approved since the last call: {}",
-                sym_strings(&self.approved_since_last_call).join(", ")
-            ));
+        why.extend(self.news("since the last call"));
+        if !why.is_empty() {
+            self.reevaluate(AiPurpose::Hourly, why.join("; ")).await;
         }
-        self.reevaluate(AiPurpose::Hourly, why.join("; ")).await;
     }
 
-    /// An approval after the morning call asks the AI again at once (EVENT, Doc 5, 5.1), at most once in
-    /// [`EVENT_GAP_SECS`] and only until the hold-or-exit decision. An approval inside the gap waits for the next
-    /// event call or the hourly check, whichever comes first.
+    /// What came in that no morning, hourly or event call has shown yet: approvals, and approved stocks' strengths.
+    fn news(&self, since: &str) -> Vec<String> {
+        [
+            ("approved", &self.approved_since_last_call),
+            ("ranked by strength", &self.ranked_since_last_call),
+        ]
+        .into_iter()
+        .filter(|(_, stocks)| !stocks.is_empty())
+        .map(|(what, stocks)| format!("{what} {since}: {}", sym_strings(stocks).join(", ")))
+        .collect()
+    }
+
+    /// An approval after the morning call asks the AI again at once (EVENT, Doc 5, 5.1), and so do the strengths of
+    /// approved stocks that come in after it: at most once in [`EVENT_GAP_SECS`] and only until the hold-or-exit
+    /// decision. What comes inside the gap waits for the next event call or the hourly check, whichever comes first.
     async fn event_call(&mut self) {
-        if self.approved_since_last_call.is_empty() {
+        let news = self.news("after the morning call");
+        if news.is_empty() {
             return;
         }
         let Some(t) = self.today.as_ref() else {
@@ -2334,11 +2350,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             return;
         }
         self.last_event_call = Some(self.now);
-        let trigger = format!(
-            "approved after the morning call: {}",
-            sym_strings(&self.approved_since_last_call).join(", ")
-        );
-        self.reevaluate(AiPurpose::Event, trigger).await;
+        self.reevaluate(AiPurpose::Event, news.join("; ")).await;
     }
 
     /// The hourly and event calls: changes to the assignments, and exits, applied as they come.
@@ -2898,6 +2910,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     ) -> Option<(Decision, u128)> {
         if purpose != AiPurpose::HoldExit {
             self.approved_since_last_call.clear();
+            self.ranked_since_last_call.clear();
         }
         let market = self.market_for_prompt();
         let told = Told {

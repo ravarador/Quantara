@@ -197,13 +197,21 @@ impl World {
         }
     }
 
-    /// One session from `from` to `until` minutes after the open, every check healthy. The day's wide search ranks
-    /// each stock 93rd in a hundred.
+    /// One session from `from` to `until` minutes after the open, its wide search done before.
     async fn day(&mut self, day: usize, from: i64, until: i64) {
-        let date = sessions()[day];
+        self.search_done(day);
+        self.minutes(day, from, until).await;
+    }
+
+    /// The day's wide search ranks each stock 93rd in a hundred.
+    fn search_done(&mut self, day: usize) {
         let ranks = self.plan.keys().map(|s| (sym(s), d("93"))).collect();
-        self.engine.set_strengths(date, ranks);
-        let open = et(date, 9, 30);
+        self.engine.set_strengths(sessions()[day], ranks);
+    }
+
+    /// The minutes of a session, every check healthy.
+    async fn minutes(&mut self, day: usize, from: i64, until: i64) {
+        let open = et(sessions()[day], 9, 30);
         for minute in from..=until {
             let t = open + Duration::minutes(minute);
             let mono = (t - t0()).num_milliseconds() as Millis;
@@ -520,4 +528,40 @@ async fn an_account_that_may_not_hold_that_long_says_so_each_morning_and_buys_no
     );
     w.day(0, -90, 1).await;
     assert!(w.engine.alerts().is_empty(), "{:?}", w.engine.alerts());
+}
+
+/// The service starts at 9:10, so the morning call goes out before the wide search is done. The AI is asked again as
+/// soon as the strengths are in, once, and not at all on a day whose search was done in time.
+#[tokio::test]
+async fn after_a_late_start_the_ai_is_asked_again_once_the_strengths_are_in() {
+    let plan = [("AAPL", "NO_TRADE"), ("NVDA", "TREND_PULLBACK_V2")];
+    let mut w = World::new(settings(limits(), offered()), &plan);
+    let strengths = |c: &Call| -> Vec<String> {
+        (rows(&c.user, "stocks").iter())
+            .map(|r| r.split(',').nth(12).unwrap().to_string())
+            .collect()
+    };
+    w.minutes(0, -20, -14).await;
+    let morning = w.calls("MORNING");
+    assert_eq!(morning.len(), 1);
+    assert_eq!(strengths(&morning[0]), ["", ""]);
+    w.search_done(0);
+    assert_eq!(w.calls("EVENT").len(), 0);
+    w.minutes(0, -13, 120).await;
+    let again = w.calls("EVENT");
+    assert_eq!(again.len(), 1, "once");
+    assert_eq!(strengths(&again[0]), ["93.0", "93.0"]);
+    let made = w.engine.calls();
+    assert_eq!(
+        made[1].trigger,
+        "ranked by strength after the morning call: AAPL, NVDA"
+    );
+    assert_eq!(made[1].at, et(sessions()[0], 9, 17));
+    // The next morning's search is done at 8:06, before the call.
+    w.minutes(0, 121, 460).await;
+    w.minutes(1, -90, -84).await;
+    w.search_done(1);
+    w.minutes(1, -83, 120).await;
+    assert_eq!(w.calls("MORNING").len(), 2);
+    assert_eq!(w.calls("EVENT").len(), 1);
 }

@@ -2636,24 +2636,6 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
                     }
                 }
             }
-            if wide.due(t, day, &p, scanned == Some(day)) {
-                let current = feed.borrow().clone();
-                if let Some(f) = current {
-                    let found = search_market(store.as_ref(), f.as_ref(), &engine, &cal, day).await;
-                    let given_up = wide.tried(found.is_ok(), now());
-                    if let Err(why) = found
-                        && given_up
-                    {
-                        notify.event(
-                            "trading.virtual",
-                            &format!(
-                                "The morning's search for strong stocks didn't work, so Trend Pullback buys \
-                                 nothing new today: {why}. Everything else goes on as usual."
-                            ),
-                        );
-                    }
-                }
-            }
             if scanned != Some(day) && t >= p.scanner && t < p.hold_or_exit {
                 let current = feed.borrow().clone();
                 match current {
@@ -2693,6 +2675,25 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
                                  Standing approvals still trade.",
                             );
                         }
+                    }
+                }
+            }
+            // After the list: on a late start both are due at once, and your list doesn't wait for the search.
+            if wide.due(t, day, &p, scanned == Some(day)) {
+                let current = feed.borrow().clone();
+                if let Some(f) = current {
+                    let found = search_market(store.as_ref(), f.as_ref(), &engine, &cal, day).await;
+                    let given_up = wide.tried(found.is_ok(), now());
+                    if let Err(why) = found
+                        && given_up
+                    {
+                        notify.event(
+                            "trading.virtual",
+                            &format!(
+                                "The morning's search for strong stocks didn't work, so Trend Pullback buys \
+                                 nothing new today: {why}. Everything else goes on as usual."
+                            ),
+                        );
                     }
                 }
             }
