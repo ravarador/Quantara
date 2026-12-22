@@ -4,7 +4,7 @@
 use proptest::prelude::*;
 use rust_decimal::Decimal;
 use sim::bars::{Bar, BarBracket, BarFill, BarParams};
-use sim::costs::{Fixed, Segment, fixed_commission};
+use sim::costs::{Plan, Schedule, Segment};
 use sim::engine::{
     Basis, Input, Kind, Ms, Order, OrderId, Output, Params, Quote, Side, Sim, Tif, Why,
 };
@@ -591,8 +591,8 @@ proptest! {
     }
 
     #[test]
-    fn partial_fills_add_up_to_the_whole_orders_commission(execs in prop::collection::vec((1u32..2_000, 1i64..50_000), 1..12)) {
-        let f = Fixed::default();
+    fn partial_fills_add_up_to_the_whole_orders_commission(execs in prop::collection::vec((1u32..2_000, 1i64..50_000), 1..12), tiered in any::<bool>()) {
+        let f = Schedule::of(if tiered { Plan::Tiered } else { Plan::Fixed });
         let mut seg = Segment::default();
         let (mut qty, mut value) = (Decimal::ZERO, Decimal::ZERO);
         let mut paid = Decimal::ZERO;
@@ -604,6 +604,6 @@ proptest! {
             qty += q;
             value += q * price;
         }
-        prop_assert_eq!(paid, fixed_commission(&f, qty, value));
+        prop_assert_eq!(paid, f.order(qty, value));
     }
 }

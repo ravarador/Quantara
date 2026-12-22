@@ -29,6 +29,7 @@ fn entry() -> Why {
         strategy: Some("ORB".into()),
         ai_decision: Some(7),
         regime: Some("TREND_UP".into()),
+        features: None,
         reason: "opening range broke out".into(),
     })
 }

@@ -320,6 +320,11 @@ fn the_next_session_skips_weekends_and_holidays() {
     let cal = Calendar::nyse();
     let next = |s: &str| cal.next_session(d(s)).map(|s| s.date);
     assert_eq!(
+        next("2026-11-24"),
+        Ok(d("2026-11-25")),
+        "an open day's next session is never that day"
+    );
+    assert_eq!(
         next("2026-11-25"),
         Ok(d("2026-11-27")),
         "Thanksgiving skipped"
@@ -338,6 +343,34 @@ fn the_next_session_skips_weekends_and_holidays() {
     assert!(
         next("2028-12-29").is_err(),
         "the next session is past the file"
+    );
+}
+
+#[test]
+fn the_session_before_skips_weekends_and_holidays() {
+    let cal = Calendar::nyse();
+    let before = |s: &str| cal.previous_session(d(s)).map(|s| s.date);
+    assert_eq!(before("2026-12-01"), Ok(d("2026-11-30")));
+    assert_eq!(
+        before("2026-11-30"),
+        Ok(d("2026-11-27")),
+        "a weekend skipped, and Friday's early close counts"
+    );
+    assert_eq!(
+        before("2026-11-27"),
+        Ok(d("2026-11-25")),
+        "Thanksgiving skipped"
+    );
+    // A day without a session has one before it too.
+    assert_eq!(before("2026-12-25"), Ok(d("2026-12-24")));
+    assert_eq!(
+        before("2027-01-04"),
+        Ok(d("2026-12-31")),
+        "a weekend and New Year's Day"
+    );
+    assert!(
+        before("2026-01-02").is_err(),
+        "the session before is ahead of the file"
     );
 }
 

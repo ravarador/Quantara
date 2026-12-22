@@ -866,6 +866,11 @@ up: number,
 avgMovePct: string | null, };
 
 /**
+ * IBKR's two price plans for US stocks (Doc 9, 9.5).
+ */
+export type PricePlan = "FIXED" | "TIERED";
+
+/**
  * RFC 9457 problem details, with a stable machine code the UI switches on (Doc 4, 4.7).
  */
 export type Problem = { type: string, title: string, status: number, code: string, detail: string | null, 
@@ -1113,20 +1118,24 @@ available: boolean, };
 /**
  * `PUT /api/v1/simulator`.
  */
-export type SimulatorRequest = { arrivalMs: number, stopMs: number, impactTicks: number, queueFraction: string, secRate: string, tafPerShare: string, tafMax: string | null, catPerShare: string, pin?: string, };
+export type SimulatorRequest = { arrivalMs: number, stopMs: number, impactTicks: number, queueFraction: string, secRate: string, tafPerShare: string, tafMax: string | null, catPerShare: string, plan: PricePlan, pin?: string, };
 
 /**
  * `GET /api/v1/simulator`, and the answer of its `PUT`: the simulator's settings in force (Doc 9, 9.10).
  */
 export type SimulatorView = { 
 /**
- * `sim-1` for the built-in defaults, else `sim-` and eight hex digits.
+ * `sim-2` for the built-in defaults, `sim-1` for the same on the Fixed plan, else `sim-` and eight hex digits.
  */
 version: string, isDefault: boolean, arrivalMs: number, stopMs: number, impactTicks: number, queueFraction: string, secRate: string, tafPerShare: string, 
 /**
  * `null`: no cap a trade.
  */
-tafMax: string | null, catPerShare: string, };
+tafMax: string | null, catPerShare: string, 
+/**
+ * What Virtual's commissions and every environment's cost check count on.
+ */
+plan: PricePlan, };
 
 /**
  * A set of measurements in short: how many, the middle one, the smallest and the largest.

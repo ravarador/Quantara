@@ -187,6 +187,8 @@ struct Rows {
     cash_plan: Decimal,
     /// When the day started on the account before (Live counts its sessions from them).
     day_starts: Vec<DateTime<Utc>>,
+    /// AAPL's approval was for an earlier day.
+    approval_ended: bool,
 }
 
 struct Memory {
@@ -433,12 +435,13 @@ impl<E: domain::BrokerEnv> Journal<E> for MemJournal {
     }
 }
 
-/// Sixty sessions of an orderly uptrend before the day.
-fn trend() -> Vec<(NaiveDate, Bar)> {
+/// `sessions` sessions of an orderly uptrend before the day.
+fn trend(sessions: u32) -> Vec<(NaiveDate, Bar)> {
+    let sessions = i64::from(sessions);
     let cal = calendar::Calendar::nyse();
     let mut days = Vec::new();
     let mut day = date();
-    while days.len() < 60 {
+    while (days.len() as i64) < sessions {
         day = day::previous_session(&cal, day).unwrap();
         days.push(day);
     }
@@ -446,7 +449,7 @@ fn trend() -> Vec<(NaiveDate, Bar)> {
     days.into_iter()
         .enumerate()
         .map(|(i, date)| {
-            let close = d("150") * (Decimal::ONE - Decimal::new(60 - i as i64, 3));
+            let close = d("150") * (Decimal::ONE - Decimal::new(sessions - i as i64, 3));
             let start = cal.day(date).unwrap().session().unwrap().open;
             (
                 date,
@@ -472,11 +475,23 @@ fn limits() -> Limits {
 
 impl Reads for Memory {
     async fn universe(&self, _bot: u128, _day: NaiveDate) -> Result<Vec<Watched>, String> {
-        drop(self.up("universe")?);
+        if self.up("universe")?.approval_ended {
+            return Ok(Vec::new());
+        }
         Ok(vec![Watched {
             approval: Approval::standing(aapl()),
             instrument_id: 1,
         }])
+    }
+    /// The positions of the last step that saved them.
+    async fn held(&self, _account: u128, _bot: u128) -> Result<BTreeMap<Symbol, u128>, String> {
+        let rows = self.up("held")?;
+        let last = rows.book.iter().rev().find_map(|s| s.positions.as_ref());
+        Ok(last
+            .into_iter()
+            .flatten()
+            .map(|p| (Symbol::new(&p.symbol).unwrap(), 1))
+            .collect())
     }
     async fn limits(&self, _account: u128) -> Result<Option<Limits>, String> {
         let rows = self.up("limits")?;
@@ -494,15 +509,21 @@ impl Reads for Memory {
         drop(self.up("actions")?);
         Ok(Vec::new())
     }
+    async fn market_funds(&self) -> Result<Vec<(Symbol, u128)>, String> {
+        drop(self.up("market_funds")?);
+        let [spy, qqq] = engine::regime::FUNDS.map(|f| Symbol::new(f).unwrap());
+        Ok(vec![(spy, 2), (qqq, 3)])
+    }
     async fn history(
         &self,
         _symbol: &Symbol,
         _instrument: u128,
         _before: NaiveDate,
+        sessions: u32,
     ) -> Result<History, String> {
         drop(self.up("history")?);
         Ok(History {
-            daily: trend(),
+            daily: trend(sessions),
             volumes: vec![vec![Decimal::from(10_000); 390]; 60],
             minutes_missing: Vec::new(),
         })
@@ -753,16 +774,17 @@ impl ports::HistorySource for NoFeed {
     }
 }
 
-/// AAPL's session, as the engine's traded day has it.
+/// AAPL's session, as the engine's traded day has it, beside the market's funds.
 fn session_events() -> Vec<MarketEvent> {
     let mut spec = testkit::SymbolSpec::new("AAPL", 14_940);
     spec.volatility_bp = 12;
+    let [spy, qqq] = engine::regime::FUNDS.map(|f| testkit::SymbolSpec::new(f, 15_010));
     testkit::DaySpec {
         open: et(9, 30),
         close: et(16, 0),
         bar_seconds: 60,
         seed: 7,
-        symbols: vec![spec],
+        symbols: vec![spec, spy, qqq],
     }
     .build()
     .events
@@ -907,8 +929,11 @@ impl World {
                         }
                         MarketEvent::Quote(mut q) => {
                             q.label = PriceLabel::Live;
-                            let (bid, ask) = (q.bid, q.ask);
+                            let (bid, ask, traded) = (q.bid, q.ask, q.symbol == aapl());
                             let sent = tx.send(Input::Quote(q)).await;
+                            if !traded {
+                                continue;
+                            }
                             // The market trades at this quote against what IBKR holds a moment later, an
                             // order the engine sent on seeing it among them.
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1075,6 +1100,13 @@ async fn a_paper_day_trades_through_ibkr_and_everything_it_did_is_saved() {
     // The trade's last row is closed by its stop, and no position is left.
     let last = book.iter().flat_map(|s| &s.trades).next_back().unwrap();
     assert_eq!(last.closed.as_ref().unwrap().exit_reason, "STOP");
+    // It keeps which way the market went at its entry, read from the funds' prices, and the figures behind it.
+    let regime = last.regime.as_deref().expect("the market's label");
+    let kept: serde_json::Value = serde_json::from_str(last.features.as_ref().unwrap()).unwrap();
+    assert_ne!(regime, "UNKNOWN", "{kept}");
+    assert_eq!(kept["market"]["regime"], regime);
+    assert!(kept["market"]["SPY"]["vwap_dist_pct"].is_string(), "{kept}");
+    assert!(kept["stock"]["rvol"].is_string(), "{kept}");
     assert!(
         book.iter()
             .filter_map(|s| s.positions.as_ref())
@@ -1155,6 +1187,15 @@ async fn a_paper_day_trades_through_ibkr_and_everything_it_did_is_saved() {
             .values()
             .all(|c| c.env == "PAPER" && c.bot_id == BOT)
     );
+    // The morning's message told an uptrend, before the open, and its row says so; the review is told none.
+    for c in rows.calls.values() {
+        let told = c.snapshot.as_ref().map(|s| s.regime.as_str());
+        match c.purpose.as_str() {
+            "MORNING" => assert_eq!(told, Some("TREND_UP")),
+            "DAILY_REVIEW" => assert_eq!(told, None),
+            _ => assert!(told.is_some_and(|r| r != "UNKNOWN"), "{c:?}"),
+        }
+    }
     assert_eq!(rows.calls.len(), engine.calls().len());
     assert_eq!(rows.statuses[..2], ["STARTING", "RUNNING"]);
     assert_eq!(rows.statuses.last().map(String::as_str), Some("STOPPED"));
@@ -1305,6 +1346,30 @@ async fn a_restart_with_shares_held_takes_the_account_back_from_the_saved_rows()
         events,
         ["PAPER_DAY_STARTED", "PAPER_DAY_STARTED", "DAY_REVIEWED"]
     );
+    // The second run made its morning call once its stock, its position and the market had their prices again, and
+    // no other call for the approvals it read. The stand-in's answer leaves the position out, so it is asked twice.
+    let calls: Vec<(&str, u8)> = engine
+        .calls()
+        .iter()
+        .map(|c| (c.purpose.db_name(), c.attempt))
+        .collect();
+    assert_eq!(calls, [("MORNING", 1), ("MORNING", 2), ("DAILY_REVIEW", 1)]);
+    let morning = &engine.calls()[0];
+    assert_eq!(
+        morning.trigger,
+        "the morning evaluation: 1 approved, 1 held"
+    );
+    // The first prices after the start are those of 10:02.
+    let after = morning.at - et(10, 2);
+    assert!((0..5).contains(&after.num_seconds()), "{}", morning.at);
+    let market = morning.market.as_ref().unwrap();
+    assert_eq!(market.missing, None);
+    let body: serde_json::Value =
+        serde_json::from_str(morning.request_json.as_deref().unwrap()).unwrap();
+    let said = body["messages"][0]["content"].as_str().unwrap();
+    // The shares it holds, with what they are worth.
+    let position = said.lines().find(|l| l.starts_with("AAPL,ORB_V1,1,"));
+    assert!(position.is_some_and(|l| !l.contains(",,")), "{said}");
     // You are told once that the engine started during the session, and nothing else alarming.
     let alerts = w.alerts();
     let keys: Vec<&str> = alerts.iter().map(|a| a.1.as_str()).collect();
@@ -1314,6 +1379,29 @@ async fn a_restart_with_shares_held_takes_the_account_back_from_the_saved_rows()
         "{}",
         alerts[0].2
     );
+}
+
+/// A stock bought on a one-day approval keeps its line on the feed until it is sold, and gives it back then.
+#[tokio::test(start_paused = true)]
+async fn a_held_stock_keeps_its_line_until_it_is_sold_though_its_approval_has_ended() {
+    let mut w = World::new();
+    let run = w.start();
+    w.until(et(10, 0)).await;
+    let first = w.stop(run).await.expect("the first run ran");
+    assert!(first.desk().ledger().position(&aapl()).is_some());
+    drop(first);
+    w.rows.lock().unwrap().approval_ended = true;
+
+    w.until(et(10, 1)).await;
+    let run = w.start();
+    w.until(et(10, 2)).await;
+    assert!(run.lines.borrow().contains(&aapl()));
+    w.until(et(17, 30)).await;
+    assert!(!run.lines.borrow().contains(&aapl()));
+    let engine = w.stop(run).await.expect("the second run ran");
+    let ledger = engine.desk().ledger();
+    assert_eq!(ledger.trades().len(), 1);
+    assert!(ledger.trades()[0].closed.is_some() && ledger.positions().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

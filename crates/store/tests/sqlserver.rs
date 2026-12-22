@@ -1835,20 +1835,33 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
             con_id: Some(4815747),
         },
     ];
-    let got = scanner::ensure_instruments(&mut e, &found).await.unwrap();
+    let got = scanner::ensure_instruments(&mut e, &found, "scanner")
+        .await
+        .unwrap();
     assert_eq!(got[0].instrument_id, aapl);
     assert_eq!(
         (got[1].symbol.as_str(), got[1].exchange.as_str()),
         ("NVDA", "SMART")
     );
     let nvda = got[1].instrument_id;
-    let again = scanner::ensure_instruments(&mut e, &found).await.unwrap();
+    let again = scanner::ensure_instruments(&mut e, &found, "market")
+        .await
+        .unwrap();
     assert_eq!(
         (again[0].instrument_id, again[1].instrument_id),
         (aapl, nvda),
         "found again, not added twice"
     );
     assert_eq!(count(&mut e, &audit("INSTRUMENT_ADDED")).await, 1);
+    assert_eq!(
+        count(
+            &mut e,
+            "SELECT COUNT(*) FROM ops.AuditLog WHERE Action = 'INSTRUMENT_ADDED'
+               AND JSON_VALUE(DetailsJson, '$.via') = 'scanner'"
+        )
+        .await,
+        1
+    );
     assert_eq!(
         count(
             &mut e,
@@ -2198,22 +2211,23 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
             .is_err()
     );
 
-    // The simulator's settings (Doc 9, 9.10): the defaults, sim-1, until saved; then the saved ones, beside the
+    // The simulator's settings (Doc 9, 9.10): the defaults, sim-2, until saved; then the saved ones, beside the
     // scanner's part of Virtual's settings, which stays as it was.
     use store::simulator;
     let none = simulator::model(&mut e).await.unwrap();
-    assert_eq!(none.version(), "sim-1");
+    assert_eq!(none.version(), "sim-2");
     let mut m = sim::model::Model {
         params: sim::engine::Params::top_of_book(),
         ..Default::default()
     };
     m.reg.taf_per_share = "0.000195".parse().unwrap();
     m.reg.taf_max = Some("9.79".parse().unwrap());
+    m.plan = sim::costs::Plan::Fixed;
     simulator::save(&mut e, "trader", &m).await.unwrap();
     let back = simulator::model(&mut e).await.unwrap();
     assert_eq!(back, m);
     assert_eq!(back.version(), m.version());
-    assert_ne!(back.version(), "sim-1");
+    assert_ne!(back.version(), "sim-2");
     assert_eq!(
         scanner::settings_part(&mut e, "VIRTUAL", "$.scanner")
             .await
@@ -2238,11 +2252,11 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
             .collect::<Vec<_>>(),
         ["USER VIRTUAL SettingsVersion 9.79"]
     );
-    // Back to the defaults: sim-1 again.
+    // Back to the defaults: sim-2 again.
     simulator::save(&mut e, "trader", &sim::model::Model::default())
         .await
         .unwrap();
-    assert_eq!(simulator::model(&mut e).await.unwrap().version(), "sim-1");
+    assert_eq!(simulator::model(&mut e).await.unwrap().version(), "sim-2");
 
     // A suggestion from yesterday, never decided, expires, and can't be approved then.
     let yesterday = today - Duration::days(1);
@@ -2473,7 +2487,7 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
 async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
     use chrono::{TimeZone, Utc};
     use rust_decimal::Decimal;
-    use store::ai::{self, CallRow};
+    use store::ai::{self, CallRow, SnapshotRow};
 
     let db = TestDb::create("aicall").await;
     migrate::run(&mut db.admin().await, copy_of_db_folder().path())
@@ -2503,6 +2517,12 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
         env: "VIRTUAL".into(),
         purpose: "MORNING".into(),
         trigger_note: Some("the morning evaluation: 12 approved, 1 held — “quoted”".into()),
+        snapshot: Some(SnapshotRow {
+            at: at(1, 14, 0),
+            regime: "TREND_UP".into(),
+            features_json: "{\"SPY\":{\"last\":\"689.50\"}}".into(),
+            classifier: "regime-v1".into(),
+        }),
         model_requested: "claude-opus-5-5".into(),
         model_returned: Some("claude-opus-5-5".into()),
         effort: "medium".into(),
@@ -2521,11 +2541,17 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
         started_utc: at(1, 14, 5),
         finished_utc: Some(at(1, 14, 41_250)),
     };
-    // A skipped call: no tokens, no status, no JSON, nothing spent.
+    // A skipped call: no tokens, no status, no JSON, nothing spent. The market has the same label as an hour before.
     let skipped = CallRow {
         call_id: 2,
         purpose: "HOURLY".into(),
         trigger_note: None,
+        snapshot: Some(SnapshotRow {
+            at: at(1, 15, 0),
+            regime: "TREND_UP".into(),
+            features_json: "{\"SPY\":{\"last\":\"690.10\"}}".into(),
+            classifier: "regime-v1".into(),
+        }),
         model_returned: None,
         input_tokens: None,
         output_tokens: None,
@@ -2542,10 +2568,11 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
         finished_utc: None,
         ..ok.clone()
     };
-    // Last month, in New York: 1 December 03:00 UTC is still 30 November there.
+    // Last month, in New York: 1 December 03:00 UTC is still 30 November there. The review is told no market.
     let november = CallRow {
         call_id: 3,
         purpose: "DAILY_REVIEW".into(),
+        snapshot: None,
         cost_usd: "1.5".parse().unwrap(),
         started_utc: Utc.with_ymd_and_hms(2026, 12, 1, 3, 0, 0).unwrap(),
         finished_utc: Some(Utc.with_ymd_and_hms(2026, 12, 1, 3, 0, 20).unwrap()),
@@ -2555,6 +2582,12 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
     let january = CallRow {
         call_id: 5,
         trigger_note: Some("x".repeat(300)),
+        snapshot: Some(SnapshotRow {
+            at: Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 0).unwrap(),
+            regime: "HIGH_VOL".into(),
+            features_json: "{}".into(),
+            classifier: "regime-v1".into(),
+        }),
         cost_usd: "2".parse().unwrap(),
         started_utc: Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 0).unwrap(),
         finished_utc: Some(Utc.with_ymd_and_hms(2027, 1, 1, 5, 0, 30).unwrap()),
@@ -2565,6 +2598,32 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
     }
     // The same id again, after a lost answer, adds nothing.
     ai::save_call(&mut e, &ok).await.unwrap();
+    // The market each was told, under the call's own id: a change only where the label isn't the one before it.
+    let looks: Vec<String> = db
+        .admin()
+        .await
+        .simple_query(
+            "SELECT CONCAT(c.Purpose, ' ', s.Regime, ' ', s.IsMaterialChange, ' ', s.ClassifierVersion, ' ',
+                 IIF(s.FeaturesHash = HASHBYTES('SHA2_256', CAST(s.FeaturesJson AS VARCHAR(MAX))), 'hashed', 'WRONG'))
+             FROM ai.RegimeSnapshot s LEFT JOIN ai.[Call] c ON c.SnapshotId = s.SnapshotId AND c.AiCallId = s.SnapshotId
+             ORDER BY s.Seq;",
+        )
+        .await
+        .unwrap()
+        .into_first_result()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<&str, _>(0).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        looks,
+        [
+            "MORNING TREND_UP 1 regime-v1 hashed",
+            "HOURLY TREND_UP 0 regime-v1 hashed",
+            "MORNING HIGH_VOL 1 regime-v1 hashed"
+        ]
+    );
 
     let (from, to) = ::ai::budget::month_bounds(at(15, 12, 0));
     assert_eq!(from, Utc.with_ymd_and_hms(2026, 12, 1, 5, 0, 0).unwrap());
@@ -2599,6 +2658,8 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
     for sql in [
         "UPDATE ai.[Call] SET CostUsd = 0;",
         "DELETE FROM ai.[Call];",
+        "UPDATE ai.RegimeSnapshot SET Regime = 'RANGE';",
+        "DELETE FROM ai.RegimeSnapshot;",
     ] {
         let err = e.simple_query(sql).await.err();
         let err = match err {
@@ -2613,6 +2674,19 @@ async fn ai_calls_as_the_service_with_this_months_spend_and_the_cap() {
     bad.call_id = 4;
     bad.outcome = "ERROR".into();
     assert!(ai::save_call(&mut e, &bad).await.is_err());
+    // Its snapshot went with it.
+    let left = e
+        .query(
+            "SELECT COUNT(*) FROM ai.RegimeSnapshot WHERE SnapshotId = @P1;",
+            &[&tiberius::Uuid::from_u128(4)],
+        )
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(left.get::<i32, _>(0), Some(0));
 
     // No policy yet: the default applies. Then the newest policy in force.
     assert_eq!(ai::budget_policy(&mut e, at(1, 14, 0)).await.unwrap(), None);
@@ -3620,6 +3694,7 @@ async fn claudes_picks_as_the_service() {
             primary_exchange: "NASDAQ",
             con_id: Some(4815747),
         }],
+        "scanner",
     )
     .await
     .unwrap()[0]

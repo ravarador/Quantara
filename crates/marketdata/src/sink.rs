@@ -208,7 +208,7 @@ impl crate::scanner::ScanStore for StoreScan {
                 con_id: h.con_id,
             })
             .collect();
-        let rows = store::scanner::ensure_instruments(&mut c, &found)
+        let rows = store::scanner::ensure_instruments(&mut c, &found, "scanner")
             .await
             .map_err(text_err)?;
         Ok(rows.into_iter().map(|i| i.instrument_id).collect())

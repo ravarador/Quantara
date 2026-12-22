@@ -8,6 +8,7 @@ pub mod activity;
 pub mod ai;
 pub mod alerts;
 pub mod backups;
+pub mod balances;
 pub mod book;
 pub mod broker_order;
 pub mod cash_plan;
@@ -24,6 +25,7 @@ pub mod scanner;
 pub mod shadow;
 pub mod simulator;
 pub mod stocks;
+pub mod strategies;
 pub mod tables;
 pub mod views;
 

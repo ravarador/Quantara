@@ -910,7 +910,11 @@ async fn a_paper_day_is_traded_through_ibkr_and_every_check_agrees_with_the_book
             .map(|(s, _)| s),
         Some(Status::Healthy)
     );
-    assert_eq!(e.alerts(), Vec::<String>::new().as_slice());
+    // The day has no prices for the S&P 500's fund, which is the one thing you are told.
+    assert_eq!(e.alerts().len(), 1, "{:?}", e.alerts());
+    assert!(
+        e.alerts()[0].starts_with("Market: Claude is told that the market's direction is unknown")
+    );
     assert_eq!(e.bot().state(), State::Running);
 
     // The simulator followed all three orders: its rows are handed on once, with what IBKR did beside its own.
@@ -1214,6 +1218,43 @@ async fn a_paper_accounts_first_day_measures_its_loss_against_the_balance_it_was
         "{:?}",
         day.w.engine.journal()
     );
+}
+
+/// The stand-in charges a dollar a fill, as IBKR's Fixed plan does for a small order, and Settings has Tiered: you
+/// are told once, with what to change, and the rest of the day's entries count on Fixed.
+#[tokio::test]
+async fn a_fee_over_the_plan_in_settings_is_told_once() {
+    let mut s = settings();
+    s.limits.max_position_pct = Decimal::ONE_HUNDRED;
+    s.limits.max_strategy_share_pct = Decimal::ONE_HUNDRED;
+    s.limits.risk_per_trade_pct = d("2");
+    let mut day = Day::start_with(s, Decimal::from(1_800)).await;
+    day.through(10, 0).await;
+    let held = day.held();
+    assert!(
+        held > Decimal::ONE && held < Decimal::from(20),
+        "{held}: {:?}",
+        day.w.engine.journal()
+    );
+    let told: Vec<&String> = day
+        .w
+        .engine
+        .alerts()
+        .iter()
+        .filter(|a| a.starts_with("Fees: "))
+        .collect();
+    assert_eq!(told.len(), 1, "{:?}", day.w.engine.alerts());
+    assert!(
+        told[0].starts_with(&format!(
+            "Fees: IBKR charged USD 1.00 for {held} AAPL, and its Tiered plan costs at most USD 0.3"
+        )),
+        "{}",
+        told[0]
+    );
+    let rows = day.w.actions("FEES_ABOVE_PLAN");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].contains("\"plan\":\"TIERED\""), "{}", rows[0]);
+    assert_eq!(day.w.engine.desk().plan(), sim::costs::Plan::Fixed);
 }
 
 // ---- What you do on the reconciliation screen (the Paper desk stage, part 5) -----------------------------------------

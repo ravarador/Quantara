@@ -404,6 +404,44 @@ async fn a_commission_that_isnt_in_usd_is_reported_and_not_booked() {
     w.desk.ledger().check().unwrap();
 }
 
+/// The stand-in charges a dollar a fill, as IBKR's Fixed plan does for a small one. For ten shares that is well over
+/// what Tiered can cost, for the whole order it isn't.
+#[tokio::test]
+async fn a_commission_over_the_price_plan_is_noted_once_and_the_session_counts_on_fixed() {
+    use sim::costs::Plan;
+    let mut w = World::new(vec![(0, enter("99", Some("102")))]).await;
+    assert_eq!(w.desk.plan(), Plan::Tiered);
+    w.minute("100").await;
+    let [entry, _, _] = w.bracket();
+    let over = |w: &World| -> Vec<(Decimal, Decimal, Decimal)> {
+        w.notes
+            .iter()
+            .filter_map(|n| match n {
+                Note::Overcharged {
+                    qty,
+                    charged,
+                    at_most,
+                    ..
+                } => Some((*qty, *charged, at_most.round_dp(2))),
+                _ => None,
+            })
+            .collect()
+    };
+    let whole = w.at_ibkr(entry).3;
+    w.fill(entry, whole - 20.0, None).await;
+    assert_eq!(over(&w), [], "a dollar for {} is Tiered's", whole - 20.0);
+    w.fill(entry, 10.0, None).await;
+    assert_eq!(over(&w), [(d("10"), d("1"), d("0.38"))]);
+    assert_eq!(w.desk.plan(), Plan::Fixed);
+    w.fill(entry, 10.0, None).await;
+    assert_eq!(over(&w).len(), 1, "said once");
+    // The next session counts on the plan in Settings again.
+    let next = standin::desk::session().succ_opt().unwrap();
+    w.desk.open(at(1440), next).await;
+    assert_eq!(w.desk.plan(), Plan::Tiered);
+    w.finish(0);
+}
+
 #[tokio::test]
 async fn a_strategy_with_no_target_gets_a_take_profit_far_above() {
     let (mut w, qty) = World::entered(None, vec![]).await;

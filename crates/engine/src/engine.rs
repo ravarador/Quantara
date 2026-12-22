@@ -17,6 +17,7 @@ use crate::monitor::{Monitor, check_name, why_text};
 use crate::picks::{self, Candidates, Picked, Verdict};
 use crate::prompt;
 use crate::reconciler::{Books, Facts, Outcome, Reconciler, Round, Timetable, Why};
+use crate::regime::Market;
 use crate::runner;
 use crate::schedule::{DayEvent, DaySchedule, Due};
 use crate::snapshot::{self, Snapshot};
@@ -49,10 +50,12 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
-/// How often the engine reconciles the account during the day (Doc 10, 10.5: every 5 minutes and after events).
 /// The shape of [`Engine::kept`]; a start refuses any other.
 const KEPT_VERSION: u64 = 1;
+/// How often the engine reconciles the account during the day (Doc 10, 10.5: every 5 minutes and after events).
 pub const RECONCILE_EVERY_MS: Millis = 300_000;
+/// How old the rate and prices kept for the next start get before they are kept again.
+pub const VALUES_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 /// Tokens the API adds to a request beyond its body's own, such as the instructions it builds from the output
 /// schema; an allowance, checked against `count_tokens` by the smoke test.
 pub const REQUEST_OVERHEAD_TOKENS: u64 = 1_000;
@@ -67,6 +70,9 @@ pub fn input_tokens_at_most(body: &Json) -> u64 {
 /// more often than this (Doc 5, 5.1: "a rate-limited re-evaluation"). Later approvals wait for the next one, or for
 /// the hourly check.
 pub const EVENT_GAP_SECS: i64 = 15 * 60;
+
+/// The longest a start keeps the picks and morning calls waiting for what they tell Claude.
+const START_WAIT_MS: Millis = 120_000;
 
 /// One call to the AI: what the request carries.
 #[derive(Debug, Clone)]
@@ -181,6 +187,14 @@ pub struct CallRecord {
     pub exchange: Option<Exchange>,
     /// What went wrong, for the log: the skip, the HTTP error or the timeout.
     pub note: Option<String>,
+    /// The market as the message told it (`ai.RegimeSnapshot`); None for the daily review, which has none.
+    pub market: Option<Box<Market>>,
+}
+
+/// What a call tells the AI: the message, and the market as it stood when the message was written.
+struct Told {
+    text: String,
+    market: Option<Box<Market>>,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +225,8 @@ pub struct DayReport {
 struct Today {
     session: Session,
     schedule: DaySchedule,
+    /// The session before this one.
+    last_session: Option<NaiveDate>,
     break_after: bool,
     /// Exits the morning call asked for, which go after the first bar closes (Doc 5, 5.1).
     exits_after_first_bar: Vec<Symbol>,
@@ -221,6 +237,19 @@ struct Today {
     hold_exit_done: bool,
     /// The approvals time has come: Claude's picks may be asked for, once (V004).
     picks_open: bool,
+    /// When the morning call was due, while it waits for what a start brings in ([`Engine::wait_for_prices`]).
+    morning_waits: Option<DateTime<Utc>>,
+    /// The first bar has closed: an exit the morning call asks for from now on goes at once.
+    first_bar_closed: bool,
+}
+
+/// A start whose approvals, history and prices are still coming in.
+#[derive(Debug, Clone, Copy)]
+struct Starting {
+    /// On the monotonic clock: the calls wait no longer than this.
+    until: Millis,
+    /// The approvals and their history have been read.
+    read: bool,
 }
 
 pub struct Engine<A: Advisor, V: Venue = SimVenue> {
@@ -284,6 +313,15 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     usd_cad: (Decimal, Decimal),
     /// When the rate was last given, for the cash plan's limit.
     fx_at: Option<DateTime<Utc>>,
+    /// What the account was valued at lately, for the next start.
+    values: Option<Values>,
+    values_at: Option<DateTime<Utc>>,
+    /// The session's entries that sizing or the risk check refused.
+    refused: Refused,
+    /// You were told that the market's direction is unknown, and it still is.
+    market_unknown: bool,
+    /// The service has just started this engine: what its calls tell Claude is still coming in.
+    starting: Option<Starting>,
     /// The cash plan (Doc 8, 8.10): the Settings amount, this morning's order, and IBKR's balances as the last
     /// check read them.
     cash_plan_usd: Decimal,
@@ -292,10 +330,82 @@ pub struct Engine<A: Advisor, V: Venue = SimVenue> {
     /// A new drawdown period started today, when you resolved the drawdown limit (Doc 7): its starting peak, before
     /// today's flows. The next snapshot carries it on.
     peak_base: Option<Decimal>,
-    /// The simulator's settings in force (Doc 9, 9.10), and newer ones waiting for the next session's open, so a
-    /// session's fills are all of one version.
-    sim: sim::model::Model,
+    /// The simulator's settings (Doc 9, 9.10) waiting for the next session's open, so a session's fills are all of
+    /// one version. The desk has the ones in force.
     next_sim: Option<sim::model::Model>,
+}
+
+/// USD.CAD, mid and ask, and each held stock's price: what a start values the account at until prices come in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Values {
+    usd_cad: (Decimal, Decimal),
+    marks: BTreeMap<Symbol, Decimal>,
+}
+
+impl Values {
+    fn to_kept(&self) -> serde_json::Value {
+        let marks: serde_json::Map<String, serde_json::Value> = self
+            .marks
+            .iter()
+            .map(|(s, p)| (s.to_string(), json!(p.to_string())))
+            .collect();
+        json!({
+            "usd_cad": [self.usd_cad.0.to_string(), self.usd_cad.1.to_string()],
+            "marks": marks,
+        })
+    }
+
+    /// Notes from before the values were kept have none, and one that can't be read is as good as none.
+    fn from_kept(v: &serde_json::Value) -> Option<Values> {
+        let dec = |x: &serde_json::Value| x.as_str()?.parse::<Decimal>().ok();
+        let rate = |i: usize| dec(v.get("usd_cad")?.get(i)?).filter(|r| *r > Decimal::ZERO);
+        Some(Values {
+            usd_cad: (rate(0)?, rate(1)?),
+            marks: v
+                .get("marks")?
+                .as_object()?
+                .iter()
+                .filter_map(|(s, p)| Some((Symbol::new(s).ok()?, dec(p)?)))
+                .collect(),
+        })
+    }
+}
+
+/// How many of a session's entries were refused, and how many of those for what they cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Refused {
+    session: Option<NaiveDate>,
+    entries: u32,
+    costs: u32,
+}
+
+impl Refused {
+    /// Sizing's refusal of a trade whose costs are too large a share of its planned profit (Doc 5, 5.6).
+    const COSTS: &'static str = "S03_COSTS_TOO_HIGH";
+
+    fn add(&mut self, session: NaiveDate, rule: &str) {
+        if self.session != Some(session) {
+            *self = Refused {
+                session: Some(session),
+                ..Refused::default()
+            };
+        }
+        self.entries += 1;
+        self.costs += u32::from(rule == Self::COSTS);
+    }
+
+    /// For the day's summary, such as ", 3 entries refused (2 for costs)": nothing when none was.
+    fn words(&self, session: NaiveDate) -> String {
+        match self.entries {
+            0 => String::new(),
+            _ if self.session != Some(session) => String::new(),
+            n => format!(
+                ", {n} {} refused ({} for costs)",
+                if n == 1 { "entry" } else { "entries" },
+                self.costs
+            ),
+        }
+    }
 }
 
 /// A Virtual account's books and the engine's own notes, read back and checked, ready for [`Engine::restore`].
@@ -341,6 +451,8 @@ struct Notes {
     snapshot: Option<Snapshot>,
     actions_done: BTreeSet<u128>,
     dividends_due: BTreeMap<u128, (NaiveDate, Decimal)>,
+    values: Option<Values>,
+    refused: Refused,
 }
 
 impl Notes {
@@ -403,6 +515,13 @@ impl Notes {
                 _ => return Err("a dividend that is due".into()),
             }
         }
+        let count = |i: usize| {
+            kept.get("refused")
+                .and_then(|r| r.get(i))
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0)
+        };
         Ok(Notes {
             last_session,
             peak_base,
@@ -410,6 +529,16 @@ impl Notes {
             snapshot,
             actions_done,
             dividends_due,
+            values: kept.get("values").and_then(Values::from_kept),
+            refused: Refused {
+                session: kept
+                    .get("refused")
+                    .and_then(|r| r.get(0))
+                    .and_then(|d| d.as_str())
+                    .and_then(|d| d.parse().ok()),
+                entries: count(1),
+                costs: count(2),
+            },
         })
     }
 }
@@ -496,6 +625,67 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         self.snapshots.extend(n.snapshot);
         self.actions_done = n.actions_done;
         self.dividends_due = n.dividends_due;
+        self.refused = n.refused;
+        // The account is worth what the run before this one last said, until prices come in. Notes from
+        // before the values were kept have the last fill's or conversion's rate instead.
+        let values = n.values.or_else(|| {
+            let ledger = self.desk.ledger();
+            let fill = ledger.executions().last().map(|x| (x.at, x.usd_cad));
+            let fx = ledger.conversions().last().map(|c| (c.at, c.rate));
+            let (_, rate) = fill.into_iter().chain(fx).max_by_key(|(at, _)| *at)?;
+            Some(Values {
+                usd_cad: (rate, rate),
+                marks: BTreeMap::new(),
+            })
+        });
+        if let Some(v) = &values {
+            self.usd_cad = v.usd_cad;
+            self.desk.set_fx(v.usd_cad.0, v.usd_cad.1);
+            for (s, p) in &v.marks {
+                self.desk.value_at(s, *p);
+            }
+        }
+        self.values = values;
+    }
+
+    /// The daily balances put right at this start: each day's equity as it was saved and as it is now. The rows
+    /// themselves are the service's to save.
+    pub fn balances_corrected(&mut self, days: &[(NaiveDate, Decimal, Decimal)]) {
+        let (Some(first), Some((last, was, is))) = (days.first(), days.last()) else {
+            return;
+        };
+        let four = |x: &Decimal| x.round_dp(4).to_string();
+        let changes: serde_json::Map<String, serde_json::Value> = days
+            .iter()
+            .map(|(d, was, is)| (d.to_string(), json!({ "from": four(was), "to": four(is) })))
+            .collect();
+        let e = Event::new(Actor::System, "BALANCES_CORRECTED")
+            .env(Self::HENV)
+            .details(&json!({
+                "why": "saved again after the close without the exchange rate or the closing prices",
+                "equity_cad": changes,
+            }));
+        self.record(e);
+        let which = match days.len() {
+            1 => format!("the balance of {last} was"),
+            n => format!("{n} daily balances from {} to {last} were", first.0),
+        };
+        self.alerts.push(format!(
+            "Balances: {which} saved wrong, without the USD.CAD rate or the closing prices, when the service started \
+             again after the close. That is put right now: {last} is CAD {:.2}, not {:.2}. The audit log has each \
+             day's figure before and after.",
+            is.round_dp(2),
+            was.round_dp(2),
+        ));
+    }
+
+    /// Keeps the rate and the held stocks' prices for the next start.
+    fn keep_values(&mut self) {
+        self.values = Some(Values {
+            usd_cad: self.usd_cad,
+            marks: self.desk.ledger().held_marks(),
+        });
+        self.values_at = Some(self.now);
     }
 
     /// An engine for a broker account taken back at a start (the Paper desk stage). `desk` is a new desk on the
@@ -528,8 +718,8 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     }
 
     /// What the engine knows that the account's books don't hold, for [`Engine::restore`]. It changes only when a
-    /// position, a stop, the day's entries or the daily snapshot does, so it is saved with the step that changed
-    /// it.
+    /// position, a stop, the day's entries or the daily snapshot does, and every [`VALUES_EVERY`] with the rate and
+    /// prices, so it is saved with the step that changed it.
     pub fn kept(&self) -> String {
         let dividends: serde_json::Map<String, serde_json::Value> = self
             .dividends_due
@@ -545,6 +735,8 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             "snapshot": self.snapshots.last().map(snapshot::to_kept),
             "actions_done": self.actions_done.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
             "dividends_due": dividends,
+            "values": self.values.as_ref().map(Values::to_kept),
+            "refused": [self.refused.session.map(|d| d.to_string()), self.refused.entries, self.refused.costs],
         })
         .to_string()
     }
@@ -606,11 +798,15 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             entries_were_open: None,
             usd_cad: (Decimal::ONE, Decimal::ONE),
             fx_at: None,
+            values: None,
+            values_at: None,
+            refused: Refused::default(),
+            market_unknown: false,
+            starting: None,
             cash_plan_usd: Decimal::ZERO,
             morning: cashplan::Morning::default(),
             last_cash: None,
             peak_base: None,
-            sim: sim::model::Model::default(),
             next_sim: None,
         };
         e.record(Event::new(Actor::System, "START"));
@@ -828,12 +1024,12 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     /// booked anything, they apply at once; otherwise from the next session's open, so a session's fills are of one
     /// version. The same settings again change nothing.
     pub fn set_sim_model(&mut self, m: sim::model::Model) {
-        if m == self.sim {
+        if m == *self.desk.model() {
             // The settings in force saved again: the ones waiting are dropped, and the audit says so.
             if let Some(w) = self.next_sim.take() {
                 let e = Event::new(Actor::User, "SIM_MODEL_WAIT_DROPPED")
                     .env(Self::HENV)
-                    .details(&json!({ "version": w.version(), "in_force": self.sim.version() }));
+                    .details(&json!({ "version": w.version(), "in_force": self.sim_version() }));
                 self.record(e);
             }
             return;
@@ -861,7 +1057,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         }
         let e = Event::new(Actor::User, "SIM_MODEL_WAITING")
             .env(Self::HENV)
-            .details(&json!({ "version": m.version(), "in_force": self.sim.version() }));
+            .details(&json!({ "version": m.version(), "in_force": self.sim_version() }));
         self.record(e);
         self.next_sim = Some(m);
     }
@@ -869,20 +1065,19 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     fn use_sim_model(&mut self, m: sim::model::Model, when: &str) {
         let e = Event::new(Actor::System, "SIM_MODEL_IN_FORCE")
             .env(Self::HENV)
-            .details(&json!({ "version": m.version(), "was": self.sim.version(), "when": when }));
-        self.desk.venue_mut().set_model(&m);
-        self.sim = m;
+            .details(&json!({ "version": m.version(), "was": self.sim_version(), "when": when }));
+        self.desk.set_model(m);
         self.record(e);
     }
 
     /// The simulator's settings in force: Virtual's fills, or a broker account's shadow predictions.
     pub fn sim_model(&self) -> &sim::model::Model {
-        &self.sim
+        self.desk.model()
     }
 
     /// Their version, for `trd.Execution.SimModelVersion` and `trd.SimShadow`.
     pub fn sim_version(&self) -> String {
-        self.sim.version()
+        self.sim_model().version()
     }
 
     /// Today's USD.CAD: the mid for valuing USD, and the ask the automatic conversion pays.
@@ -1538,7 +1733,16 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                             self.now
                         ));
                     }
-                    self.run(event, at).await;
+                    if event == DayEvent::Morning && self.starting() {
+                        // The stops are checked at once all the same; Claude is asked below.
+                        self.desk.check_stops().await;
+                        self.after_desk();
+                        if let Some(t) = self.today.as_mut() {
+                            t.morning_waits = Some(at);
+                        }
+                    } else {
+                        self.run(event, at).await;
+                    }
                 }
                 Due::Skipped { event, at } => {
                     self.alerts.push(format!(
@@ -1550,9 +1754,13 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             self.health().await;
         }
         self.pick().await;
+        self.waiting_morning().await;
         self.event_call().await;
         self.limits_check();
         self.entries_audit();
+        if self.fx_at.is_some() && self.values_at.is_none_or(|t| self.now - t >= VALUES_EVERY) {
+            self.keep_values();
+        }
     }
 
     /// A closed 1-minute bar.
@@ -1613,6 +1821,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let break_after = (next.date - date).num_days() > 1;
         self.today = Some(Today {
             schedule: DaySchedule::new(date, &plan, next_plan.scanner),
+            last_session: self.calendar.previous_session(date).ok().map(|s| s.date),
             session,
             break_after,
             exits_after_first_bar: Vec::new(),
@@ -1620,6 +1829,8 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             morning_done: false,
             hold_exit_done: false,
             picks_open: false,
+            morning_waits: None,
+            first_bar_closed: false,
         });
     }
 
@@ -1642,21 +1853,16 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 if let Some(t) = self.today.as_mut() {
                     t.morning_done = true;
                 }
+                if self.today.as_ref().is_some_and(|t| t.first_bar_closed) {
+                    self.morning_exits().await;
+                }
             }
             DayEvent::Open => self.open(at).await,
             DayEvent::FirstBarClose => {
-                let exits = self
-                    .today
-                    .as_mut()
-                    .map(|t| std::mem::take(&mut t.exits_after_first_bar))
-                    .unwrap_or_default();
-                let cx = self.context();
-                for s in exits {
-                    self.desk
-                        .start_exit(&s, ExitReason::AiExit, Purpose::Exit, &cx)
-                        .await;
+                if let Some(t) = self.today.as_mut() {
+                    t.first_bar_closed = true;
                 }
-                self.after_desk();
+                self.morning_exits().await;
             }
             DayEvent::Hourly(_) => self.hourly().await,
             DayEvent::HoldOrExit => {
@@ -1674,6 +1880,79 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 self.after_desk();
             }
             DayEvent::AfterClose => self.after_close().await,
+        }
+    }
+
+    /// Sends the exits the morning call asked for.
+    async fn morning_exits(&mut self) {
+        let exits = self
+            .today
+            .as_mut()
+            .map(|t| std::mem::take(&mut t.exits_after_first_bar))
+            .unwrap_or_default();
+        let cx = self.context();
+        for s in exits {
+            self.desk
+                .start_exit(&s, ExitReason::AiExit, Purpose::Exit, &cx)
+                .await;
+        }
+        self.after_desk();
+    }
+
+    /// The service has started this engine, and gives it the approvals, their history and the prices next. The
+    /// picks and morning calls that fall due before those are in wait for them, for [`START_WAIT_MS`] at most:
+    /// asked at once, Claude would judge shares it is shown no price of, and be asked again a moment later.
+    pub fn wait_for_prices(&mut self) {
+        self.starting = Some(Starting {
+            until: self.mono + START_WAIT_MS,
+            read: false,
+        });
+    }
+
+    /// The approvals and the history of each of their stocks have been read, as far as there is any.
+    pub fn history_read(&mut self) {
+        if let Some(s) = &mut self.starting {
+            s.read = true;
+        }
+    }
+
+    /// Whether a call would still be made without what the start brings in: the history, a price of today for each
+    /// stock it tells of, and the market's direction.
+    fn starting(&mut self) -> bool {
+        let Some(s) = self.starting else {
+            return false;
+        };
+        if self.mono < s.until {
+            let cx = self.context();
+            let mut told = self
+                .approved()
+                .into_iter()
+                .chain(self.desk.held().into_keys());
+            if !s.read
+                || told.any(|s| self.desk.facts(&s, &cx).live().is_none())
+                || self.desk.market_now(&cx).missing.is_some()
+            {
+                return true;
+            }
+        }
+        self.starting = None;
+        false
+    }
+
+    /// Makes the morning call that waited for the start, unless the hold-or-exit decision came first.
+    async fn waiting_morning(&mut self) {
+        let Some(at) = self.today.as_ref().and_then(|t| t.morning_waits) else {
+            return;
+        };
+        if self.starting() {
+            return;
+        }
+        let Some(t) = self.today.as_mut() else {
+            return;
+        };
+        t.morning_waits = None;
+        if !t.hold_exit_done {
+            self.run(DayEvent::Morning, at).await;
         }
     }
 
@@ -1794,6 +2073,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             || c.day != Some(day)
             || c.list.is_empty()
             || self.picks_tried == Some(day)
+            || self.starting()
         {
             return;
         }
@@ -1808,17 +2088,25 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             .map(|s| s.as_str().to_string())
             .collect();
         let approved = sym_strings(&self.approved());
+        let market = self.market_for_prompt();
         let limits = self.desk.limits_in_force();
+        let cx = self.context();
+        let room = self.desk.rooms(&cx);
         let stocks: Vec<prompt::StockFacts> = list
             .iter()
-            .map(|c| prompt::StockFacts {
-                symbol: c.symbol.as_str(),
-                daily: &c.daily,
-                today: &[],
-                volumes: &[],
-                quote: self.desk.last_quote(&c.symbol),
-                earn_days: self.earn_days(&c.symbol),
-                current: ai::catalogue::NO_TRADE.to_string(),
+            .map(|c| {
+                let known = prompt::StockFacts {
+                    daily: &c.daily,
+                    quote: self.desk.facts(&c.symbol, &cx).quote,
+                    ..prompt::StockFacts::default()
+                };
+                prompt::StockFacts {
+                    symbol: c.symbol.as_str(),
+                    earn_days: self.earn_days(&c.symbol),
+                    room: room(&known),
+                    current: ai::catalogue::NO_TRADE.to_string(),
+                    ..known
+                }
             })
             .collect();
         let mut user = prompt::user_message(&prompt::Facts {
@@ -1829,12 +2117,18 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             entries_left_today: limits
                 .max_trades_per_day
                 .saturating_sub(self.desk.entries_today()),
+            max_holding_days: limits.max_holding_days,
             max_overnight_exposure_pct: limits.max_overnight_exposure_pct,
+            market: &market,
             stocks,
             positions: Vec::new(),
             closed: self.closed_for_prompt(),
         });
         user.push_str(&picks::task(&list, &approved, &held, max as u32));
+        let told = Told {
+            text: user,
+            market: Some(Box::new(market)),
+        };
         let schema = schema::picks_schema(&symbols);
         let trigger = format!("Claude's picks: {} candidates, at most {max}", list.len());
         let mut fix = None;
@@ -1846,7 +2140,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             let Some(text) = self
                 .ask_with(
                     AiPurpose::Picks,
-                    user.clone(),
+                    &told,
                     &schema,
                     fix.take(),
                     attempt,
@@ -1953,12 +2247,20 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     /// The hourly check calls the AI only when it is needed (Doc 6): a position moved more than 1R since the last
     /// call, or a stock was approved since then.
     async fn hourly(&mut self) {
+        if self
+            .today
+            .as_ref()
+            .is_some_and(|t| t.morning_waits.is_some())
+        {
+            return;
+        }
         let held = self.desk.held();
+        let cx = self.context();
         let moved: Vec<&str> = held
             .iter()
             .filter(|(s, h)| {
                 let then = self.today.as_ref().and_then(|t| t.marks.get(*s)).copied();
-                let now = self.desk.last_close(s);
+                let now = self.desk.facts(s, &cx).price();
                 let one_r = (h.one_r).abs();
                 matches!((then, now), (Some(a), Some(b)) if one_r > Decimal::ZERO && (b - a).abs() > one_r)
             })
@@ -2033,11 +2335,12 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     }
 
     fn mark_ai_prices(&mut self) {
+        let cx = self.context();
         let marks: BTreeMap<Symbol, Decimal> = self
             .desk
             .held()
             .keys()
-            .filter_map(|s| self.desk.last_close(s).map(|p| (s.clone(), p)))
+            .filter_map(|s| self.desk.facts(s, &cx).price().map(|p| (s.clone(), p)))
             .collect();
         if let Some(t) = self.today.as_mut() {
             t.marks = marks;
@@ -2169,6 +2472,10 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let Some(date) = self.today.as_ref().map(|t| t.session.date) else {
             return;
         };
+        // The run before this one did it already: its balance, review and summary stand.
+        if self.snapshots.last().is_some_and(|s| s.as_of >= date) {
+            return;
+        }
         // A broker account's check after the close is the one with IBKR, which reports and is kept on its own:
         // the books adding up must not report the account reconciled over a difference with IBKR.
         let differences = if V::BROKER {
@@ -2189,15 +2496,17 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             snap = snapshot::with_peak_from(snap, base);
         }
         self.snapshots.push(snap.clone());
+        self.keep_values();
         let review = self.review().await;
         let (seq, hash) = self.audit.anchor().unwrap_or((0, String::new()));
         let summary = format!(
-            "{date}: equity CAD {} (trading {}, FX {}), {} open, {} closed today, drawdown {}%. Audit row {seq}, {hash}.",
+            "{date}: equity CAD {} (trading {}, FX {}), {} open, {} closed today{}, drawdown {}%. Audit row {seq}, {hash}.",
             snap.equity_cad.round_dp(2),
             snap.trading_pnl_cad.round_dp(2),
             snap.fx_pnl_cad.round_dp(2),
             snap.open_positions,
             snap.trades_closed,
+            self.refused.words(date),
             snap.drawdown_pct,
         );
         let e = Event::new(Actor::System, "SUMMARY")
@@ -2220,12 +2529,15 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     }
 
     async fn review(&mut self) -> Option<Review> {
-        let user = json!({
-            "purpose": "DAILY_REVIEW",
-            "session": self.today.as_ref().map(|t| t.session.date.to_string()),
-            "trades_closed": self.desk.ledger().trades().iter().filter(|t| t.closed.is_some()).count(),
-        })
-        .to_string();
+        let told = Told {
+            text: json!({
+                "purpose": "DAILY_REVIEW",
+                "session": self.today.as_ref().map(|t| t.session.date.to_string()),
+                "trades_closed": self.desk.ledger().trades().iter().filter(|t| t.closed.is_some()).count(),
+            })
+            .to_string(),
+            market: None,
+        };
         let schema = schema::review_schema(&self.catalogue);
         let mut fix = None;
         for attempt in 1..=2u8 {
@@ -2235,7 +2547,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             let text = self
                 .ask_with(
                     AiPurpose::DailyReview,
-                    user.clone(),
+                    &told,
                     &schema,
                     fix.take(),
                     attempt,
@@ -2273,7 +2585,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     async fn ask_with(
         &mut self,
         purpose: AiPurpose,
-        user: String,
+        told: &Told,
         schema: &Json,
         correction: Option<String>,
         attempt: u8,
@@ -2286,7 +2598,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let body = body_with(
             &self.settings.call,
             &self.system,
-            &user,
+            &told.text,
             correction.as_deref(),
             schema,
         );
@@ -2295,7 +2607,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             purpose,
             session,
             system: self.system.clone(),
-            user,
+            user: told.text.clone(),
             schema: schema.to_value(),
             correction,
             body,
@@ -2316,6 +2628,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             request_json: None,
             exchange: None,
             note: None,
+            market: told.market.clone(),
         };
         let request = CallRequest {
             env: V::ENV,
@@ -2433,7 +2746,30 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             .collect()
     }
 
-    fn user_message(&self, purpose: AiPurpose, universe: &[String], held: &[String]) -> String {
+    /// The market for the next message, and one alert when its direction is unknown: Claude then judges each stock
+    /// without it.
+    fn market_for_prompt(&mut self) -> Market {
+        let m = self.desk.market_now(&self.context());
+        if let Some(why) = &m.missing
+            && !self.market_unknown
+        {
+            self.alerts.push(format!(
+                "Market: Claude is told that the market's direction is unknown, because {why}. It judges each stock \
+                 on its own figures until the prices are back."
+            ));
+        }
+        self.market_unknown = m.missing.is_some();
+        m
+    }
+
+    fn user_message(
+        &self,
+        purpose: AiPurpose,
+        market: &Market,
+        universe: &[String],
+        held: &[String],
+    ) -> String {
+        let cx = self.context();
         let held_map = self.desk.held();
         let model_code = |code: &str, version: u32| {
             if code == ai::catalogue::NO_TRADE {
@@ -2449,20 +2785,18 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             .iter()
             .map(|s| (s.clone(), Symbol::new(s).ok()))
             .collect();
+        let room = self.desk.rooms(&cx);
         let stocks: Vec<prompt::StockFacts> = syms
             .iter()
             .map(|(name, sym)| {
-                let h = sym
+                let known = sym
                     .as_ref()
-                    .and_then(|x| self.desk.history(x))
+                    .map(|x| self.desk.facts(x, &cx))
                     .unwrap_or_default();
                 prompt::StockFacts {
                     symbol: name,
-                    daily: h.daily,
-                    today: h.today,
-                    volumes: h.volumes,
-                    quote: sym.as_ref().and_then(|x| self.desk.last_quote(x)),
                     earn_days: sym.as_ref().map_or(-1, |x| self.earn_days(x)),
+                    room: room(&known),
                     current: sym
                         .as_ref()
                         .and_then(|x| self.desk.assignment(x))
@@ -2470,6 +2804,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                             || ai::catalogue::NO_TRADE.to_string(),
                             |(c, v)| model_code(c, v),
                         ),
+                    ..known
                 }
             })
             .collect();
@@ -2481,7 +2816,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 let sym = Symbol::new(s).ok()?;
                 let h = held_map.get(&sym)?;
                 let p = self.desk.ledger().position(&sym)?;
-                let last = self.desk.last_close(&sym);
+                let last = self.desk.facts(&sym, &cx).price();
                 Some(prompt::PositionFacts {
                     symbol: s,
                     strategy: model_code(h.strategy, h.version),
@@ -2508,7 +2843,9 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             entries_left_today: limits
                 .max_trades_per_day
                 .saturating_sub(self.desk.entries_today()),
+            max_holding_days: limits.max_holding_days,
             max_overnight_exposure_pct: limits.max_overnight_exposure_pct,
+            market,
             stocks,
             positions,
             closed,
@@ -2526,7 +2863,11 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         if purpose != AiPurpose::HoldExit {
             self.approved_since_last_call.clear();
         }
-        let user = self.user_message(purpose, universe, held);
+        let market = self.market_for_prompt();
+        let told = Told {
+            text: self.user_message(purpose, &market, universe, held),
+            market: Some(Box::new(market)),
+        };
         let schema = schema::answer_schema(
             &self.catalogue,
             universe,
@@ -2541,7 +2882,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             let text = self
                 .ask_with(
                     purpose,
-                    user.clone(),
+                    &told,
                     &schema,
                     fix.take(),
                     attempt,
@@ -2822,6 +3163,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 ),
             };
         let f = self.figures();
+        let (watched, universe) = watched_and_traded(&self.approvals, self.trading_day());
         Context {
             now: self.now,
             session,
@@ -2829,6 +3171,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             close,
             hold_or_exit,
             entry_cutoff,
+            last_session: self.today.as_ref().and_then(|t| t.last_session),
             break_before_next_session: break_after,
             entries_open: self.entries_open(),
             sending_open: self.monitor.sending(Self::HENV, self.mono).is_open(),
@@ -2842,20 +3185,17 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 _ => risk::BotStatus::Other,
             },
             health: self.risk_health(),
-            universe: self.tradeable(),
             earnings_before_next_open: {
                 let mut m = BTreeMap::new();
-                for s in self
-                    .approved()
-                    .into_iter()
-                    .chain(self.desk.held().into_keys())
-                {
+                for s in watched.iter().cloned().chain(self.desk.held().into_keys()) {
                     if let Some(b) = self.earnings_before_next_open(&s) {
                         m.insert(s, b);
                     }
                 }
                 m
             },
+            universe,
+            watched,
             start_of_day_equity_cad: self.start_of_day_equity(),
             day_trading_pnl_cad: f.trading_pnl_cad,
             daily_loss_latched: self.bot.triggers().contains(&Trigger::DailyLoss),
@@ -2870,6 +3210,32 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     fn after_desk(&mut self) {
         for n in self.desk.take_notes() {
             match &n {
+                Note::Rejected {
+                    symbol,
+                    strategy,
+                    rule,
+                    why,
+                    limit,
+                    stop,
+                    target,
+                    ..
+                } => {
+                    let e = Event::new(Actor::System, "ENTRY_REFUSED")
+                        .env(Self::HENV)
+                        .details(&json!({
+                            "symbol": symbol.as_str(),
+                            "strategy": strategy,
+                            "rule": rule,
+                            "why": why,
+                            "limit_usd": limit.to_string(),
+                            "stop_usd": stop.to_string(),
+                            "target_usd": target.map(|t| t.to_string()),
+                        }));
+                    self.record(e);
+                    if let Some(t) = &self.today {
+                        self.refused.add(t.session.date, rule);
+                    }
+                }
                 Note::StopPlacedAgain { symbol, stop } => {
                     let e = Event::new(Actor::System, "STOP_PLACED_AGAIN")
                         .env(Self::HENV)
@@ -2915,6 +3281,33 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                         .env(Self::HENV)
                         .details(&json!({ "symbol": symbol.as_str(), "message": message }));
                     self.record(e);
+                }
+                Note::Overcharged {
+                    symbol,
+                    qty,
+                    charged,
+                    at_most,
+                } => {
+                    let plan = self.sim_model().plan.code();
+                    let e = Event::new(Actor::System, "FEES_ABOVE_PLAN")
+                        .env(Self::HENV)
+                        .details(&json!({
+                            "symbol": symbol.as_str(),
+                            "qty": qty.normalize().to_string(),
+                            "charged_usd": charged.to_string(),
+                            "at_most_usd": at_most.round_dp(4).to_string(),
+                            "plan": plan,
+                        }));
+                    self.record(e);
+                    self.alerts.push(format!(
+                        "Fees: IBKR charged USD {:.2} for {} {symbol}, and its Tiered plan costs at most USD {:.2} for \
+                         that. The account looks to be on the Fixed plan, so new entries count on Fixed's fees for \
+                         the rest of the day. Change the plan at IBKR, or pick Fixed on Virtual's Settings page \
+                         under Simulator.",
+                        charged.round_dp(2),
+                        qty.normalize(),
+                        at_most.round_dp(2),
+                    ));
                 }
                 Note::Fault(m) => {
                     if !self.bot.triggers().contains(&Trigger::ActorFault) {

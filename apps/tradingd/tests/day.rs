@@ -43,12 +43,14 @@ type Asked = (DateTime<Utc>, &'static str);
 
 const ACCOUNT: u128 = 0xA1;
 const BOT: u128 = 0xB1;
-const IDS: [(&str, u128); 5] = [
+const IDS: [(&str, u128); 7] = [
     ("AAPL", 1),
     ("MSFT", 2),
     ("NVDA", 3),
     ("AMD", 4),
     ("NOMIN", 5),
+    ("SPY", 6),
+    ("QQQ", 7),
 ];
 
 fn d(x: &str) -> Decimal {
@@ -97,11 +99,15 @@ fn sessions_before(n: usize) -> Vec<NaiveDate> {
 /// Sixty sessions of an orderly uptrend, as the engine's five-day test has them, so the swing strategy has its
 /// averages and its 20-day high.
 fn trend(base: Decimal, high: Decimal, low: Decimal) -> Vec<DailyBar> {
-    sessions_before(60)
+    trend_of(60, base, high, low)
+}
+
+fn trend_of(sessions: usize, base: Decimal, high: Decimal, low: Decimal) -> Vec<DailyBar> {
+    sessions_before(sessions)
         .into_iter()
         .enumerate()
         .map(|(i, date)| {
-            let close = base * (Decimal::ONE - Decimal::new(60 - i as i64, 3));
+            let close = base * (Decimal::ONE - Decimal::new((sessions - i) as i64, 3));
             DailyBar {
                 date,
                 open: close - d("0.20"),
@@ -154,6 +160,8 @@ fn script() -> Script {
         ("AAPL", 14_940, 12),
         ("MSFT", 39_840, 12),
         ("NVDA", 11_950, 4),
+        ("SPY", 60_000, 2),
+        ("QQQ", 50_000, 2),
     ]
     .map(|(name, open, vol)| {
         let mut spec = testkit::SymbolSpec::new(name, open);
@@ -207,6 +215,8 @@ fn script() -> Script {
         daily: HashMap::from([
             ("NVDA".to_string(), trend(d("120"), d("0.30"), d("2.00"))),
             ("AMD".to_string(), trend(d("140"), d("2.00"), d("2.00"))),
+            ("SPY".to_string(), trend_of(225, d("600"), d("3"), d("3"))),
+            ("QQQ".to_string(), trend_of(225, d("500"), d("3"), d("3"))),
         ]),
         scans: vec!["NVDA", "AMD"],
     }
@@ -472,6 +482,10 @@ struct Rows {
     minutes_short: HashMap<u128, usize>,
     /// The 1-minute bars kept, by instrument.
     minutes_kept: HashMap<u128, usize>,
+    /// The saved daily balances, when a test reads them back; none otherwise.
+    balances: store::balances::Saved,
+    /// Earnings dates, by instrument.
+    releases: HashMap<u128, Vec<calendar::earnings::Release>>,
 }
 
 struct Memory {
@@ -595,6 +609,17 @@ impl DayStore for Memory {
         Ok(self.up("universe")?.universe.clone())
     }
 
+    /// The positions of the last step that saved them.
+    async fn held(&self, _account: u128, _bot: u128) -> Result<BTreeMap<Symbol, u128>, String> {
+        let rows = self.up("held")?;
+        let last = rows.book.iter().rev().find_map(|s| s.positions.as_ref());
+        Ok(last
+            .into_iter()
+            .flatten()
+            .map(|p| (sym(&p.symbol), id_of(&p.symbol)))
+            .collect())
+    }
+
     async fn sim_model(&self) -> Result<sim::model::Model, String> {
         Ok(self
             .up("simulator settings")?
@@ -612,11 +637,21 @@ impl DayStore for Memory {
 
     async fn earnings(
         &self,
-        _instruments: &[u128],
+        instruments: &[u128],
         _from: NaiveDate,
     ) -> Result<BTreeMap<u128, Vec<calendar::earnings::Release>>, String> {
-        drop(self.up("earnings")?);
-        Ok(BTreeMap::new())
+        let rows = self.up("earnings")?;
+        Ok(rows
+            .releases
+            .iter()
+            .filter(|(id, _)| instruments.contains(id))
+            .map(|(id, r)| (*id, r.clone()))
+            .collect())
+    }
+
+    async fn market_funds(&self) -> Result<Vec<(Symbol, u128)>, String> {
+        drop(self.up("market_funds")?);
+        Ok(engine::regime::FUNDS.map(|f| (sym(f), id_of(f))).to_vec())
     }
 
     async fn actions(&self, _from: NaiveDate) -> Result<Vec<CorporateAction>, String> {
@@ -629,6 +664,7 @@ impl DayStore for Memory {
         symbol: &Symbol,
         instrument: u128,
         before: NaiveDate,
+        sessions: u32,
     ) -> Result<History, String> {
         let rows = self.up("history")?;
         let bars: Vec<&DailyBar> = rows
@@ -636,7 +672,7 @@ impl DayStore for Memory {
             .get(&instrument)
             .map(|v| v.iter().filter(|b| b.date < before).collect())
             .unwrap_or_default();
-        let daily = bars[bars.len().saturating_sub(60)..]
+        let daily = bars[bars.len().saturating_sub(sessions as usize)..]
             .iter()
             .map(|b| {
                 (
@@ -794,6 +830,14 @@ impl DayStore for Memory {
             })
             .collect();
         Ok(out)
+    }
+
+    async fn balances(
+        &self,
+        _account: u128,
+        _since: NaiveDate,
+    ) -> Result<store::balances::Saved, String> {
+        Ok(self.up("balances")?.balances.clone())
     }
 
     async fn begin_book(&self, _account: u128, _at: DateTime<Utc>) -> Result<bool, String> {
@@ -1148,7 +1192,7 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     heartbeat.abort();
     approve.abort();
     // The day's fills are all of the version in force at the open, and the new settings wait.
-    assert_eq!(engine.sim_version(), "sim-1");
+    assert_eq!(engine.sim_version(), "sim-2");
     let waiting: Vec<Value> = engine
         .audit()
         .rows()
@@ -1163,7 +1207,7 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         .collect();
     assert_eq!(
         waiting,
-        [json!(["SIM_MODEL_WAITING", { "version": saved.version(), "in_force": "sim-1" }])]
+        [json!(["SIM_MODEL_WAITING", { "version": saved.version(), "in_force": "sim-2" }])]
     );
     {
         let rows = memory.rows.lock().unwrap();
@@ -1176,7 +1220,7 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         assert!(
             with_fills
                 .iter()
-                .all(|s| s.sim_model.as_deref() == Some("sim-1"))
+                .all(|s| s.sim_model.as_deref() == Some("sim-2"))
         );
     }
     assert!(!desk.state().running, "the panel knows the day is over");
@@ -1374,6 +1418,20 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         "{log:?}"
     );
     assert!(rows.daily[&id_of("NVDA")].len() >= day::MIN_DAILY);
+    // The market's funds are followed from the start, with daily bars enough for their 200-day averages, which came
+    // from IBKR and were kept, and no minutes of earlier days.
+    for f in engine::regime::FUNDS {
+        let of = |what: &str| -> Vec<DateTime<Utc>> {
+            let asked = log.iter().filter(|(_, l)| l.starts_with(what));
+            asked.map(|(t, _)| *t).collect()
+        };
+        let lines = of(&format!("subscribe {f}"));
+        assert_eq!(lines.len(), 2, "{f}: {lines:?}");
+        assert!(lines[0] < et(8, 6), "{f}: {lines:?}");
+        assert_eq!(of(&format!("daily {f} 220")).len(), 1, "{f}");
+        assert_eq!(rows.daily[&id_of(f)].len(), 220, "{f}");
+        assert!(of(&format!("minutes {f} 2026-11")).is_empty(), "{f}");
+    }
     // Each line again after the reconnect.
     assert_eq!(
         log.iter().filter(|(_, l)| l == "subscribe AAPL").count(),
@@ -1393,6 +1451,17 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
         assert_eq!(row.purpose, c.purpose.db_name());
         assert_eq!(row.env, "VIRTUAL");
         assert_eq!(row.cost_usd, c.cost_usd);
+        // The market it told, with SPY's figures: an uptrend before the open.
+        let told = row.snapshot.as_ref().map(|s| s.regime.as_str());
+        match row.purpose.as_str() {
+            "MORNING" => assert_eq!(told, Some("TREND_UP")),
+            "EVENT" => assert!(told.is_some_and(|r| r != "UNKNOWN"), "{told:?}"),
+            _ => assert_eq!(told, None),
+        }
+        if let Some(s) = &row.snapshot {
+            let f: Value = serde_json::from_str(&s.features_json).unwrap();
+            assert!(f["SPY"]["ma200_dist_pct"].is_string(), "{f}");
+        }
     }
 
     // 5. The database outage: writes were refused, and everything waiting was saved once it came back.
@@ -1512,6 +1581,7 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     // 8. Unattended: no alert but the session loss's, the bot ran, and the stop left it Stopped, quickly.
     for (_, k, m) in &events {
         assert!(k == "summary.virtual" || k == "trading.virtual", "{k}: {m}");
+        assert!(!m.contains("Market: "), "{m}");
     }
     // The account's books (part 2): begun once, then every row of the day's one trade, in the tables' order, each
     // once, although the database refused writes for six minutes in between.
@@ -1618,6 +1688,7 @@ async fn a_whole_virtual_day_runs_by_itself_through_a_gateway_loss_and_a_databas
     let last = trades.last().unwrap();
     let closed = last.closed.as_ref().unwrap();
     assert_eq!((last.symbol.as_str(), closed.exit_reason), ("AAPL", "STOP"));
+    assert!(last.regime.as_deref().is_some_and(|r| r != "UNKNOWN"));
     assert_eq!(last.executions.len(), refs.len());
     let held: Vec<&Vec<store::book::Position>> =
         book.iter().filter_map(|s| s.positions.as_ref()).collect();
@@ -1871,6 +1942,324 @@ async fn a_restart_with_a_position_open_carries_the_account_on_from_its_books() 
         .expect("the day was reviewed");
     assert!(reviewed.2.contains("\"differences\":[]"), "{}", reviewed.2);
     assert!(engine.audit().verify().is_whole());
+}
+
+/// Claude's picks and the approvals you give for one day end with that day, while a multi-day trade is held for days
+/// after it. A stock that is held keeps its prices, its history and its earnings dates until it is sold: here AAPL's
+/// approval ends at 10:00 with the position open, the service starts again without it, and the stop closes the trade.
+#[tokio::test(start_paused = true)]
+async fn a_held_stock_is_followed_until_it_is_sold_though_its_approval_has_ended() {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let never = (et(23, 0), et(23, 0));
+    let gateway = Arc::new(ScriptGateway {
+        script: Arc::new(script()),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let release = calendar::earnings::Release {
+        date: at_et(date(), 12, 0).date_naive() + Span::days(1),
+        timing: calendar::earnings::Timing::Unknown,
+        source: calendar::earnings::Source::AlphaVantage,
+    };
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL"), standing("MSFT")],
+            daily: HashMap::from([
+                (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+            ]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let run = |stop| {
+        let deps = Deps {
+            store: memory.clone(),
+            gateway: gateway.clone(),
+            earnings: Arc::new(Key),
+            notify: board.clone(),
+            halts: halts.clone(),
+            taps: taps.clone(),
+            now: now.clone(),
+            settings: day::DaySettings::default(),
+            desk: api::recon::DeskLink::default(),
+        };
+        let advisor = SlowClaude {
+            log: Arc::new(Mutex::new(Vec::new())),
+            now: now.clone(),
+        };
+        tokio::spawn(day::run(deps, advisor, stop))
+    };
+    let aapl = sym("AAPL");
+
+    // The first run, until 10:00: AAPL is bought.
+    let (stop_tx, stop) = watch::channel(false);
+    let day = run(stop);
+    tokio::time::sleep((et(10, 0) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let first = day.await.unwrap().expect("the first run ran");
+    assert!(first.desk().ledger().position(&aapl).is_some());
+    drop(first);
+
+    // Its approval was for that day only, so the next start doesn't find it. Its earnings date is known by now.
+    {
+        let mut rows = memory.rows.lock().unwrap();
+        rows.universe = vec![standing("MSFT")];
+        rows.releases = HashMap::from([(id_of("AAPL"), vec![release])]);
+    }
+    tokio::time::sleep((et(10, 1) - now()).to_std().unwrap()).await;
+    let from = now();
+    let (stop_tx, stop) = watch::channel(false);
+    let day = run(stop);
+    tokio::time::sleep((et(17, 30) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let engine = day.await.unwrap().expect("the second run ran");
+    heartbeat.abort();
+
+    let log = gateway.log.lock().unwrap().clone();
+    let asked: Vec<&str> = log
+        .iter()
+        .filter(|(t, _)| *t >= from)
+        .map(|(_, l)| l.as_str())
+        .collect();
+    assert!(asked.contains(&"subscribe AAPL"), "{asked:?}");
+    assert!(engine.earn_days(&aapl) >= 0, "its earnings date is known");
+    let ledger = engine.desk().ledger();
+    let closed = ledger.trades()[0].closed.as_ref().expect("closed");
+    assert_eq!(closed.reason, execution::ledger::ExitReason::Stop);
+    assert!(ledger.positions().is_empty());
+    // It is only held, not approved: nothing buys it again.
+    assert!(!engine.approved().contains(&aapl));
+    assert_eq!(ledger.trades().len(), 1);
+}
+
+/// Up to December 2026 a start after the close saved the day's balance again without its rate. The next start puts it
+/// right from the books, in the row and in what the next day is worked out from, and says so once.
+#[tokio::test(start_paused = true)]
+async fn a_start_puts_a_balance_saved_without_its_rate_right_and_says_so_once() {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let never = (et(23, 0), et(23, 0));
+    let gateway = Arc::new(ScriptGateway {
+        script: Arc::new(script()),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL")],
+            daily: HashMap::from([(id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00")))]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let run_until = async |at: DateTime<Utc>| {
+        let deps = Deps {
+            store: memory.clone(),
+            gateway: gateway.clone(),
+            earnings: Arc::new(Key),
+            notify: board.clone(),
+            halts: halts.clone(),
+            taps: taps.clone(),
+            now: now.clone(),
+            settings: day::DaySettings::default(),
+            desk: api::recon::DeskLink::default(),
+        };
+        let advisor = SlowClaude {
+            log: Arc::new(Mutex::new(Vec::new())),
+            now: now.clone(),
+        };
+        let (stop_tx, stop) = watch::channel(false);
+        let day = tokio::spawn(day::run(deps, advisor, stop));
+        tokio::time::sleep((at - now()).to_std().unwrap()).await;
+        stop_tx.send(true).unwrap();
+        day.await.unwrap().expect("the run ran")
+    };
+    let snapshots = |rows: &Rows| -> Vec<store::book::Snapshot> {
+        rows.book.iter().flat_map(|s| s.snapshots.clone()).collect()
+    };
+    let corrections = |rows: &Rows| -> Vec<Value> {
+        rows.audit
+            .iter()
+            .filter(|r| r.action == "BALANCES_CORRECTED")
+            .map(|r| {
+                let mut details: Value = serde_json::from_str(&r.details_json).unwrap();
+                details.as_object_mut().unwrap().remove("engine");
+                details
+            })
+            .collect()
+    };
+
+    // The day, with its one trade closed on its stop, and the balance after the close.
+    drop(run_until(et(17, 30)).await);
+    let right = {
+        let rows = memory.rows.lock().unwrap();
+        let all = snapshots(&rows);
+        assert_eq!(all.len(), 1);
+        assert!(corrections(&rows).is_empty());
+        all[0].clone()
+    };
+    assert!(right.cash_usd > Decimal::ZERO && right.usd_cad > Decimal::ONE);
+    let kept_right = {
+        let rows = memory.rows.lock().unwrap();
+        let state = rows.book.iter().filter_map(|s| s.state.clone()).next_back();
+        serde_json::from_str::<Value>(&state.unwrap()).unwrap()
+    };
+
+    // As the earlier version left it: the row and the engine's notes at a rate of 1, with none of the day's results.
+    let wrong = store::balances::Balance {
+        as_of: right.as_of,
+        cash_cad: right.cash_cad,
+        cash_usd: right.cash_usd,
+        market_value_usd: Decimal::ZERO,
+        usd_cad: Decimal::ONE,
+        equity_cad: right.cash_cad + right.cash_usd,
+        realized_trading_pnl_cad: Decimal::ZERO,
+        unrealized_pnl_cad: Decimal::ZERO,
+        fx_pnl_cad: Decimal::ZERO,
+        fees_cad: Decimal::ZERO,
+        high_water_mark_cad: right.high_water_mark_cad,
+        drawdown_pct: right.drawdown_pct,
+        open_positions: 0,
+        trades_closed: 0,
+    };
+    {
+        let mut rows = memory.rows.lock().unwrap();
+        let mut kept = kept_right.clone();
+        kept["snapshot"]["usd_cad"] = json!("1");
+        kept["snapshot"]["equity_cad"] = json!(wrong.equity_cad.to_string());
+        rows.book.push(store::book::Step {
+            state: Some(kept.to_string()),
+            ..Default::default()
+        });
+        rows.balances = store::balances::Saved {
+            days: vec![wrong.clone()],
+            summaries: BTreeMap::from([(right.as_of, right.equity_cad.round_dp(4))]),
+            closes: BTreeMap::new(),
+        };
+    }
+
+    // The next start: the row is as it first was, and so is what the next day is worked out from.
+    drop(run_until(et(17, 40)).await);
+    let four = |x: Decimal| x.round_dp(4);
+    {
+        let mut rows = memory.rows.lock().unwrap();
+        let all = snapshots(&rows);
+        assert_eq!(all.len(), 2, "the day's balance isn't taken again");
+        let is = &all[1];
+        assert_eq!(
+            (is.as_of, is.cash_cad, is.cash_usd),
+            (right.as_of, right.cash_cad, right.cash_usd)
+        );
+        assert!(
+            (is.usd_cad - right.usd_cad).abs() < d("0.0000001"),
+            "{}",
+            is.usd_cad
+        );
+        assert_eq!(four(is.equity_cad), four(right.equity_cad));
+        assert_eq!(
+            four(is.realized_trading_pnl_cad),
+            four(right.realized_trading_pnl_cad)
+        );
+        assert_eq!(four(is.fees_cad), four(right.fees_cad));
+        assert_eq!(is.trades_closed, 1);
+        let state = rows.book.iter().filter_map(|s| s.state.clone()).next_back();
+        let kept: Value = serde_json::from_str(&state.unwrap()).unwrap();
+        let equity: Decimal = d(kept["snapshot"]["equity_cad"].as_str().unwrap());
+        assert_eq!(four(equity), four(right.equity_cad));
+        assert_eq!(
+            corrections(&rows),
+            [json!({
+                "why": "saved again after the close without the exchange rate or the closing prices",
+                "equity_cad": { "2026-12-01": {
+                    "from": four(wrong.equity_cad).to_string(),
+                    "to": four(right.equity_cad).to_string(),
+                } },
+            })]
+        );
+        let told: Vec<String> = board
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, m)| m.contains("Balances:"))
+            .map(|(_, _, m)| m.clone())
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains(&format!(
+                "2026-12-01 is CAD {:.2}, not {:.2}",
+                right.equity_cad.round_dp(2),
+                wrong.equity_cad.round_dp(2)
+            )),
+            "{told:?}"
+        );
+        // The database has the right row from here on.
+        rows.balances.days[0] = store::balances::Balance {
+            usd_cad: is.usd_cad,
+            equity_cad: is.equity_cad,
+            realized_trading_pnl_cad: is.realized_trading_pnl_cad,
+            fees_cad: is.fees_cad,
+            fx_pnl_cad: is.fx_pnl_cad,
+            trades_closed: 1,
+            ..wrong
+        };
+    }
+
+    // The start after that has nothing to put right.
+    drop(run_until(et(17, 50)).await);
+    heartbeat.abort();
+    let rows = memory.rows.lock().unwrap();
+    assert_eq!((snapshots(&rows).len(), corrections(&rows).len()), (2, 1));
 }
 
 /// The Paper desk stage, part 4b: a Paper day beside the Virtual one gets a copy of everything both engines
@@ -2297,7 +2686,7 @@ async fn the_simulator_settings_saved_before_the_start_are_in_force_all_day() {
         .collect();
     assert_eq!(
         rows,
-        [json!({ "version": saved.version(), "was": "sim-1", "when": "outside a session" })]
+        [json!({ "version": saved.version(), "was": "sim-2", "when": "outside a session" })]
     );
     let rows = memory.rows.lock().unwrap();
     let with_fills: Vec<_> = rows

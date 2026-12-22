@@ -202,6 +202,16 @@ async fn the_picks_call_goes_once_at_the_approvals_time_and_hands_on_every_verdi
     assert!(call.user.contains("at most 2."), "{}", call.user);
     // The features come from the candidates' own daily bars: NVDA's last close.
     assert!(call.user.contains("\nNVDA,140.00,"), "{}", call.user);
+    // They come with the market, unknown here, and with what the account's size leaves for each: 178 shares at the
+    // order limit of CAD 25,000, USD 1.19 each way, and a risk of CAD 1,000 a trade, both at par.
+    assert!(call.user.contains("\nregime: UNKNOWN\n"), "{}", call.user);
+    assert!(
+        call.user
+            .lines()
+            .any(|l| l.starts_with("NVDA,140.00,") && l.ends_with(",0.1,714.2,NO_TRADE")),
+        "{}",
+        call.user
+    );
     let schema: Value = call.schema.clone();
     assert_eq!(
         schema["properties"]["picks"]["items"]["properties"]["symbol"]["enum"],
@@ -253,6 +263,31 @@ async fn the_picks_call_goes_once_at_the_approvals_time_and_hands_on_every_verdi
     e.set_candidates(candidates(true, 2));
     run(&mut e, t0, et(day1(), 9, 2), et(day1(), 9, 20)).await;
     assert_eq!(purposes(&log).iter().filter(|p| **p == "PICKS").count(), 1);
+}
+
+#[tokio::test]
+async fn picks_due_at_a_start_wait_for_the_markets_history() {
+    let log: Log = Arc::default();
+    let t0 = et(day1(), 8, 50);
+    let ai = advisor(log.clone(), vec![Ok(good())]);
+    let mut e = Engine::new(settings("30"), ai, t0, 0).unwrap();
+    e.wait_for_prices();
+    e.set_candidates(candidates(true, 2));
+    run(&mut e, t0, t0, t0 + Duration::minutes(1)).await;
+    assert!(purposes(&log).is_empty());
+    for s in engine::regime::FUNDS {
+        let mut days = daily(s, "600");
+        // The label wants the last session's bar too.
+        days.last_mut().unwrap().start = et(day1() - Duration::days(1), 9, 30);
+        e.seed_history(&sym(s), days, Vec::new());
+    }
+    e.history_read();
+    // Inside the two minutes: what it waited for is in.
+    let t = t0 + Duration::seconds(90);
+    healthy(&mut e, 90_000);
+    e.tick(t, 90_000).await;
+    assert_eq!(purposes(&log), ["PICKS"]);
+    assert!(log.lock().unwrap()[0].user.contains("\nregime: TREND_UP\n"));
 }
 
 #[tokio::test]

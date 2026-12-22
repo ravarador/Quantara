@@ -26,6 +26,8 @@ const KEEP_CAPS: Record<string, string> = {
 
 /** "fromValue", "from_value" or "FROM_VALUE" → "From value". */
 export function keyWords(key: string): string {
+  // A date, as in each day's balance before and after a correction, stays one.
+  if (/^\d{4}-\d\d-\d\d$/.test(key)) return key
   const spaced = key
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/[_\-.]+/g, ' ')
@@ -38,11 +40,17 @@ export function keyWords(key: string): string {
   return words.join(' ')
 }
 
+/** A trading rule's code, such as "S03_COSTS_TOO_HIGH", as "Costs too high (S03)", as the docs number it. */
+function ruleWords(v: string): string {
+  const rule = /^([RS]\d\d)_([A-Z0-9_]+)$/.exec(v)
+  return rule === null ? v : `${codeWords(rule[2]!)} (${rule[1]})`
+}
+
 /** One value in words: text as it is, true/false as Yes/No, null as "none", a list joined, anything nested as compact JSON. */
 function valueWords(v: unknown): string {
   if (v === null || v === undefined) return 'none'
   if (typeof v === 'boolean') return v ? 'Yes' : 'No'
-  if (typeof v === 'string') return v === '' ? '(empty)' : v
+  if (typeof v === 'string') return v === '' ? '(empty)' : ruleWords(v)
   if (typeof v === 'number') return String(v)
   if (Array.isArray(v)) {
     if (v.length === 0) return 'none'

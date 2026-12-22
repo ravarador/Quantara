@@ -40,6 +40,29 @@ test('JSON details become pairs, and values read as words', () => {
   expect(detailPairs('{"rows":[{"a":1}]}')).toEqual([{ key: 'Rows', value: '[{"a":1}]' }])
 })
 
+test('a refused entry reads as words, its rule with the number the docs give it', () => {
+  const details =
+    '{"symbol":"NCLH","strategy":"ORB","rule":"S03_COSTS_TOO_HIGH","why":"getting in and out of 5 costs USD 0.85, over 20% of the planned profit of USD 3.10","limit_usd":"18.24","stop_usd":"17.93","target_usd":"18.86"}'
+  expect(detailPairs(details)).toEqual([
+    { key: 'Symbol', value: 'NCLH' },
+    { key: 'Strategy', value: 'ORB' },
+    { key: 'Rule', value: 'Costs too high (S03)' },
+    { key: 'Why', value: 'getting in and out of 5 costs USD 0.85, over 20% of the planned profit of USD 3.10' },
+    { key: 'Limit USD', value: '18.24' },
+    { key: 'Stop USD', value: '17.93' },
+    { key: 'Target USD', value: '18.86' },
+  ])
+})
+
+test("corrected balances read as each day's figure before and after", () => {
+  const details =
+    '{"why":"saved again after the close","equity_cad":{"2026-12-08":{"from":"960.5100","to":"997.8792"},"2026-12-09":{"from":"901.2800","to":"1001.0109"}}}'
+  expect(detailPairs(details)).toEqual([
+    { key: 'Why', value: 'saved again after the close' },
+    { key: 'Equity CAD', value: '2026-12-08 from 960.5100 to 997.8792; 2026-12-09 from 901.2800 to 1001.0109' },
+  ])
+})
+
 test('details that are not a JSON object are left to show as they are', () => {
   expect(detailPairs(null)).toBeNull()
   expect(detailPairs('')).toBeNull()

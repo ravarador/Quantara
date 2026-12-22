@@ -4,17 +4,21 @@
 //!
 //! Every feature is from closed bars and the last quote, as the prompt says. A field left blank isn't known yet:
 //! before the open there is no VWAP, relative volume or today's open, and a new stock may lack 50 days of history.
-//! The regime line comes with the regime classifier; until then the context has none.
+//! The market's label and figures come from [`crate::regime`].
 
+use crate::regime::{FUND_COLUMNS, FUNDS, Market};
 use chrono::{DateTime, Utc};
 use chrono_tz::America::New_York;
 use domain::{Bar, Quote};
+use risk::sizing::Room;
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use strategy::indicators::{REL_VOLUME_SESSIONS, atr, highest_high, rsi, sma};
 
-pub const STOCK_COLUMNS: &str = "symbol,last,chg_pct,gap_pct,rvol,atr_pct,rsi2,rsi14,vwap_dist_pct,ma20_dist_pct,ma50_dist_pct,high20_dist_pct,earn_days,spread_bps,current";
+pub const STOCK_COLUMNS: &str = "symbol,last,chg_pct,gap_pct,rvol,atr_pct,rsi2,rsi14,vwap_dist_pct,ma20_dist_pct,ma50_dist_pct,high20_dist_pct,earn_days,spread_bps,min_target_pct,widest_stop_pct,current";
+/// A stock's min_target_pct when one share of it costs more than the bot may spend on a position.
+const TOO_DEAR: &str = "none";
 pub const POSITION_COLUMNS: &str =
     "symbol,strategy,days_held,unrealized_r,stop_dist_pct,target_dist_pct,pct_of_equity";
 pub const PERFORMANCE_COLUMNS: &str = "strategy,trades,win_pct,avg_return_pct";
@@ -34,6 +38,8 @@ pub struct StockFacts<'a> {
     pub quote: Option<&'a Quote>,
     /// Trading days to the next earnings date, -1 if unknown.
     pub earn_days: i64,
+    /// What the account's size leaves for it; None when it leaves no share, or when there is no price to tell by.
+    pub room: Option<Room>,
     /// The model code of the strategy assigned now, such as ORB_V1, or NO_TRADE.
     pub current: String,
 }
@@ -73,7 +79,9 @@ pub struct Facts<'a> {
     pub environment: &'static str,
     pub max_positions: u32,
     pub entries_left_today: u32,
+    pub max_holding_days: u32,
     pub max_overnight_exposure_pct: Decimal,
+    pub market: &'a Market,
     pub stocks: Vec<StockFacts<'a>>,
     pub positions: Vec<PositionFacts<'a>>,
     pub closed: Vec<ClosedTrade>,
@@ -93,6 +101,25 @@ fn num(v: Option<Decimal>, dp: u32) -> String {
         }
         None => String::new(),
     }
+}
+
+/// One figure of a row: its column, its value when it is known, and the places it is written to.
+pub type Figure = (&'static str, Option<Decimal>, u32);
+
+/// A row's figures as the AI's CSV has them.
+fn csv(figures: &[Figure]) -> String {
+    let v: Vec<String> = figures.iter().map(|(_, v, dp)| num(*v, *dp)).collect();
+    v.join(",")
+}
+
+/// A row's figures as the database keeps them: the same text the AI gets, null where one isn't known.
+pub(crate) fn figures_json(figures: &[Figure]) -> serde_json::Value {
+    let one = |v: &Option<Decimal>, dp: u32| v.map(|v| num(Some(v), dp));
+    figures
+        .iter()
+        .map(|(name, v, dp)| (name.to_string(), serde_json::json!(one(v, *dp))))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// A text field as CSV keeps it: symbols and codes never need quotes, anything else with a comma or quote does.
@@ -121,20 +148,55 @@ pub struct StockRow {
     pub spread_bps: Option<Decimal>,
 }
 
+impl StockRow {
+    /// Its figures, for a trade's features at entry (`trd.Trade.FeaturesAtEntryJson`).
+    pub fn to_json(&self) -> serde_json::Value {
+        figures_json(&[
+            ("last", self.last, 2),
+            ("chg_pct", self.chg_pct, 2),
+            ("gap_pct", self.gap_pct, 2),
+            ("rvol", self.rvol, 2),
+            ("atr_pct", self.atr_pct, 2),
+            ("rsi2", self.rsi2, 1),
+            ("rsi14", self.rsi14, 1),
+            ("vwap_dist_pct", self.vwap_dist_pct, 2),
+            ("ma20_dist_pct", self.ma20_dist_pct, 2),
+            ("ma50_dist_pct", self.ma50_dist_pct, 2),
+            ("high20_dist_pct", self.high20_dist_pct, 2),
+            ("spread_bps", self.spread_bps, 1),
+        ])
+    }
+}
+
 /// A quote's mid, when both sides are there and the market isn't crossed.
 fn mid(q: &Quote) -> Option<Decimal> {
     (q.bid > Decimal::ZERO && q.ask >= q.bid).then(|| (q.bid + q.ask) / Decimal::TWO)
+}
+
+/// What a quote says a stock trades at: its last trade, or the middle of the two sides.
+fn quote_price(q: Option<&Quote>) -> Option<Decimal> {
+    q.and_then(|q| q.last.or_else(|| mid(q)))
+}
+
+impl StockFacts<'_> {
+    /// The price today: the last closed minute's; before the open, the pre-market price. None with neither.
+    pub fn live(&self) -> Option<Decimal> {
+        let closed = self.today.last().map(|b| b.close);
+        closed.or_else(|| quote_price(self.quote))
+    }
+
+    /// [`StockFacts::live`], or the last daily close.
+    pub fn price(&self) -> Option<Decimal> {
+        self.live().or(self.daily.last().map(|b| b.close))
+    }
 }
 
 /// The prompt's stock features, from closed bars and the last quote.
 pub fn stock_row(f: &StockFacts) -> StockRow {
     let closes: Vec<Decimal> = f.daily.iter().map(|b| b.close).collect();
     let prev_close = closes.last().copied();
-    let quote_price = f.quote.and_then(|q| q.last.or_else(|| mid(q)));
-    // Today's last close; before the open, the pre-market price; with neither, the last daily close, and then the
-    // change is unknown rather than 0.
-    let live = f.today.last().map(|b| b.close).or(quote_price);
-    let last = live.or(prev_close);
+    // With no price today the last is the last daily close, and the change is unknown rather than 0.
+    let (live, last, quote_price) = (f.live(), f.price(), quote_price(f.quote));
     let open = f.today.first().map(|b| b.open).or(quote_price);
     let vwap = {
         let (pv, v) = f
@@ -202,22 +264,43 @@ pub fn user_message(f: &Facts) -> String {
     let _ = writeln!(s, "purpose: {}", f.purpose);
     let _ = writeln!(s, "time_et: {}", et.format("%Y-%m-%d %H:%M"));
     let _ = writeln!(s, "environment: {}", f.environment);
+    let _ = writeln!(s, "regime: {}", f.market.regime.code());
+    let b = f.market.breadth;
+    if b.of > 0 {
+        let _ = writeln!(
+            s,
+            "breadth: {} of {} approved stocks above {}",
+            b.above,
+            b.of,
+            if f.market.open {
+                "VWAP"
+            } else {
+                "their last close"
+            }
+        );
+    }
     let _ = writeln!(
         s,
-        "limits: max_positions {}, open_positions {}, entries_left_today {}, max_overnight_exposure_pct {}",
+        "limits: max_positions {}, open_positions {}, entries_left_today {}, max_holding_days {}, max_overnight_exposure_pct {}",
         f.max_positions,
         f.positions.len(),
         f.entries_left_today,
+        f.max_holding_days,
         num(Some(f.max_overnight_exposure_pct), 1)
     );
     let _ = writeln!(s, "</context>");
+    let _ = writeln!(s, "<market>\n{FUND_COLUMNS}");
+    for (name, r) in FUNDS.iter().zip([&f.market.spy, &f.market.qqq]) {
+        let _ = writeln!(s, "{name},{}", csv(&r.figures()));
+    }
+    let _ = writeln!(s, "</market>");
     if !f.stocks.is_empty() {
         let _ = writeln!(s, "<stocks>\n{STOCK_COLUMNS}");
         for st in &f.stocks {
             let r = stock_row(st);
             let _ = writeln!(
                 s,
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 field(st.symbol),
                 num(r.last, 2),
                 num(r.chg_pct, 2),
@@ -232,6 +315,12 @@ pub fn user_message(f: &Facts) -> String {
                 num(r.high20_dist_pct, 2),
                 st.earn_days,
                 num(r.spread_bps, 1),
+                if st.room.is_none() && r.last.is_some() {
+                    TOO_DEAR.to_string()
+                } else {
+                    num(st.room.map(|r| r.min_target_pct), 1)
+                },
+                num(st.room.map(|r| r.widest_stop_pct), 1),
                 field(&st.current),
             );
         }
@@ -319,6 +408,7 @@ pub fn symbols_in(message: &str, block: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::regime::{Breadth, FundRow, Regime};
     use chrono::{Duration, TimeZone};
     use domain::{PriceLabel, Symbol};
 
@@ -358,6 +448,19 @@ mod tests {
             last: last.map(d),
             at: Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap(),
             label: PriceLabel::Delayed,
+        }
+    }
+
+    /// A look at the market with nothing known but its label and breadth.
+    fn market(regime: Regime, open: bool, above: usize, of: usize) -> Market {
+        Market {
+            at: Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap(),
+            regime,
+            missing: None,
+            open,
+            spy: FundRow::default(),
+            qqq: FundRow::default(),
+            breadth: Breadth { above, of },
         }
     }
 
@@ -476,12 +579,20 @@ mod tests {
             environment: "VIRTUAL",
             max_positions: 10,
             entries_left_today: 40,
+            max_holding_days: 5,
             max_overnight_exposure_pct: d("100"),
+            market: &market(Regime::Unknown, false, 0, 0),
             stocks: vec![f],
             positions: vec![],
             closed: vec![],
         });
-        assert!(m.contains("\nNEWCO,,,,,,,,,,,,-1,,NO_TRADE\n"), "{m}");
+        assert!(m.contains("\nNEWCO,,,,,,,,,,,,-1,,,,NO_TRADE\n"), "{m}");
+        // So has the market: the label says so, and no stock has a price to count.
+        assert!(
+            m.contains("\nregime: UNKNOWN\nlimits: ")
+                && m.contains("\nSPY,,,,,,,,,\nQQQ,,,,,,,,,\n"),
+            "{m}"
+        );
         // History but no price today: the last close, and no change.
         let daily = history();
         let r = stock_row(&StockFacts {
@@ -530,7 +641,26 @@ mod tests {
             environment: "VIRTUAL",
             max_positions: 10,
             entries_left_today: 37,
+            max_holding_days: 5,
             max_overnight_exposure_pct: d("100"),
+            market: &Market {
+                spy: FundRow {
+                    last: Some(d("689.5")),
+                    chg_pct: Some(d("-0.426")),
+                    vwap_dist_pct: Some(d("-0.1")),
+                    ma20_dist_pct: Some(d("1.2")),
+                    ma20_slope_pct: Some(d("0.55")),
+                    ma50_dist_pct: Some(d("2.5")),
+                    ma200_dist_pct: Some(d("9.01")),
+                    vol30_pct: Some(d("11.26")),
+                    range_x: Some(d("0.9")),
+                },
+                qqq: FundRow {
+                    last: Some(d("610")),
+                    ..FundRow::default()
+                },
+                ..market(Regime::Range, true, 3, 11)
+            },
             stocks: vec![],
             positions: vec![PositionFacts {
                 symbol: "AAPL",
@@ -550,8 +680,15 @@ mod tests {
 purpose: HOLD_EXIT
 time_et: 2026-12-01 15:30
 environment: VIRTUAL
-limits: max_positions 10, open_positions 1, entries_left_today 37, max_overnight_exposure_pct 100.0
+regime: RANGE
+breadth: 3 of 11 approved stocks above VWAP
+limits: max_positions 10, open_positions 1, entries_left_today 37, max_holding_days 5, max_overnight_exposure_pct 100.0
 </context>
+<market>
+symbol,last,chg_pct,vwap_dist_pct,ma20_dist_pct,ma20_slope_pct,ma50_dist_pct,ma200_dist_pct,vol30_pct,range_x
+SPY,689.50,-0.43,-0.10,1.20,0.55,2.50,9.01,11.3,0.90
+QQQ,610.00,,,,,,,,
+</market>
 <positions>
 symbol,strategy,days_held,unrealized_r,stop_dist_pct,target_dist_pct,pct_of_equity
 AAPL,TREND_PULLBACK_V1,2,1.50,-6.41,,1.6
@@ -585,12 +722,75 @@ TREND_PULLBACK_V1,1,100,1.50
             environment: "VIRTUAL",
             max_positions: 10,
             entries_left_today: 40,
+            max_holding_days: 5,
             max_overnight_exposure_pct: d("100"),
+            market: &market(Regime::Range, false, 7, 9),
             stocks: vec![],
             positions: vec![],
             closed,
         });
         assert!(m.contains("\nORB_V1,20,100,1.00\n"), "{m}");
+        assert!(
+            m.contains("\nbreadth: 7 of 9 approved stocks above their last close\n"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn a_stock_the_account_is_too_small_for_says_none_and_the_others_their_smallest_target() {
+        let stock = |symbol: &'static str, room: Option<Room>| StockFacts {
+            symbol,
+            earn_days: 9,
+            room,
+            current: "NO_TRADE".into(),
+            ..Default::default()
+        };
+        let (q, dear) = (
+            quote("99.99", "100.01", Some("100")),
+            quote("5199", "5201", Some("5200")),
+        );
+        let fits = Room {
+            min_target_pct: d("3.6"),
+            widest_stop_pct: d("7.1"),
+        };
+        let m = user_message(&Facts {
+            purpose: "MORNING",
+            now: Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap(),
+            environment: "VIRTUAL",
+            max_positions: 10,
+            entries_left_today: 40,
+            max_holding_days: 5,
+            max_overnight_exposure_pct: d("100"),
+            market: &market(Regime::Range, false, 0, 0),
+            stocks: vec![
+                StockFacts {
+                    quote: Some(&q),
+                    ..stock("KO", Some(fits))
+                },
+                StockFacts {
+                    quote: Some(&dear),
+                    ..stock("BKNG", None)
+                },
+            ],
+            positions: vec![],
+            closed: vec![],
+        });
+        let rows: Vec<&str> = m
+            .lines()
+            .filter(|l| {
+                l.starts_with("symbol,last,chg_pct,gap")
+                    || l.starts_with("KO,")
+                    || l.starts_with("BKNG,")
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                STOCK_COLUMNS,
+                "KO,100.00,,,,,,,,,,,9,2.0,3.6,7.1,NO_TRADE",
+                "BKNG,5200.00,,,,,,,,,,,9,3.8,none,,NO_TRADE",
+            ]
+        );
     }
 
     #[test]

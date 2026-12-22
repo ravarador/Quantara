@@ -93,6 +93,13 @@ impl<E: DayEnv> Reads for SqlPaperStore<E> {
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send {
         Reads::universe(&self.reads, bot, day)
     }
+    fn held(
+        &self,
+        account: u128,
+        bot: u128,
+    ) -> impl Future<Output = Result<BTreeMap<Symbol, u128>, String>> + Send {
+        Reads::held(&self.reads, account, bot)
+    }
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send {
         Reads::limits(&self.reads, account)
     }
@@ -126,13 +133,17 @@ impl<E: DayEnv> Reads for SqlPaperStore<E> {
     ) -> impl Future<Output = Result<Vec<CorporateAction>, String>> + Send {
         Reads::actions(&self.reads, from)
     }
+    fn market_funds(&self) -> impl Future<Output = Result<Vec<(Symbol, u128)>, String>> + Send {
+        Reads::market_funds(&self.reads)
+    }
     fn history(
         &self,
         symbol: &Symbol,
         instrument: u128,
         before: NaiveDate,
+        sessions: u32,
     ) -> impl Future<Output = Result<History, String>> + Send {
-        Reads::history(&self.reads, symbol, instrument, before)
+        Reads::history(&self.reads, symbol, instrument, before, sessions)
     }
     fn keep_daily_bars(
         &self,

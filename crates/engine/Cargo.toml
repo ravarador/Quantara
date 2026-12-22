@@ -19,7 +19,8 @@ execution = { workspace = true }
 ops = { workspace = true }
 ports = { workspace = true }
 risk = { workspace = true }
-rust_decimal = { workspace = true }
+# A square root, for the market's realized volatility.
+rust_decimal = { workspace = true, features = ["maths"] }
 serde_json = { workspace = true }
 sim = { workspace = true }
 strategy = { workspace = true }

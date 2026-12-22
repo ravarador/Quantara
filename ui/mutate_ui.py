@@ -243,6 +243,11 @@ MUTANTS = [
     ("P217 a delayed bar labelled as stored", 'src/pages/Stock.tsx', "  DELAYED: { text: 'Delayed', cls: 'badge-delayed' },\n", "  DELAYED: { text: 'Stored', cls: 'badge-stored' },\n"),
     ("P218 dates of your own light the year", 'src/stocks.ts', "  if (to !== '') return null\n", ""),
     ("P219 the averages drawn though switched off", 'src/pages/Stock.tsx', " draw={draw} averages={averages} volume={volume} />", " draw={draw} volume={volume} />"),
+    # IBKR's price plan, and the refused entries and corrected balances on the audit page.
+    ("P220 the plan you pick never sent", 'src/components/Simulator.tsx', "    plan: d.plan,\n", "    plan: 'TIERED',\n"),
+    ("P221 the plan in force shown as Tiered whatever it is", 'src/components/Simulator.tsx', "{PLANS[q.data.plan]}", "{PLANS.TIERED}"),
+    ("P222 a rule's code shown as it is stored", 'src/audit.ts', "v === '' ? '(empty)' : ruleWords(v)", "v === '' ? '(empty)' : v"),
+    ("P223 a date's dashes taken out", 'src/audit.ts', "  if (/^\\d{4}-\\d\\d-\\d\\d$/.test(key)) return key\n", ""),
 ]
 def run():
     out = ""

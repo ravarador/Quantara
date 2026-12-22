@@ -181,7 +181,11 @@ impl ExitReason {
 pub struct EntryContext {
     pub strategy: Option<String>,
     pub ai_decision: Option<u128>,
+    /// The market's label as the entry went (Doc 6, 6.3).
     pub regime: Option<String>,
+    /// The stock's and the market's figures as the entry went, as JSON. Books read back have none: the trade's
+    /// own row keeps them.
+    pub features: Option<String>,
     pub reason: String,
 }
 
@@ -781,6 +785,22 @@ impl<E: EnvKind> Ledger<E> {
         }
     }
 
+    /// A price known from before this run, for a stock not marked yet: it values the position until the first
+    /// mark, and is no price seen while the trade was open.
+    pub fn value_at(&mut self, symbol: &Symbol, price: Decimal) {
+        if price > Decimal::ZERO {
+            self.marks.entry(symbol.clone()).or_insert(price);
+        }
+    }
+
+    /// Each held stock's last mark.
+    pub fn held_marks(&self) -> BTreeMap<Symbol, Decimal> {
+        self.positions
+            .keys()
+            .filter_map(|s| Some((s.clone(), *self.marks.get(s)?)))
+            .collect()
+    }
+
     /// Market value of the positions in USD, at the last mark, or at cost for a stock not marked yet.
     pub fn market_value_usd(&self) -> Decimal {
         self.positions
@@ -1119,6 +1139,8 @@ fn close(t: &Trade, fill: &Fill, reason: ExitReason) -> Closed {
 }
 
 /// One thing that happened to a Virtual account, for [`Ledger::replay`].
+// Read once at a start and replayed at once: boxing the fill would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Past {
     Deposit {
@@ -1142,6 +1164,18 @@ pub enum Past {
     Fill(Fill),
     /// A conversion with its fee. Its id is given again by the ledger, in order.
     Conversion(FxConversion),
+}
+
+impl Past {
+    pub fn at(&self) -> DateTime<Utc> {
+        match self {
+            Past::Deposit { at, .. } | Past::Withdrawal { at, .. } | Past::Dividend { at, .. } => {
+                *at
+            }
+            Past::Fill(f) => f.at,
+            Past::Conversion(c) => c.at,
+        }
+    }
 }
 
 /// Pretend money, for Virtual only (CAP-3).

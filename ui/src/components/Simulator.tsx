@@ -1,11 +1,11 @@
 // Settings → Simulator (Doc 9, 9.10): the fill model's four settings and the regulatory fee rates that Virtual's
-// fills, and the predictions Paper and Live compare with IBKR in the calibration report, are made with. Until you
-// save any it runs on its built-in defaults, version sim-1. A change takes the PIN and starts a new version, so the
-// promotion check's count of Virtual sessions starts again; during a session that has booked orders it waits for
-// the next open.
+// fills, and the predictions Paper and Live compare with IBKR in the calibration report, are made with; and the IBKR
+// price plan that Virtual's commissions and every environment's check on costs count on. Until you save any it runs
+// on its built-in defaults, version sim-2. A change takes the PIN and starts a new version, so the promotion check's
+// count of Virtual sessions starts again; during a session that has booked orders it waits for the next open.
 import { useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { SimulatorRequest, SimulatorView } from '../api/types.gen'
+import type { PricePlan, SimulatorRequest, SimulatorView } from '../api/types.gen'
 import { isProblem } from '../api/client'
 import { useApi } from '../api/hooks'
 import { pinRefusal } from '../pin'
@@ -15,7 +15,9 @@ export const SIMULATOR_POLL_MS = 30_000
 const KEY = ['simulator'] as const
 
 export type SimKey = 'arrivalMs' | 'stopMs' | 'impactTicks' | 'queueFraction' | 'secRate' | 'tafPerShare' | 'tafMax' | 'catPerShare'
-export type SimDraft = Record<SimKey, string>
+export type SimDraft = Record<SimKey, string> & { plan: PricePlan }
+
+export const PLANS: Record<PricePlan, string> = { TIERED: 'Tiered', FIXED: 'Fixed' }
 
 type Kind = { whole: true; max: number } | { whole: false; max: number; optional?: boolean }
 export const FIELDS: { key: SimKey; label: string; note: string; kind: Kind }[] = [
@@ -54,7 +56,7 @@ export const FIELDS: { key: SimKey; label: string; note: string; kind: Kind }[] 
   { key: 'catPerShare', label: 'FINRA CAT fee (USD a share)', note: 'On every share bought or sold.', kind: { whole: false, max: 0.01 } },
 ]
 
-/** The built-in defaults, version sim-1. */
+/** The built-in defaults, version sim-2. */
 export const DEFAULTS: SimDraft = {
   arrivalMs: '300',
   stopMs: '250',
@@ -64,6 +66,7 @@ export const DEFAULTS: SimDraft = {
   tafPerShare: '0',
   tafMax: '',
   catPerShare: '0.000003',
+  plan: 'TIERED',
 }
 
 export function draftOf(v: SimulatorView): SimDraft {
@@ -76,6 +79,7 @@ export function draftOf(v: SimulatorView): SimDraft {
     tafPerShare: v.tafPerShare,
     tafMax: v.tafMax ?? '',
     catPerShare: v.catPerShare,
+    plan: v.plan,
   }
 }
 
@@ -105,6 +109,7 @@ function request(d: SimDraft, pin: string): SimulatorRequest {
     tafPerShare: d.tafPerShare.trim(),
     tafMax: d.tafMax.trim() === '' ? null : d.tafMax.trim(),
     catPerShare: d.catPerShare.trim(),
+    plan: d.plan,
     pin,
   }
 }
@@ -186,12 +191,16 @@ export function Simulator() {
     body = (
       <>
         <p data-testid="simulator-version">
-          {q.data.isDefault ? 'Version sim-1: the built-in defaults.' : `Version ${q.data.version}: settings you saved.`}
+          Version {q.data.version}: {q.data.isDefault ? 'the built-in defaults.' : 'settings you saved.'}
         </p>
         {draft === null ? (
           <>
             <table className="grid simulator">
               <tbody>
+                <tr data-testid="sim-plan">
+                  <th scope="row">IBKR price plan</th>
+                  <td className="number">{PLANS[q.data.plan]}</td>
+                </tr>
                 {FIELDS.map((f) => (
                   <tr key={f.key} data-testid={`sim-${f.key}`}>
                     <th scope="row">{f.label}</th>
@@ -226,6 +235,33 @@ export function Simulator() {
             </p>
             <table className="grid simulator">
               <tbody>
+                <tr>
+                  <th scope="row">
+                    <label htmlFor="sim-plan-input">IBKR price plan</label>
+                    <div className="quiet note">
+                      What an order costs in Virtual, and what the check on costs expects in every environment, so pick the one your IBKR
+                      account is on. Tiered is USD 0.0035 a share and at least USD 0.35 an order, plus exchange and clearing fees. Fixed is USD
+                      0.005 a share and at least USD 1.00.
+                    </div>
+                  </th>
+                  <td>
+                    <select
+                      id="sim-plan-input"
+                      value={draft.plan}
+                      onChange={(e) => {
+                        const plan = e.target.value === 'FIXED' ? 'FIXED' : 'TIERED'
+                        setDraft((d) => (d === null ? d : { ...d, plan }))
+                        setMessage(null)
+                      }}
+                    >
+                      {(['TIERED', 'FIXED'] as const).map((p) => (
+                        <option key={p} value={p}>
+                          {PLANS[p]}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                </tr>
                 {FIELDS.map((f) => {
                   const id = `sim-${f.key}-input`
                   const problem = bad[f.key] ?? (refused.includes(f.key) ? 'The service refused this value.' : null)
@@ -254,7 +290,7 @@ export function Simulator() {
             </table>
             <p className="warn" data-testid="simulator-warning">
               New settings are a new simulator version. The promotion check counts only Virtual sessions on the newest version, so its count
-              of 10 starts again once Virtual fills on it. Saving the built-in defaults again goes back to sim-1.
+              of 10 starts again once Virtual fills on it. Saving the built-in defaults again goes back to sim-2.
             </p>
             <label className="pin">
               Your PIN

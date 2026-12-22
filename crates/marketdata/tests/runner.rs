@@ -296,6 +296,24 @@ async fn the_universe_is_followed_and_prices_reach_the_engines_and_bars_the_stor
     assert_eq!(writes[0].bars_5s.len(), 12);
     assert_eq!(writes[0].bars_1m, vec![bar("AAPL", 0, 60)]);
 
+    // One followed aside takes a line, and one that is a stock too takes no second.
+    let f = r
+        .handle
+        .universe_and(
+            vec![sym("AAPL"), sym("MSFT")],
+            vec![sym("SPY"), sym("AAPL")],
+        )
+        .await
+        .unwrap();
+    assert_eq!((f.added, f.removed), (vec![sym("SPY")], vec![]));
+    let f = r
+        .handle
+        .universe(vec![sym("AAPL"), sym("MSFT")])
+        .await
+        .unwrap();
+    assert_eq!(f.removed, vec![sym("SPY")]);
+    r.feed.unsubscribed.lock().unwrap().clear();
+
     // A smaller universe gives MSFT's line back; a bigger one than the budget is refused whole.
     let f = r.handle.universe(vec![sym("AAPL")]).await.unwrap();
     assert_eq!(f.removed, vec![sym("MSFT")]);
@@ -317,6 +335,38 @@ async fn the_universe_is_followed_and_prices_reach_the_engines_and_bars_the_stor
     assert_eq!(
         *r.feed.unsubscribed.lock().unwrap(),
         vec![sym("MSFT"), sym("AAPL")]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_feed_is_well_without_the_prices_of_one_followed_aside() {
+    let mut r = start(History::default(), Store::default());
+    r.handle
+        .universe_and(vec![sym("AAPL")], vec![sym("SPY")])
+        .await
+        .unwrap();
+    // AAPL's prices come every second and SPY's never do.
+    let aapl = r.feed.sender("AAPL");
+    let (mut events, mut health) = (Vec::new(), Vec::new());
+    for _ in 0..15 {
+        aapl.send(quote("AAPL")).await.unwrap();
+        let (e, h) = r.events_for(1).await;
+        events.extend(e);
+        health.extend(h);
+    }
+    assert!(events.contains(&HubEvent::Stale(sym("SPY"))), "{events:?}");
+    assert_eq!(health.last(), Some(&Status::Healthy), "{health:?}");
+
+    // As a stock you trade, it holds the feed.
+    r.handle
+        .universe(vec![sym("AAPL"), sym("SPY")])
+        .await
+        .unwrap();
+    aapl.send(quote("AAPL")).await.unwrap();
+    let (_, health) = r.events_for(1).await;
+    assert!(
+        matches!(health.last(), Some(Status::Degraded(m)) if m.contains("SPY")),
+        "{health:?}"
     );
 }
 

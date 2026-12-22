@@ -2231,12 +2231,21 @@ pub struct CashPlanRequest {
     pub pin: Option<String>,
 }
 
+/// IBKR's two price plans for US stocks (Doc 9, 9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "UPPERCASE")]
+#[ts(export, export_to = "types.gen.ts")]
+pub enum PricePlan {
+    Fixed,
+    Tiered,
+}
+
 /// `GET /api/v1/simulator`, and the answer of its `PUT`: the simulator's settings in force (Doc 9, 9.10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "types.gen.ts")]
 pub struct SimulatorView {
-    /// `sim-1` for the built-in defaults, else `sim-` and eight hex digits.
+    /// `sim-2` for the built-in defaults, `sim-1` for the same on the Fixed plan, else `sim-` and eight hex digits.
     pub version: String,
     pub is_default: bool,
     #[ts(type = "number")]
@@ -2260,6 +2269,8 @@ pub struct SimulatorView {
     #[ts(type = "string")]
     #[serde(with = "rust_decimal::serde::str")]
     pub cat_per_share: Decimal,
+    /// What Virtual's commissions and every environment's cost check count on.
+    pub plan: PricePlan,
 }
 
 /// `PUT /api/v1/simulator`.
@@ -2287,6 +2298,7 @@ pub struct SimulatorRequest {
     #[ts(type = "string")]
     #[serde(with = "rust_decimal::serde::str")]
     pub cat_per_share: Decimal,
+    pub plan: PricePlan,
     #[serde(default)]
     #[ts(optional)]
     pub pin: Option<String>,
