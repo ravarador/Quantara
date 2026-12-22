@@ -168,12 +168,12 @@ STRAT_BEHAVIOUR = STRAT_TEST + ["--", "--skip", "each_versions_code_is_pinned"]
 STRAT_PIN = STRAT_TEST + ["--test", "catalogue"]
 PINNED = "a strategy's code changed"
 SO = "crates/strategy/src/strategies/orb.rs"
-SV = "crates/strategy/src/strategies/vwap_reclaim.rs"
+ST_VWAP = "crates/strategy/src/strategies/vwap_reclaim.rs"
 ST = "crates/strategy/src/strategies/trend_pullback.rs"
 SB = "crates/strategy/src/strategies/breakout_swing.rs"
 SC = "crates/strategy/src/common.rs"
 SI = "crates/strategy/src/indicators.rs"
-SL = "crates/strategy/src/lib.rs"
+ST_LIB = "crates/strategy/src/lib.rs"
 
 
 SIM_TEST = ["cargo", "test", "-q", "-p", "sim"]
@@ -357,7 +357,7 @@ API_BACKEND = "crates/api/src/backend.rs"
 API_SQL = "crates/api/src/sql.rs"
 S_SHADOW = "crates/store/src/shadow.rs"
 SHADOW_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "shadow"]
-CAL_TEST = ["cargo", "test", "-q", "-p", "sim", "--lib", "calibration"]
+SIM_CAL_TEST = ["cargo", "test", "-q", "-p", "sim", "--lib", "calibration"]
 API_CAL_TEST = ["cargo", "test", "-q", "-p", "api", "--lib", "--test", "calibration"]
 SHADOW_SQL = ["sh", "-c", "cargo test -q -p store --test sqlserver shadow_rows -- --include-ignored"
               " && cargo test -q -p api --test sqlserver the_calibration -- --include-ignored"]
@@ -439,7 +439,7 @@ SIM_PAPER_SQL = "apps/tradingd/src/paper_sql.rs"
 SIM_BOOKS = "apps/tradingd/src/book.rs"
 SIM_LOG = "apps/tradingd/src/broker_log.rs"
 SIM_API = "crates/api/src/simulator.rs"
-SIM_CAL = "crates/api/src/calibration.rs"
+API_CAL = "crates/api/src/calibration.rs"
 SIM_UNIT_TEST = ["cargo", "test", "-q", "-p", "sim", "--lib", "model"]
 SIM_STORE_TEST = ["cargo", "test", "-q", "-p", "store", "--lib", "simulator"]
 SIM_ENGINE_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "five_days"]
@@ -1744,15 +1744,15 @@ CASES = {
         case('G9 ORB enters more than once a day', [(SO, '                s.entered = true;\n', '')], STRAT_BEHAVIOUR),
         case('G10 ORB enters with a position open', [(SO, 'if position.is_some() || s.entered', 'if s.entered')], STRAT_BEHAVIOUR),
         case("G11 ORB carries yesterday's range into today", [(SO, 'let mut s = if f.minute <= state.last_minute {', 'let mut s = if false && f.minute <= state.last_minute {')], STRAT_BEHAVIOUR),
-        case("G12 VWAP Reclaim's run one minute short", [(SV, 'if Decimal::from(below) < p.min_minutes_below', 'if Decimal::from(below) + Decimal::ONE < p.min_minutes_below')], STRAT_BEHAVIOUR),
-        case('G13 VWAP Reclaim counts a close at VWAP as below it', [(SV, 'if bar.close < vwap {', 'if bar.close <= vwap {')], STRAT_BEHAVIOUR),
-        case('G14 VWAP Reclaim enters on a close at VWAP', [(SV, 'if bar.close == vwap || position.is_some()', 'if position.is_some()')], STRAT_BEHAVIOUR),
-        case("G15 VWAP Reclaim ignores yesterday's close", [(SV, '            || !f.prev_close.is_some_and(|pc| bar.close > pc)\n', '')], STRAT_BEHAVIOUR),
-        case('G16 VWAP Reclaim enters at its deadline', [(SV, '|| Decimal::from(f.minute) >= p.deadline_minute', '|| Decimal::from(f.minute) > p.deadline_minute')], STRAT_BEHAVIOUR),
-        case('G17 VWAP Reclaim ignores relative volume', [(SV, '            || !f.rel_volume.is_some_and(|rv| rv >= p.rel_volume)\n', '')], STRAT_BEHAVIOUR),
-        case("G18 VWAP Reclaim's lookback one bar longer", [(SV, 'let lookback = whole(p.lookback_bars) as usize;', 'let lookback = whole(p.lookback_bars) as usize + 1;')], STRAT_BEHAVIOUR),
-        case("G19 VWAP Reclaim's lookback leaves out the entry bar", [(SV, 's.lows[s.lows.len() - lookback..]', 's.lows[s.lows.len() - lookback..s.lows.len() - 1]')], STRAT_BEHAVIOUR),
-        case('G20 VWAP Reclaim enters more than once a day', [(SV, 'if bar.close == vwap || position.is_some() || s.entered {', 'if bar.close == vwap || position.is_some() {')], STRAT_BEHAVIOUR),
+        case("G12 VWAP Reclaim's run one minute short", [(ST_VWAP, 'if Decimal::from(below) < p.min_minutes_below', 'if Decimal::from(below) + Decimal::ONE < p.min_minutes_below')], STRAT_BEHAVIOUR),
+        case('G13 VWAP Reclaim counts a close at VWAP as below it', [(ST_VWAP, 'if bar.close < vwap {', 'if bar.close <= vwap {')], STRAT_BEHAVIOUR),
+        case('G14 VWAP Reclaim enters on a close at VWAP', [(ST_VWAP, 'if bar.close == vwap || position.is_some()', 'if position.is_some()')], STRAT_BEHAVIOUR),
+        case("G15 VWAP Reclaim ignores yesterday's close", [(ST_VWAP, '            || !f.prev_close.is_some_and(|pc| bar.close > pc)\n', '')], STRAT_BEHAVIOUR),
+        case('G16 VWAP Reclaim enters at its deadline', [(ST_VWAP, '|| Decimal::from(f.minute) >= p.deadline_minute', '|| Decimal::from(f.minute) > p.deadline_minute')], STRAT_BEHAVIOUR),
+        case('G17 VWAP Reclaim ignores relative volume', [(ST_VWAP, '            || !f.rel_volume.is_some_and(|rv| rv >= p.rel_volume)\n', '')], STRAT_BEHAVIOUR),
+        case("G18 VWAP Reclaim's lookback one bar longer", [(ST_VWAP, 'let lookback = whole(p.lookback_bars) as usize;', 'let lookback = whole(p.lookback_bars) as usize + 1;')], STRAT_BEHAVIOUR),
+        case("G19 VWAP Reclaim's lookback leaves out the entry bar", [(ST_VWAP, 's.lows[s.lows.len() - lookback..]', 's.lows[s.lows.len() - lookback..s.lows.len() - 1]')], STRAT_BEHAVIOUR),
+        case('G20 VWAP Reclaim enters more than once a day', [(ST_VWAP, 'if bar.close == vwap || position.is_some() || s.entered {', 'if bar.close == vwap || position.is_some() {')], STRAT_BEHAVIOUR),
         case('G21 Trend Pullback enters at 10:00', [(ST, 'if s.entered || f.minute <= AFTER_MINUTE {', 'if s.entered || f.minute < AFTER_MINUTE {')], STRAT_BEHAVIOUR),
         case("G22 Trend Pullback ignores yesterday's close against the 50-day average", [(ST, 'let uptrend = prev > sma50 &&', 'let uptrend = (prev > sma50 || true) &&')], STRAT_BEHAVIOUR),
         case('G23 Trend Pullback ignores the 20-day average', [(ST, '&& sma20 > sma50 &&', '&& (sma20 > sma50 || true) &&')], STRAT_BEHAVIOUR),
@@ -1796,11 +1796,11 @@ CASES = {
         case("G61 yesterday's close taken from the oldest day", [(SI, 'prev_close: closes.last().copied(),', 'prev_close: closes.first().copied(),')], STRAT_BEHAVIOUR),
         case('G62 the 2-period RSI over 3', [(SI, 'rsi2: rsi(&closes, 2),', 'rsi2: rsi(&closes, 3),')], STRAT_BEHAVIOUR),
         case('G63 the 14-day ATR over 13', [(SI, 'atr14: atr(daily, 14),', 'atr14: atr(daily, 13),')], STRAT_BEHAVIOUR),
-        case('G64 a horizon written the wrong way round', [(SL, 'Horizon::Intraday => "INTRADAY",', 'Horizon::Intraday => "MULTIDAY",')], STRAT_BEHAVIOUR),
+        case('G64 a horizon written the wrong way round', [(ST_LIB, 'Horizon::Intraday => "INTRADAY",', 'Horizon::Intraday => "MULTIDAY",')], STRAT_BEHAVIOUR),
         # Any change to a strategy's code, even a comment, fails the pin.
         case('G65 a comment added to ORB', [(SO, 'pub struct Orb;', '// A comment, which changes the code all the same.\npub struct Orb;')], STRAT_PIN, PINNED),
         case('G66 a comment added to the shared indicators', [(SI, '/// The mean of the last `n` values.', '/// The mean of the last `n` values, the plain average.')], STRAT_PIN, PINNED),
-        case('G67 the hash leaves out the shared code', [(SL, 'for part in std::iter::once(own).chain(SHARED) {', 'for part in std::iter::once(own).chain(SHARED.into_iter().take(0)) {')], STRAT_PIN, PINNED),
+        case('G67 the hash leaves out the shared code', [(ST_LIB, 'for part in std::iter::once(own).chain(SHARED) {', 'for part in std::iter::once(own).chain(SHARED.into_iter().take(0)) {')], STRAT_PIN, PINNED),
     ],
     "backtest": [
         # B65 (BT-1 to BT-3): the same trades as the Virtual replay, no look-ahead, AI off.
@@ -2285,32 +2285,32 @@ CASES = {
         case('SH19 the open not passed to the other stocks', [(E_SHADOW, 'for sim in self.books.values_mut() {', 'for sim in self.books.values_mut().take(1) {')], SHADOW_TEST),
         case('SH20 a taken row handed back again', [(E_SHADOW, '            let Some(t) = self.tracked.remove(&intent) else {', '            let Some(t) = self.tracked.get(&intent).cloned() else {')], SHADOW_TEST),
 
-        case('C1 a suggestion from 19 measurements', [(SIM_CAL, 'pub const MIN_SAMPLES: usize = 20;', 'pub const MIN_SAMPLES: usize = 19;')], CAL_TEST),
-        case('C2 the upper of two middle values', [(SIM_CAL, '(v[mid - 1] + v[mid]) / Decimal::TWO', 'v[mid]')], CAL_TEST),
-        case('C3 the middle of unsorted values', [(SIM_CAL, '    v.sort();\n', '')], CAL_TEST),
-        case('C4 late and early swapped', [(SIM_CAL, 'Decimal::from(actual.first_fill_ms) - Decimal::from(predicted.first_fill_ms)', 'Decimal::from(predicted.first_fill_ms) - Decimal::from(actual.first_fill_ms)')], CAL_TEST),
-        case('C5 a sell that got less called better', [(SIM_CAL, '        predicted.avg_price - actual.avg_price\n', '        actual.avg_price - predicted.avg_price\n')], CAL_TEST),
-        case('C6 a buy that paid more called better', [(SIM_CAL, '    if buy {\n        actual.avg_price - predicted.avg_price', '    if buy {\n        predicted.avg_price - actual.avg_price')], CAL_TEST),
-        case('C7 the cost over the predicted shares', [(SIM_CAL, 'v.worse_usd += worse(s.buy, p, a) * a.qty;', 'v.worse_usd += worse(s.buy, p, a) * p.qty;')], CAL_TEST),
-        case('C8 an order only the simulator filled counted for IBKR', [(SIM_CAL, '(Some(_), None) => v.sim_only += 1,', '(Some(_), None) => v.broker_only += 1,')], CAL_TEST),
-        case('C9 an order only IBKR filled counted for the simulator', [(SIM_CAL, '(None, Some(_)) => v.broker_only += 1,', '(None, Some(_)) => v.sim_only += 1,')], CAL_TEST),
-        case('C10 an order neither filled counted nowhere', [(SIM_CAL, '(None, None) => v.neither += 1,', '(None, None) => {}')], CAL_TEST),
-        case('C11 predicted shares only where IBKR filled', [(SIM_CAL, 'v.predicted_shares += s.predicted.map_or(', 'v.predicted_shares += s.predicted.filter(|_| s.actual.is_some()).map_or(')], CAL_TEST),
-        case("C12 IBKR's shares only where a fill was predicted", [(SIM_CAL, 'v.actual_shares += s.actual.map_or(', 'v.actual_shares += s.actual.filter(|_| s.predicted.is_some()).map_or(')], CAL_TEST),
-        case('C13 a rule that predicted nothing listed', [(SIM_CAL, '        if of.is_empty() {\n            continue;\n        }\n', '')], CAL_TEST),
-        case('C14 every rule given every order', [(SIM_CAL, 'Some((p, b)) if *b == basis => Some((*s, p)),', 'Some((p, _)) => Some((*s, p)),')], CAL_TEST),
-        case('C15 a suggestion rounded down', [(SIM_CAL, 'rust_decimal::RoundingStrategy::MidpointAwayFromZero', 'rust_decimal::RoundingStrategy::ToZero')], CAL_TEST),
-        case('C16 a setting suggested below zero', [(SIM_CAL, '    Some(ms.max(0))', '    Some(ms)')], CAL_TEST),
-        case('C17 an acknowledgement before the send counted', [(SIM_CAL, '.filter(|ms| **ms >= 0)', '.filter(|_| true)')], CAL_TEST),
-        case('C18 an acknowledgement after 0 ms left out', [(SIM_CAL, '.filter(|ms| **ms >= 0)', '.filter(|ms| **ms > 0)')], CAL_TEST),
-        case("C19 an older version's stops tune stop_ms", [(SIM_CAL, '        .filter(|v| v.version == current)\n', '')], CAL_TEST),
-        case('C20 stop_ms suggested without the setting', [(SIM_CAL, 'suggested: suggest(stops, params.stop_ms),', 'suggested: suggest(stops, 0),')], CAL_TEST),
-        case('C21 arrival_ms suggested on top of the setting', [(SIM_CAL, 'suggested: suggest(acks, 0),', 'suggested: suggest(acks, params.arrival_ms),')], CAL_TEST),
-        case('C22 the version in force not first', [(SIM_CAL, 'by_version.remove(current)', 'by_version.remove("")')], CAL_TEST),
-        case('C23 stop_ms tuned from marketable fills', [(SIM_CAL, 'l.basis == Basis::Stop', 'l.basis == Basis::Marketable')], CAL_TEST),
-        case("C24 arrival_ms shows stop_ms's value", [(SIM_CAL, '            now: params.arrival_ms,', '            now: params.stop_ms,')], CAL_TEST),
-        case('C25 a rule under another name', [(SIM_CAL, 'Basis::PriceCame => "PriceCame",', 'Basis::PriceCame => "Price",')], CAL_TEST),
-        case('C26 the smallest and largest swapped', [(SIM_CAL, 'let (min, max) = (*v.first()?, *v.last()?);', 'let (max, min) = (*v.first()?, *v.last()?);')], CAL_TEST),
+        case('C1 a suggestion from 19 measurements', [(SIM_CAL, 'pub const MIN_SAMPLES: usize = 20;', 'pub const MIN_SAMPLES: usize = 19;')], SIM_CAL_TEST),
+        case('C2 the upper of two middle values', [(SIM_CAL, '(v[mid - 1] + v[mid]) / Decimal::TWO', 'v[mid]')], SIM_CAL_TEST),
+        case('C3 the middle of unsorted values', [(SIM_CAL, '    v.sort();\n', '')], SIM_CAL_TEST),
+        case('C4 late and early swapped', [(SIM_CAL, 'Decimal::from(actual.first_fill_ms) - Decimal::from(predicted.first_fill_ms)', 'Decimal::from(predicted.first_fill_ms) - Decimal::from(actual.first_fill_ms)')], SIM_CAL_TEST),
+        case('C5 a sell that got less called better', [(SIM_CAL, '        predicted.avg_price - actual.avg_price\n', '        actual.avg_price - predicted.avg_price\n')], SIM_CAL_TEST),
+        case('C6 a buy that paid more called better', [(SIM_CAL, '    if buy {\n        actual.avg_price - predicted.avg_price', '    if buy {\n        predicted.avg_price - actual.avg_price')], SIM_CAL_TEST),
+        case('C7 the cost over the predicted shares', [(SIM_CAL, 'v.worse_usd += worse(s.buy, p, a) * a.qty;', 'v.worse_usd += worse(s.buy, p, a) * p.qty;')], SIM_CAL_TEST),
+        case('C8 an order only the simulator filled counted for IBKR', [(SIM_CAL, '(Some(_), None) => v.sim_only += 1,', '(Some(_), None) => v.broker_only += 1,')], SIM_CAL_TEST),
+        case('C9 an order only IBKR filled counted for the simulator', [(SIM_CAL, '(None, Some(_)) => v.broker_only += 1,', '(None, Some(_)) => v.sim_only += 1,')], SIM_CAL_TEST),
+        case('C10 an order neither filled counted nowhere', [(SIM_CAL, '(None, None) => v.neither += 1,', '(None, None) => {}')], SIM_CAL_TEST),
+        case('C11 predicted shares only where IBKR filled', [(SIM_CAL, 'v.predicted_shares += s.predicted.map_or(', 'v.predicted_shares += s.predicted.filter(|_| s.actual.is_some()).map_or(')], SIM_CAL_TEST),
+        case("C12 IBKR's shares only where a fill was predicted", [(SIM_CAL, 'v.actual_shares += s.actual.map_or(', 'v.actual_shares += s.actual.filter(|_| s.predicted.is_some()).map_or(')], SIM_CAL_TEST),
+        case('C13 a rule that predicted nothing listed', [(SIM_CAL, '        if of.is_empty() {\n            continue;\n        }\n', '')], SIM_CAL_TEST),
+        case('C14 every rule given every order', [(SIM_CAL, 'Some((p, b)) if *b == basis => Some((*s, p)),', 'Some((p, _)) => Some((*s, p)),')], SIM_CAL_TEST),
+        case('C15 a suggestion rounded down', [(SIM_CAL, 'rust_decimal::RoundingStrategy::MidpointAwayFromZero', 'rust_decimal::RoundingStrategy::ToZero')], SIM_CAL_TEST),
+        case('C16 a setting suggested below zero', [(SIM_CAL, '    Some(ms.max(0))', '    Some(ms)')], SIM_CAL_TEST),
+        case('C17 an acknowledgement before the send counted', [(SIM_CAL, '.filter(|ms| **ms >= 0)', '.filter(|_| true)')], SIM_CAL_TEST),
+        case('C18 an acknowledgement after 0 ms left out', [(SIM_CAL, '.filter(|ms| **ms >= 0)', '.filter(|ms| **ms > 0)')], SIM_CAL_TEST),
+        case("C19 an older version's stops tune stop_ms", [(SIM_CAL, '        .filter(|v| v.version == current)\n', '')], SIM_CAL_TEST),
+        case('C20 stop_ms suggested without the setting', [(SIM_CAL, 'suggested: suggest(stops, params.stop_ms),', 'suggested: suggest(stops, 0),')], SIM_CAL_TEST),
+        case('C21 arrival_ms suggested on top of the setting', [(SIM_CAL, 'suggested: suggest(acks, 0),', 'suggested: suggest(acks, params.arrival_ms),')], SIM_CAL_TEST),
+        case('C22 the version in force not first', [(SIM_CAL, 'by_version.remove(current)', 'by_version.remove("")')], SIM_CAL_TEST),
+        case('C23 stop_ms tuned from marketable fills', [(SIM_CAL, 'l.basis == Basis::Stop', 'l.basis == Basis::Marketable')], SIM_CAL_TEST),
+        case("C24 arrival_ms shows stop_ms's value", [(SIM_CAL, '            now: params.arrival_ms,', '            now: params.stop_ms,')], SIM_CAL_TEST),
+        case('C25 a rule under another name', [(SIM_CAL, 'Basis::PriceCame => "PriceCame",', 'Basis::PriceCame => "Price",')], SIM_CAL_TEST),
+        case('C26 the smallest and largest swapped', [(SIM_CAL, 'let (min, max) = (*v.first()?, *v.last()?);', 'let (max, min) = (*v.first()?, *v.last()?);')], SIM_CAL_TEST),
 
         case('A1 a week of eight days', [(API_CAL, 'to.checked_sub_days(Days::new(DAYS - 1))', 'to.checked_sub_days(Days::new(DAYS))')], API_CAL_TEST),
         case('A2 the last day left out', [(API_CAL, '(from, day_start(from), day_start(after))', '(from, day_start(from), day_start(to))')], API_CAL_TEST),
@@ -2753,8 +2753,8 @@ CASES = {
         case("SB1 the execution's version ignored", [(SIM_BOOK, "Some(model.unwrap_or(SIM_MODEL))", "Some(model.map_or(SIM_MODEL, |_| SIM_MODEL))")], SIM_SQL_TEST),
         case("SA1 the same values saved again", [(SIM_API, "    if was != new {", "    if true {")], SIM_API_TEST),
         case("SA2 a setting out of range sent on", [(SIM_API, "    if let Some((name, why)) = problems.first() {", "    if let Some((name, why)) = problems.first().filter(|_| false) {")], SIM_API_TEST),
-        case("SA3 the report starts from the defaults", [(SIM_CAL, "calibration::report(&s.samples, &s.acks_ms, &current, &model.params)", "calibration::report(&s.samples, &s.acks_ms, &current, &sim::engine::Params::default())")], SIM_API_TEST),
-        case("SA4 the report's version always sim-1", [(SIM_CAL, "    let current = model.version();", "    let current = sim::model::DEFAULT_VERSION.to_string();")], SIM_API_TEST),
+        case("SA3 the report starts from the defaults", [(API_CAL, "calibration::report(&s.samples, &s.acks_ms, &current, &model.params)", "calibration::report(&s.samples, &s.acks_ms, &current, &sim::engine::Params::default())")], SIM_API_TEST),
+        case("SA4 the report's version always sim-1", [(API_CAL, "    let current = model.version();", "    let current = sim::model::DEFAULT_VERSION.to_string();")], SIM_API_TEST),
     ],
     "holds": [
         case("HE1 the panel owns the halt too", [(HOLD_BOT, "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault", "            Trigger::Drawdown | Trigger::StopUnconfirmed | Trigger::ActorFault | Trigger::Halt")], HOLD_ENGINE_TEST),
