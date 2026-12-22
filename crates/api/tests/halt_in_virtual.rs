@@ -65,6 +65,7 @@ fn settings() -> Settings {
             fallback: false,
         },
         spent_this_month_usd: Decimal::ZERO,
+        strategies: ai::catalogue::Catalogue::every(),
     }
 }
 

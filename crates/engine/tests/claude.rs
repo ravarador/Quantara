@@ -52,6 +52,7 @@ fn settings(cap: &str, spent: &str) -> Settings {
             fallback: true,
         },
         spent_this_month_usd: d(spent),
+        strategies: ai::catalogue::Catalogue::every(),
     }
 }
 

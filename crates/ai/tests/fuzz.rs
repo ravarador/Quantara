@@ -518,7 +518,7 @@ fn case_normalised(answer: &Value) -> Value {
 
 #[test]
 fn ten_thousand_random_answers_never_break_the_rules() {
-    let cat = Catalogue::v1();
+    let cat = Catalogue::every();
     let (accepted, schema_rejected, envelope_rejected, assignments_applied, changed) = (
         Cell::new(0u32),
         Cell::new(0u32),
@@ -648,7 +648,7 @@ fn ten_thousand_random_answers_never_break_the_rules() {
 
 #[test]
 fn every_schema_sent_is_valid_json_schema() {
-    let cat = Catalogue::v1();
+    let cat = Catalogue::every();
     let u: Vec<String> = UNIVERSE.iter().map(|s| s.to_string()).collect();
     let h: Vec<String> = HELD.iter().map(|s| s.to_string()).collect();
     for schema in [

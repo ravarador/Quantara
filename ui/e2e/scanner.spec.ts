@@ -83,7 +83,7 @@ test('Claude’s picks are switched on in Virtual, and the report sets its picks
   expect(errors).toEqual([])
 })
 
-test('at phone width the scanner page doesn’t scroll sideways or cut off a control', async ({ page }) => {
+test('at phone width the scanner page doesn’t scroll sideways or cut off a control, and its reasons can be read', async ({ page }) => {
   await signIn(page)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(`${DASH}/virtual/scanner`)
@@ -98,4 +98,7 @@ test('at phone width the scanner page doesn’t scroll sideways or cut off a con
       .map((el) => el.textContent || el.getAttribute('aria-label') || el.tagName),
   )
   expect(cut).toEqual([])
+  // The list scrolls on its own, so a long reason isn't squeezed into a sliver.
+  const reason = await page.getByRole('cell', { name: /Hot by volume/ }).first().boundingBox()
+  expect(reason!.width).toBeGreaterThan(200)
 })

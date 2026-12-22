@@ -17,4 +17,6 @@ pub use ids::{AccountId, BotId, IdError, IntentId, RiskDecisionId};
 pub use market::{Bar, GapReason, MarketEvent, PriceLabel, Quote, Symbol, SymbolError};
 pub use money::{Currency, CurrencyMismatch, Money};
 pub use order::{OrderError, OrderIntent, OrderSpec, OrderType, Purpose, Side, TimeInForce};
-pub use strategy::{Features, Horizon, ParamError, ParamRange, PositionView, Signal, Strategy};
+pub use strategy::{
+    Backdrop, Features, Horizon, ParamError, ParamRange, PositionView, Signal, Strategy,
+};

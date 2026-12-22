@@ -64,6 +64,7 @@ fn settings() -> Settings<Paper> {
             fallback: false,
         },
         spent_this_month_usd: d("0"),
+        strategies: ai::catalogue::Catalogue::every(),
     }
 }
 

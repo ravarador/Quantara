@@ -307,6 +307,10 @@ pub struct ScanRequest {
     pub below_price: Option<Decimal>,
     /// And those that traded fewer shares than this today.
     pub above_volume: Option<u64>,
+    /// And those that trade fewer US dollars a day than this, by IBKR's own average.
+    pub above_usd_volume: Option<u64>,
+    /// And more than this.
+    pub below_usd_volume: Option<u64>,
 }
 
 /// One row a scan gave back: where the stock ranked, and its listing.

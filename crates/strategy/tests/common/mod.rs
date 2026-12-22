@@ -127,6 +127,8 @@ pub fn position(avg_cost: &str, stop: &str, days_held: u32) -> PositionView {
         entry_version: 1,
         stop: Some(d(stop)),
         days_held,
+        risk: d(avg_cost) - d(stop),
+        highest_close: None,
     }
 }
 

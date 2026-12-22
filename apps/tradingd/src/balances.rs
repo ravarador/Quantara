@@ -198,6 +198,7 @@ mod tests {
             why: match side {
                 Side::Buy => Why::Entry(EntryContext {
                     strategy: None,
+                    strategy_version: None,
                     ai_decision: None,
                     regime: None,
                     features: None,

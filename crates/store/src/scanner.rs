@@ -223,6 +223,9 @@ pub struct NewSuggestion {
     pub reason: String,
 }
 
+/// Where the 8:30 list's suggestions have IBKR's scan code, the wide search's strong stocks in a pullback have this.
+pub const STRONG_PULLBACK: &str = "STRONG_PULLBACK";
+
 /// Writes the day's suggestions for one bot, PENDING, each stock once a day: a stock already suggested to that bot
 /// that day keeps its first suggestion and your decision on it. Returns how many were new.
 pub async fn write_suggestions(
@@ -340,8 +343,9 @@ fn suggestion(r: &Row) -> Result<Suggestion, StoreError> {
     })
 }
 
-/// The day's suggestions in `env` (today in New York when `date` is `None`), each bot's best first, and the day it
-/// read with New York's date today.
+/// The day's suggestions in `env` (today in New York when `date` is `None`), and the day it read with New York's date
+/// today. Each bot's strong stocks in a pullback come first and its 8:30 list after them, each list best first: they
+/// were ranked apart.
 pub async fn suggestions(
     c: &mut Client,
     env: &str,
@@ -355,7 +359,7 @@ pub async fn suggestions(
          SELECT @day, @today;
          SELECT {SUGGESTION} FROM {SUGGESTION_FROM}
          WHERE s.Env = @P1 AND s.TradingDate = @day
-         ORDER BY b.Name, s.BotId, s.ScanRank, i.Symbol;"
+         ORDER BY b.Name, s.BotId, CASE s.ScanCode WHEN '{STRONG_PULLBACK}' THEN 0 ELSE 1 END, s.ScanRank, i.Symbol;"
     );
     let mut sets = c.query(sql, &[&env, &date]).await?.into_results().await?;
     let rows = sets.pop().unwrap_or_default();

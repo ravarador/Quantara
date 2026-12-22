@@ -208,6 +208,8 @@ pub struct Settings<E: EnvKind = Virtual> {
     pub call: CallSettings,
     /// AI spend already booked this month, from `ai.[Call]`.
     pub spent_this_month_usd: Decimal,
+    /// The strategy versions the AI may choose from ([`Catalogue::offered`]).
+    pub strategies: Catalogue,
 }
 
 /// What the after-close work found for one session.
@@ -750,7 +752,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         mono: Millis,
         desk: Desk<V>,
     ) -> Result<Engine<A, V>, String> {
-        let catalogue = Catalogue::v1();
+        let catalogue = settings.strategies.clone();
         let system = system_prompt(&catalogue);
         let spend = SpendCounter::new(settings.budget, now, settings.spent_this_month_usd);
         let mut e = Engine {
@@ -980,6 +982,12 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
     /// Live's arming (ENV-5), which the desk reads at every entry. A Live engine without it never enters.
     pub fn set_arming(&mut self, arming: tokio::sync::watch::Receiver<ops::arming::Arming>) {
         self.desk.set_arming(arming);
+    }
+
+    /// Where `day`'s wide search ranked each stock's six-month gain, in percent, 100 the strongest
+    /// ([`Desk::set_strengths`]).
+    pub fn set_strengths(&mut self, day: NaiveDate, strengths: BTreeMap<Symbol, Decimal>) {
+        self.desk.set_strengths(day, strengths);
     }
 
     /// How many Live sessions are behind the account, for the first sessions' cap (Stage 5, B80). Said in the
@@ -2095,9 +2103,11 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let stocks: Vec<prompt::StockFacts> = list
             .iter()
             .map(|c| {
+                let facts = self.desk.facts(&c.symbol, &cx);
                 let known = prompt::StockFacts {
                     daily: &c.daily,
-                    quote: self.desk.facts(&c.symbol, &cx).quote,
+                    quote: facts.quote,
+                    strength: facts.strength,
                     ..prompt::StockFacts::default()
                 };
                 prompt::StockFacts {
@@ -2114,6 +2124,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             now: self.now,
             environment: V::ENV.as_str(),
             max_positions: limits.max_open_positions,
+            open_positions: u32::try_from(held.len()).unwrap_or(u32::MAX),
             entries_left_today: limits
                 .max_trades_per_day
                 .saturating_sub(self.desk.entries_today()),
@@ -2213,6 +2224,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         // Every position must have a working stop (ORD-5).
         self.desk.check_stops().await;
         self.after_desk();
+        self.warn_of_short_holds();
         let universe = sym_strings(&self.approved());
         let held: Vec<String> = self
             .desk
@@ -2244,6 +2256,24 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         self.mark_ai_prices();
     }
 
+    /// Says each morning which strategies on offer the account's longest hold rules out. They can't buy at all, and
+    /// only the owner raises a limit.
+    fn warn_of_short_holds(&mut self) {
+        let most = self.settings.limits.max_holding_days;
+        for s in self.catalogue.specs() {
+            let Some(least) = s.param("max_days").map(|p| p.range.min) else {
+                continue;
+            };
+            if least > Decimal::from(most) {
+                self.alerts.push(format!(
+                    "{} can't buy: it holds for {} days or more, and this account's limit is {most}. Raise \"Max holding days\" in Settings to let it trade.",
+                    s.model_code,
+                    least.normalize()
+                ));
+            }
+        }
+    }
+
     /// The hourly check calls the AI only when it is needed (Doc 6): a position moved more than 1R since the last
     /// call, or a stock was approved since then.
     async fn hourly(&mut self) {
@@ -2258,6 +2288,8 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         let cx = self.context();
         let moved: Vec<&str> = held
             .iter()
+            // A position the AI doesn't decide on gives it nothing to do.
+            .filter(|(_, h)| !h.own_exits)
             .filter(|(s, h)| {
                 let then = self.today.as_ref().and_then(|t| t.marks.get(*s)).copied();
                 let now = self.desk.facts(s, &cx).price();
@@ -2398,9 +2430,18 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             }
         }
         let mut ranks: BTreeMap<Symbol, u32> = BTreeMap::new();
+        let names: Vec<String> = asked.iter().map(|(s, _)| s.as_str().to_string()).collect();
+        // A strategy that does all its own selling holds, and goes before the positions the AI ranks.
+        let (own, asked): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(_, h)| h.own_exits);
+        for (s, _) in &own {
+            ranks.insert(s.clone(), 0);
+            let e = Event::new(Actor::System, "HOLD_OR_EXIT")
+                .env(Self::HENV)
+                .details(&json!({ "symbol": s.as_str(), "action": "HOLD", "rule": "OWN_EXITS" }));
+            self.record(e);
+        }
         if !asked.is_empty() {
-            let names: Vec<String> = asked.iter().map(|(s, _)| s.as_str().to_string()).collect();
-            let trigger = format!("the hold-or-exit decision: {} to decide", names.len());
+            let trigger = format!("the hold-or-exit decision: {} to decide", asked.len());
             match self
                 .consult(AiPurpose::HoldExit, &[], &names, trigger)
                 .await
@@ -2730,14 +2771,10 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             .filter_map(|t| {
                 let c = t.closed.as_ref()?;
                 let code = t.context.strategy.as_deref()?;
+                // Books from before there was a second version of anything name none.
+                let version = t.context.strategy_version.unwrap_or(1);
                 Some(prompt::ClosedTrade {
-                    // The ledger keeps the code; the catalogue has one version of each so far.
-                    strategy: self
-                        .catalogue
-                        .specs()
-                        .iter()
-                        .find(|s| s.code == code)
-                        .map_or_else(|| code.to_string(), |s| s.model_code.clone()),
+                    strategy: format!("{code}_V{version}"),
                     closed_at: c.at,
                     net_usd: c.net_usd,
                     cost_usd: t.bought_usd,
@@ -2775,11 +2812,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             if code == ai::catalogue::NO_TRADE {
                 return code.to_string();
             }
-            self.catalogue
-                .specs()
-                .iter()
-                .find(|s| s.code == code && s.version == version)
-                .map_or_else(|| format!("{code}_V{version}"), |s| s.model_code.clone())
+            format!("{code}_V{version}")
         };
         let syms: Vec<(String, Option<Symbol>)> = universe
             .iter()
@@ -2830,6 +2863,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                     pct_of_equity: last
                         .filter(|_| equity > Decimal::ZERO)
                         .map(|l| p.qty * l * r / equity * Decimal::ONE_HUNDRED),
+                    own_exits: h.own_exits,
                 })
             })
             .collect();
@@ -2840,6 +2874,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             now: self.now,
             environment: V::ENV.as_str(),
             max_positions: limits.max_open_positions,
+            open_positions: u32::try_from(held_map.len()).unwrap_or(u32::MAX),
             entries_left_today: limits
                 .max_trades_per_day
                 .saturating_sub(self.desk.entries_today()),
@@ -2852,7 +2887,8 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
         })
     }
 
-    /// Asks, checks the answer, and asks once more with what was wrong (Doc 6). None keeps everything as it is.
+    /// Asks, checks the answer, and asks once more with what was wrong (Doc 6). None keeps everything as it is. Of
+    /// `held`, the positions whose strategy does all its own selling are shown and not asked about.
     async fn consult(
         &mut self,
         purpose: AiPurpose,
@@ -2868,10 +2904,21 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
             text: self.user_message(purpose, &market, universe, held),
             market: Some(Box::new(market)),
         };
+        let positions = self.desk.held();
+        let own: BTreeSet<&str> = positions
+            .iter()
+            .filter(|(_, h)| h.own_exits)
+            .map(|(s, _)| s.as_str())
+            .collect();
+        let asked: Vec<String> = held
+            .iter()
+            .filter(|s| !own.contains(s.as_str()))
+            .cloned()
+            .collect();
         let schema = schema::answer_schema(
             &self.catalogue,
             universe,
-            held,
+            &asked,
             purpose == AiPurpose::HoldExit,
         );
         let mut fix = None;
@@ -2893,7 +2940,7 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 purpose,
                 catalogue: &self.catalogue,
                 universe,
-                held,
+                held: &asked,
             };
             match validate(&text, &cx) {
                 Ok(d) => {
@@ -2915,7 +2962,11 @@ impl<A: Advisor, V: Venue> Engine<A, V> {
                 continue;
             };
             let code = a.strategy.map_or(ai::catalogue::NO_TRADE, |c| c.code);
-            let step = match runner::runner(code, &a.params) {
+            let made = match a.strategy {
+                Some(c) => runner::runner(c.code, c.version, &a.params),
+                None => Ok(runner::no_trade()),
+            };
+            let step = match made {
                 Ok(step) => step,
                 Err(why) => {
                     self.alerts

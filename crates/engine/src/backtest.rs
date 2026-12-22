@@ -88,7 +88,10 @@ pub fn scripted(
 ) -> impl FnMut(&Call) -> Result<Answer, Failure> + Send {
     move |call: &Call| {
         let list = |block: &str| crate::prompt::symbols_in(&call.user, block);
-        let (stocks, held) = (list("stocks"), list("positions"));
+        let (stocks, held) = (
+            list("stocks"),
+            crate::prompt::positions_to_decide(&call.user),
+        );
         let hold: Vec<Value> = held
             .iter()
             .map(|s| json!({"symbol": s, "action": "HOLD", "confidence": 1.0, "explanation": "Backtest: AI off."}))
@@ -161,6 +164,8 @@ pub fn settings(plan: &Plan) -> Result<Settings, String> {
             fallback: false,
         },
         spent_this_month_usd: Decimal::ZERO,
+        // A backtest may ask about any version, offered or not.
+        strategies: ai::catalogue::Catalogue::every(),
     })
 }
 
@@ -445,7 +450,8 @@ mod tests {
             body: ai::json::Json::Null,
             worst_usd: Decimal::ZERO,
         };
-        let user = "<stocks>\nsymbol,x\nAAPL,1\nMSFT,2\n</stocks>\n<positions>\nsymbol,x\nNVDA,1\n</positions>\n";
+        let user = "<stocks>\nsymbol,x\nAAPL,1\nMSFT,2\n</stocks>\n\
+            <positions>\nsymbol,exits_by\nNVDA,you\nKO,code\n</positions>\n";
         let a = ai(&call(ai::Purpose::Morning, user)).unwrap();
         assert_eq!(a.cost_usd, Decimal::ZERO);
         let v: Value = serde_json::from_str(&a.text).unwrap();
@@ -458,7 +464,16 @@ mod tests {
             v["assignments"][1]["strategy"], "NO_TRADE",
             "a stock the run didn't name isn't traded"
         );
-        assert_eq!(v["positions"][0]["action"], "HOLD");
+        let told: Vec<&Value> = v["positions"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            told.len(),
+            1,
+            "KO's strategy does its own selling: {told:?}"
+        );
+        assert_eq!(
+            (&told[0]["symbol"], &told[0]["action"]),
+            (&json!("NVDA"), &json!("HOLD"))
+        );
         let a = ai(&call(ai::Purpose::Hourly, user)).unwrap();
         let v: Value = serde_json::from_str(&a.text).unwrap();
         assert_eq!(

@@ -58,7 +58,8 @@ impl Limits {
             max_drawdown_pct: pct(30, 0),
             max_overnight_exposure_pct: pct(100, 0),
             max_order_value_cad: suggested_order_cap(starting_capital_cad, pct(25, 0)),
-            max_holding_days: 5,
+            // As long as Trend Pullback's second version may hold.
+            max_holding_days: 60,
             min_price_usd: pct(5, 0),
             max_spread_bps: 50,
             max_participation_pct: pct(5, 0),
@@ -1085,6 +1086,7 @@ mod tests {
             "MaxDrawdownPct",
             "MaxOvernightExposurePct",
             "MaxOrderValueCad",
+            "MaxHoldingDays",
             "MaxSpreadBps",
             "MaxParticipationPct",
         ] {

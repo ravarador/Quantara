@@ -12,6 +12,7 @@ use domain::Symbol;
 use ports::{DailyHistory, ScanRequest, ScannerSource};
 use prost::Message;
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,6 +53,8 @@ struct PScannerSubscription {
     below_price: Option<f64>,
     #[prost(int64, optional, tag = "7")]
     above_volume: Option<i64>,
+    #[prost(map = "string, string", tag = "22")]
+    filters: HashMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -410,6 +413,8 @@ fn request(code: &str) -> ScanRequest {
         above_price: Some(Decimal::new(5, 0)),
         below_price: None,
         above_volume: Some(100_000),
+        above_usd_volume: None,
+        below_usd_volume: None,
     }
 }
 
@@ -470,6 +475,32 @@ async fn a_scan_asks_for_us_stocks_keeps_the_usd_rows_and_is_cancelled() {
     .await;
     let b = s.book.lock().unwrap();
     assert_eq!(b.scan_cancels, vec![b.scans[0].req_id.unwrap()]);
+    drop(b);
+    s.no_orders();
+}
+
+#[tokio::test]
+async fn a_scan_can_be_kept_to_a_range_of_the_dollars_a_stock_trades_a_day() {
+    let s = stand_in().await;
+    s.book.lock().unwrap().rows = vec![element(0, 265598, "AAPL", "STK", "NASDAQ", "USD")];
+    let feed = connect(&s).await;
+    let ranged = ScanRequest {
+        above_usd_volume: Some(20_000_000),
+        below_usd_volume: Some(1_414_213_562),
+        ..request("MOST_ACTIVE")
+    };
+    assert_eq!(feed.scan(&ranged).await.unwrap().len(), 1);
+    assert_eq!(feed.scan(&request("MOST_ACTIVE")).await.unwrap().len(), 1);
+    let b = s.book.lock().unwrap();
+    let filters = |i: usize| b.scans[i].scanner_subscription.clone().unwrap().filters;
+    assert_eq!(
+        filters(0),
+        HashMap::from([
+            ("avgUsdVolumeAbove".to_string(), "20000000".to_string()),
+            ("avgUsdVolumeBelow".to_string(), "1414213562".to_string()),
+        ])
+    );
+    assert!(filters(1).is_empty(), "the 8:30 list's scans send none");
     drop(b);
     s.no_orders();
 }

@@ -105,9 +105,10 @@ fn every_parameter_of_every_strategy_on_both_sides_of_its_range() {
     let n = check::<Orb>()
         + check::<VwapReclaim>()
         + check::<TrendPullback>()
+        + check::<TrendPullbackV2>()
         + check::<BreakoutSwing>()
         + check::<NoTrade>();
-    assert_eq!(n, 6 + 6 + 5 + 7);
+    assert_eq!(n, 6 + 6 + 5 + 5 + 7);
 }
 
 #[test]
@@ -150,6 +151,17 @@ fn the_envelopes_say_what_doc_5_says() {
             ("target_r", d("1"), d("4"), d("2"), false),
             ("breakeven_r", d("0.5"), d("2"), d("1"), true),
             ("max_days", d("1"), d("10"), d("5"), false),
+        ]
+    );
+    // Close to the settings the history test tried: a hold cut short, or a stop much nearer, lost most of the gain.
+    assert_eq!(
+        ranges(TrendPullbackV2::envelope()),
+        [
+            ("rsi2_max", d("3"), d("15"), d("10"), false),
+            ("strength_min", d("70"), d("90"), d("80"), false),
+            ("atr_mult", d("2.5"), d("4"), d("3"), false),
+            ("trail_atr", d("2.5"), d("4"), d("3"), false),
+            ("max_days", d("30"), d("60"), d("60"), false),
         ]
     );
     assert_eq!(

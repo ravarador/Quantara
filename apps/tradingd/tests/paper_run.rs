@@ -71,6 +71,9 @@ fn et(h: u32, m: u32) -> DateTime<Utc> {
 fn orb_every_morning() -> Ai {
     use serde_json::{Value, json};
     Box::new(|call: &Call| {
+        // Paper keeps its list until the longer hold has earned its place in Virtual.
+        assert!(call.system.contains("BREAKOUT_SWING_V1"));
+        assert!(!call.system.contains("TREND_PULLBACK_V2"));
         let stocks = engine::prompt::symbols_in(&call.user, "stocks");
         let held = engine::prompt::symbols_in(&call.user, "positions");
         let mut answer = json!({ "summary": "Scripted answer." });

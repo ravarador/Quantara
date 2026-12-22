@@ -787,7 +787,7 @@ mod tests {
 
     #[test]
     fn a_good_morning_answer_passes_and_is_normalised() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (syms(&["AAPL", "NVDA", "BRK.B"]), syms(&["MSFT", "TSLA"]));
         let d0 = validate(MORNING_OK, &cx(Purpose::Morning, &cat, &u, &h)).expect("valid");
         let a = &d0.assignments[0];
@@ -828,7 +828,7 @@ mod tests {
 
     #[test]
     fn the_morning_answer_must_cover_everything() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (
             syms(&["AAPL", "NVDA", "BRK.B", "AMD"]),
             syms(&["MSFT", "TSLA", "META"]),
@@ -841,7 +841,7 @@ mod tests {
 
     #[test]
     fn every_problem_is_reported() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (syms(&["AAPL", "NVDA"]), syms(&["MSFT"]));
         let text = r#"{
           "summary": "x",
@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn shape_errors_are_schema_rejections() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (syms(&["AAPL"]), syms(&[]));
         let c = cx(Purpose::Hourly, &cat, &u, &h);
         for text in [
@@ -943,7 +943,7 @@ mod tests {
 
     #[test]
     fn numbers_are_read_as_written() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (syms(&["AAPL"]), syms(&[]));
         let c = cx(Purpose::Hourly, &cat, &u, &h);
         let one = |v: &str| {
@@ -993,7 +993,7 @@ mod tests {
 
     #[test]
     fn whole_numbers_are_exact() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (syms(&["AAPL"]), syms(&[]));
         let c = cx(Purpose::Hourly, &cat, &u, &h);
         let one = |code: &str, name: &str, v: &str| {
@@ -1035,7 +1035,7 @@ mod tests {
 
     #[test]
     fn long_text_is_clipped_not_rejected() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (syms(&["AAPL"]), syms(&[]));
         let long = "é".repeat(450);
         let text = format!(
@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn hold_exit_ranks_follow_the_list_order() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let (u, h) = (syms(&["AAPL"]), syms(&["MSFT", "TSLA", "META"]));
         let text = r#"{"summary": "s", "positions": [
             {"symbol": "META", "action": "HOLD", "confidence": 0.8, "explanation": "y"},
@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn the_review_names_known_strategies_and_topics() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let ok = r#"{"summary": "Quiet day.", "strategy_notes": [{"strategy": "orb_v1", "explanation": "two stops on fades"}],
             "suggestions": [{"topic": "parameters", "text": "try a 20-minute range on AAPL"}]}"#;
         let r = validate_review(ok, &cat).unwrap();

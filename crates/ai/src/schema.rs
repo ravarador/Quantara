@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn our_schemas_pass_the_lint() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let universe: Vec<String> = (0..45).map(|i| format!("S{i:02}")).collect();
         let held = syms(&["S03", "TSLA"]);
         for schema in [
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn lists_with_nothing_to_list_are_left_out() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         for universe in [vec![], syms(&["AAPL"])] {
             let s = answer_schema(&cat, &universe, &syms(&["MSFT"]), true);
             assert_eq!(
@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn properties_are_in_the_order_the_model_should_write_them() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let s = answer_schema(&cat, &syms(&["AAPL"]), &syms(&["MSFT"]), false);
         assert_eq!(
             s.keys(),

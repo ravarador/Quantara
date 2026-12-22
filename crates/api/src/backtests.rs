@@ -182,11 +182,11 @@ pub fn check(req: &BacktestRequest, today: NaiveDate) -> Result<Checked, ApiErro
         let wanted = s.strategy.trim().to_ascii_uppercase();
         let info = catalogue
             .iter()
-            .find(|i| i.code == wanted && !i.envelope.is_empty())
+            .find(|i| i.code == wanted && can_run(i))
             .ok_or_else(|| {
                 let codes: Vec<&str> = catalogue
                     .iter()
-                    .filter(|i| !i.envelope.is_empty())
+                    .filter(|i| can_run(i))
                     .map(|i| i.code)
                     .collect();
                 refuse(
@@ -424,6 +424,12 @@ fn history_of(
     }
 }
 
+/// What a backtest can run: a strategy that trades, on what a stock's own bars say. One that asks how strong the
+/// stock was that day would never enter, because the past days' rankings aren't kept.
+fn can_run(i: &strategy::Info) -> bool {
+    !i.envelope.is_empty() && !i.needs_backdrop
+}
+
 /// The closed trades of a run as the journal's rows, in the journal's order, and how many are still open.
 pub fn rows_of(outcome: &Outcome, stocks: &[Chosen]) -> (Vec<TradeRow>, u32) {
     let catalogue = strategy::catalogue();
@@ -434,11 +440,15 @@ pub fn rows_of(outcome: &Outcome, stocks: &[Chosen]) -> (Vec<TradeRow>, u32) {
             open = open.saturating_add(1);
             continue;
         };
-        // The ledger names the strategy by its code or by the name the AI uses for it, `CODE_V1`.
+        // The ledger names the strategy by its code and version, or by the name the AI uses for it, `CODE_V1`.
         let version = t.context.strategy.as_deref().and_then(|name| {
+            let version = t.context.strategy_version.unwrap_or(1);
             catalogue
                 .iter()
-                .find(|i| i.code == name || format!("{}_V{}", i.code, i.version) == name)
+                .find(|i| {
+                    (i.code == name && i.version == version)
+                        || format!("{}_V{}", i.code, i.version) == name
+                })
                 .map(|i| (i.code, i.version))
         });
         let fallback = stocks
@@ -564,7 +574,7 @@ pub fn notes_of(checked: &Checked, stocks: &[BacktestStock], open: u32) -> Vec<S
 pub async fn choices(_a: Authed) -> Json<BacktestChoices> {
     let strategies = strategy::catalogue()
         .into_iter()
-        .filter(|i| !i.envelope.is_empty())
+        .filter(can_run)
         .map(|i| StrategyChoice {
             code: i.code.to_string(),
             version: i.version,

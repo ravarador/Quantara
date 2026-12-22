@@ -248,6 +248,9 @@ MUTANTS = [
     ("P221 the plan in force shown as Tiered whatever it is", 'src/components/Simulator.tsx', "{PLANS[q.data.plan]}", "{PLANS.TIERED}"),
     ("P222 a rule's code shown as it is stored", 'src/audit.ts', "v === '' ? '(empty)' : ruleWords(v)", "v === '' ? '(empty)' : v"),
     ("P223 a date's dashes taken out", 'src/audit.ts', "  if (/^\\d{4}-\\d\\d-\\d\\d$/.test(key)) return key\n", ""),
+    # The strong stocks in a pullback, which only Virtual looks for.
+    ("P224 every environment's page tells of the strong stocks", 'src/pages/Scanner.tsx', "        {env === 'virtual' && 'The strong stocks", "        {env !== 'live' && 'The strong stocks"),
+    ("P225 the filters said to be for the 8:30 list alone", 'src/pages/Scanner.tsx', "      {env === 'virtual' && (\n        <p className=\"quiet\">\n          The price", "      {env === 'live' && (\n        <p className=\"quiet\">\n          The price"),
 ]
 def run():
     out = ""

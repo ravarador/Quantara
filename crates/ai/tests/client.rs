@@ -163,7 +163,7 @@ fn settings(fallback: bool) -> CallSettings {
 }
 
 fn body(s: &CallSettings) -> Json {
-    let cat = Catalogue::v1();
+    let cat = Catalogue::every();
     let schema = answer_schema(&cat, &["AAPL".to_string()], &[], false);
     request::body(s, &request::system_prompt(&cat), "{\"stocks\":[]}", &schema)
 }
@@ -530,7 +530,7 @@ async fn count_tokens_sends_the_request_without_max_tokens_or_fallbacks() {
 #[test]
 fn a_correction_goes_after_the_facts_in_the_same_user_turn() {
     let s = settings(false);
-    let cat = Catalogue::v1();
+    let cat = Catalogue::every();
     let schema = answer_schema(&cat, &["AAPL".to_string()], &[], false);
     let plain = request::body(&s, "sys", "facts", &schema);
     assert_eq!(

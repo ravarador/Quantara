@@ -383,6 +383,200 @@ fn multi_day_strategies_exit_on_their_last_day_at_the_hold_or_exit_time() {
     assert_eq!(s, exit);
 }
 
+// ------------------------------------------------------------------ Trend Pullback, version 2
+
+#[test]
+fn trend_pullback_v2_enters_where_version_1_does_with_a_wider_stop_and_no_target() {
+    // 10:01, at 144.00: the stop is 144 - 3 x 2.19934 = 137.40197, so 137.40.
+    let p = TrendPullbackV2::default_params();
+    let s = run::<TrendPullbackV2>(&p, &pullback_history(), &pullback_day(), None, |_| None);
+    assert_eq!(s, [(31, enter("137.40", None, "STRONG_PULLBACK"))]);
+    // After two falls RSI(2) is 14.29: too high for the default of 10, low enough for 15.
+    let two_falls = &pullback_history()[..52];
+    let with = |rsi_max: &str| TrendPullbackV2Params {
+        rsi2_max: d(rsi_max),
+        ..TrendPullbackV2::default_params()
+    };
+    let entries = |p: &TrendPullbackV2Params| {
+        run::<TrendPullbackV2>(p, two_falls, &pullback_day(), None, |_| None).len()
+    };
+    assert_eq!((entries(&with("10")), entries(&with("15"))), (0, 1));
+}
+
+#[test]
+fn trend_pullback_v2_buys_only_a_strong_stock_while_the_market_rises() {
+    let p = TrendPullbackV2::default_params();
+    let look = |strength: Option<&str>, market_up: Option<bool>| {
+        TrendPullbackV2::may_enter(
+            &p,
+            &domain::Backdrop {
+                strength: strength.map(d),
+                market_up,
+            },
+        )
+    };
+    assert_eq!(look(Some("80.1"), Some(true)), Ok(()));
+    assert_eq!(look(Some("100"), Some(true)), Ok(()));
+    assert_eq!(
+        look(Some("80"), Some(true)).unwrap_err(),
+        "its strength is 80, and it must be over 80"
+    );
+    assert_eq!(
+        look(Some("41.27"), Some(true)).unwrap_err(),
+        "its strength is 41.3, and it must be over 80"
+    );
+    assert_eq!(
+        look(None, Some(true)).unwrap_err(),
+        "its strength isn't known today"
+    );
+    // The market goes first: while it falls, no stock's strength matters.
+    assert_eq!(
+        look(Some("99"), Some(false)).unwrap_err(),
+        "the S&P 500 last closed under its 200-day average"
+    );
+    assert_eq!(
+        look(Some("99"), None).unwrap_err(),
+        "the S&P 500's 200-day average isn't known"
+    );
+    let lower = TrendPullbackV2Params {
+        strength_min: d("70"),
+        ..p.clone()
+    };
+    let at_75 = domain::Backdrop {
+        strength: Some(d("75")),
+        market_up: Some(true),
+    };
+    assert_eq!(TrendPullbackV2::may_enter(&lower, &at_75), Ok(()));
+    assert!(TrendPullbackV2::may_enter(&p, &at_75).is_err());
+    // The others go by the stock's own bars.
+    let nothing = domain::Backdrop::default();
+    assert_eq!(
+        TrendPullback::may_enter(&TrendPullback::default_params(), &nothing),
+        Ok(())
+    );
+    assert_eq!(Orb::may_enter(&Orb::default_params(), &nothing), Ok(()));
+}
+
+#[test]
+fn trend_pullback_v2_trails_the_highest_daily_close_once_1r_is_reached() {
+    // Cost 100.00, first stop 91.00: 1R is 9.00. The trail is 3 ATRs under the highest daily close.
+    let p = TrendPullbackV2::default_params();
+    let step = |close: &str, highest: Option<&str>, atr: &str, stop: Option<&str>| {
+        let pos = domain::PositionView {
+            highest_close: highest.map(d),
+            stop: stop.map(d),
+            ..position("100.00", "91.00", 7)
+        };
+        let f = domain::Features {
+            atr14: Some(d(atr)),
+            ..features(1)
+        };
+        // A new state every time, as after a restart: nothing the trail needs is kept in it.
+        let state = TrendPullbackV2State::default();
+        TrendPullbackV2::on_bar(&p, &state, &bar_at(close), &f, Some(&pos)).1
+    };
+    let to = |stop: &str| {
+        vec![Signal::MoveStop {
+            stop: d(stop),
+            reason: "TRAIL",
+        }]
+    };
+    let first = Some("91.00");
+    assert_eq!(step("120", None, "3", first), [], "the entry day");
+    assert_eq!(
+        step("120", Some("108.99"), "3", first),
+        [],
+        "a cent short of 1R, whatever the price does during the day"
+    );
+    assert_eq!(step("105", Some("109.00"), "3", first), to("100.00"));
+    assert_eq!(step("105", Some("109.00"), "3", Some("100.00")), []);
+    assert_eq!(
+        step("110", Some("112.50"), "3", Some("100.00")),
+        to("103.50")
+    );
+    // Down to the cent, never up: 112.50 - 3 x 2.555 = 104.835.
+    assert_eq!(
+        step("110", Some("112.50"), "2.555", Some("103.50")),
+        to("104.83")
+    );
+    assert_eq!(
+        step("110", Some("112.50"), "4", Some("104.83")),
+        [],
+        "a wider day doesn't lower it"
+    );
+    // The stock opened under where the stop belongs: a sell stop above the price can't wait, so it sells.
+    let out = [Signal::Exit { reason: "TRAIL" }];
+    assert_eq!(step("103.50", Some("112.50"), "3", Some("100.00")), out);
+    assert_eq!(
+        step("103.51", Some("112.50"), "3", Some("100.00")),
+        to("103.50")
+    );
+    assert_eq!(
+        step("110", Some("112.50"), "3", None),
+        [],
+        "with no stop working there is none to raise"
+    );
+    // A trail of 4 ATRs, from the parameters.
+    let wide = TrendPullbackV2Params {
+        trail_atr: d("4"),
+        ..p.clone()
+    };
+    let pos = domain::PositionView {
+        highest_close: Some(d("112.50")),
+        ..position("100.00", "91.00", 7)
+    };
+    let f = domain::Features {
+        atr14: Some(d("3")),
+        ..features(1)
+    };
+    let (_, s) =
+        TrendPullbackV2::on_bar(&wide, &Default::default(), &bar_at("110"), &f, Some(&pos));
+    assert_eq!(s, to("100.50"));
+    // Without a daily range there is nothing to trail by.
+    let (_, s) = TrendPullbackV2::on_bar(
+        &p,
+        &Default::default(),
+        &bar_at("110"),
+        &features(1),
+        Some(&pos),
+    );
+    assert_eq!(s, []);
+}
+
+#[test]
+fn trend_pullback_v2_sells_on_its_60th_day_at_the_hold_or_exit_time() {
+    let p = TrendPullbackV2::default_params();
+    let due = domain::Features {
+        hold_or_exit_due: true,
+        atr14: Some(d("3")),
+        ..features(360)
+    };
+    let not_yet = domain::Features {
+        hold_or_exit_due: false,
+        ..due.clone()
+    };
+    let exit = [Signal::Exit {
+        reason: "TIME_STOP",
+    }];
+    for (days, f, want) in [
+        (60, &due, &exit[..]),
+        (61, &due, &exit[..]),
+        (59, &due, &[][..]),
+        (60, &not_yet, &[][..]),
+    ] {
+        let pos = position("100", "91", days);
+        let (_, s) = TrendPullbackV2::on_bar(&p, &Default::default(), &bar_at("99"), f, Some(&pos));
+        assert_eq!(s, want, "day {days}");
+    }
+    // The last day's sale goes before a stop that could still be raised.
+    let pos = domain::PositionView {
+        highest_close: Some(d("120")),
+        ..position("100", "91", 60)
+    };
+    let (_, s) = TrendPullbackV2::on_bar(&p, &Default::default(), &bar_at("118"), &due, Some(&pos));
+    assert_eq!(s, exit);
+}
+
 // ------------------------------------------------------------------ Breakout Swing
 
 /// 50 days at 100 (high 101, low 99), then yesterday at 100.50 (high 101, low 99.50): 20-day high 101, SMA 50
@@ -719,6 +913,67 @@ fn trend_pullback_on_both_sides_of_each_trend_condition() {
         penny("3.01"),
         [(31, enter("0.01", Some("9.01"), "TREND_PULLBACK"))]
     );
+}
+
+#[test]
+fn trend_pullback_v2_on_both_sides_of_each_trend_condition() {
+    let p = TrendPullbackV2::default_params();
+    let f = |prev: &str, sma20: &str, rsi2: &str, atr: &str| domain::Features {
+        prev_close: Some(d(prev)),
+        sma20: Some(d(sma20)),
+        sma50: Some(d("100")),
+        rsi2: Some(d(rsi2)),
+        atr14: Some(d(atr)),
+        vwap: Some(d("110")),
+        ..features(31)
+    };
+    let go = |f: domain::Features| direct::<TrendPullbackV2>(&p, &[(bar_at("111"), f)]);
+    // 111 - 3 x 2 = 105.
+    let entry = [(31, enter("105.00", None, "STRONG_PULLBACK"))];
+    assert_eq!(go(f("101", "101", "9.99", "2")), entry);
+    assert_eq!(go(f("100", "101", "9.99", "2")), [], "yesterday at SMA 50");
+    assert_eq!(go(f("101", "100", "9.99", "2")), [], "SMA 20 at SMA 50");
+    assert_eq!(go(f("101", "101", "10", "2")), [], "RSI(2) at the maximum");
+    assert_eq!(go(f("101", "101", "9.99", "0")), [], "no range at all");
+    assert_eq!(go(f("101", "101", "9.99", "37")), [], "a stop of 0");
+    let fine = f("101", "101", "9.99", "2");
+    let at_vwap = domain::Features {
+        vwap: Some(d("111")),
+        ..fine.clone()
+    };
+    assert_eq!(go(at_vwap), [], "a close at VWAP is not above it");
+    let at_10 = domain::Features {
+        minute: 30,
+        ..fine.clone()
+    };
+    assert_eq!(go(at_10.clone()), [], "10:00 itself is too early");
+    // Any figure that isn't known.
+    let without: [fn(&mut domain::Features); 6] = [
+        |f| f.prev_close = None,
+        |f| f.sma20 = None,
+        |f| f.sma50 = None,
+        |f| f.rsi2 = None,
+        |f| f.atr14 = None,
+        |f| f.vwap = None,
+    ];
+    for (i, take) in without.iter().enumerate() {
+        let mut f = fine.clone();
+        take(&mut f);
+        assert_eq!(go(f), [], "figure {i} missing");
+    }
+    // Once a day, and again the next.
+    let minute = |m: u32| {
+        (
+            bar_at("111"),
+            domain::Features {
+                minute: m,
+                ..fine.clone()
+            },
+        )
+    };
+    let two_days = [minute(31), minute(32), minute(390), minute(1), minute(31)];
+    let s = direct::<TrendPullbackV2>(&p, &two_days);
+    assert_eq!(s.iter().map(|x| x.0).collect::<Vec<_>>(), [31, 31]);
 }
 
 #[test]

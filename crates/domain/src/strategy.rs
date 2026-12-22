@@ -23,6 +23,20 @@ pub struct PositionView {
     pub stop: Option<Decimal>,
     /// Sessions held, counting the entry day as day 1 (Doc 5, 5.7).
     pub days_held: u32,
+    /// What one share risked at the entry: the order's limit less its first stop (1R).
+    pub risk: Decimal,
+    /// The highest daily close from the entry day's on, up to the last session. None on the entry day.
+    pub highest_close: Option<Decimal>,
+}
+
+/// What a stock's own bars don't show, as it stood before the session opened. None means that it isn't known, and a
+/// strategy that needs it then doesn't enter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Backdrop {
+    /// Where the stock's six-month gain ranks in the day's wide search, in percent: 100 is the strongest.
+    pub strength: Option<Decimal>,
+    /// Whether the S&P 500's fund last closed above its 200-day average.
+    pub market_up: Option<bool>,
 }
 
 /// What the engine works out once per bar and gives to every strategy (Doc 5, 5.7). The daily figures come from
@@ -126,10 +140,18 @@ pub trait Strategy: Send + Sync + 'static {
     const HORIZON: Horizon;
     /// `ref.Strategy.Description`, at most 400 characters.
     const DESCRIPTION: &'static str;
+    /// Whether its own stop and last day do all its selling: the AI isn't asked about its positions then, and an
+    /// EXIT it gives anyway isn't acted on.
+    const OWN_EXITS: bool = false;
     fn envelope() -> Vec<ParamRange>;
     /// The envelope's defaults.
     fn default_params() -> Self::Params;
     fn validate(params: &Self::Params) -> Result<(), ParamError>;
+    /// Whether it may open a position against this backdrop, or why not. Most strategies go by the stock's own bars
+    /// alone and always may.
+    fn may_enter(_params: &Self::Params, _backdrop: &Backdrop) -> Result<(), String> {
+        Ok(())
+    }
     fn on_bar(
         params: &Self::Params,
         state: &Self::State,
