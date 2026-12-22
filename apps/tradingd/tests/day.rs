@@ -6,8 +6,9 @@
 //!
 //! * the Gateway comes up at 8:05, and its session ends for good at 11:00 (ibapi gave up) until 11:02;
 //! * the database fails from 11:30 to 11:36, while the heartbeat says so;
-//! * the earnings calendar at 8:00 and the scanner at 8:30, and an approval of one of its picks at 9:05, whose
-//!   line and history (fetched from IBKR, the database having too little) arrive mid-morning;
+//! * the earnings calendar at 8:00, the wide search of 210 other stocks once the Gateway is up, the scanner at 8:30,
+//!   and an approval of one of its picks at 9:05, whose line and history (fetched from IBKR, the database having too
+//!   little) arrive mid-morning;
 //! * the AI's calls, trading and the after-close review, and a stop at 5:30. The day's one trade closes on its
 //!   stop before noon, so nothing is held at 3:30 and there is no hold-or-exit call; the engine's five-day test
 //!   covers that call.
@@ -151,6 +152,25 @@ struct Script {
     daily: HashMap<String, Vec<DailyBar>>,
     /// What the scans find.
     scans: Vec<&'static str>,
+    /// The most traded US stocks, each with the dollars it trades a day: what the wide search's scans look among.
+    market: Vec<(Symbol, u64)>,
+}
+
+/// The daily bars of the market's stock `W<i>`: up `i` tenths of a percent over six months, 3 dollars a day wide.
+fn riser(i: u64) -> Vec<DailyBar> {
+    (sessions_before(127).into_iter().zip(0..))
+        .map(|(date, n)| {
+            let close = d("100") + Decimal::from(i * n) / Decimal::from(1260);
+            DailyBar {
+                date,
+                open: close,
+                high: close + d("1.5"),
+                low: close - d("1.5"),
+                close,
+                volume: Decimal::from(2_000_000),
+            }
+        })
+        .collect()
 }
 
 fn script() -> Script {
@@ -219,6 +239,9 @@ fn script() -> Script {
             ("QQQ".to_string(), trend_of(225, d("500"), d("3"), d("3"))),
         ]),
         scans: vec!["NVDA", "AMD"],
+        market: (0..210)
+            .map(|i| (sym(&format!("W{i}")), 30_000_000 + 5_000_000 * i))
+            .collect(),
     }
 }
 
@@ -312,15 +335,19 @@ impl HistorySource for Feed {
 
 impl ScannerSource for Feed {
     async fn scan(&self, request: &ScanRequest) -> Result<Vec<ScanHit>, FeedError> {
-        Ok(self
-            .script
-            .scans
-            .iter()
-            .enumerate()
-            .map(|(i, s)| ScanHit {
+        let rows: Vec<Symbol> = match request.above_usd_volume.zip(request.below_usd_volume) {
+            Some((low, high)) => (self.script.market.iter())
+                .filter(|(_, usd)| (low..=high).contains(usd))
+                .map(|(s, _)| s.clone())
+                .take(50)
+                .collect(),
+            None => self.script.scans.iter().map(|s| sym(s)).collect(),
+        };
+        Ok((rows.into_iter().zip(0..))
+            .map(|(symbol, rank)| ScanHit {
                 scan_code: request.scan_code.clone(),
-                rank: i as u32,
-                symbol: sym(s),
+                rank,
+                symbol,
                 primary_exchange: "NASDAQ".into(),
                 currency: "USD".into(),
                 con_id: None,
@@ -335,11 +362,12 @@ impl DailyHistory for Feed {
             .lock()
             .unwrap()
             .push(((self.now)(), format!("daily {symbol} {sessions}")));
-        let all = self
-            .script
-            .daily
-            .get(symbol.as_str())
-            .ok_or_else(|| FeedError(format!("no history for {symbol}")))?;
+        let one_of_many = symbol.as_str().strip_prefix('W').map(|i| i.parse());
+        let all = match (self.script.daily.get(symbol.as_str()), one_of_many) {
+            (Some(bars), _) => bars.clone(),
+            (None, Some(Ok(i))) => riser(i),
+            _ => return Err(FeedError(format!("no history for {symbol}"))),
+        };
         Ok(all[all.len().saturating_sub(sessions as usize)..].to_vec())
     }
 }
@@ -902,10 +930,10 @@ impl ScanStore for Memory {
         } else {
             Vec::new()
         };
-        let taken = rows
-            .universe
-            .iter()
-            .map(|w| (BOT, w.approval.symbol.as_str().to_string()))
+        let approved = rows.universe.iter().map(|w| &w.approval.symbol);
+        let taken = approved
+            .chain(rows.suggestions.iter().map(|(_, _, p)| &p.symbol))
+            .map(|s| (BOT, s.as_str().to_string()))
             .collect();
         Ok((bots, taken))
     }
@@ -3012,4 +3040,191 @@ async fn a_newly_approved_stocks_minutes_come_from_ibkr_once() {
     assert_eq!(rows.minutes_kept.get(&id_of("AAPL")), Some(&2));
     assert_eq!(rows.minutes_kept.get(&id_of("NOMIN")), None);
     assert!(!rows.minutes_short.contains_key(&id_of("AAPL")));
+}
+
+/// What a morning of its own needs: a script, the database's rows, and an approval of NVDA for the day at 8:50. The
+/// Gateway is up from 8:05, and the service stops at `until`.
+struct Morning {
+    memory: Arc<Memory>,
+    board: Arc<Board>,
+    feed_log: Log,
+    engine: engine::engine::Engine<day::Beating<SlowClaude>>,
+}
+
+async fn morning(script: Script, until: DateTime<Utc>) -> Morning {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let never = (et(23, 0), et(23, 0));
+    let feed_log = Arc::new(Mutex::new(Vec::new()));
+    let gateway = Arc::new(ScriptGateway {
+        script: Arc::new(script),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: feed_log.clone(),
+    });
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::default(),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let deps = Deps {
+        store: memory.clone(),
+        gateway,
+        earnings: Arc::new(Key),
+        notify: board.clone(),
+        halts,
+        taps: taps.clone(),
+        now: now.clone(),
+        settings: day::DaySettings::default(),
+        desk: api::recon::DeskLink::default(),
+    };
+    let advisor = SlowClaude {
+        log: Arc::default(),
+        now: now.clone(),
+    };
+    let (stop_tx, stop) = watch::channel(false);
+    let day = tokio::spawn(day::run(deps, advisor, stop));
+    let mut approved = false;
+    while now() < until {
+        taps.database(Status::Healthy);
+        taps.disk(d("48.0"));
+        if !approved && now() >= et(8, 50) {
+            approved = true;
+            memory.rows.lock().unwrap().universe.push(Watched {
+                approval: Approval {
+                    day: Some(date()),
+                    ..Approval::standing(sym("NVDA"))
+                },
+                instrument_id: id_of("NVDA"),
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    }
+    stop_tx.send(true).unwrap();
+    Morning {
+        engine: day.await.unwrap().expect("the day ran"),
+        memory,
+        board,
+        feed_log,
+    }
+}
+
+/// NVDA over 127 sessions: half a dollar up a session from 57 to 119, then 117.50 and 115.50, each day 4 dollars wide.
+fn pulled_back() -> Vec<DailyBar> {
+    let closes = (0..125)
+        .map(|n| d("57") + Decimal::from(n) * d("0.5"))
+        .chain([d("117.5"), d("115.5")]);
+    (sessions_before(127).into_iter().zip(closes))
+        .map(|(date, close)| DailyBar {
+            date,
+            open: close,
+            high: close + d("2"),
+            low: close - d("2"),
+            close,
+            volume: Decimal::from(3_900_000),
+        })
+        .collect()
+}
+
+/// The wide search through the whole service. Once the Gateway is up it ranks the market, in which NVDA gained the
+/// most and has just had two days down. NVDA is suggested with its figures, and not again by the 8:30 list. You
+/// approve it at 8:50, the 9:00 call gives it the version that asks for a strength, and after 10:00 it is bought, its
+/// stop three daily ATRs down.
+#[tokio::test(start_paused = true)]
+async fn a_strong_stock_in_a_pullback_is_suggested_before_the_list_and_bought_once_approved() {
+    let mut script = script();
+    script.market.push((sym("NVDA"), 468_000_000));
+    script.daily.insert("NVDA".into(), pulled_back());
+    let m = morning(script, et(12, 0)).await;
+    let rows = m.memory.rows.lock().unwrap();
+    let list: Vec<(&str, &str, i32)> = (rows.suggestions.iter())
+        .map(|(_, _, p)| (p.symbol.as_str(), p.scan_code.as_str(), p.rank))
+        .collect();
+    assert_eq!(
+        list,
+        [("NVDA", "STRONG_PULLBACK", 1), ("AMD", "HOT_BY_VOLUME", 1)]
+    );
+    let why = &rows.suggestions[0].2.reason;
+    assert!(
+        why.starts_with(
+            "Strong stock in a pullback, for Trend Pullback: +102.6% in six months, strength 100 of 100; RSI(2) 8.3; \
+             closed USD 115.5 (-1.70%); ATR 3.46% of price;"
+        ),
+        "{why}"
+    );
+    assert_eq!(rows.daily[&id_of("NVDA")].len(), 127, "its bars are kept");
+    // It ran once, before the list, and the engine has every ranked stock's strength for the day: 211 of them.
+    let log = m.feed_log.lock().unwrap();
+    let asked: Vec<DateTime<Utc>> = (log.iter())
+        .filter(|(_, l)| l == "daily W0 127")
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0] >= et(8, 5) && asked[0] < et(8, 6), "{asked:?}");
+    let desk = m.engine.desk();
+    let strength = |s: &str| desk.strength(&sym(s), date());
+    assert_eq!(strength("NVDA"), Some(d("100")));
+    assert_eq!(strength("W0"), Some(d("100") / d("211")));
+    assert_eq!(strength("AMD"), None, "its 60 bars are no six months");
+    // Bought at the first close over VWAP after 10:00. The ATR is 4 dollars, so the stop is 12 under that close.
+    let held = &desk.held()[&sym("NVDA")];
+    assert_eq!(
+        (held.strategy, held.version, held.target),
+        ("TREND_PULLBACK", 2, None)
+    );
+    let trade = &desk.ledger().trades()[0];
+    assert!(trade.opened_at > et(10, 0), "{}", trade.opened_at);
+    let bars = desk.history(&sym("NVDA")).unwrap().today;
+    let signal = (bars.iter().rfind(|b| b.end() <= trade.opened_at)).unwrap();
+    assert_eq!(held.stop, signal.close - d("12"));
+    let saved = rows.book.iter().flat_map(|s| &s.trades).next().unwrap();
+    assert_eq!(saved.strategy, Some(("TREND_PULLBACK".to_string(), 2)));
+    assert_eq!(*m.board.events.lock().unwrap(), []);
+}
+
+/// Where the scans find too few stocks to rank, the search is tried again, but never while the 8:30 list is due: once
+/// the Gateway is up, once the list is made, and twice more ten minutes apart. You are told once. No stock has a
+/// strength, so the one in a pullback isn't bought.
+#[tokio::test(start_paused = true)]
+async fn a_search_that_finds_too_few_stocks_is_tried_four_times_and_told_once() {
+    let mut script = script();
+    script.market.clear();
+    script.daily.insert("NVDA".into(), pulled_back());
+    let m = morning(script, et(12, 0)).await;
+    let log = m.feed_log.lock().unwrap();
+    let tried: Vec<String> = (log.iter())
+        .filter(|(_, l)| l == "daily NVDA 127")
+        .map(|(t, _)| t.with_timezone(&New_York).format("%H:%M").to_string())
+        .collect();
+    assert_eq!(tried, ["08:05", "08:30", "08:40", "08:50"]);
+    let events = m.board.events.lock().unwrap();
+    let told: Vec<(&str, &str)> = (events.iter())
+        .map(|(_, key, text)| (key.as_str(), text.as_str()))
+        .collect();
+    assert_eq!(
+        told,
+        [(
+            "trading.virtual",
+            "The morning's search for strong stocks didn't work, so Trend Pullback buys nothing new today: 2 stocks \
+             found in 11 scans, some of them by price, 0 ranked; 1 have less than six months of history. Everything \
+             else goes on as usual."
+        )]
+    );
+    let desk = m.engine.desk();
+    let nvda = sym("NVDA");
+    assert_eq!(desk.assignment(&nvda), Some(("TREND_PULLBACK", 2)));
+    assert_eq!(desk.strength(&nvda, date()), None);
+    assert!(desk.held().is_empty());
 }

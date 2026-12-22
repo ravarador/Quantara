@@ -316,6 +316,8 @@ async fn scan() -> Result<bool, String> {
             above_price: Some(Decimal::new(5, 0)),
             below_price: Some(Decimal::new(500, 0)),
             above_volume: None,
+            above_usd_volume: None,
+            below_usd_volume: None,
         };
         match feed.scan(&request).await {
             Ok(hits) if hits.is_empty() => {

@@ -322,22 +322,34 @@ pub fn reason(c: &Candidate, m: &Metrics) -> String {
         .map(|(code, rank)| format!("{code} #{}", rank + 1))
         .collect::<Vec<_>>()
         .join(", ");
+    format!("{scans}; {}", facts(m, c.earn_days))
+}
+
+/// The numbers the filters looked at, in words.
+pub(crate) fn facts(m: &Metrics, earn_days: Option<u32>) -> String {
     let sign = if m.change_pct > Decimal::ZERO {
         "+"
     } else {
         ""
     };
-    let earnings = match c.earn_days {
+    let earnings = match earn_days {
         Some(d) => format!("earnings in {d} trading days"),
         None => "no earnings date known".to_string(),
     };
     format!(
-        "{scans}; closed USD {} ({sign}{}%); ATR {}% of price; {} traded a day; {earnings}",
+        "closed USD {} ({sign}{}%); ATR {}% of price; {} traded a day; {earnings}",
         m.last_close.round_dp(2),
         m.change_pct,
         m.atr_pct,
         usd_size(m.avg_dollar_volume_usd),
     )
+}
+
+/// The numbers behind a suggestion, for the database.
+pub(crate) fn json(m: &Metrics, earn_days: Option<u32>) -> serde_json::Value {
+    let mut j = serde_json::to_value(m).unwrap_or_default();
+    j["earnDays"] = earn_days.map_or(serde_json::json!(-1), |d| serde_json::json!(d));
+    j
 }
 
 /// The day's list for one bot under `s`: the candidates the filters keep, best first, at most
@@ -407,10 +419,7 @@ pub fn plan(
                 .min_by_key(|(_, r)| *r)
                 .map(|(code, _)| code.clone())
                 .unwrap_or_default();
-            let mut j = serde_json::to_value(m).unwrap_or_default();
-            j["earnDays"] = c
-                .earn_days
-                .map_or(serde_json::json!(-1), |d| serde_json::json!(d));
+            let mut j = json(m, c.earn_days);
             j["scans"] = serde_json::Value::Array(
                 mine.iter()
                     .map(|(code, r)| serde_json::json!({ "code": code, "rank": r + 1 }))
@@ -450,6 +459,8 @@ pub fn requests(all: &[&Settings]) -> Vec<ScanRequest> {
                     above_price: Some(s.min_price_usd),
                     below_price: Some(s.max_price_usd),
                     above_volume: None,
+                    above_usd_volume: None,
+                    below_usd_volume: None,
                 }),
             }
         }
@@ -501,6 +512,66 @@ pub trait ScanStore: Send + Sync {
         day: NaiveDate,
         picks: &[Pick],
     ) -> impl Future<Output = Result<u64, String>> + Send;
+}
+
+/// An environment with a bot, as a list for it needs it.
+pub(crate) struct Listing {
+    pub env: &'static str,
+    pub settings: Settings,
+    pub bots: Vec<u128>,
+    taken: Taken,
+}
+
+impl Listing {
+    /// The stocks this bot already has approved or suggested.
+    pub fn taken_by(&self, bot: u128) -> BTreeSet<String> {
+        self.taken
+            .iter()
+            .filter(|(b, _)| *b == bot)
+            .map(|(_, symbol)| symbol.clone())
+            .collect()
+    }
+}
+
+/// Those of `envs` that have a bot. One that can't be read, or whose settings are wrong, gets no list, and `errors`
+/// says why.
+pub(crate) async fn listings<S: ScanStore>(
+    store: &S,
+    envs: impl IntoIterator<Item = &'static str>,
+    day: NaiveDate,
+    errors: &mut Vec<String>,
+) -> Vec<Listing> {
+    let mut out = Vec::new();
+    for env in envs {
+        let (bots, taken) = match store.context(env, day).await {
+            Ok(x) => x,
+            Err(e) => {
+                errors.push(format!("{env}: {e}"));
+                continue;
+            }
+        };
+        if bots.is_empty() {
+            continue;
+        }
+        let settings = match store.settings(env).await {
+            Ok(t) => Settings::from_json(t.as_deref()),
+            Err(e) => Err(e),
+        };
+        match settings {
+            Ok(settings) if settings.problems().is_empty() => out.push(Listing {
+                env,
+                settings,
+                bots,
+                taken,
+            }),
+            Ok(s) => errors.push(format!(
+                "{env}: the scanner settings are wrong, so it has no list: {:?}",
+                s.problems()
+            )),
+            Err(e) => errors.push(format!("{env}: {e}")),
+        }
+    }
+    out
 }
 
 /// What one morning's scan did.
@@ -567,37 +638,12 @@ where
         Ok(n) => report.expired = n,
         Err(e) => report.errors.push(format!("expiring: {e}")),
     }
-    // Each environment that has a bot, with its settings.
-    let mut envs: Vec<(&'static str, Settings, Vec<u128>, Taken)> = Vec::new();
-    for env in ENVS {
-        let (bots, taken) = match store.context(env, day).await {
-            Ok(x) => x,
-            Err(e) => {
-                report.errors.push(format!("{env}: {e}"));
-                continue;
-            }
-        };
-        if bots.is_empty() {
-            continue;
-        }
-        let settings = match store.settings(env).await {
-            Ok(t) => Settings::from_json(t.as_deref()),
-            Err(e) => Err(e),
-        };
-        match settings {
-            Ok(s) if s.problems().is_empty() => envs.push((env, s, bots, taken)),
-            Ok(s) => report.errors.push(format!(
-                "{env}: the scanner settings are wrong, so it has no list: {:?}",
-                s.problems()
-            )),
-            Err(e) => report.errors.push(format!("{env}: {e}")),
-        }
-    }
+    let envs = listings(store, ENVS, day, &mut report.errors).await;
     if envs.is_empty() {
         return report;
     }
     // The scans, once each.
-    let all: Vec<&Settings> = envs.iter().map(|e| &e.1).collect();
+    let all: Vec<&Settings> = envs.iter().map(|l| &l.settings).collect();
     let mut hits: Vec<ScanHit> = Vec::new();
     for r in requests(&all) {
         match source.scan(&r).await {
@@ -672,20 +718,17 @@ where
             earn_days,
         });
     }
-    for (env, s, bots, taken) in &envs {
-        for bot in bots {
-            let mine: BTreeSet<String> = taken
-                .iter()
-                .filter(|(b, _)| b == bot)
-                .map(|(_, sym)| sym.clone())
-                .collect();
-            let (picks, left) = plan(&candidates, s, &mine);
-            report.dropped.entry(env).or_insert(left);
-            match store.write(env, *bot, day, &picks).await {
+    for l in &envs {
+        for bot in &l.bots {
+            let (picks, left) = plan(&candidates, &l.settings, &l.taken_by(*bot));
+            report.dropped.entry(l.env).or_insert(left);
+            match store.write(l.env, *bot, day, &picks).await {
                 Ok(n) => {
-                    report.written.insert((env, *bot), n);
+                    report.written.insert((l.env, *bot), n);
                 }
-                Err(e) => report.errors.push(format!("{env}: writing the list: {e}")),
+                Err(e) => report
+                    .errors
+                    .push(format!("{}: writing the list: {e}", l.env)),
             }
         }
     }

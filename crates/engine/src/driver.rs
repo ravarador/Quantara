@@ -11,19 +11,21 @@
 //!   An observer ([`run_observed`]) also sees the whole engine after every step, so the service can save what the
 //!   step added (the AI's calls, once their answers are checked) and pass its alerts on.
 //! * **What the service tells it.** Besides prices and health, the loop takes what the database says: the approvals,
-//!   earnings dates, corporate actions, history, the day's USD.CAD and the limits, each applied between steps.
+//!   earnings dates, corporate actions, history, the day's USD.CAD and the limits; and what the morning's wide search
+//!   found. Each is applied between steps.
 
 use crate::bot::{State, Trigger};
 use crate::engine::{Advisor, Engine};
 use crate::universe::{Approval, CorporateAction};
 use crate::venue::Venue;
 use calendar::earnings::Release;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use ops::Millis;
 use ops::halts::HaltSet;
 use ops::health::{Check, Status};
 use risk::Limits;
 use rust_decimal::Decimal;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -66,7 +68,7 @@ pub enum Input {
     /// The reconciliation screen's "Check now" (Doc 8, 8.8).
     AskCheck,
     /// The shares you marked as yours in the account (`trd.ManualHolding`), all of them.
-    Yours(std::collections::BTreeMap<domain::Symbol, Decimal>),
+    Yours(BTreeMap<domain::Symbol, Decimal>),
     /// "Take IBKR's figure" for the account's cash, and who chose it.
     TakeCash(String),
     /// You cleared the block an order of yours put on this stock's entries, and who did.
@@ -80,6 +82,8 @@ pub enum Input {
     SimModel(sim::model::Model),
     /// The scanner's suggestions Claude may judge today, and whether the environment's Settings let it (V004).
     Candidates(crate::picks::Candidates),
+    /// How strong the morning's wide search found each of the most traded stocks on this day, in percent.
+    Strengths(NaiveDate, BTreeMap<domain::Symbol, Decimal>),
 }
 
 /// The time, as the engine takes it: the wall clock and a monotonic one.
@@ -235,6 +239,7 @@ pub async fn run_observed<A: Advisor, V: Venue, C: Clock, O: FnMut(&mut Engine<A
                     }
                     Input::SimModel(m) => engine.set_sim_model(m),
                     Input::Candidates(c) => engine.set_candidates(c),
+                    Input::Strengths(day, s) => engine.set_strengths(day, s),
                 }
             }
             _ = tick.tick() => engine.tick(clock.now(), clock.mono()).await,

@@ -17,7 +17,7 @@ use chrono::{NaiveDate, Utc};
 use chrono_tz::America::New_York;
 use domain::Symbol;
 use futures_util::StreamExt;
-use ibapi::contracts::{Contract, SecurityType};
+use ibapi::contracts::{Contract, SecurityType, TagValue};
 use ibapi::market_data::TradingHours;
 use ibapi::market_data::historical::{BarSize, BarTimestamp, Duration as IbDuration, WhatToShow};
 use ibapi::scanner::{ScannerData, ScannerSubscription};
@@ -46,6 +46,22 @@ pub fn subscription_for(r: &ScanRequest) -> ScannerSubscription {
         stock_type_filter: Some("CORP".into()),
         ..ScannerSubscription::default()
     }
+}
+
+/// The filters a [`ScanRequest`] sends beside its subscription, by IBKR's names for them.
+pub fn filters_for(r: &ScanRequest) -> Vec<TagValue> {
+    [
+        ("avgUsdVolumeAbove", r.above_usd_volume),
+        ("avgUsdVolumeBelow", r.below_usd_volume),
+    ]
+    .into_iter()
+    .filter_map(|(tag, limit)| {
+        limit.map(|usd| TagValue {
+            tag: tag.into(),
+            value: usd.to_string(),
+        })
+    })
+    .collect()
 }
 
 /// The scan's rows as ours: US stocks in USD with a symbol we can keep, best first, each listing once.
@@ -154,7 +170,7 @@ impl ScannerSource for IbkrFeed {
         let sub = subscription_for(request);
         let mut s = self
             .client()
-            .scanner_subscription(&sub, &[])
+            .scanner_subscription(&sub, &filters_for(request))
             .await
             .map_err(|e| FeedError(format!("scan {code}: {e}")))?;
         let first = tokio::time::timeout(SCAN_TIMEOUT, async {
@@ -249,6 +265,8 @@ mod tests {
             above_price: Some(Decimal::new(5, 0)),
             below_price: Some(Decimal::new(500, 0)),
             above_volume: Some(200_000),
+            above_usd_volume: None,
+            below_usd_volume: None,
         });
         assert_eq!(s.number_of_rows, 50, "IBKR gives 50 at most");
         assert_eq!(s.instrument.as_deref(), Some("STK"));
@@ -264,6 +282,8 @@ mod tests {
             above_price: None,
             below_price: None,
             above_volume: None,
+            above_usd_volume: None,
+            below_usd_volume: None,
         });
         assert_eq!(none.number_of_rows, 1);
         assert_eq!((none.above_price, none.above_volume), (None, None));

@@ -1893,7 +1893,11 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
         metrics_json: r#"{"lastClose":"104"}"#.into(),
         reason: "HOT_BY_VOLUME #1".into(),
     };
-    let list = [sug(aapl, 1), sug(nvda, 2), sug(shop_usd, 3)];
+    let strong = NewSuggestion {
+        scan_code: scanner::STRONG_PULLBACK.into(),
+        ..sug(shop_usd, 2)
+    };
+    let list = [sug(aapl, 1), sug(nvda, 2), strong];
     assert_eq!(
         scanner::write_suggestions(&mut e, "VIRTUAL", vbot, today, &list)
             .await
@@ -1915,10 +1919,11 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
     assert_eq!(
         order,
         [
+            ("SHOP", 2, "PENDING"),
             ("AAPL", 1, "PENDING"),
-            ("NVDA", 2, "PENDING"),
-            ("SHOP", 3, "PENDING")
-        ]
+            ("NVDA", 2, "PENDING")
+        ],
+        "the strong stock in a pullback first, then the 8:30 list, each by its own ranks"
     );
     assert!(
         scanner::suggestions(&mut e, "PAPER", None)
@@ -1932,7 +1937,7 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
         .unwrap();
     assert_eq!(ctx.bots, vec![(vbot, "Momentum".to_string())]);
     assert_eq!(ctx.taken.len(), 3, "suggested today, so not again");
-    let (s_aapl, s_nvda, s_shop) = (s[0].suggestion_id, s[1].suggestion_id, s[2].suggestion_id);
+    let (s_shop, s_aapl, s_nvda) = (s[0].suggestion_id, s[1].suggestion_id, s[2].suggestion_id);
 
     // Approving AAPL for the day: the suggestion, its approval and the audit row together.
     let before = count(&mut e, &audit("UNIVERSE_APPROVED")).await;

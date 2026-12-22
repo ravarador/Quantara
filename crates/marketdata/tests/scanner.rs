@@ -2,27 +2,18 @@
 //! ranking, the cap on the list, and a whole morning's run on a scripted IBKR scanner, scripted daily bars and a
 //! store in memory, in which nothing is ever approved.
 
+mod standin;
+
 use calendar::Calendar;
 use calendar::earnings::{Release, Source, Timing};
-use chrono::{Duration, NaiveDate};
+use chrono::Duration;
 use domain::Symbol;
-use marketdata::scanner::{self, Candidate, Metrics, Pick, ScanStore, Settings};
+use marketdata::scanner::{self, Candidate, Metrics, Settings};
 use ports::{DailyBar, DailyHistory, FeedError, ScanHit, ScanRequest, ScannerSource};
 use rust_decimal::Decimal;
+use standin::{Store, d, date, sym};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
-
-fn d(s: &str) -> Decimal {
-    s.parse().unwrap()
-}
-
-fn date(s: &str) -> NaiveDate {
-    s.parse().unwrap()
-}
-
-fn sym(s: &str) -> Symbol {
-    Symbol::new(s).unwrap()
-}
 
 /// `n` daily bars ending the day before `today`, each closing at `close`, with a range of `range` around it and
 /// `volume` shares.
@@ -329,104 +320,6 @@ fn each_scan_runs_once_with_the_loosest_prices() {
 }
 
 // ---- A morning's run ----------------------------------------------------------------------------------------------
-
-#[derive(Default)]
-struct Memory {
-    settings: HashMap<&'static str, String>,
-    bots: HashMap<&'static str, Vec<u128>>,
-    approved: Vec<(u128, String)>,
-    instruments: BTreeMap<String, u128>,
-    daily: HashMap<u128, Vec<DailyBar>>,
-    releases: HashMap<u128, Vec<Release>>,
-    /// (env, bot, day, symbol id) -> pick
-    suggestions: BTreeMap<(&'static str, u128, NaiveDate, u128), Pick>,
-    expired: u64,
-}
-
-#[derive(Default)]
-struct Store(Mutex<Memory>);
-
-impl ScanStore for Store {
-    async fn expire(&self) -> Result<u64, String> {
-        Ok(self.0.lock().unwrap().expired)
-    }
-    async fn settings(&self, env: &'static str) -> Result<Option<String>, String> {
-        Ok(self.0.lock().unwrap().settings.get(env).cloned())
-    }
-    async fn context(
-        &self,
-        env: &'static str,
-        day: NaiveDate,
-    ) -> Result<(Vec<u128>, Vec<(u128, String)>), String> {
-        let m = self.0.lock().unwrap();
-        let bots = m.bots.get(env).cloned().unwrap_or_default();
-        let mut taken = m.approved.clone();
-        for (e, bot, d, inst) in m.suggestions.keys() {
-            if *e == env && *d == day {
-                let s = m
-                    .instruments
-                    .iter()
-                    .find(|(_, i)| *i == inst)
-                    .unwrap()
-                    .0
-                    .clone();
-                taken.push((*bot, s));
-            }
-        }
-        Ok((bots, taken))
-    }
-    async fn instruments(&self, hits: &[ScanHit]) -> Result<Vec<u128>, String> {
-        let mut m = self.0.lock().unwrap();
-        let next = m.instruments.len() as u128 + 1;
-        Ok(hits
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                *m.instruments
-                    .entry(h.symbol.as_str().to_string())
-                    .or_insert(next + i as u128)
-            })
-            .collect())
-    }
-    async fn keep_daily(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
-        self.0
-            .lock()
-            .unwrap()
-            .daily
-            .insert(instrument, bars.to_vec());
-        Ok(())
-    }
-    async fn releases(
-        &self,
-        instruments: &[u128],
-        _from: NaiveDate,
-    ) -> Result<HashMap<u128, Vec<Release>>, String> {
-        let m = self.0.lock().unwrap();
-        Ok(instruments
-            .iter()
-            .filter_map(|i| m.releases.get(i).map(|r| (*i, r.clone())))
-            .collect())
-    }
-    async fn write(
-        &self,
-        env: &'static str,
-        bot: u128,
-        day: NaiveDate,
-        picks: &[Pick],
-    ) -> Result<u64, String> {
-        let mut m = self.0.lock().unwrap();
-        let mut n = 0;
-        for p in picks {
-            if m.suggestions
-                .insert((env, bot, day, p.instrument_id), p.clone())
-                .is_none()
-            {
-                n += 1;
-            }
-        }
-        Ok(n)
-    }
-}
 
 /// A scripted IBKR scanner: the rows for each scan code, or an error.
 struct Scans(

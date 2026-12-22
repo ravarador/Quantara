@@ -21,8 +21,10 @@
 //!   corporate actions. A stock held is followed until it is sold, whether or not an approval still covers it. A
 //!   stock's history (60 sessions of daily bars and 10 sessions of 1-minute volumes) is loaded each session from
 //!   `md.BarDaily` and `md.Bar1m`; daily bars the database lacks come from IBKR and are kept.
-//! * **The morning jobs** on every trading day: Alpha Vantage's earnings calendar at 8:00 (Doc 8, 8.11), and the
-//!   scanner's list for your approval at 8:30 (UNI-4), both from the scanner's time so they move with the calendar.
+//! * **The morning jobs** on every trading day: Alpha Vantage's earnings calendar at 8:00 (Doc 8, 8.11), then the wide
+//!   search that ranks the most traded stocks for the strategy that buys only strong ones ([`strength`]), and the
+//!   scanner's list for your approval at 8:30 (UNI-4), all from the scanner's time so they move with the calendar. On
+//!   a late start the list comes first and the wide search after it.
 //! * **Health.** The service's own heartbeat says whether the database works, and its Disk check how full the disk
 //!   is; the day passes both on to the engine, and reports the MarketData and Clock checks to the health page.
 //!
@@ -47,7 +49,7 @@ use engine::picks::{Picked, Verdict};
 use engine::universe::{Approval, CorporateAction};
 use marketdata::earnings::EarningsStore;
 use marketdata::scanner::ScanStore;
-use marketdata::{HubEvent, Sink};
+use marketdata::{HubEvent, Sink, strength};
 use ops::Millis;
 use ops::halts::HaltSet;
 use ops::health::{Check, Env as HealthEnv, Status};
@@ -111,6 +113,13 @@ pub const HISTORY_RETRY: Duration = Duration::from_secs(5 * 60);
 pub const MINUTE_FETCHES_A_PASS: usize = 2;
 /// The earnings fetch runs this long before the scanner: 8:00 ET (Doc 8, 8.11).
 pub const EARNINGS_BEFORE_SCANNER: Span = Span::minutes(30);
+/// How long the wide search may ask IBKR for more. It is over a little later, once the last answers are in.
+pub const SEARCH_FOR: Duration = Duration::from_secs(12 * 60);
+/// The time the wide search needs before the scanner's: the two never run together.
+const SEARCH_BEFORE_SCANNER: Span = Span::minutes(15);
+/// How often a day the wide search is tried until it works, and how long after a try the next one comes.
+pub const SEARCH_TRIES: u32 = 4;
+pub const SEARCH_AGAIN: Span = Span::minutes(10);
 /// The longest back-off between two attempts to connect to the Gateway.
 pub const CONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// How often an outage that goes on is logged again.
@@ -1322,6 +1331,7 @@ where
         deps.notify.clone(),
         deps.settings.times,
         now.clone(),
+        in_tx.clone(),
         feed_rx,
         stop.clone(),
     ));
@@ -2559,13 +2569,15 @@ async fn load_history<S: Reads, F: DailyHistory + HistorySource>(
     })
 }
 
-/// The 8:00 earnings fetch and the 8:30 scanner, once each trading day.
+/// The 8:00 earnings fetch, the wide search after it and the 8:30 scanner, once each trading day.
+#[allow(clippy::too_many_arguments)]
 async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + DailyHistory>(
     store: Arc<S>,
     earnings: Arc<E>,
     notify: Arc<N>,
     times: calendar::Schedule,
     now: Now,
+    engine: mpsc::Sender<Input>,
     feed: watch::Receiver<Option<Arc<F>>>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -2574,6 +2586,7 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
     let mut scanned: Option<NaiveDate> = None;
     let mut warned: Option<NaiveDate> = None;
     let mut measured: Option<NaiveDate> = None;
+    let mut wide = WideSearch::default();
     loop {
         let t = now();
         let day = cal.exchange_date(t);
@@ -2620,6 +2633,24 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
                     }
                     Err(why) => {
                         info!(event = "EARNINGS_SKIPPED", detail = %why, "no earnings fetch today")
+                    }
+                }
+            }
+            if wide.due(t, day, &p, scanned == Some(day)) {
+                let current = feed.borrow().clone();
+                if let Some(f) = current {
+                    let found = search_market(store.as_ref(), f.as_ref(), &engine, &cal, day).await;
+                    let given_up = wide.tried(found.is_ok(), now());
+                    if let Err(why) = found
+                        && given_up
+                    {
+                        notify.event(
+                            "trading.virtual",
+                            &format!(
+                                "The morning's search for strong stocks didn't work, so Trend Pullback buys \
+                                 nothing new today: {why}. Everything else goes on as usual."
+                            ),
+                        );
                     }
                 }
             }
@@ -2670,6 +2701,97 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
             return;
         }
     }
+}
+
+/// When the wide search runs, and how often it has been tried that day.
+#[derive(Default)]
+struct WideSearch {
+    day: Option<NaiveDate>,
+    tries: u32,
+    /// When it may be tried next: never, once it has worked or failed for the last time.
+    next: Option<DateTime<Utc>>,
+}
+
+impl WideSearch {
+    /// Whether it may start at `t`: after the earnings fetch, with time enough before the scanner's list is due; or
+    /// once that list is made, or given up on at the morning evaluation. Never when no strategy asks for it.
+    fn due(
+        &mut self,
+        t: DateTime<Utc>,
+        day: NaiveDate,
+        p: &calendar::DayPlan,
+        listed: bool,
+    ) -> bool {
+        if self.day != Some(day) {
+            *self = WideSearch {
+                day: Some(day),
+                tries: 0,
+                next: (!strength::envs().is_empty()).then(|| p.scanner - EARNINGS_BEFORE_SCANNER),
+            };
+        }
+        self.next.is_some_and(|next| t >= next)
+            && (t + SEARCH_BEFORE_SCANNER <= p.scanner
+                || ((listed || t >= p.morning_evaluation) && t < p.hold_or_exit))
+    }
+
+    /// Notes a try that ended at `t`. True when it was the day's last and it failed too.
+    fn tried(&mut self, worked: bool, t: DateTime<Utc>) -> bool {
+        self.tries += 1;
+        self.next = (!worked && self.tries < SEARCH_TRIES).then(|| t + SEARCH_AGAIN);
+        !worked && self.next.is_none()
+    }
+}
+
+/// The day's wide search: what it ranked goes to the engine, and the strong stocks in a pullback to the day's
+/// suggestions. An error when it found too few stocks to rank, with what it did find.
+///
+/// The engine is Virtual's alone, as no other environment offers the strategy that asks for a strength
+/// ([`strength::envs`]). Offering it in Paper means giving Paper's engine the strengths as well.
+async fn search_market<S: DayStore + ScanStore, F: ScannerSource + DailyHistory>(
+    store: &S,
+    feed: &F,
+    engine: &mpsc::Sender<Input>,
+    cal: &Calendar,
+    day: NaiveDate,
+) -> Result<(), String> {
+    let last = previous_session(cal, day).ok_or("the calendar has no session before today")?;
+    let found = strength::search(feed, feed, last, Instant::now() + SEARCH_FOR).await;
+    let (summary, failed) = (found.summary(), found.errors.len());
+    if found.ranked.is_empty() {
+        warn!(event = "WIDE_SEARCH_FAILED", %summary, failed, first = ?found.errors.first(), "too few stocks to rank by strength");
+        return Err(summary);
+    }
+    let _ = engine.send(Input::Strengths(day, found.strengths())).await;
+    let market_up = market_up(store, day, last).await;
+    let s = strength::suggest(store, cal, day, &found.ranked, market_up).await;
+    info!(
+        event = "WIDE_SEARCH_RAN",
+        %summary,
+        failed,
+        first = ?found.errors.first(),
+        market_up,
+        in_pullback = s.in_pullback,
+        suggested = s.written.values().sum::<u64>(),
+        dropped = ?s.dropped,
+        errors = ?s.errors,
+        "how strong the most traded stocks are, and the strong ones in a pullback"
+    );
+    Ok(())
+}
+
+/// Whether the S&P 500 last closed above its 200-day average, by the bars and the rule the engine goes by.
+async fn market_up<S: DayStore>(
+    store: &S,
+    day: NaiveDate,
+    last_session: NaiveDate,
+) -> Option<bool> {
+    let funds = store.market_funds().await.ok()?;
+    let (spy, id) = funds
+        .iter()
+        .find(|(s, _)| s.as_str() == engine::regime::FUNDS[0])?;
+    let h = store.history(spy, *id, day, FUND_SESSIONS).await.ok()?;
+    let daily: Vec<Bar> = h.daily.into_iter().map(|(_, b)| b).collect();
+    engine::regime::long_run_up(&daily, Some(last_session))
 }
 
 /// How long after the open the picks report's bars are fetched.
@@ -2778,6 +2900,46 @@ mod tests {
         assert!(r.due("refused: logged in to DU999"));
         r.reset();
         assert!(r.due("refused: logged in to DU999"));
+    }
+
+    #[test]
+    fn the_wide_search_runs_before_the_list_is_due_or_after_it_until_it_has_worked_or_failed_four_times()
+     {
+        let cal = Calendar::nyse();
+        let plan = |day: NaiveDate| {
+            let session = session_on(&cal, day).expect("a session");
+            session.plan(&calendar::Schedule::default())
+        };
+        let tuesday = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let (p, at) = (plan(tuesday), |h, m| et(2026, 12, 1, h, m));
+        let due =
+            |t: DateTime<Utc>, listed: bool| WideSearch::default().due(t, tuesday, &p, listed);
+        // From 8:00, with 15 minutes for it before 8:30.
+        assert!(!due(at(7, 59), false));
+        assert!(due(at(8, 0), false) && due(at(8, 15), false));
+        assert!(!due(at(8, 16), false) && !due(at(8, 30), false));
+        // Once the list is made, or at 9:00 whether it is or not, until the 3:30 call.
+        assert!(due(at(8, 31), true) && !due(at(8, 59), false));
+        assert!(due(at(9, 0), false) && due(at(15, 29), false));
+        assert!(!due(at(15, 30), true));
+        // Three tries that fail are each followed by another ten minutes later, and the fourth isn't.
+        let mut w = WideSearch::default();
+        for minute in [0, 11, 22] {
+            assert!(w.due(at(10, minute), tuesday, &p, true));
+            assert!(!w.tried(false, at(10, minute + 1)));
+            assert!(!w.due(at(10, minute + 10), tuesday, &p, true));
+        }
+        assert!(w.due(at(10, 33), tuesday, &p, true));
+        assert!(w.tried(false, at(10, 34)), "the last of the day");
+        assert!(!w.due(at(12, 0), tuesday, &p, true));
+        // The next day starts over, and a try that works is the only one.
+        let wednesday = tuesday.succ_opt().unwrap();
+        let next = plan(wednesday);
+        let at = |h, m| et(2026, 12, 2, h, m);
+        assert!(!w.due(at(7, 59), wednesday, &next, false));
+        assert!(w.due(at(8, 0), wednesday, &next, false));
+        assert!(!w.tried(true, at(8, 6)));
+        assert!(!w.due(at(12, 0), wednesday, &next, true));
     }
 
     #[test]
