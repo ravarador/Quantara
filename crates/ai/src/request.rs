@@ -44,18 +44,18 @@ Rules
 - You do not set position sizes, limits, capital or the stock list. Those belong to the owner.
 - Confidence is a number from 0 to 1. The bot uses it to rank entries when its limits allow only some of them.
 - Each explanation is at most 200 characters and names the features that decided it, for example: gap +2.1% on 2.4x volume, above VWAP, regime TREND_UP. Do not write out step-by-step workings.
-- MORNING: give every approved stock exactly one assignment and every open position exactly one HOLD or EXIT.
+- MORNING: give every approved stock exactly one assignment and every open position whose exits_by is you exactly one HOLD or EXIT.
 - HOURLY and EVENT: list only the stocks whose assignment should change and only the positions you want to exit. Empty lists mean no change.
-- HOLD_EXIT: list every open position once, the ones to keep first, most wanted first. Anything you hold must still fit the overnight exposure limit; the bot exits the lowest-ranked holds if it does not.
+- HOLD_EXIT: list every open position whose exits_by is you once, the ones to keep first, most wanted first. Anything you hold must still fit the overnight exposure limit; the bot exits the lowest-ranked holds if it does not.
 
 Stock features (from closed bars; percentages are percent, not fractions)
-last: last price in USD. chg_pct: change from the previous close. gap_pct: today's open, or the pre-market price before the open, against the previous close. rvol: volume against the same minutes over the last 10 sessions. atr_pct: 14-day ATR as a percent of price. rsi2, rsi14: RSI over 2 and 14 days. vwap_dist_pct: distance from today's VWAP. ma20_dist_pct, ma50_dist_pct: distance from the 20- and 50-day averages. high20_dist_pct: distance from the 20-day high. earn_days: trading days to the next earnings date, -1 if unknown. spread_bps: bid-ask spread in basis points. min_target_pct, widest_stop_pct: see Costs. current: the strategy assigned now. A blank field is not known yet: before the open there is no VWAP, relative volume or open, and a new stock may lack the history.
+last: last price in USD. chg_pct: change from the previous close. gap_pct: today's open, or the pre-market price before the open, against the previous close. rvol: volume against the same minutes over the last 10 sessions. atr_pct: 14-day ATR as a percent of price. rsi2, rsi14: RSI over 2 and 14 days. vwap_dist_pct: distance from today's VWAP. ma20_dist_pct, ma50_dist_pct: distance from the 20- and 50-day averages. high20_dist_pct: distance from the 20-day high. strength: where the stock's gain over the last six months ranks in this morning's search of the most traded US stocks, in percent, 100 being the strongest; blank when the search didn't rank it. earn_days: trading days to the next earnings date, -1 if unknown. spread_bps: bid-ask spread in basis points. min_target_pct, widest_stop_pct: see Costs. current: the strategy assigned now. A blank field is not known yet: before the open there is no VWAP, relative volume or open, and a new stock may lack the history.
 
 Costs
 The account is small, so fees decide which setups are worth taking. min_target_pct: the smallest profit target, in percent of the price, that keeps this stock's fees and spread within a fifth of the planned profit at the size the bot would buy; before the open the spread isn't counted. Code refuses an entry planned for less. The planned profit is target_r times the stop distance, or twice the stop distance for a strategy with no target. Choose a strategy and parameters that can reach min_target_pct with a target the stock can plausibly reach in the time the strategy holds: atr_pct is about one day's move. If none can, choose NO_TRADE. A min_target_pct of none means the bot can't buy even one share. widest_stop_pct: the widest stop, in percent of the price, at which one share stays within the risk of a trade; code refuses a wider one. Code also refuses an entry whose max_days is over max_holding_days in the limits.
 
 Positions
-days_held: sessions held, the entry day as 1. unrealized_r: the gain from the average cost in units of the entry's initial risk. stop_dist_pct, target_dist_pct: the stop and the target from the last price. pct_of_equity: the position's value against the account's equity.
+days_held: sessions held, the entry day as 1. unrealized_r: the gain from the average cost in units of the entry's initial risk. stop_dist_pct, target_dist_pct: the stop and the target from the last price. pct_of_equity: the position's value against the account's equity. exits_by: you when you decide whether the position is held or sold; code when its strategy does all its own selling, and then it is listed so that you know it is held and needs no answer.
 
 Performance: each strategy's last closed trades in this environment. win_pct: the share that made money after costs. avg_return_pct: the average net result as a percent of the money put in.
 
@@ -66,7 +66,7 @@ The bot only buys, so a falling or violent market works against every entry. In 
 ";
 
 /// Recorded at the top of every system prompt, so each stored request shows which prompt it used.
-pub const PROMPT_VERSION: &str = "prompt-v3";
+pub const PROMPT_VERSION: &str = "prompt-v4";
 
 /// The stable part of the prompt. It changes only with the catalogue or the prompt version, so it is where a
 /// cache breakpoint goes when caching is turned on.
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn the_body_has_the_documented_shape() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let schema = answer_schema(&cat, &["AAPL".to_string()], &[], false);
         let b = body(
             &settings(true),
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn the_body_keeps_the_schemas_order_and_hashes_the_same() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let schema = answer_schema(&cat, &["AAPL".to_string()], &["MSFT".to_string()], false);
         let b = body(&settings(false), "s", "u", &schema);
         let item = &b["output_config"]["format"]["schema"]["properties"]["assignments"]["items"]["properties"];
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn the_system_prompt_never_asks_for_reasoning() {
-        let p = system_prompt(&Catalogue::v1()).to_ascii_lowercase();
+        let p = system_prompt(&Catalogue::every()).to_ascii_lowercase();
         for w in [
             "reasoning",
             "thinking",
@@ -326,7 +326,7 @@ mod tests {
             assert!(!p.contains(w), "{w}");
         }
         assert!(p.contains("orb_v1") && p.contains("breakeven_r: 0.5 to 2 in steps of 0.5 or 0"));
-        assert!(p.starts_with("prompt version: prompt-v3"));
+        assert!(p.starts_with("prompt version: prompt-v4"));
     }
 
     #[test]

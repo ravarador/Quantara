@@ -16,11 +16,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use strategy::indicators::{REL_VOLUME_SESSIONS, atr, highest_high, rsi, sma};
 
-pub const STOCK_COLUMNS: &str = "symbol,last,chg_pct,gap_pct,rvol,atr_pct,rsi2,rsi14,vwap_dist_pct,ma20_dist_pct,ma50_dist_pct,high20_dist_pct,earn_days,spread_bps,min_target_pct,widest_stop_pct,current";
+pub const STOCK_COLUMNS: &str = "symbol,last,chg_pct,gap_pct,rvol,atr_pct,rsi2,rsi14,vwap_dist_pct,ma20_dist_pct,ma50_dist_pct,high20_dist_pct,strength,earn_days,spread_bps,min_target_pct,widest_stop_pct,current";
 /// A stock's min_target_pct when one share of it costs more than the bot may spend on a position.
 const TOO_DEAR: &str = "none";
 pub const POSITION_COLUMNS: &str =
-    "symbol,strategy,days_held,unrealized_r,stop_dist_pct,target_dist_pct,pct_of_equity";
+    "symbol,strategy,days_held,unrealized_r,stop_dist_pct,target_dist_pct,pct_of_equity,exits_by";
+/// Who sells a position: the AI decides on it, or its strategy's own code does all its selling.
+const EXITS_BY_YOU: &str = "you";
+const EXITS_BY_CODE: &str = "code";
 pub const PERFORMANCE_COLUMNS: &str = "strategy,trades,win_pct,avg_return_pct";
 /// How many closed trades a strategy's results cover.
 pub const PERFORMANCE_WINDOW: usize = 20;
@@ -36,6 +39,8 @@ pub struct StockFacts<'a> {
     /// Earlier sessions' 1-minute volumes, oldest first.
     pub volumes: &'a [Vec<Decimal>],
     pub quote: Option<&'a Quote>,
+    /// Where the day's wide search ranked its six-month gain, in percent.
+    pub strength: Option<Decimal>,
     /// Trading days to the next earnings date, -1 if unknown.
     pub earn_days: i64,
     /// What the account's size leaves for it; None when it leaves no share, or when there is no price to tell by.
@@ -60,6 +65,8 @@ pub struct PositionFacts<'a> {
     pub one_r: Decimal,
     /// The position's value as a percent of equity.
     pub pct_of_equity: Option<Decimal>,
+    /// Its strategy does all its own selling: it is shown, and the AI isn't asked about it.
+    pub own_exits: bool,
 }
 
 /// One closed trade, for the results block.
@@ -78,6 +85,8 @@ pub struct Facts<'a> {
     pub now: DateTime<Utc>,
     pub environment: &'static str,
     pub max_positions: u32,
+    /// Every one there is, also those the message doesn't list.
+    pub open_positions: u32,
     pub entries_left_today: u32,
     pub max_holding_days: u32,
     pub max_overnight_exposure_pct: Decimal,
@@ -145,6 +154,7 @@ pub struct StockRow {
     pub ma20_dist_pct: Option<Decimal>,
     pub ma50_dist_pct: Option<Decimal>,
     pub high20_dist_pct: Option<Decimal>,
+    pub strength: Option<Decimal>,
     pub spread_bps: Option<Decimal>,
 }
 
@@ -163,6 +173,7 @@ impl StockRow {
             ("ma20_dist_pct", self.ma20_dist_pct, 2),
             ("ma50_dist_pct", self.ma50_dist_pct, 2),
             ("high20_dist_pct", self.high20_dist_pct, 2),
+            ("strength", self.strength, 1),
             ("spread_bps", self.spread_bps, 1),
         ])
     }
@@ -252,6 +263,7 @@ pub fn stock_row(f: &StockFacts) -> StockRow {
         ma20_dist_pct: dist(sma(&closes, 20)),
         ma50_dist_pct: dist(sma(&closes, 50)),
         high20_dist_pct: dist(highest_high(f.daily, 20)),
+        strength: f.strength,
         spread_bps,
     }
 }
@@ -283,7 +295,7 @@ pub fn user_message(f: &Facts) -> String {
         s,
         "limits: max_positions {}, open_positions {}, entries_left_today {}, max_holding_days {}, max_overnight_exposure_pct {}",
         f.max_positions,
-        f.positions.len(),
+        f.open_positions,
         f.entries_left_today,
         f.max_holding_days,
         num(Some(f.max_overnight_exposure_pct), 1)
@@ -300,7 +312,7 @@ pub fn user_message(f: &Facts) -> String {
             let r = stock_row(st);
             let _ = writeln!(
                 s,
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 field(st.symbol),
                 num(r.last, 2),
                 num(r.chg_pct, 2),
@@ -313,6 +325,7 @@ pub fn user_message(f: &Facts) -> String {
                 num(r.ma20_dist_pct, 2),
                 num(r.ma50_dist_pct, 2),
                 num(r.high20_dist_pct, 2),
+                num(r.strength, 1),
                 st.earn_days,
                 num(r.spread_bps, 1),
                 if st.room.is_none() && r.last.is_some() {
@@ -339,7 +352,7 @@ pub fn user_message(f: &Facts) -> String {
             };
             let _ = writeln!(
                 s,
-                "{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{}",
                 field(p.symbol),
                 field(&p.strategy),
                 p.days_held,
@@ -347,6 +360,11 @@ pub fn user_message(f: &Facts) -> String {
                 num(to(Some(p.stop)), 2),
                 num(to(p.target), 2),
                 num(p.pct_of_equity, 1),
+                if p.own_exits {
+                    EXITS_BY_CODE
+                } else {
+                    EXITS_BY_YOU
+                },
             );
         }
         let _ = writeln!(s, "</positions>");
@@ -390,19 +408,33 @@ pub fn user_message(f: &Facts) -> String {
 /// The symbols in the first column of a block, `stocks` or `positions`, of a message [`user_message`] made: for
 /// scripted advisors and replays.
 pub fn symbols_in(message: &str, block: &str) -> Vec<String> {
+    rows_in(message, block)
+        .iter()
+        .filter_map(|l| l.split(',').next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The positions a message asks the AI about: not those whose strategy does all its own selling.
+pub fn positions_to_decide(message: &str) -> Vec<String> {
+    rows_in(message, "positions")
+        .iter()
+        .filter(|l| l.rsplit(',').next() == Some(EXITS_BY_YOU))
+        .filter_map(|l| l.split(',').next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The rows of a block, without its header.
+fn rows_in<'a>(message: &'a str, block: &str) -> Vec<&'a str> {
     let open = format!("<{block}>\n");
     let Some(start) = message.find(&open) else {
         return Vec::new();
     };
     let rest = &message[start + open.len()..];
     let end = rest.find(&format!("</{block}>")).unwrap_or(rest.len());
-    rest[..end]
-        .lines()
-        .skip(1)
-        .filter_map(|l| l.split(',').next())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
+    rest[..end].lines().skip(1).collect()
 }
 
 #[cfg(test)]
@@ -578,6 +610,7 @@ mod tests {
             now: Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap(),
             environment: "VIRTUAL",
             max_positions: 10,
+            open_positions: 0,
             entries_left_today: 40,
             max_holding_days: 5,
             max_overnight_exposure_pct: d("100"),
@@ -586,7 +619,7 @@ mod tests {
             positions: vec![],
             closed: vec![],
         });
-        assert!(m.contains("\nNEWCO,,,,,,,,,,,,-1,,,,NO_TRADE\n"), "{m}");
+        assert!(m.contains("\nNEWCO,,,,,,,,,,,,,-1,,,,NO_TRADE\n"), "{m}");
         // So has the market: the label says so, and no stock has a price to count.
         assert!(
             m.contains("\nregime: UNKNOWN\nlimits: ")
@@ -640,6 +673,7 @@ mod tests {
             now: Utc.with_ymd_and_hms(2026, 12, 1, 20, 30, 0).unwrap(),
             environment: "VIRTUAL",
             max_positions: 10,
+            open_positions: 3,
             entries_left_today: 37,
             max_holding_days: 5,
             max_overnight_exposure_pct: d("100"),
@@ -662,18 +696,34 @@ mod tests {
                 ..market(Regime::Range, true, 3, 11)
             },
             stocks: vec![],
-            positions: vec![PositionFacts {
-                symbol: "AAPL",
-                strategy: "TREND_PULLBACK_V1".into(),
-                days_held: 2,
-                qty: d("10"),
-                avg_cost: d("150"),
-                last: Some(d("156")),
-                stop: d("146"),
-                target: None,
-                one_r: d("4"),
-                pct_of_equity: Some(d("1.56")),
-            }],
+            positions: vec![
+                PositionFacts {
+                    symbol: "AAPL",
+                    strategy: "TREND_PULLBACK_V1".into(),
+                    days_held: 2,
+                    qty: d("10"),
+                    avg_cost: d("150"),
+                    last: Some(d("156")),
+                    stop: d("146"),
+                    target: None,
+                    one_r: d("4"),
+                    pct_of_equity: Some(d("1.56")),
+                    own_exits: false,
+                },
+                PositionFacts {
+                    symbol: "NVDA",
+                    strategy: "TREND_PULLBACK_V2".into(),
+                    days_held: 17,
+                    qty: d("1"),
+                    avg_cost: d("100"),
+                    last: Some(d("112")),
+                    stop: d("103.6"),
+                    target: None,
+                    one_r: d("8"),
+                    pct_of_equity: Some(d("15.54")),
+                    own_exits: true,
+                },
+            ],
             closed,
         });
         let expected = "<context>
@@ -682,7 +732,7 @@ time_et: 2026-12-01 15:30
 environment: VIRTUAL
 regime: RANGE
 breadth: 3 of 11 approved stocks above VWAP
-limits: max_positions 10, open_positions 1, entries_left_today 37, max_holding_days 5, max_overnight_exposure_pct 100.0
+limits: max_positions 10, open_positions 3, entries_left_today 37, max_holding_days 5, max_overnight_exposure_pct 100.0
 </context>
 <market>
 symbol,last,chg_pct,vwap_dist_pct,ma20_dist_pct,ma20_slope_pct,ma50_dist_pct,ma200_dist_pct,vol30_pct,range_x
@@ -690,8 +740,9 @@ SPY,689.50,-0.43,-0.10,1.20,0.55,2.50,9.01,11.3,0.90
 QQQ,610.00,,,,,,,,
 </market>
 <positions>
-symbol,strategy,days_held,unrealized_r,stop_dist_pct,target_dist_pct,pct_of_equity
-AAPL,TREND_PULLBACK_V1,2,1.50,-6.41,,1.6
+symbol,strategy,days_held,unrealized_r,stop_dist_pct,target_dist_pct,pct_of_equity,exits_by
+AAPL,TREND_PULLBACK_V1,2,1.50,-6.41,,1.6,you
+NVDA,TREND_PULLBACK_V2,17,1.50,-7.50,,15.5,code
 </positions>
 <performance window=\"last 20 closed trades per strategy in this environment\">
 strategy,trades,win_pct,avg_return_pct
@@ -700,7 +751,8 @@ TREND_PULLBACK_V1,1,100,1.50
 </performance>
 ";
         assert_eq!(m, expected);
-        assert_eq!(symbols_in(&m, "positions"), ["AAPL"]);
+        assert_eq!(symbols_in(&m, "positions"), ["AAPL", "NVDA"]);
+        assert_eq!(positions_to_decide(&m), ["AAPL"]);
         assert!(symbols_in(&m, "stocks").is_empty());
         drop(daily);
     }
@@ -721,6 +773,7 @@ TREND_PULLBACK_V1,1,100,1.50
             now: Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap(),
             environment: "VIRTUAL",
             max_positions: 10,
+            open_positions: 0,
             entries_left_today: 40,
             max_holding_days: 5,
             max_overnight_exposure_pct: d("100"),
@@ -758,6 +811,7 @@ TREND_PULLBACK_V1,1,100,1.50
             now: Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap(),
             environment: "VIRTUAL",
             max_positions: 10,
+            open_positions: 0,
             entries_left_today: 40,
             max_holding_days: 5,
             max_overnight_exposure_pct: d("100"),
@@ -765,6 +819,7 @@ TREND_PULLBACK_V1,1,100,1.50
             stocks: vec![
                 StockFacts {
                     quote: Some(&q),
+                    strength: Some(d("93.24")),
                     ..stock("KO", Some(fits))
                 },
                 StockFacts {
@@ -787,8 +842,8 @@ TREND_PULLBACK_V1,1,100,1.50
             rows,
             [
                 STOCK_COLUMNS,
-                "KO,100.00,,,,,,,,,,,9,2.0,3.6,7.1,NO_TRADE",
-                "BKNG,5200.00,,,,,,,,,,,9,3.8,none,,NO_TRADE",
+                "KO,100.00,,,,,,,,,,,93.2,9,2.0,3.6,7.1,NO_TRADE",
+                "BKNG,5200.00,,,,,,,,,,,,9,3.8,none,,NO_TRADE",
             ]
         );
     }

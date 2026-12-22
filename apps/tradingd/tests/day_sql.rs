@@ -587,7 +587,7 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
     let trade = |executions: Vec<u128>, closed| Trade {
         id: 0x7001,
         symbol: "AAPL".into(),
-        strategy: Some("ORB".into()),
+        strategy: Some(("ORB".into(), 1)),
         regime: Some("TREND_UP".into()),
         features: Some("{\"stock\":{\"last\":\"149.88\"}}".into()),
         opened_at: t(14, 44),

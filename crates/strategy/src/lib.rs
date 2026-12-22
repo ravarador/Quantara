@@ -1,4 +1,4 @@
-//! The v1 strategies and the indicators they share (Doc 5, 5.7). Each is a pure function of closed bars, the
+//! The strategies and the indicators they share (Doc 5, 5.7). Each is a pure function of closed bars, the
 //! indicators and its parameters: no I/O, no clock and no randomness, so the same inputs always give the same
 //! signals. The AI picks a strategy and parameters per stock, only inside the strategy's envelope.
 //!
@@ -7,14 +7,18 @@
 mod common;
 pub mod indicators;
 mod strategies;
+/// Here and not in `strategies/mod.rs`, which every version's hash covers: version 1's code stays as it was.
+#[path = "strategies/trend_pullback_v2.rs"]
+mod trend_pullback_v2;
 
 pub use strategies::breakout_swing::{BreakoutSwing, BreakoutSwingParams, BreakoutSwingState};
 pub use strategies::no_trade::{NoTrade, NoTradeParams};
 pub use strategies::orb::{Orb, OrbParams, OrbState};
 pub use strategies::trend_pullback::{TrendPullback, TrendPullbackParams, TrendPullbackState};
 pub use strategies::vwap_reclaim::{VwapReclaim, VwapReclaimParams, VwapReclaimState};
+pub use trend_pullback_v2::{TrendPullbackV2, TrendPullbackV2Params, TrendPullbackV2State};
 
-use domain::{Horizon, ParamRange, Strategy};
+use domain::{Backdrop, Env, Horizon, ParamRange, Strategy};
 use sha2::{Digest, Sha256};
 
 /// What `ref.Strategy` records about one strategy version (Doc 3).
@@ -24,6 +28,11 @@ pub struct Info {
     pub version: u32,
     pub horizon: Horizon,
     pub description: &'static str,
+    /// Its own stop and last day do all its selling ([`Strategy::OWN_EXITS`]).
+    pub own_exits: bool,
+    /// It enters only when it knows the day's backdrop ([`Strategy::may_enter`]). A backtest doesn't: no past day's
+    /// wide search was kept.
+    pub needs_backdrop: bool,
     pub envelope: Vec<ParamRange>,
     pub default_params: serde_json::Value,
     /// SHA-256 of the strategy's source together with the shared code it runs, with line endings made LF. A
@@ -67,27 +76,67 @@ fn info<S: Strategy>(source: &str) -> Info {
         version: S::VERSION,
         horizon: S::HORIZON,
         description: S::DESCRIPTION,
+        own_exits: S::OWN_EXITS,
+        needs_backdrop: S::may_enter(&S::default_params(), &Backdrop::default()).is_err(),
         envelope: S::envelope(),
         default_params: serde_json::to_value(S::default_params()).expect("parameters serialize"),
         code_hash: hash(source),
     }
 }
 
-/// The reason each strategy gives with an entry, and its code: what a saved trade's `EntryReason` says of it.
-pub const ENTRY_REASONS: [(&str, &str); 4] = [
-    ("ORB_BREAKOUT", Orb::CODE),
-    ("VWAP_RECLAIM", VwapReclaim::CODE),
-    ("TREND_PULLBACK", TrendPullback::CODE),
-    ("BREAKOUT", BreakoutSwing::CODE),
+/// The reason each strategy version gives with an entry, its code and its version: what a saved trade's
+/// `EntryReason` says of it.
+pub const ENTRY_REASONS: [(&str, &str, u32); 5] = [
+    ("ORB_BREAKOUT", Orb::CODE, Orb::VERSION),
+    ("VWAP_RECLAIM", VwapReclaim::CODE, VwapReclaim::VERSION),
+    (
+        "TREND_PULLBACK",
+        TrendPullback::CODE,
+        TrendPullback::VERSION,
+    ),
+    (
+        "STRONG_PULLBACK",
+        TrendPullbackV2::CODE,
+        TrendPullbackV2::VERSION,
+    ),
+    ("BREAKOUT", BreakoutSwing::CODE, BreakoutSwing::VERSION),
 ];
 
-/// Every strategy, in the order the dashboard lists them.
+/// Every strategy version this build can run, in the order the dashboard lists them. One that is no longer offered
+/// stays: its past trades name it, a position it opened is still its to close, and a backtest can still run it.
 pub fn catalogue() -> Vec<Info> {
     vec![
         info::<Orb>(include_str!("strategies/orb.rs")),
         info::<VwapReclaim>(include_str!("strategies/vwap_reclaim.rs")),
         info::<TrendPullback>(include_str!("strategies/trend_pullback.rs")),
+        info::<TrendPullbackV2>(include_str!("strategies/trend_pullback_v2.rs")),
         info::<BreakoutSwing>(include_str!("strategies/breakout_swing.rs")),
         info::<NoTrade>(include_str!("strategies/no_trade.rs")),
     ]
+}
+
+/// The versions the AI may choose from in `env`. Virtual tries what is new. Paper and Live, which rehearse for real
+/// money and trade it, keep the list they had until Virtual's own results have earned a new version its place.
+pub fn offered(env: Env) -> Vec<Info> {
+    let virtual_only = [(TrendPullbackV2::CODE, TrendPullbackV2::VERSION)];
+    // Neither covered its fees in the history test.
+    let not_in_virtual = [
+        (TrendPullback::CODE, TrendPullback::VERSION),
+        (BreakoutSwing::CODE, BreakoutSwing::VERSION),
+    ];
+    let hidden: &[(&str, u32)] = match env {
+        Env::Virtual => &not_in_virtual,
+        Env::Paper | Env::Live => &virtual_only,
+    };
+    catalogue()
+        .into_iter()
+        .filter(|i| !hidden.contains(&(i.code, i.version)))
+        .collect()
+}
+
+/// One version, or None when this build has no such one.
+pub fn find(code: &str, version: u32) -> Option<Info> {
+    catalogue()
+        .into_iter()
+        .find(|i| i.code == code && i.version == version)
 }

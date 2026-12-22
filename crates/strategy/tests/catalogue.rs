@@ -14,14 +14,14 @@ fn the_catalogue_fits_ref_strategy() {
             "ORB",
             "VWAP_RECLAIM",
             "TREND_PULLBACK",
+            "TREND_PULLBACK",
             "BREAKOUT_SWING",
             "NO_TRADE"
         ]
     );
-    assert_eq!(
-        cat.iter().map(|i| i.code).collect::<BTreeSet<_>>().len(),
-        cat.len()
-    );
+    let versions: BTreeSet<_> = cat.iter().map(|i| (i.code, i.version)).collect();
+    assert_eq!(versions.len(), cat.len());
+    assert!(versions.contains(&("TREND_PULLBACK", 1)) && versions.contains(&("TREND_PULLBACK", 2)));
     for i in &cat {
         assert!(i.code.len() <= 32 && i.version >= 1, "{}", i.code);
         assert!(
@@ -52,31 +52,86 @@ fn the_catalogue_fits_ref_strategy() {
     );
 }
 
-/// A trade saved without its strategy is filed by the reason its entry gave, so each strategy's own code must give
-/// the reason listed for it, and no other strategy the same.
+/// Virtual tries the new version in the place of the two that didn't cover their fees in the history test. Paper and
+/// Live keep the list they had.
+#[test]
+fn each_environment_is_offered_its_own_list() {
+    use domain::Env;
+    let offered = |env| -> Vec<String> {
+        strategy::offered(env)
+            .iter()
+            .map(|i| format!("{} v{}", i.code, i.version))
+            .collect()
+    };
+    assert_eq!(
+        offered(Env::Virtual),
+        [
+            "ORB v1",
+            "VWAP_RECLAIM v1",
+            "TREND_PULLBACK v2",
+            "NO_TRADE v1"
+        ]
+    );
+    for env in [Env::Paper, Env::Live] {
+        assert_eq!(
+            offered(env),
+            [
+                "ORB v1",
+                "VWAP_RECLAIM v1",
+                "TREND_PULLBACK v1",
+                "BREAKOUT_SWING v1",
+                "NO_TRADE v1"
+            ]
+        );
+    }
+    // Only the longer hold sells by its own rules alone.
+    let own: Vec<(&str, u32)> = strategy::catalogue()
+        .iter()
+        .filter(|i| i.own_exits)
+        .map(|i| (i.code, i.version))
+        .collect();
+    assert_eq!(own, [("TREND_PULLBACK", 2)]);
+    // And only it asks how strong the stock is and which way the market is going.
+    let asks: Vec<(&str, u32)> = strategy::catalogue()
+        .iter()
+        .filter(|i| i.needs_backdrop)
+        .map(|i| (i.code, i.version))
+        .collect();
+    assert_eq!(asks, [("TREND_PULLBACK", 2)]);
+    assert_eq!(strategy::find("TREND_PULLBACK", 2).unwrap().version, 2);
+    assert_eq!(strategy::find("TREND_PULLBACK", 3), None);
+    assert_eq!(strategy::find("MOMENTUM", 1), None);
+}
+
+/// A trade saved without its strategy is filed by the reason its entry gave, so each version's own code must give the
+/// reason listed for it, and no other the same.
 #[test]
 fn each_strategys_entry_reason_is_the_one_its_code_gives() {
-    let source = |code: &str| match code {
-        "ORB" => include_str!("../src/strategies/orb.rs"),
-        "VWAP_RECLAIM" => include_str!("../src/strategies/vwap_reclaim.rs"),
-        "TREND_PULLBACK" => include_str!("../src/strategies/trend_pullback.rs"),
-        "BREAKOUT_SWING" => include_str!("../src/strategies/breakout_swing.rs"),
-        other => panic!("{other} has no source here"),
+    let source = |of: &(&str, u32)| match of {
+        ("ORB", 1) => include_str!("../src/strategies/orb.rs"),
+        ("VWAP_RECLAIM", 1) => include_str!("../src/strategies/vwap_reclaim.rs"),
+        ("TREND_PULLBACK", 1) => include_str!("../src/strategies/trend_pullback.rs"),
+        ("TREND_PULLBACK", 2) => include_str!("../src/strategies/trend_pullback_v2.rs"),
+        ("BREAKOUT_SWING", 1) => include_str!("../src/strategies/breakout_swing.rs"),
+        other => panic!("{other:?} has no source here"),
     };
-    let trading: Vec<&str> = strategy::catalogue()
+    let trading: Vec<(&str, u32)> = strategy::catalogue()
         .iter()
-        .map(|i| i.code)
-        .filter(|c| *c != "NO_TRADE")
+        .map(|i| (i.code, i.version))
+        .filter(|(c, _)| *c != "NO_TRADE")
         .collect();
-    let codes: Vec<&str> = strategy::ENTRY_REASONS.iter().map(|(_, c)| *c).collect();
-    assert_eq!(codes, trading);
-    for (reason, code) in strategy::ENTRY_REASONS {
+    let listed: Vec<(&str, u32)> = strategy::ENTRY_REASONS
+        .iter()
+        .map(|(_, c, v)| (*c, *v))
+        .collect();
+    assert_eq!(listed, trading);
+    for (reason, code, version) in strategy::ENTRY_REASONS {
         for other in &trading {
             // The last argument of `entry(...)`, on a line of its own.
             let gives = source(other)
                 .lines()
                 .any(|l| l.trim() == format!("\"{reason}\","));
-            assert_eq!(gives, *other == code, "{reason} in {other}");
+            assert_eq!(gives, *other == (code, version), "{reason} in {other:?}");
         }
     }
 }
@@ -98,6 +153,11 @@ const PINNED: &[(&str, u32, &str)] = &[
         "TREND_PULLBACK",
         1,
         "3c40e7f642c6566953a32cde063a31ec00c01f68665a87680a99ff7ab8d3b8d5",
+    ),
+    (
+        "TREND_PULLBACK",
+        2,
+        "5a7700caea46692a9e99bac9ec227e7e08858dee8610d442ecec35852c5d9fec",
     ),
     (
         "BREAKOUT_SWING",

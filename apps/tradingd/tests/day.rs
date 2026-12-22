@@ -993,6 +993,15 @@ impl Advisor for SlowClaude {
         let (stocks, held) = (list("stocks"), list("positions"));
         let purpose = call.purpose.db_name();
         self.log.lock().unwrap().push(((self.now)(), purpose));
+        // The service offers Virtual's strategies: the longer hold, and not the two it took the place of.
+        for (strategy, offered) in [
+            ("ORB_V1", true),
+            ("TREND_PULLBACK_V2", true),
+            ("TREND_PULLBACK_V1", false),
+            ("BREAKOUT_SWING_V1", false),
+        ] {
+            assert_eq!(call.system.contains(strategy), offered, "{strategy}");
+        }
         let positions = |action: &str| -> Value {
             held.iter()
                 .map(|s| json!({"symbol": s, "action": action, "confidence": 0.6, "explanation": "trend intact"}))
@@ -1013,10 +1022,8 @@ impl Advisor for SlowClaude {
                             {"name": "min_minutes_below", "value": 5}, {"name": "rel_volume", "value": 1.0},
                             {"name": "max_stop_pct", "value": 3.0}],
                             "confidence": 0.6, "explanation": "back above VWAP"}),
-                        _ => json!({"symbol": s, "strategy": "BREAKOUT_SWING_V1", "params": [
-                            {"name": "near_high_pct", "value": 5}, {"name": "rel_volume", "value": 1.0},
-                            {"name": "atr_mult", "value": 2.0}, {"name": "max_days", "value": 5}],
-                            "confidence": 0.65, "explanation": "at the 20-day high"}),
+                        _ => json!({"symbol": s, "strategy": "TREND_PULLBACK_V2", "params": [],
+                            "confidence": 0.65, "explanation": "a strong stock's pullback"}),
                     })
                     .collect();
                 if !stocks.is_empty() {
@@ -2864,8 +2871,8 @@ async fn claudes_picks_are_approved_before_the_morning_call_only_where_settings_
             .expect("NVDA's line");
         assert!(line >= et(8, 45) && line < et(9, 0), "{line}");
         assert_eq!(
-            engine.desk().assignment(&sym("NVDA")).map(|(c, _)| c),
-            Some("BREAKOUT_SWING")
+            engine.desk().assignment(&sym("NVDA")),
+            Some(("TREND_PULLBACK", 2))
         );
         assert_eq!(engine.desk().assignment(&sym("AMD")), None);
         // You were told, once, and the call's row is saved with the others.

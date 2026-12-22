@@ -807,10 +807,26 @@ async fn the_choices_are_the_strategies_that_trade_with_their_ranges() {
         (&json!(10), &json!(60), &json!("0.01"))
     );
     // Every range is the catalogue's own, and a value the list allows is one the run accepts.
+    let named: Vec<String> = list
+        .iter()
+        .map(|s| format!("{} v{}", s["code"].as_str().unwrap(), s["version"]))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            "ORB v1",
+            "VWAP_RECLAIM v1",
+            "TREND_PULLBACK v1",
+            "BREAKOUT_SWING v1"
+        ],
+        "Trend Pullback's second version asks for the day's ranking, which a backtest doesn't have"
+    );
     let catalogue = strategy::catalogue();
     for s in list {
-        let info = catalogue.iter().find(|i| i.code == s["code"]).unwrap();
-        assert_eq!(s["version"], json!(info.version));
+        let info = catalogue
+            .iter()
+            .find(|i| i.code == s["code"] && json!(i.version) == s["version"])
+            .unwrap();
         let params = s["params"].as_array().unwrap();
         assert_eq!(params.len(), info.envelope.len());
         for (p, range) in params.iter().zip(&info.envelope) {

@@ -22,8 +22,9 @@ use crate::venue::{SimVenue, Venue};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use chrono_tz::America::New_York;
 use domain::{
-    AccountId, Bar, BotId, Env, EnvKind, Horizon, IntentId, OrderIntent, OrderSpec, OrderType,
-    PositionView, Purpose, Quote, RiskDecisionId, Side, Signal, Symbol, TimeInForce, Virtual,
+    AccountId, Backdrop, Bar, BotId, Env, EnvKind, Horizon, IntentId, OrderIntent, OrderSpec,
+    OrderType, PositionView, Purpose, Quote, RiskDecisionId, Side, Signal, Symbol, TimeInForce,
+    Virtual,
 };
 use execution::BROKER_INBOX;
 use execution::ledger::{
@@ -389,6 +390,8 @@ pub struct Held {
     pub strategy: &'static str,
     pub version: u32,
     pub horizon: Horizon,
+    /// Its strategy's stop and last day do all its selling, so the AI isn't asked about it.
+    pub own_exits: bool,
     pub entry_session: NaiveDate,
     /// Sessions held, counting the entry day as 1.
     pub sessions: u32,
@@ -439,6 +442,8 @@ struct Stock {
     blocks: BTreeSet<Block>,
     fresh_bars: u8,
     entered_today: bool,
+    /// Today's backdrop held an entry back already: one note a day says so.
+    held_back: bool,
     entry: Option<Entry>,
     stop: Option<Leg>,
     target: Option<Leg>,
@@ -464,6 +469,7 @@ impl Stock {
             blocks: BTreeSet::new(),
             fresh_bars: 0,
             entered_today: false,
+            held_back: false,
             entry: None,
             stop: None,
             target: None,
@@ -483,6 +489,8 @@ pub struct Desk<V: Venue = SimVenue> {
     limits: Limits,
     settings: risk::Settings,
     stocks: BTreeMap<Symbol, Stock>,
+    /// The day of the last wide search, and where it ranked each stock's six-month gain ([`Desk::set_strengths`]).
+    strengths: Option<(NaiveDate, BTreeMap<Symbol, Decimal>)>,
     orders: HashMap<IntentId, Order>,
     next_id: u128,
     /// The time of the last market input the simulator took.
@@ -599,6 +607,7 @@ impl Desk<SimVenue> {
 fn held_json(h: &Held, params: Option<String>) -> serde_json::Value {
     serde_json::json!({
         "strategy": h.strategy,
+        "version": h.version,
         "params": params,
         "entry_session": h.entry_session.to_string(),
         "sessions": h.sessions,
@@ -629,13 +638,23 @@ fn held_from_json(
             .map_err(|e| format!("the kept state's {k}: {e}"))
     };
     let code = text("strategy")?;
+    // Kept from before there was a second version of anything: the first.
+    let version = match h.get("version") {
+        None => 1,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("{name}: the strategy's version"))?,
+    };
     let catalogue = strategy::catalogue();
     let info = catalogue
         .iter()
-        .find(|i| i.code == code)
-        .ok_or_else(|| format!("{name} was entered by {code}, which is no longer a strategy"))?;
+        .find(|i| i.code == code && i.version == version)
+        .ok_or_else(|| {
+            format!("{name} was entered by {code} v{version}, which is no longer a strategy")
+        })?;
     let runner = match h.get("params").and_then(|p| p.as_str()) {
-        Some(p) => Some(crate::runner::runner_from_json(info.code, p)?),
+        Some(p) => Some(crate::runner::runner_from_json(info.code, info.version, p)?),
         None => None,
     };
     let target = match h.get("target") {
@@ -655,6 +674,7 @@ fn held_from_json(
         strategy: info.code,
         version: info.version,
         horizon: info.horizon,
+        own_exits: info.own_exits,
         entry_session: text("entry_session")?
             .parse::<NaiveDate>()
             .map_err(|e| format!("the kept state's entry_session: {e}"))?,
@@ -713,6 +733,7 @@ impl<V: Venue> Desk<V> {
             limits,
             settings: risk::Settings::default(),
             stocks: BTreeMap::new(),
+            strengths: None,
             orders: HashMap::new(),
             next_id: if V::BROKER { run_ids(epoch) } else { 0 },
             // Never before the desk's own start: an order placed first reaches the simulator at 0, and the
@@ -755,7 +776,7 @@ impl<V: Venue> Desk<V> {
                 let params = st
                     .runner
                     .as_ref()
-                    .filter(|r| r.code() == h.strategy)
+                    .filter(|r| r.code() == h.strategy && r.version() == h.version)
                     .map(|r| r.params_json());
                 Some((s.as_str().to_string(), held_json(h, params)))
             })
@@ -772,7 +793,7 @@ impl<V: Venue> Desk<V> {
                 let params = st
                     .runner
                     .as_ref()
-                    .filter(|r| r.code() == p.held.strategy)
+                    .filter(|r| r.code() == p.held.strategy && r.version() == p.held.version)
                     .map(|r| r.params_json());
                 let mut v = held_json(&p.held, params);
                 v["symbol"] = serde_json::Value::from(s.as_str());
@@ -1182,6 +1203,7 @@ impl<V: Venue> Desk<V> {
             today: &today[today.partition_point(|b| b.start < cx.open)..],
             volumes: known.map_or(&[], |st| &st.volumes),
             quote: known.and_then(|st| st.quote.as_ref()).filter(is_today),
+            strength: self.strength(s, cx.session),
             ..StockFacts::default()
         }
     }
@@ -1298,14 +1320,39 @@ impl<V: Venue> Desk<V> {
         st.volumes = volumes;
     }
 
+    /// Where `day`'s wide search ranked each stock's six-month gain, in percent, 100 the strongest. It counts for that
+    /// session only: a stock's strength isn't known on a day whose search hasn't run.
+    pub fn set_strengths(&mut self, day: NaiveDate, strengths: BTreeMap<Symbol, Decimal>) {
+        self.strengths = Some((day, strengths));
+    }
+
+    /// A stock's strength in this session's wide search.
+    pub fn strength(&self, s: &Symbol, session: NaiveDate) -> Option<Decimal> {
+        let (day, strengths) = self.strengths.as_ref()?;
+        strengths.get(s).copied().filter(|_| *day == session)
+    }
+
+    /// What the stock's own bars don't show, for a strategy that asks for it before it enters.
+    fn backdrop(&self, s: &Symbol, cx: &Context) -> Backdrop {
+        let spy = Symbol::new(regime::FUNDS[0]).expect("a fund's symbol");
+        Backdrop {
+            strength: self.strength(s, cx.session),
+            market_up: self
+                .stocks
+                .get(&spy)
+                .and_then(|st| regime::long_run_up(&st.daily, cx.last_session)),
+        }
+    }
+
     /// A new assignment for a stock. It applies to new entries; an open position keeps its entry strategy until it
     /// closes (STR-3). Returns whether anything changed.
     pub fn assign(&mut self, s: &Symbol, step: Box<dyn Step>, ai_decision: Option<u128>) -> bool {
         let st = self.stocks.entry(s.clone()).or_insert_with(Stock::new);
-        let same = st
-            .runner
-            .as_ref()
-            .is_some_and(|r| r.code() == step.code() && r.params_json() == step.params_json());
+        let same = st.runner.as_ref().is_some_and(|r| {
+            r.code() == step.code()
+                && r.version() == step.version()
+                && r.params_json() == step.params_json()
+        });
         if same {
             st.ai_decision = ai_decision.or(st.ai_decision);
             return false;
@@ -1371,6 +1418,7 @@ impl<V: Venue> Desk<V> {
         for st in self.stocks.values_mut() {
             st.today.clear();
             st.entered_today = false;
+            st.held_back = false;
             st.blocks.remove(&Block::Fault);
             st.features = Some(Features::new(
                 Daily::from_bars(&st.daily),
@@ -1473,6 +1521,7 @@ impl<V: Venue> Desk<V> {
         let minute = u32::try_from((bar.end() - cx.open).num_minutes()).unwrap_or(0);
         let due = bar.end() == cx.hold_or_exit;
         let view = self.view(&s);
+        let backdrop = self.backdrop(&s, cx);
         let st = self.stocks.get_mut(&s).expect("added above");
         let (Some(features), Some(runner)) = (st.features.as_mut(), st.runner.as_mut()) else {
             return;
@@ -1481,9 +1530,11 @@ impl<V: Venue> Desk<V> {
             return;
         }
         let f = features.next(bar, minute, due);
-        let result = catch_unwind(AssertUnwindSafe(|| runner.step(bar, &f, view.as_ref())));
-        let signals = match result {
-            Ok(s) => s,
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            runner.step(bar, &f, view.as_ref(), &backdrop)
+        }));
+        let crate::runner::Wants { signals, held_back } = match result {
+            Ok(w) => w,
             Err(p) => {
                 let message = p
                     .downcast_ref::<&str>()
@@ -1498,6 +1549,9 @@ impl<V: Venue> Desk<V> {
                 return;
             }
         };
+        if let Some((entry, why)) = held_back {
+            self.hold_back(&s, entry, why, bar);
+        }
         if self.fresh_quote(&s, bar.end()) {
             for sig in signals {
                 self.signal(&s, sig, bar, cx).await;
@@ -1538,6 +1592,13 @@ impl<V: Venue> Desk<V> {
             entry_version: h.version,
             stop: st.stop.map(|l| l.price),
             days_held: h.sessions,
+            risk: h.one_r,
+            highest_close: st
+                .daily
+                .iter()
+                .filter(|b| b.start.date_naive() >= h.entry_session)
+                .map(|b| b.close)
+                .max(),
         })
     }
 
@@ -1565,6 +1626,32 @@ impl<V: Venue> Desk<V> {
             }
             Signal::MoveStop { stop, reason } => self.move_stop(s, stop, reason, cx).await,
         }
+    }
+
+    /// An entry the day's backdrop doesn't allow: a refusal like any other, noted once a day for a stock, since the
+    /// setup can stand for hours.
+    fn hold_back(&mut self, s: &Symbol, entry: Signal, why: String, bar: &Bar) {
+        let st = self.stocks.get_mut(s).expect("known");
+        let (Signal::Enter { stop, target, .. }, Some(runner), false) =
+            (entry, st.runner.as_ref(), st.held_back)
+        else {
+            return;
+        };
+        let note = Note::Rejected {
+            symbol: s.clone(),
+            strategy: runner.code(),
+            rule: "E01_NOT_ALLOWED_TODAY",
+            why,
+            limit: st
+                .quote
+                .as_ref()
+                .map_or(bar.close, |q| crate::entry::limit(q, bar.close)),
+            stop: cent_down(stop),
+            target: target.map(cent_down),
+            at: self.now,
+        };
+        st.held_back = true;
+        self.notes.push(note);
     }
 
     fn ignore(&mut self, s: &Symbol, why: String) {
@@ -1688,17 +1775,29 @@ impl<V: Venue> Desk<V> {
             return;
         };
         let (code, version, horizon) = (runner.code(), runner.version(), runner.horizon());
+        let own_exits = runner.own_exits();
+        let refused = |rule: &'static str, why: String| Note::Rejected {
+            symbol: s.clone(),
+            strategy: code,
+            rule,
+            why,
+            limit: crate::entry::limit(&q, bar.close),
+            stop: cent_down(stop),
+            target: target.map(cent_down),
+            at: self.now,
+        };
         if horizon == Horizon::MultiDay
             && let Some(days) = crate::runner::max_days(runner.as_ref())
             && days > self.limits.max_holding_days
         {
-            self.ignore(
-                s,
+            let note = refused(
+                "E02_HOLDS_TOO_LONG",
                 format!(
                     "{code} holds up to {days} days, over the limit of {}",
                     self.limits.max_holding_days
                 ),
             );
+            self.notes.push(note);
             return;
         }
         let stock = risk::Stock {
@@ -1733,16 +1832,6 @@ impl<V: Venue> Desk<V> {
             cx,
             now: self.now,
         });
-        let refused = |rule: &'static str, why: String| Note::Rejected {
-            symbol: s.clone(),
-            strategy: code,
-            rule,
-            why,
-            limit: crate::entry::limit(&q, bar.close),
-            stop: cent_down(stop),
-            target: target.map(cent_down),
-            at: self.now,
-        };
         let plan = match outcome {
             Outcome::Approved(plan) => plan,
             Outcome::Unsized { rule, why } => {
@@ -1866,6 +1955,7 @@ impl<V: Venue> Desk<V> {
             strategy: code,
             version,
             horizon,
+            own_exits,
             entry_session: self.session,
             sessions: 1,
             stop,
@@ -2415,6 +2505,7 @@ impl<V: Venue> Desk<V> {
                 let h = p.map(|p| &p.held);
                 Why::Entry(EntryContext {
                     strategy: h.map(|h| h.strategy.to_string()),
+                    strategy_version: h.map(|h| h.version),
                     ai_decision: h.and_then(|h| h.ai_decision),
                     regime: p.and_then(|p| p.regime.clone()),
                     features: p.and_then(|p| p.features.clone()),

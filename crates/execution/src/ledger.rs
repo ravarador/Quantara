@@ -179,7 +179,9 @@ impl ExitReason {
 /// What the journal keeps about why a trade was opened (JRN-1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntryContext {
+    /// The code of the strategy that asked for it, and the version that did.
     pub strategy: Option<String>,
+    pub strategy_version: Option<u32>,
     pub ai_decision: Option<u128>,
     /// The market's label as the entry went (Doc 6, 6.3).
     pub regime: Option<String>,

@@ -558,6 +558,7 @@ where
         budget: setup.budget,
         call: deps.settings.call.clone(),
         spent_this_month_usd: setup.spent_this_month_usd,
+        strategies: ai::catalogue::Catalogue::offered(E::ENV),
     };
     let advisor = Beating::new(advisor, Some(beat.clone()));
     let started = now();

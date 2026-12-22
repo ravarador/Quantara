@@ -55,6 +55,7 @@ fn settings() -> Settings {
         budget: ai::budget::BudgetPolicy::default(),
         call: CallSettings::doc6(),
         spent_this_month_usd: Decimal::ZERO,
+        strategies: ai::catalogue::Catalogue::offered(domain::Env::Virtual),
     }
 }
 

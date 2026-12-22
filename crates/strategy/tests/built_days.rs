@@ -106,6 +106,9 @@ fn trend_pullback_on_twenty_built_days() {
     let m = entries::<TrendPullback>(&TrendPullback::default_params(), &daily(&rows), 14_300);
     assert!(m.len() >= 5, "only {} entries", m.len());
     assert!(m.iter().all(|m| *m > 30), "{m:?}");
+    // Version 2's setup is the same one.
+    let p = TrendPullbackV2::default_params();
+    assert_eq!(entries::<TrendPullbackV2>(&p, &daily(&rows), 14_300), m);
 }
 
 #[test]

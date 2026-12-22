@@ -27,6 +27,7 @@ fn aapl() -> Symbol {
 fn entry() -> Why {
     Why::Entry(EntryContext {
         strategy: Some("ORB".into()),
+        strategy_version: Some(1),
         ai_decision: Some(7),
         regime: Some("TREND_UP".into()),
         features: None,

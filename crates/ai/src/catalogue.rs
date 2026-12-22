@@ -11,7 +11,8 @@ use std::fmt;
 /// The model's code for "no new entries in this stock today". Always allowed, never takes parameters.
 pub const NO_TRADE: &str = "NO_TRADE";
 
-/// What each parameter means, in the prompt's words. Every parameter of every strategy has exactly one line.
+/// What each parameter means, in the prompt's words. Every parameter of every strategy has exactly one line, which its
+/// versions share.
 const MEANINGS: &[(&str, &str, &str)] = &[
     (
         "ORB",
@@ -76,8 +77,18 @@ const MEANINGS: &[(&str, &str, &str)] = &[
     ),
     (
         "TREND_PULLBACK",
+        "strength_min",
+        "buy only when the stock's strength is above this",
+    ),
+    (
+        "TREND_PULLBACK",
         "atr_mult",
         "stop distance in multiples of the 14-day ATR",
+    ),
+    (
+        "TREND_PULLBACK",
+        "trail_atr",
+        "trailing stop distance under the highest daily close in multiples of the 14-day ATR, once 1R is reached",
     ),
     (
         "TREND_PULLBACK",
@@ -158,6 +169,8 @@ pub struct Spec {
     pub model_code: String,
     pub horizon: Horizon,
     pub summary: &'static str,
+    /// Its own stop and last day do all its selling, so the model isn't asked about its positions.
+    pub own_exits: bool,
     pub params: Vec<Param>,
 }
 
@@ -184,15 +197,37 @@ pub struct Catalogue {
     specs: Vec<Spec>,
 }
 
+/// A meaning whose parameter no version has, such as a misspelled one: `infos` is every version there is.
+pub fn check_meanings(infos: &[strategy::Info]) -> Result<(), CatalogueError> {
+    for (code, name, _) in MEANINGS {
+        let known = infos
+            .iter()
+            .any(|i| i.code == *code && i.envelope.iter().any(|r| r.name == *name));
+        if !known {
+            return Err(CatalogueError(format!(
+                "a meaning for {code}.{name}, which isn't a parameter"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Catalogue {
-    /// The strategy crate's catalogue, as the model sees it.
-    pub fn v1() -> Catalogue {
-        Catalogue::from_strategies(&strategy::catalogue()).expect("the v1 catalogue is consistent")
+    /// The versions the model may choose from in `env` ([`strategy::offered`]).
+    pub fn offered(env: domain::Env) -> Catalogue {
+        Catalogue::from_strategies(&strategy::offered(env)).expect("what is offered is consistent")
+    }
+
+    /// Every version the strategy crate has, offered or not: a backtest may run any of them.
+    pub fn every() -> Catalogue {
+        let infos = strategy::catalogue();
+        check_meanings(&infos).expect("every meaning has its parameter");
+        Catalogue::from_strategies(&infos).expect("the whole catalogue is consistent")
     }
 
     /// Builds the model's catalogue from the strategies, and refuses one it couldn't describe or check: a
-    /// parameter without a meaning, a meaning without a parameter, a step finer than a cent, a strategy code the
-    /// model couldn't write exactly, or a NO_TRADE with parameters.
+    /// parameter without a meaning, a step finer than a cent, a strategy code the model couldn't write exactly, or
+    /// a NO_TRADE with parameters.
     pub fn from_strategies(infos: &[strategy::Info]) -> Result<Catalogue, CatalogueError> {
         let wrong = |why: String| Err(CatalogueError(why));
         let mut specs = Vec::new();
@@ -251,18 +286,9 @@ impl Catalogue {
                 model_code,
                 horizon: info.horizon,
                 summary: info.description,
+                own_exits: info.own_exits,
                 params,
             });
-        }
-        for (code, name, _) in MEANINGS {
-            let known = specs
-                .iter()
-                .any(|s| s.code == *code && s.param(name).is_some());
-            if !known {
-                return wrong(format!(
-                    "a meaning for {code}.{name}, which isn't a parameter"
-                ));
-            }
         }
         Ok(Catalogue { specs })
     }
@@ -297,8 +323,7 @@ impl Catalogue {
 
     /// The catalogue as prompt text, from the same table the validator uses.
     pub fn prompt_text(&self) -> String {
-        let mut s =
-            String::from("Strategy catalogue, version 1. Use each code exactly as written.\n");
+        let mut s = String::from("Strategy catalogue. Use each code exactly as written.\n");
         for st in &self.specs {
             let horizon = match st.horizon {
                 Horizon::Intraday => {
@@ -306,8 +331,13 @@ impl Catalogue {
                 }
                 Horizon::MultiDay => "multi-day, may be held overnight",
             };
+            let exits = if st.own_exits {
+                "Code does all its selling, by its stop, its last day and before the company's next report: you aren't asked about its positions. Choose it for a stock worth holding for weeks, and prefer one whose earn_days is 10 or more.\n"
+            } else {
+                ""
+            };
             s.push_str(&format!(
-                "\n{} ({horizon})\n{}\nParameters (name: range in steps, default; meaning):\n",
+                "\n{} ({horizon})\n{}\n{exits}Parameters (name: range in steps, default; meaning):\n",
                 st.model_code, st.summary
             ));
             for p in &st.params {
@@ -332,14 +362,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_v1_catalogue_is_the_strategy_crates() {
-        let cat = Catalogue::v1();
+    fn the_whole_catalogue_is_the_strategy_crates() {
+        let cat = Catalogue::every();
         assert_eq!(
             cat.codes(),
             [
                 "ORB_V1",
                 "VWAP_RECLAIM_V1",
                 "TREND_PULLBACK_V1",
+                "TREND_PULLBACK_V2",
                 "BREAKOUT_SWING_V1",
                 "NO_TRADE"
             ]
@@ -357,20 +388,49 @@ mod tests {
             assert_eq!(ranges, info.envelope.iter().collect::<Vec<_>>());
             assert_eq!(spec.summary, info.description);
             assert_eq!(spec.horizon, info.horizon);
+            assert_eq!(spec.own_exits, info.own_exits);
         }
-        assert_eq!(MEANINGS.len(), 24);
-        assert_eq!(cat.param_names().len(), 14);
+        assert_eq!(MEANINGS.len(), 26);
+        assert_eq!(cat.param_names().len(), 15);
+    }
+
+    #[test]
+    fn the_model_is_offered_what_its_environment_offers() {
+        use domain::Env;
+        let virtual_list = Catalogue::offered(Env::Virtual);
+        assert_eq!(
+            virtual_list.codes(),
+            ["ORB_V1", "VWAP_RECLAIM_V1", "TREND_PULLBACK_V2", "NO_TRADE"]
+        );
+        // What isn't offered can't be named, and none of its parameters either.
+        assert!(virtual_list.find("TREND_PULLBACK_V1").is_none());
+        assert!(virtual_list.find("BREAKOUT_SWING_V1").is_none());
+        assert!(!virtual_list.param_names().contains(&"near_high_pct"));
+        assert!(!virtual_list.prompt_text().contains("BREAKOUT_SWING"));
+        for env in [Env::Paper, Env::Live] {
+            assert_eq!(
+                Catalogue::offered(env).codes(),
+                [
+                    "ORB_V1",
+                    "VWAP_RECLAIM_V1",
+                    "TREND_PULLBACK_V1",
+                    "BREAKOUT_SWING_V1",
+                    "NO_TRADE"
+                ]
+            );
+        }
     }
 
     #[test]
     fn whole_numbers_are_the_whole_steps() {
-        let cat = Catalogue::v1();
+        let cat = Catalogue::every();
         let whole = |code: &str, name: &str| cat.find(code).unwrap().param(name).unwrap().whole;
         assert!(whole("ORB_V1", "range_minutes"));
         assert!(whole("ORB_V1", "stop_at_mid"));
         assert!(!whole("ORB_V1", "target_r"), "steps of 0.5");
         assert!(whole("BREAKOUT_SWING_V1", "target_r"), "steps of 1");
         assert!(!whole("TREND_PULLBACK_V1", "atr_mult"));
+        assert!(whole("TREND_PULLBACK_V2", "strength_min"), "steps of 5");
     }
 
     #[test]
@@ -383,10 +443,11 @@ mod tests {
         };
         let e = with(&|i| i[0].envelope[0].name = "new_param");
         assert!(e.contains("ORB_V1.new_param has no meaning"), "{e}");
-        let e = with(&|i| {
-            i[0].envelope.remove(1);
-        });
+        let mut less = base.clone();
+        less[0].envelope.remove(1);
+        let e = check_meanings(&less).unwrap_err().0;
         assert!(e.contains("a meaning for ORB.rel_volume"), "{e}");
+        assert_eq!(check_meanings(&base), Ok(()));
         let e = with(&|i| i[0].envelope[1].step = Decimal::new(5, 3));
         assert!(e.contains("can't survive rounding"), "{e}");
         let e = with(&|i| i[0].code = "Orb");
@@ -400,7 +461,7 @@ mod tests {
 
     #[test]
     fn the_prompt_text_comes_from_the_same_table() {
-        let text = Catalogue::v1().prompt_text();
+        let text = Catalogue::every().prompt_text();
         assert!(text.contains("\nORB_V1 (intraday,"), "{text}");
         assert!(text.contains(
             "- breakeven_r: 0.5 to 2 in steps of 0.5 or 0, default 1; move the stop up to the cost after this many R; 0 is off\n"
@@ -410,6 +471,14 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("BREAKOUT_SWING_V1 (multi-day, may be held overnight)"));
+        // One line a version: the longer hold's selling is code's.
+        assert_eq!(text.matches("Code does all its selling").count(), 1);
+        let v2 = &text[text.find("\nTREND_PULLBACK_V2 (multi-day").unwrap()..];
+        assert!(v2.find("Code does all its selling").unwrap() < v2.find("Parameters").unwrap());
+        assert!(
+            v2.contains("- strength_min: 70 to 90 in steps of 5, whole number, default 80; buy only when the stock's strength is above this\n"),
+            "{v2}"
+        );
         assert!(text.ends_with("Always allowed, with no parameters.\n"));
     }
 }

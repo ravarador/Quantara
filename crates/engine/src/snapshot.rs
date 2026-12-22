@@ -339,6 +339,7 @@ mod tests {
             why: match side {
                 Side::Buy => Why::Entry(EntryContext {
                     strategy: Some("ORB".into()),
+                    strategy_version: Some(1),
                     ai_decision: None,
                     regime: None,
                     features: None,

@@ -60,6 +60,7 @@ fn settings() -> Settings<Live> {
             fallback: false,
         },
         spent_this_month_usd: d("0"),
+        strategies: ai::catalogue::Catalogue::offered(domain::Env::Live),
     }
 }
 

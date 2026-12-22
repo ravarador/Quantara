@@ -1048,6 +1048,7 @@ where
         budget: setup.budget,
         call: deps.settings.call.clone(),
         spent_this_month_usd: setup.spent_this_month_usd,
+        strategies: ai::catalogue::Catalogue::offered(domain::Env::Virtual),
     };
     let advisor = Beating {
         inner: advisor,
@@ -1633,6 +1634,7 @@ pub(crate) fn log_assignment(env: &str, row: &AuditRow) {
         env,
         symbol = %text("symbol"),
         strategy = %text("strategy"),
+        version = d.get("version").and_then(serde_json::Value::as_u64),
         confidence = %text("confidence"),
         why = %text("explanation"),
         "a stock's strategy changed"

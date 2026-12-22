@@ -84,6 +84,7 @@ fn settings(cad: i64) -> Settings {
         budget: ai::budget::BudgetPolicy::new(d("50"), 50, 80).unwrap(),
         call: ai::request::CallSettings::doc6(),
         spent_this_month_usd: Decimal::ZERO,
+        strategies: ai::catalogue::Catalogue::every(),
     }
 }
 

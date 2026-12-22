@@ -478,7 +478,10 @@ impl Books {
         rows::Trade {
             id: self.trade(index),
             symbol: t.symbol.as_str().to_string(),
-            strategy: t.context.strategy.clone(),
+            strategy: t.context.strategy.clone().map(|code| {
+                let version = t.context.strategy_version.unwrap_or(1);
+                (code, i32::try_from(version).unwrap_or(i32::MAX))
+            }),
             regime: t.context.regime.clone(),
             features: t.context.features.clone(),
             opened_at: t.opened_at,
@@ -760,13 +763,7 @@ pub fn past(saved: &rows::Saved, bot: u128) -> Result<Vec<Past>, String> {
                     _ => Side::Sell,
                 };
                 let why = match side {
-                    Side::Buy => Why::Entry(EntryContext {
-                        strategy: trade.and_then(|t| t.strategy.clone()),
-                        ai_decision: None,
-                        regime: trade.and_then(|t| t.regime.clone()),
-                        features: None,
-                        reason: trade.map(|t| t.entry_reason.clone()).unwrap_or_default(),
-                    }),
+                    Side::Buy => Why::Entry(entry_of(trade)),
                     // Only the fill that closes the trade uses it, and that fill is the one it was written for.
                     Side::Sell => Why::Exit(
                         trade
@@ -813,6 +810,19 @@ pub fn past(saved: &rows::Saved, bot: u128) -> Result<Vec<Past>, String> {
     Ok(past)
 }
 
+/// What a buy was made on, as far as its trade's row says it.
+fn entry_of(trade: Option<&&rows::TradeRow>) -> EntryContext {
+    let strategy = trade.and_then(|t| t.strategy.clone());
+    EntryContext {
+        strategy_version: strategy.as_ref().and_then(|(_, v)| u32::try_from(*v).ok()),
+        strategy: strategy.map(|(code, _)| code),
+        ai_decision: None,
+        regime: trade.and_then(|t| t.regime.clone()),
+        features: None,
+        reason: trade.map(|t| t.entry_reason.clone()).unwrap_or_default(),
+    }
+}
+
 /// The fill a BUY or SELL cash row was written for, as the ledger takes it, with `commission`.
 fn fill_of(
     c: &rows::CashRow,
@@ -833,13 +843,7 @@ fn fill_of(
         _ => Side::Sell,
     };
     let why = match side {
-        Side::Buy => Why::Entry(EntryContext {
-            strategy: trade.and_then(|t| t.strategy.clone()),
-            ai_decision: None,
-            regime: trade.and_then(|t| t.regime.clone()),
-            features: None,
-            reason: trade.map(|t| t.entry_reason.clone()).unwrap_or_default(),
-        }),
+        Side::Buy => Why::Entry(entry_of(trade)),
         Side::Sell => Why::Exit(
             trade
                 .and_then(|t| t.exit_reason.as_deref())

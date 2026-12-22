@@ -51,22 +51,23 @@ pub async fn list(c: &mut Client, all: &[Listed]) -> Result<Vec<String>, StoreEr
     Ok(changed)
 }
 
-/// Files the trades that have no strategy under the one whose entries give their reason: `reasons` has each entry
-/// reason with its strategy's code. They were saved before any strategy was listed, by its first version. Returns
-/// how many trades it filed.
-pub async fn file_trades(c: &mut Client, reasons: &[(&str, &str)]) -> Result<u64, StoreError> {
+/// Files the trades that have no strategy under the version whose entries give their reason: `reasons` has each
+/// entry reason with its strategy's code and version. They were saved before any strategy was listed. Returns how
+/// many trades it filed.
+pub async fn file_trades(c: &mut Client, reasons: &[(&str, &str, u32)]) -> Result<u64, StoreError> {
     let mut filed = 0;
-    for (reason, code) in reasons {
-        let first = c
+    for (reason, code, version) in reasons {
+        let version = i32::try_from(*version).unwrap_or(i32::MAX);
+        let listed = c
             .query(
-                "SELECT TOP (1) StrategyId FROM ref.Strategy WHERE Code = @P1 ORDER BY Version;",
-                &[code],
+                "SELECT StrategyId FROM ref.Strategy WHERE Code = @P1 AND Version = @P2;",
+                &[code, &version],
             )
             .await?
             .into_row()
             .await?
             .and_then(|r| r.get::<Uuid, _>(0));
-        let Some(id) = first else { continue };
+        let Some(id) = listed else { continue };
         filed += c
             .execute(
                 "UPDATE trd.Trade SET EntryStrategyId = @P1 WHERE EntryStrategyId IS NULL AND EntryReason = @P2;",

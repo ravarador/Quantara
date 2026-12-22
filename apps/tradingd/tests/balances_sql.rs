@@ -96,6 +96,7 @@ fn fill(
         why: if buy {
             Why::Entry(EntryContext {
                 strategy: None,
+                strategy_version: None,
                 ai_decision: None,
                 regime: None,
                 features: None,
@@ -281,7 +282,7 @@ fn step(past: Vec<Past>, balances: &[Snapshot]) -> rows::Step {
         step.trades.push(rows::Trade {
             id: 0x7000 + n as u128,
             symbol: t.symbol.to_string(),
-            strategy: t.context.strategy.clone(),
+            strategy: None,
             regime: None,
             features: None,
             opened_at: t.opened_at,
@@ -452,12 +453,13 @@ async fn a_start_lists_the_strategies_files_the_trades_and_puts_the_balances_rig
         ["NCLH TREND_PULLBACK v1", "S BREAKOUT_SWING v1"]
     );
     assert_eq!(
-        text(&mut admin, "SELECT CONCAT(Code, ' ', Version, ' ', Horizon, ' ', DATALENGTH(CodeHash)) FROM ref.Strategy ORDER BY Code").await,
+        text(&mut admin, "SELECT CONCAT(Code, ' ', Version, ' ', Horizon, ' ', DATALENGTH(CodeHash)) FROM ref.Strategy ORDER BY Code, Version").await,
         [
             "BREAKOUT_SWING 1 MULTIDAY 32",
             "NO_TRADE 1 INTRADAY 32",
             "ORB 1 INTRADAY 32",
             "TREND_PULLBACK 1 MULTIDAY 32",
+            "TREND_PULLBACK 2 MULTIDAY 32",
             "VWAP_RECLAIM 1 INTRADAY 32"
         ]
     );
@@ -491,9 +493,9 @@ async fn a_start_lists_the_strategies_files_the_trades_and_puts_the_balances_rig
         saved
             .trades
             .iter()
-            .map(|t| t.strategy.as_deref().unwrap())
+            .map(|t| t.strategy.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>(),
-        ["BREAKOUT_SWING", "TREND_PULLBACK"].into()
+        [("BREAKOUT_SWING".into(), 1), ("TREND_PULLBACK".into(), 1)].into()
     );
     let mut books = tradingd::book::rebuild(&saved, made.bot_id).unwrap();
     let before = s.balances(made.account_id, date(3)).await.unwrap();
@@ -587,6 +589,62 @@ async fn a_start_lists_the_strategies_files_the_trades_and_puts_the_balances_rig
         vec![]
     );
     assert_eq!(books.kept, saved.state.unwrap());
+
+    // A trade is filed under the version of its strategy that made it, and read back with it: what Claude is told
+    // of each version is its own.
+    for (id, version) in [(0x9001, 1), (0x9002, 2)] {
+        let trade = rows::Trade {
+            id,
+            symbol: "S".into(),
+            strategy: Some(("TREND_PULLBACK".into(), version)),
+            regime: None,
+            features: None,
+            opened_at: utc(11, 16, 0),
+            max_qty: d("1"),
+            avg_entry: d("31"),
+            entry_reason: "TEST".into(),
+            executions: Vec::new(),
+            closed: None,
+        };
+        let step = rows::Step {
+            trades: vec![trade],
+            ..rows::Step::default()
+        };
+        s.save_book(made.account_id, made.bot_id, &step)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        text(
+            &mut admin,
+            "SELECT CONCAT(s.Code, ' v', s.Version) FROM trd.Trade t
+             JOIN ref.Strategy s ON s.StrategyId = t.EntryStrategyId WHERE t.EntryReason = 'TEST' ORDER BY t.TradeId"
+        )
+        .await,
+        ["TREND_PULLBACK v1", "TREND_PULLBACK v2"]
+    );
+    batch(
+        &mut admin,
+        "UPDATE t SET EntryStrategyId = s.StrategyId FROM trd.Trade t
+         JOIN ref.Strategy s ON s.Code = 'TREND_PULLBACK' AND s.Version = 2 WHERE t.EntryReason = 'TREND_PULLBACK';"
+            .into(),
+    )
+    .await;
+    let saved = s.load_book(made.account_id).await.unwrap();
+    let books = tradingd::book::rebuild(&saved, made.bot_id).unwrap();
+    let made_by: Vec<(Option<&str>, Option<u32>)> = books
+        .ledger
+        .trades()
+        .iter()
+        .map(|t| (t.context.strategy.as_deref(), t.context.strategy_version))
+        .collect();
+    assert_eq!(
+        made_by,
+        [
+            (Some("TREND_PULLBACK"), Some(2)),
+            (Some("BREAKOUT_SWING"), Some(1))
+        ]
+    );
     drop((s, admin));
     batch(
         &mut m,

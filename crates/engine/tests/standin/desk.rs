@@ -6,12 +6,12 @@ use super::{Ibkr, START_USD, dec};
 use broker_ibkr::adapter::{IbkrAdapter, Options};
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
 use domain::{
-    AccountId, Bar, BotId, Currency, Horizon, IntentId, Paper, PositionView, PriceLabel, Quote,
-    Signal, Symbol,
+    AccountId, Backdrop, Bar, BotId, Currency, Horizon, IntentId, Paper, PositionView, PriceLabel,
+    Quote, Signal, Symbol,
 };
 use engine::desk::{Booked, Context, Desk, Note, OpenOrder, OrderEventKind};
 use engine::reconciler::{self, Books, Reconciler, Round, Why};
-use engine::runner::Step;
+use engine::runner::{Step, Wants};
 use engine::venue::BrokerVenue;
 use execution::ledger::Ledger;
 use ibapi::orders::OrderStatusKind as K;
@@ -66,15 +66,27 @@ impl Step for Script {
     fn horizon(&self) -> Horizon {
         Horizon::Intraday
     }
+    fn own_exits(&self) -> bool {
+        false
+    }
     /// ORB's own defaults: a position taken back at a start gets the real ORB from them.
     fn params_json(&self) -> String {
-        engine::runner::runner("ORB", &BTreeMap::new())
+        engine::runner::runner("ORB", 1, &BTreeMap::new())
             .expect("ORB's defaults")
             .params_json()
     }
-    fn step(&mut self, bar: &Bar, _f: &domain::Features, _p: Option<&PositionView>) -> Vec<Signal> {
+    fn step(
+        &mut self,
+        bar: &Bar,
+        _f: &domain::Features,
+        _p: Option<&PositionView>,
+        _backdrop: &Backdrop,
+    ) -> Wants {
         let minute = (bar.start - at(0)).num_minutes();
-        self.0.remove(&minute).unwrap_or_default()
+        Wants {
+            signals: self.0.remove(&minute).unwrap_or_default(),
+            held_back: None,
+        }
     }
 }
 

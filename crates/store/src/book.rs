@@ -171,8 +171,8 @@ pub struct Closed {
 pub struct Trade {
     pub id: u128,
     pub symbol: String,
-    /// `ref.Strategy`'s code; the trade is filed under its latest version.
-    pub strategy: Option<String>,
+    /// `ref.Strategy`'s code and version, when the strategy is listed there.
+    pub strategy: Option<(String, i32)>,
     pub regime: Option<String>,
     /// The stock's and the market's figures as the entry went, as JSON. Kept with the first save only.
     pub features: Option<String>,
@@ -669,12 +669,16 @@ async fn trade(c: &mut Client, env: Env, a: Uuid, b: Uuid, t: &Trade) -> Result<
              INSERT trd.Trade (TradeId, AccountId, Env, BotId, InstrumentId, EntryStrategyId, RegimeAtEntry, Currency,
                  OpenedUtc, MaxQty, AvgEntryPrice, EntryReason, FeaturesAtEntryJson)
              SELECT @P1, @P2, 'VIRTUAL', @P3, {instrument},
-                 (SELECT TOP (1) StrategyId FROM ref.Strategy WHERE Code = @P5 ORDER BY Version DESC), @P6, 'USD', @P7,
+                 (SELECT StrategyId FROM ref.Strategy WHERE Code = @P5 AND Version = @P12), @P6, 'USD', @P7,
                  @P8, @P9, @P10, @P11;
          ELSE
              UPDATE trd.Trade SET MaxQty = @P8, AvgEntryPrice = @P9 WHERE TradeId = @P1 AND ClosedUtc IS NULL;",
         instrument = instrument("@P4")
     );
+    let (code, version) = match &t.strategy {
+        Some((c, v)) => (Some(c.as_str()), Some(*v)),
+        None => (None, None),
+    };
     c.execute(
         env.sql(&sql),
         &[
@@ -682,13 +686,14 @@ async fn trade(c: &mut Client, env: Env, a: Uuid, b: Uuid, t: &Trade) -> Result<
             &a,
             &b,
             &t.symbol,
-            &t.strategy,
+            &code,
             &t.regime,
             &t.opened_at.naive_utc(),
             &t.max_qty,
             &t.avg_entry,
             &t.entry_reason,
             &t.features,
+            &version,
         ],
     )
     .await?;
@@ -927,7 +932,8 @@ pub struct FxRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TradeRow {
     pub id: u128,
-    pub strategy: Option<String>,
+    /// Its strategy's code and version.
+    pub strategy: Option<(String, i32)>,
     pub regime: Option<String>,
     pub entry_reason: String,
     pub exit_reason: Option<String>,
@@ -1114,7 +1120,7 @@ pub async fn load_in(c: &mut Client, env: Env, account: u128) -> Result<Saved, S
         let rows = c
             .query(
                 format!(
-                    "SELECT t.TradeId, s.Code, t.RegimeAtEntry, t.EntryReason, t.ExitReason
+                    "SELECT t.TradeId, s.Code, t.RegimeAtEntry, t.EntryReason, t.ExitReason, s.Version
                      FROM trd.Trade t LEFT JOIN ref.Strategy s ON s.StrategyId = t.EntryStrategyId
                      WHERE t.TradeId IN (SELECT te.TradeId FROM trd.TradeExecution te
                          WHERE te.ExecutionId IN (SELECT l.ExecutionId FROM trd.CashLedger l WHERE {since}));"
@@ -1127,7 +1133,10 @@ pub async fn load_in(c: &mut Client, env: Env, account: u128) -> Result<Saved, S
         for r in &rows {
             out.trades.push(TradeRow {
                 id: id(r, 0, "TradeId")?,
-                strategy: r.get::<&str, _>(1).map(str::to_string),
+                strategy: r
+                    .get::<&str, _>(1)
+                    .map(str::to_string)
+                    .zip(r.get::<i32, _>(5)),
                 regime: r.get::<&str, _>(2).map(str::to_string),
                 entry_reason: text(r, 3, "EntryReason")?,
                 exit_reason: r.get::<&str, _>(4).map(str::to_string),

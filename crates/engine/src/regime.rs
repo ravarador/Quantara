@@ -152,6 +152,17 @@ impl Market {
     }
 }
 
+/// Whether a fund last closed above its 200-day average: the long-run trend. None without 200 daily bars, or when
+/// they don't reach `last_session`.
+pub fn long_run_up(daily: &[Bar], last_session: Option<NaiveDate>) -> Option<bool> {
+    let last = daily.last()?;
+    if last_session.is_some_and(|d| last.start.date_naive() < d) {
+        return None;
+    }
+    let closes: Vec<Decimal> = daily.iter().map(|b| b.close).collect();
+    sma(&closes, 200).map(|average| last.close > average)
+}
+
 fn range_of(bars: &[Bar]) -> Option<Decimal> {
     let high = bars.iter().map(|b| b.high).max()?;
     let low = bars.iter().map(|b| b.low).min()?;
@@ -392,6 +403,27 @@ mod tests {
             seen: Some(now),
         };
         read(now, true, monday(), &f, &f, breadth)
+    }
+
+    #[test]
+    fn the_long_run_trend_is_the_last_close_against_the_200_day_average() {
+        // 150 days at 100, 49 at `then`, and the last. The 50-day average would say the opposite each time.
+        let days = |then: &str, last: &str| {
+            let mut bars = daily(200, "100", "0");
+            bars[150..].iter_mut().for_each(|b| b.close = d(then));
+            bars[199].close = d(last);
+            bars
+        };
+        let last_session = NaiveDate::from_ymd_opt(2026, 11, 30);
+        assert_eq!(long_run_up(&days("120", "110"), last_session), Some(true));
+        assert_eq!(long_run_up(&days("80", "90"), last_session), Some(false));
+        let level = days("100", "100");
+        assert_eq!(long_run_up(&level, last_session), Some(false), "not above");
+        // Not known from fewer days, or from bars that end before the last session.
+        let up = days("120", "110");
+        assert_eq!(long_run_up(&up[1..], last_session), None);
+        assert_eq!(long_run_up(&up, NaiveDate::from_ymd_opt(2026, 12, 1)), None);
+        assert_eq!(long_run_up(&[], last_session), None);
     }
 
     #[test]

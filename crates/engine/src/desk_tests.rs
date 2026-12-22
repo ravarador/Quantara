@@ -3,6 +3,7 @@
 //! positions and the simulator's fills match it.
 
 use super::*;
+use crate::runner::Wants;
 use chrono::TimeZone;
 use domain::PriceLabel;
 use std::str::FromStr;
@@ -34,6 +35,7 @@ struct Script {
     plan: BTreeMap<i64, Vec<Signal>>,
     panic_at: Option<i64>,
     horizon: Horizon,
+    version: u32,
 }
 
 impl Script {
@@ -46,6 +48,7 @@ impl Script {
             plan: m,
             panic_at: None,
             horizon: Horizon::Intraday,
+            version: 1,
         })
     }
 }
@@ -55,21 +58,33 @@ impl Step for Script {
         "ORB"
     }
     fn version(&self) -> u32 {
-        1
+        self.version
     }
     fn horizon(&self) -> Horizon {
         self.horizon
     }
+    fn own_exits(&self) -> bool {
+        false
+    }
     fn params_json(&self) -> String {
         format!("{{\"horizon\":\"{:?}\"}}", self.horizon)
     }
-    fn step(&mut self, bar: &Bar, _f: &domain::Features, _p: Option<&PositionView>) -> Vec<Signal> {
+    fn step(
+        &mut self,
+        bar: &Bar,
+        _f: &domain::Features,
+        _p: Option<&PositionView>,
+        _backdrop: &Backdrop,
+    ) -> Wants {
         // The bar that starts at minute m closes at minute m + 1.
         let minute = (bar.start - at(0)).num_minutes();
         if self.panic_at == Some(minute) {
             panic!("a planted strategy panic");
         }
-        self.plan.remove(&minute).unwrap_or_default()
+        Wants {
+            signals: self.plan.remove(&minute).unwrap_or_default(),
+            held_back: None,
+        }
     }
 }
 
@@ -78,6 +93,21 @@ fn enter(stop: &str, target: Option<&str>) -> Signal {
         stop: d(stop),
         target: target.map(d),
         reason: "scripted",
+    }
+}
+
+/// A day that ended where it began, and went a dollar each way.
+fn daily_bar(s: &str, start: DateTime<Utc>, close: Decimal) -> Bar {
+    Bar {
+        symbol: sym(s),
+        start,
+        seconds: 23_400,
+        open: close,
+        high: close + Decimal::ONE,
+        low: close - Decimal::ONE,
+        close,
+        volume: Decimal::from(3_900_000),
+        label: PriceLabel::Simulated,
     }
 }
 
@@ -91,6 +121,11 @@ struct World {
 
 impl World {
     async fn new(symbols: &[&str]) -> World {
+        World::after(symbols, |_| vec![d("100"); 30]).await
+    }
+
+    /// The session opens after the daily closes that `closes` gives for each stock.
+    async fn after(symbols: &[&str], closes: impl Fn(&str) -> Vec<Decimal>) -> World {
         let mut desk = Desk::new(
             AccountId::from_u128(1),
             BotId::from_u128(1),
@@ -101,18 +136,12 @@ impl World {
         .unwrap();
         desk.set_fx(d("1.4000"), d("1.4005"));
         for s in symbols {
-            let daily: Vec<Bar> = (0..30)
-                .map(|i| Bar {
-                    symbol: sym(s),
-                    start: at(0) - TimeDelta::days(31 - i),
-                    seconds: 23_400,
-                    open: d("100"),
-                    high: d("101"),
-                    low: d("99"),
-                    close: d("100"),
-                    volume: Decimal::from(3_900_000),
-                    label: PriceLabel::Simulated,
-                })
+            let closes = closes(s);
+            let n = closes.len() as i64;
+            let daily: Vec<Bar> = closes
+                .into_iter()
+                .zip(0..)
+                .map(|(c, i)| daily_bar(s, at(0) - TimeDelta::days(n + 1 - i), c))
                 .collect();
             desk.seed_history(&sym(s), daily, vec![vec![Decimal::from(10_000); 390]; 30]);
         }
@@ -964,4 +993,211 @@ async fn a_position_is_worth_its_last_regular_price_after_the_close() {
     w.now = at(2);
     w.quote("AAPL", d("99"), d("101"), d("500"), 0).await;
     assert_eq!(w.desk.ledger().market_value_usd(), qty * d("100"));
+}
+
+/// Daily closes for the second version of Trend Pullback: a stock that rose for months and fell for three days, and
+/// the S&P 500's fund above its 200-day average or under it.
+fn pulled_back(market_up: bool) -> impl Fn(&str) -> Vec<Decimal> {
+    move |s| match s {
+        "SPY" if market_up => (400..605).map(Decimal::from).collect(),
+        "SPY" => (400..605).rev().map(Decimal::from).collect(),
+        _ => (140..197)
+            .map(|half| Decimal::new(half * 5, 1))
+            .chain([97, 96, 95].map(Decimal::from))
+            .collect(),
+    }
+}
+
+/// NVDA with version 2 at its defaults, its strength as `day`'s search ranked it, and two closes above VWAP after
+/// 10:00.
+async fn strong_pullback(market_up: bool, strength: Option<(NaiveDate, &str)>) -> World {
+    let mut w = World::after(&["NVDA", "SPY"], pulled_back(market_up)).await;
+    if let Some((day, s)) = strength {
+        w.desk.set_strengths(day, [(sym("NVDA"), d(s))].into());
+    }
+    let v2 = crate::runner::runner("TREND_PULLBACK", 2, &BTreeMap::new()).unwrap();
+    assert!(w.desk.assign(&sym("NVDA"), v2, Some(7)));
+    two_closes_above_vwap(&mut w).await;
+    w
+}
+
+/// From 10:00: a minute at the day's price so far, already quoted a dollar higher, and two at that dollar.
+async fn two_closes_above_vwap(w: &mut World) {
+    w.now = at(30);
+    w.minute_quoted("NVDA", "95", d("95.99"), d("96.01")).await;
+    w.minute("NVDA", "96").await;
+    w.minute("NVDA", "96").await;
+}
+
+#[tokio::test]
+async fn the_longer_hold_buys_a_strong_stock_while_the_market_rises() {
+    let mut w = strong_pullback(true, Some((session(), "80.1"))).await;
+    let notes = w.notes();
+    assert!(
+        matches!(&notes[0], Note::Entered { strategy: "TREND_PULLBACK", at: t, .. } if *t == at(32)),
+        "{notes:?}"
+    );
+    // The stop is three times the day's usual two dollars under the close it bought at, and there is no target.
+    assert_eq!(
+        w.sent(),
+        [(Purpose::Entry, d("96.05")), (Purpose::Stop, d("90")),]
+    );
+    let h = &w.desk.held()[&sym("NVDA")];
+    assert_eq!((h.version, h.own_exits, h.target), (2, true, None));
+    let t = &w.desk.ledger().trades()[0].context;
+    assert_eq!(
+        (t.strategy.as_deref(), t.strategy_version, t.reason.as_str()),
+        (Some("TREND_PULLBACK"), Some(2), "STRONG_PULLBACK")
+    );
+    w.agree().await;
+}
+
+#[tokio::test]
+async fn an_entry_the_market_or_the_stocks_strength_forbids_is_noted_once_a_day() {
+    let yesterday = session().pred_opt().unwrap();
+    for (market_up, strength, why) in [
+        (
+            false,
+            Some((session(), "95")),
+            "the S&P 500 last closed under its 200-day average",
+        ),
+        (true, None, "its strength isn't known today"),
+        (
+            true,
+            Some((yesterday, "95")),
+            "its strength isn't known today",
+        ),
+        (
+            true,
+            Some((session(), "80")),
+            "its strength is 80, and it must be over 80",
+        ),
+    ] {
+        let mut w = strong_pullback(market_up, strength).await;
+        assert_eq!(
+            w.notes(),
+            [Note::Rejected {
+                symbol: sym("NVDA"),
+                strategy: "TREND_PULLBACK",
+                rule: "E01_NOT_ALLOWED_TODAY",
+                why: why.into(),
+                limit: d("96.05"),
+                stop: d("90"),
+                target: None,
+                at: at(32),
+            }]
+        );
+        assert!(w.sent().is_empty());
+        assert!(w.desk.booked().is_empty(), "no order, so no risk decision");
+        // The next session says it again.
+        w.desk.open(at(0), session()).await;
+        two_closes_above_vwap(&mut w).await;
+        assert_eq!(w.notes().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_strategy_that_may_hold_longer_than_the_account_allows_is_refused() {
+    let mut w = World::after(&["NVDA", "SPY"], pulled_back(true)).await;
+    w.desk
+        .set_strengths(session(), [(sym("NVDA"), d("95"))].into());
+    let mut limits = w.desk.limits().clone();
+    limits.max_holding_days = 59;
+    w.desk.set_limits(limits);
+    let v2 = crate::runner::runner("TREND_PULLBACK", 2, &BTreeMap::new()).unwrap();
+    w.desk.assign(&sym("NVDA"), v2, None);
+    two_closes_above_vwap(&mut w).await;
+    let notes = w.notes();
+    let [Note::Rejected { rule, why, .. }] = &notes[..] else {
+        panic!("one refusal: {notes:?}");
+    };
+    assert_eq!(*rule, "E02_HOLDS_TOO_LONG");
+    assert_eq!(
+        why,
+        "TREND_PULLBACK holds up to 60 days, over the limit of 59"
+    );
+    assert!(w.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_strategy_is_told_what_the_position_risked_and_its_highest_daily_close_since_the_entry() {
+    let mut w = strong_pullback(true, Some((session(), "95"))).await;
+    let nvda = sym("NVDA");
+    let v = w.desk.view(&nvda).unwrap();
+    assert_eq!(
+        (v.entry_version, v.days_held, v.risk, v.highest_close),
+        (2, 1, d("6.05"), None),
+        "from the order's limit to its first stop, and no close since the entry yet"
+    );
+    // Each morning's history has the sessions since, the entry's own first. The days before it don't count.
+    let day = |n: i64| at(0) + TimeDelta::days(n);
+    let mut daily: Vec<Bar> = vec![daily_bar("NVDA", day(-1), d("120"))];
+    for (n, close, highest) in [(0, "97", "97"), (1, "104", "104"), (2, "101", "104")] {
+        daily.push(daily_bar("NVDA", day(n), d(close)));
+        w.desk
+            .seed_history(&nvda, daily.clone(), vec![vec![Decimal::from(10_000); 390]]);
+        let next = day(n + 1);
+        w.desk.open(next, next.date_naive()).await;
+        let v = w.desk.view(&nvda).unwrap();
+        assert_eq!(
+            (v.days_held, v.risk, v.highest_close),
+            (n as u32 + 2, d("6.05"), Some(d(highest)))
+        );
+    }
+}
+
+#[test]
+fn a_position_is_kept_with_its_strategys_version() {
+    let kept = |version: u32| {
+        let step = crate::runner::runner("TREND_PULLBACK", version, &BTreeMap::new()).unwrap();
+        let h = Held {
+            strategy: "TREND_PULLBACK",
+            version,
+            horizon: Horizon::MultiDay,
+            own_exits: version == 2,
+            entry_session: session(),
+            sessions: 9,
+            stop: d("101.20"),
+            target: None,
+            one_r: d("6.05"),
+            ai_decision: Some(7),
+            entry_reason: "STRONG_PULLBACK",
+        };
+        (format!("{h:?}"), held_json(&h, Some(step.params_json())))
+    };
+    for version in [1, 2] {
+        let (was, json) = kept(version);
+        let (h, step) = held_from_json("NVDA", &json).unwrap();
+        assert_eq!(format!("{h:?}"), was);
+        let step = step.unwrap();
+        assert_eq!((step.code(), step.version()), ("TREND_PULLBACK", version));
+    }
+    // A build from before the second version wrote none down: the first is meant.
+    let (was, mut json) = kept(1);
+    json.as_object_mut().unwrap().remove("version");
+    assert_eq!(
+        format!("{:?}", held_from_json("NVDA", &json).unwrap().0),
+        was
+    );
+    json["version"] = 3.into();
+    let refused = held_from_json("NVDA", &json).err().unwrap();
+    assert_eq!(
+        refused,
+        "NVDA was entered by TREND_PULLBACK v3, which is no longer a strategy"
+    );
+}
+
+#[tokio::test]
+async fn another_version_of_the_same_strategy_is_another_assignment() {
+    let mut w = World::new(&["AAPL"]).await;
+    let script = |version: u32| {
+        let mut s = Script::new(Vec::new());
+        s.version = version;
+        s
+    };
+    let aapl = sym("AAPL");
+    assert!(w.desk.assign(&aapl, script(1), Some(1)));
+    assert!(!w.desk.assign(&aapl, script(1), Some(2)), "nothing changed");
+    assert!(w.desk.assign(&aapl, script(2), Some(3)));
+    assert_eq!(w.desk.assignment(&aapl), Some(("ORB", 2)));
 }
