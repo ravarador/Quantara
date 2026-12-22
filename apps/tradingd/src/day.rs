@@ -16,8 +16,9 @@
 //!   targets keep working in the simulator. USD.CAD's quotes give the engine its rate, and until the first one
 //!   comes the MarketData check stays down, so nothing is sized at a made-up rate. The clock's skew against IBKR's
 //!   is measured every minute (RISK-3).
-//! * **The database's news**, every 15 seconds: your approvals (UNI-3, UNI-4), each with the lines it needs on the
-//!   feed, and the limits in effect (Doc 7, 7.7); and every 15 minutes the earnings dates and corporate actions. A
+//! * **The database's news**, every 15 seconds: your approvals (UNI-3, UNI-4) and the stocks held, each with the
+//!   lines it needs on the feed, and the limits in effect (Doc 7, 7.7); and every 15 minutes the earnings dates and
+//!   corporate actions. A stock held is followed until it is sold, whether or not an approval still covers it. A
 //!   stock's history (60 sessions of daily bars and 10 sessions of 1-minute volumes) is loaded each session from
 //!   `md.BarDaily` and `md.Bar1m`; daily bars the database lacks come from IBKR and are kept.
 //! * **The morning jobs** on every trading day: Alpha Vantage's earnings calendar at 8:00 (Doc 8, 8.11), and the
@@ -165,6 +166,13 @@ pub trait DayStore: Send + Sync + 'static {
         bot: u128,
         day: NaiveDate,
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send;
+    /// The stocks the account's bot holds, with their instruments. Each keeps its prices, its history and its
+    /// earnings dates until it is sold, whether or not an approval still covers it.
+    fn held(
+        &self,
+        account: u128,
+        bot: u128,
+    ) -> impl Future<Output = Result<BTreeMap<Symbol, u128>, String>> + Send;
     /// The account's limits in effect now; `None` when it has none.
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send;
     /// Virtual's simulator settings saved now: the defaults ("sim-2") while none are saved.
@@ -306,6 +314,13 @@ pub trait Reads: Send + Sync + 'static {
         bot: u128,
         day: NaiveDate,
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send;
+    /// The stocks the account's bot holds, with their instruments. Each keeps its prices, its history and its
+    /// earnings dates until it is sold, whether or not an approval still covers it.
+    fn held(
+        &self,
+        account: u128,
+        bot: u128,
+    ) -> impl Future<Output = Result<BTreeMap<Symbol, u128>, String>> + Send;
     /// The account's limits in effect now; `None` when it has none.
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send;
     /// Virtual's simulator settings saved now: Virtual's fills and a broker account's shadow both use them.
@@ -383,6 +398,13 @@ impl<T: DayStore> Reads for T {
         day: NaiveDate,
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send {
         DayStore::universe(self, bot, day)
+    }
+    fn held(
+        &self,
+        account: u128,
+        bot: u128,
+    ) -> impl Future<Output = Result<BTreeMap<Symbol, u128>, String>> + Send {
+        DayStore::held(self, account, bot)
     }
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send {
         DayStore::limits(self, account)
@@ -2097,10 +2119,10 @@ struct Wanted {
     minutes: bool,
 }
 
-/// The watched stocks, and the market's funds: those need a longer history, and no minutes unless they are watched
+/// The stocks followed, and the market's funds: those need a longer history, and no minutes unless they are followed
 /// too.
-fn wanted(watched: &BTreeMap<Symbol, u128>, funds: &[(Symbol, u128)]) -> BTreeMap<Symbol, Wanted> {
-    let mut all: BTreeMap<Symbol, Wanted> = watched
+fn wanted(followed: &BTreeMap<Symbol, u128>, funds: &[(Symbol, u128)]) -> BTreeMap<Symbol, Wanted> {
+    let mut all: BTreeMap<Symbol, Wanted> = followed
         .iter()
         .map(|(s, id)| {
             let w = Wanted {
@@ -2117,7 +2139,7 @@ fn wanted(watched: &BTreeMap<Symbol, u128>, funds: &[(Symbol, u128)]) -> BTreeMa
             instrument: *id,
             sessions: FUND_SESSIONS,
             least: FUND_MIN_DAILY,
-            minutes: watched.contains_key(s),
+            minutes: followed.contains_key(s),
         };
         all.insert(s.clone(), w);
     }
@@ -2139,9 +2161,9 @@ struct Loaded {
     minutes_try: Option<Instant>,
 }
 
-/// The day's view of the database: approvals and limits every [`POLL_EVERY`], earnings dates and corporate actions
-/// every [`SLOW_POLL_EVERY`] and when the approvals change, and the history of each watched stock and of the market's
-/// funds once a session.
+/// The day's view of the database: approvals, the stocks held and limits every [`POLL_EVERY`], earnings dates and
+/// corporate actions every [`SLOW_POLL_EVERY`] and when the approvals or the stocks held change, and the history of
+/// each stock followed and of the market's funds once a session.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
     store: Arc<S>,
@@ -2155,6 +2177,7 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
 ) {
     let cal = Calendar::nyse();
     let mut approvals: Option<Vec<Watched>> = None;
+    let mut held: Option<BTreeMap<Symbol, u128>> = None;
     let mut limits: Option<Limits> = Some(setup.limits.clone());
     let mut sim: Option<sim::model::Model> = None;
     let mut loaded: BTreeMap<Symbol, Loaded> = BTreeMap::new();
@@ -2188,13 +2211,35 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
                     if inputs.send(Input::Universe(a)).await.is_err() {
                         return;
                     }
-                    let mut l: Vec<Symbol> = watched(&list, day).into_keys().collect();
-                    l.extend(fx_only());
-                    lines.send_replace(l);
                     approvals = Some(list);
                 }
             }
             Err(e) => problems.push(format!("approvals: {e}")),
+        }
+        match store.held(setup.account_id, setup.bot_id).await {
+            Ok(h) => {
+                if held.as_ref() != Some(&h) {
+                    changed = true;
+                    held = Some(h);
+                }
+            }
+            Err(e) => problems.push(format!("the stocks held: {e}")),
+        }
+        let w = followed(
+            approvals.as_deref().unwrap_or_default(),
+            held.as_ref().unwrap_or(&BTreeMap::new()),
+            day,
+        );
+        if changed {
+            let mut l: Vec<Symbol> = w.keys().cloned().collect();
+            l.extend(fx_only());
+            lines.send_if_modified(|was| {
+                let differ = *was != l;
+                if differ {
+                    *was = l;
+                }
+                differ
+            });
         }
         match store.limits(setup.account_id).await {
             Ok(Some(l)) if limits.as_ref() != Some(&l) => {
@@ -2240,10 +2285,6 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
         {
             return;
         }
-        let w = approvals
-            .as_ref()
-            .map(|a| watched(a, day))
-            .unwrap_or_default();
         if changed || slow_at.is_none_or(|s| s.elapsed() >= SLOW_POLL_EVERY) {
             let ids: Vec<u128> = w.values().copied().collect();
             let mut ok = true;
@@ -2375,6 +2416,7 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
         // IBKR has been asked for them.
         if !all_read
             && approvals.is_some()
+            && held.is_some()
             && funds.is_some()
             && w.keys().all(|s| {
                 loaded
@@ -2398,11 +2440,18 @@ pub(crate) async fn database_poll<S: Reads, F: DailyHistory + HistorySource>(
     }
 }
 
-/// The stocks an approval in force on `day` lets the bot watch, with their instruments.
-fn watched(list: &[Watched], day: NaiveDate) -> BTreeMap<Symbol, u128> {
+/// The stocks whose prices, history and dates the bot needs, with their instruments: the ones an approval in force
+/// on `day` lets it watch, and the ones it holds. An approval can be for one day only, as Claude's picks are, while
+/// a multi-day trade is held for days after it.
+fn followed(
+    list: &[Watched],
+    held: &BTreeMap<Symbol, u128>,
+    day: NaiveDate,
+) -> BTreeMap<Symbol, u128> {
     list.iter()
         .filter(|w| w.approval.in_force(day) && w.approval.can_monitor)
         .map(|w| (w.approval.symbol.clone(), w.instrument_id))
+        .chain(held.iter().map(|(s, id)| (s.clone(), *id)))
         .collect()
 }
 
@@ -2727,6 +2776,44 @@ mod tests {
         assert!(r.due("refused: logged in to DU999"));
         r.reset();
         assert!(r.due("refused: logged in to DU999"));
+    }
+
+    #[test]
+    fn a_stock_is_followed_while_an_approval_lets_the_bot_watch_it_and_while_it_is_held() {
+        let sym = |s: &str| Symbol::new(s).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let on = |s: &str, day: Option<NaiveDate>, can_monitor: bool, id: u128| Watched {
+            approval: Approval {
+                symbol: sym(s),
+                day,
+                can_monitor,
+                can_trade: can_monitor,
+            },
+            instrument_id: id,
+        };
+        let list = [
+            on("AAPL", None, true, 1),
+            on("MSFT", Some(day), true, 2),
+            on("NVDA", day.pred_opt(), true, 3),
+            on("AMD", day.pred_opt(), true, 4),
+            on("SHOP", None, false, 5),
+        ];
+        let names = |held: &[(&str, u128)]| -> Vec<(String, u128)> {
+            let held = held.iter().map(|(s, id)| (sym(s), *id)).collect();
+            followed(&list, &held, day)
+                .into_iter()
+                .map(|(s, id)| (s.as_str().to_string(), id))
+                .collect()
+        };
+        let is = |want: &[(&str, u128)]| -> Vec<(String, u128)> {
+            want.iter().map(|(s, id)| (s.to_string(), *id)).collect()
+        };
+        assert_eq!(names(&[]), is(&[("AAPL", 1), ("MSFT", 2)]));
+        // Bought yesterday on yesterday's approval, and one never approved here at all.
+        assert_eq!(
+            names(&[("AAPL", 1), ("NVDA", 3), ("TSLA", 6)]),
+            is(&[("AAPL", 1), ("MSFT", 2), ("NVDA", 3), ("TSLA", 6)])
+        );
     }
 
     #[test]

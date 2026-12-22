@@ -484,6 +484,8 @@ struct Rows {
     minutes_kept: HashMap<u128, usize>,
     /// The saved daily balances, when a test reads them back; none otherwise.
     balances: store::balances::Saved,
+    /// Earnings dates, by instrument.
+    releases: HashMap<u128, Vec<calendar::earnings::Release>>,
 }
 
 struct Memory {
@@ -607,6 +609,17 @@ impl DayStore for Memory {
         Ok(self.up("universe")?.universe.clone())
     }
 
+    /// The positions of the last step that saved them.
+    async fn held(&self, _account: u128, _bot: u128) -> Result<BTreeMap<Symbol, u128>, String> {
+        let rows = self.up("held")?;
+        let last = rows.book.iter().rev().find_map(|s| s.positions.as_ref());
+        Ok(last
+            .into_iter()
+            .flatten()
+            .map(|p| (sym(&p.symbol), id_of(&p.symbol)))
+            .collect())
+    }
+
     async fn sim_model(&self) -> Result<sim::model::Model, String> {
         Ok(self
             .up("simulator settings")?
@@ -624,11 +637,16 @@ impl DayStore for Memory {
 
     async fn earnings(
         &self,
-        _instruments: &[u128],
+        instruments: &[u128],
         _from: NaiveDate,
     ) -> Result<BTreeMap<u128, Vec<calendar::earnings::Release>>, String> {
-        drop(self.up("earnings")?);
-        Ok(BTreeMap::new())
+        let rows = self.up("earnings")?;
+        Ok(rows
+            .releases
+            .iter()
+            .filter(|(id, _)| instruments.contains(id))
+            .map(|(id, r)| (*id, r.clone()))
+            .collect())
     }
 
     async fn market_funds(&self) -> Result<Vec<(Symbol, u128)>, String> {
@@ -1924,6 +1942,120 @@ async fn a_restart_with_a_position_open_carries_the_account_on_from_its_books() 
         .expect("the day was reviewed");
     assert!(reviewed.2.contains("\"differences\":[]"), "{}", reviewed.2);
     assert!(engine.audit().verify().is_whole());
+}
+
+/// Claude's picks and the approvals you give for one day end with that day, while a multi-day trade is held for days
+/// after it. A stock that is held keeps its prices, its history and its earnings dates until it is sold: here AAPL's
+/// approval ends at 10:00 with the position open, the service starts again without it, and the stop closes the trade.
+#[tokio::test(start_paused = true)]
+async fn a_held_stock_is_followed_until_it_is_sold_though_its_approval_has_ended() {
+    let start = tokio::time::Instant::now();
+    let t0 = et(7, 50);
+    let now: day::Now =
+        Arc::new(move || t0 + Span::from_std(tokio::time::Instant::now() - start).unwrap());
+    let never = (et(23, 0), et(23, 0));
+    let gateway = Arc::new(ScriptGateway {
+        script: Arc::new(script()),
+        now: now.clone(),
+        up_from: et(8, 5),
+        lost: never,
+        connects: Mutex::new(Vec::new()),
+        log: Arc::new(Mutex::new(Vec::new())),
+    });
+    let release = calendar::earnings::Release {
+        date: at_et(date(), 12, 0).date_naive() + Span::days(1),
+        timing: calendar::earnings::Timing::Unknown,
+        source: calendar::earnings::Source::AlphaVantage,
+    };
+    let memory = Arc::new(Memory {
+        now: now.clone(),
+        outage: never,
+        rows: Mutex::new(Rows {
+            universe: vec![standing("AAPL"), standing("MSFT")],
+            daily: HashMap::from([
+                (id_of("AAPL"), trend(d("150"), d("0.50"), d("1.00"))),
+                (id_of("MSFT"), trend(d("400"), d("0.50"), d("1.00"))),
+            ]),
+            ..Rows::default()
+        }),
+    });
+    let board = Arc::new(Board {
+        now: now.clone(),
+        events: Mutex::new(Vec::new()),
+        health: Mutex::new(Vec::new()),
+        shown: Mutex::default(),
+    });
+    let taps = day::Taps::new();
+    let (_halts_tx, halts) = watch::channel(HaltSet::new());
+    let heartbeat = {
+        let taps = taps.clone();
+        tokio::spawn(async move {
+            loop {
+                taps.database(Status::Healthy);
+                taps.disk(d("48.0"));
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        })
+    };
+    let run = |stop| {
+        let deps = Deps {
+            store: memory.clone(),
+            gateway: gateway.clone(),
+            earnings: Arc::new(Key),
+            notify: board.clone(),
+            halts: halts.clone(),
+            taps: taps.clone(),
+            now: now.clone(),
+            settings: day::DaySettings::default(),
+            desk: api::recon::DeskLink::default(),
+        };
+        let advisor = SlowClaude {
+            log: Arc::new(Mutex::new(Vec::new())),
+            now: now.clone(),
+        };
+        tokio::spawn(day::run(deps, advisor, stop))
+    };
+    let aapl = sym("AAPL");
+
+    // The first run, until 10:00: AAPL is bought.
+    let (stop_tx, stop) = watch::channel(false);
+    let day = run(stop);
+    tokio::time::sleep((et(10, 0) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let first = day.await.unwrap().expect("the first run ran");
+    assert!(first.desk().ledger().position(&aapl).is_some());
+    drop(first);
+
+    // Its approval was for that day only, so the next start doesn't find it. Its earnings date is known by now.
+    {
+        let mut rows = memory.rows.lock().unwrap();
+        rows.universe = vec![standing("MSFT")];
+        rows.releases = HashMap::from([(id_of("AAPL"), vec![release])]);
+    }
+    tokio::time::sleep((et(10, 1) - now()).to_std().unwrap()).await;
+    let from = now();
+    let (stop_tx, stop) = watch::channel(false);
+    let day = run(stop);
+    tokio::time::sleep((et(17, 30) - now()).to_std().unwrap()).await;
+    stop_tx.send(true).unwrap();
+    let engine = day.await.unwrap().expect("the second run ran");
+    heartbeat.abort();
+
+    let log = gateway.log.lock().unwrap().clone();
+    let asked: Vec<&str> = log
+        .iter()
+        .filter(|(t, _)| *t >= from)
+        .map(|(_, l)| l.as_str())
+        .collect();
+    assert!(asked.contains(&"subscribe AAPL"), "{asked:?}");
+    assert!(engine.earn_days(&aapl) >= 0, "its earnings date is known");
+    let ledger = engine.desk().ledger();
+    let closed = ledger.trades()[0].closed.as_ref().expect("closed");
+    assert_eq!(closed.reason, execution::ledger::ExitReason::Stop);
+    assert!(ledger.positions().is_empty());
+    // It is only held, not approved: nothing buys it again.
+    assert!(!engine.approved().contains(&aapl));
+    assert_eq!(ledger.trades().len(), 1);
 }
 
 /// Up to December 2026 a start after the close saved the day's balance again without its rate. The next start puts it

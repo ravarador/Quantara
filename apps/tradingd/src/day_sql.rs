@@ -237,6 +237,16 @@ impl DayStore for SqlDayStore {
             .collect())
     }
 
+    async fn held(&self, account: u128, bot: u128) -> Result<BTreeMap<Symbol, u128>, String> {
+        let mut c = self.conn().await?;
+        let rows = store::book::held(&mut c, account, bot)
+            .await
+            .map_err(text)?;
+        rows.into_iter()
+            .map(|(s, id)| Ok((Symbol::new(&s).map_err(|e| format!("{s}: {e}"))?, id)))
+            .collect()
+    }
+
     async fn outcomes_missing(
         &self,
         from: NaiveDate,

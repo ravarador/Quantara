@@ -867,6 +867,13 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
                 .await,
                 ["AAPL 119 149.890003 149.200000"]
             );
+            // The stocks the account's bot holds, and nobody else's.
+            assert_eq!(
+                s.held(acct, bot).await.unwrap(),
+                std::collections::BTreeMap::from([(Symbol::new("AAPL").unwrap(), AAPL)])
+            );
+            assert!(s.held(acct, 0x99).await.unwrap().is_empty());
+            assert!(s.held(0x99, bot).await.unwrap().is_empty());
             assert_eq!(
                 text(
                     &mut admin,

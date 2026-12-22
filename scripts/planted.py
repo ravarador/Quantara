@@ -460,6 +460,9 @@ CM_FEED_TEST = ["cargo", "test", "-q", "-p", "marketdata", "--lib", "--test", "r
 CM_BALANCES_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--lib", "balances"]
 CM_BALANCES_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "balances_sql", "--", "--include-ignored"]
 
+# A stock held keeps its prices, history and dates though its approval has ended.
+HP_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--no-fail-fast", "--lib", "--test", "day", "--test", "paper_run", "--", "held"]
+
 
 CASES = {
     "archcheck": [
@@ -2728,6 +2731,11 @@ CASES = {
         case("CM26 a start asks before the prices are in", [(EENG, "        if self.mono < s.until {\n            let cx", "        if self.mono < s.until && false {\n            let cx")], CM_MARKET_TEST),
         case("CM27 a start waits for prices for ever", [(EENG, "        if self.mono < s.until {\n            let cx", "        if self.mono < s.until || true {\n            let cx")], CM_MARKET_TEST),
         case("CM28 a bar from before the open counts", [(EDESK, "        if bar.start < cx.open || bar.end() > cx.close {", "        if bar.end() > cx.close {")], CM_MARKET_TEST),
+    ],
+    "held-prices": [
+        case("HP1 a stock held without an approval isn't followed", [(TDD, "        .chain(held.iter().map(|(s, id)| (s.clone(), *id)))\n", "        .chain(held.iter().take(0).map(|(s, id)| (s.clone(), *id)))\n")], HP_TEST, expect="a_held_stock_is_followed_until_it_is_sold"),
+        case("HP2 a stock sold keeps its line", [(TDD, "                if held.as_ref() != Some(&h) {\n                    changed = true;\n", "                if held.as_ref() != Some(&h) {\n")], HP_TEST, expect="a_held_stock_keeps_its_line_until_it_is_sold"),
+        case("HP3 the stocks of any bot followed", [(SBOOK, "             WHERE p.AccountId = @P1 AND p.OwnerBotId = @P2 ORDER BY i.Symbol;", "             WHERE p.AccountId = @P1 AND @P2 IS NOT NULL ORDER BY i.Symbol;")], DAY_SQL_TEST),
     ],
     "sim-settings": [
         case("SM1 every set of values is the built-in one", [(SIM_MODEL, "        if self.params == built_in.params && self.reg == built_in.reg {", "        if self.params == built_in.params || self.reg == built_in.reg {")], SIM_UNIT_TEST),

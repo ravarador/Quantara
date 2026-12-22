@@ -93,6 +93,13 @@ impl<E: DayEnv> Reads for SqlPaperStore<E> {
     ) -> impl Future<Output = Result<Vec<Watched>, String>> + Send {
         Reads::universe(&self.reads, bot, day)
     }
+    fn held(
+        &self,
+        account: u128,
+        bot: u128,
+    ) -> impl Future<Output = Result<BTreeMap<Symbol, u128>, String>> + Send {
+        Reads::held(&self.reads, account, bot)
+    }
     fn limits(&self, account: u128) -> impl Future<Output = Result<Option<Limits>, String>> + Send {
         Reads::limits(&self.reads, account)
     }

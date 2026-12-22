@@ -187,6 +187,8 @@ struct Rows {
     cash_plan: Decimal,
     /// When the day started on the account before (Live counts its sessions from them).
     day_starts: Vec<DateTime<Utc>>,
+    /// AAPL's approval was for an earlier day.
+    approval_ended: bool,
 }
 
 struct Memory {
@@ -473,11 +475,23 @@ fn limits() -> Limits {
 
 impl Reads for Memory {
     async fn universe(&self, _bot: u128, _day: NaiveDate) -> Result<Vec<Watched>, String> {
-        drop(self.up("universe")?);
+        if self.up("universe")?.approval_ended {
+            return Ok(Vec::new());
+        }
         Ok(vec![Watched {
             approval: Approval::standing(aapl()),
             instrument_id: 1,
         }])
+    }
+    /// The positions of the last step that saved them.
+    async fn held(&self, _account: u128, _bot: u128) -> Result<BTreeMap<Symbol, u128>, String> {
+        let rows = self.up("held")?;
+        let last = rows.book.iter().rev().find_map(|s| s.positions.as_ref());
+        Ok(last
+            .into_iter()
+            .flatten()
+            .map(|p| (Symbol::new(&p.symbol).unwrap(), 1))
+            .collect())
     }
     async fn limits(&self, _account: u128) -> Result<Option<Limits>, String> {
         let rows = self.up("limits")?;
@@ -1365,6 +1379,29 @@ async fn a_restart_with_shares_held_takes_the_account_back_from_the_saved_rows()
         "{}",
         alerts[0].2
     );
+}
+
+/// A stock bought on a one-day approval keeps its line on the feed until it is sold, and gives it back then.
+#[tokio::test(start_paused = true)]
+async fn a_held_stock_keeps_its_line_until_it_is_sold_though_its_approval_has_ended() {
+    let mut w = World::new();
+    let run = w.start();
+    w.until(et(10, 0)).await;
+    let first = w.stop(run).await.expect("the first run ran");
+    assert!(first.desk().ledger().position(&aapl()).is_some());
+    drop(first);
+    w.rows.lock().unwrap().approval_ended = true;
+
+    w.until(et(10, 1)).await;
+    let run = w.start();
+    w.until(et(10, 2)).await;
+    assert!(run.lines.borrow().contains(&aapl()));
+    w.until(et(17, 30)).await;
+    assert!(!run.lines.borrow().contains(&aapl()));
+    let engine = w.stop(run).await.expect("the second run ran");
+    let ledger = engine.desk().ledger();
+    assert_eq!(ledger.trades().len(), 1);
+    assert!(ledger.trades()[0].closed.is_some() && ledger.positions().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

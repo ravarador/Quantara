@@ -997,6 +997,27 @@ pub async fn load(c: &mut Client, account: u128) -> Result<Saved, StoreError> {
     load_in(c, Env::Virtual, account).await
 }
 
+/// The stocks the account's bot holds, by symbol, each with its instrument.
+pub async fn held(
+    c: &mut Client,
+    account: u128,
+    bot: u128,
+) -> Result<Vec<(String, u128)>, StoreError> {
+    let rows = c
+        .query(
+            "SELECT i.Symbol, p.InstrumentId
+             FROM trd.Position p JOIN ref.Instrument i ON i.InstrumentId = p.InstrumentId
+             WHERE p.AccountId = @P1 AND p.OwnerBotId = @P2 ORDER BY i.Symbol;",
+            &[&Uuid::from_u128(account), &Uuid::from_u128(bot)],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+    rows.iter()
+        .map(|r| Ok((text(r, 0, "Symbol")?, id(r, 1, "InstrumentId")?)))
+        .collect()
+}
+
 /// Reads the books of an account in `env` back. A broker account never begins again, so its books are all of
 /// its rows.
 pub async fn load_in(c: &mut Client, env: Env, account: u128) -> Result<Saved, StoreError> {
