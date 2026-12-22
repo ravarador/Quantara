@@ -55,8 +55,9 @@ export function Scanner() {
     <section className="scanner">
       <h1>{ENV_NAME[env]} scanner</h1>
       <p className="quiet">
-        Each trading morning at 8:30 the scanner suggests stocks for {ENV_NAME[env]}’s bots. Nothing is watched or traded until it
-        is approved here: by you, or by Claude where you switch that on below.
+        Each trading morning at 8:30 the scanner suggests stocks for {ENV_NAME[env]}’s bots.{' '}
+        {env === 'virtual' && 'The strong stocks in a pullback, which Trend Pullback looks for, come first and are usually here before that. '}
+        Nothing is watched or traded until it is approved here: by you, or by Claude where you switch that on below.
       </p>
       <Suggestions env={env} />
       <ClaudePicks env={env} />
@@ -151,7 +152,7 @@ function Row({ env, s, past }: { env: Env; s: Suggestion; past: boolean }) {
         <StockLink env={env} stock={s.stock} /> <span className="quiet">{listing(s.stock)}</span>
       </th>
       <td>{s.botName}</td>
-      <td>
+      <td className="why">
         #{s.rank} · {s.reason}
         {s.ai !== null && (
           <p className={s.ai.verdict === 'PICK' ? 'verdict pick' : 'verdict quiet'} data-testid="verdict">
@@ -666,6 +667,11 @@ function Filters({ env }: { env: Env }) {
   return (
     <>
       <h2>The scanner’s filters</h2>
+      {env === 'virtual' && (
+        <p className="quiet">
+          The price, dollar volume, ATR and earnings filters go for the strong stocks in a pullback too. The rest is for the 8:30 list.
+        </p>
+      )}
       <form
         className="inline"
         aria-label="Scanner filters"

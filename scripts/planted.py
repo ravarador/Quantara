@@ -462,6 +462,16 @@ CM_BALANCES_SQL_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--test", "bala
 
 # A stock held keeps its prices, history and dates though its approval has ended.
 HP_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--no-fail-fast", "--lib", "--test", "day", "--test", "paper_run", "--", "held"]
+# Trend Pullback's second version: a strong stock's pullback while the market rises, held for up to 60 sessions.
+ST2 = "crates/strategy/src/strategies/trend_pullback_v2.rs"
+ERUN = "crates/engine/src/runner.rs"
+LH_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "longer_hold"]
+LH_LISTS = ["cargo", "test", "-q", "-p", "strategy", "-p", "ai", "--lib", "--test", "catalogue"]
+# The wide search for it: the most traded stocks, their strength, and the strong ones in a pullback.
+MD_STRONG = "crates/marketdata/src/strength.rs"
+WS_TEST = ["cargo", "test", "-q", "-p", "marketdata", "--test", "strength"]
+WS_WIRE_TEST = ["cargo", "test", "-q", "-p", "broker-ibkr", "--test", "wire_scanner"]
+WS_DAY_TEST = ["cargo", "test", "-q", "-p", "tradingd", "--no-fail-fast", "--lib", "--test", "day", "--", "search", "strong_stock"]
 
 
 CASES = {
@@ -1828,7 +1838,7 @@ CASES = {
         # The route (BT-1 to BT-4): what it accepts, what each morning reads, and what the result says.
         case("AB1 today's unfinished session runs", [(ABT, "    if req.to >= today {", "    if req.to > today {")], ABT_TEST),
         case("AB2 sixty-one sessions run", [(ABT, "    if sessions.len() > MAX_SESSIONS {", "    if sessions.len() > MAX_SESSIONS + 1 {")], ABT_TEST),
-        case("AB3 NO_TRADE accepted as a strategy", [(ABT, ".find(|i| i.code == wanted && !i.envelope.is_empty())", ".find(|i| i.code == wanted)")], ABT_TEST),
+        case("AB3 NO_TRADE accepted as a strategy", [(ABT, ".find(|i| i.code == wanted && can_run(i))", ".find(|i| i.code == wanted)")], ABT_TEST),
         case("AB4 a parameter outside its range accepted", [(ABT, "range.check(*value)", "range.check(range.default)")], ABT_TEST),
         case("AB5 a stock listed twice accepted", [(ABT, "if !seen.insert(symbol.clone()) {", "if !seen.insert(symbol.clone()) && symbol.as_str().is_empty() {")], ABT_TEST),
         case("AB6 a morning sees its own day's daily bar", [(ABT, ".filter(|b| b.start_utc.date_naive() < date)", ".filter(|b| b.start_utc.date_naive() <= date)")], ABT_TEST),
@@ -1850,7 +1860,7 @@ CASES = {
         case("AB22 the ending equity is the starting capital", [(ABT, "|d| d.equity_cad", "|_| review::cents(checked.starting_cad)")], ABT_TEST),
         case("AB23 more daily bars than the service reads", [(ABT, "let n = daily.len().saturating_sub(DAILY_SESSIONS);", "let n = daily.len().saturating_sub(DAILY_SESSIONS + 5);")], ABT_TEST),
         case("AB24 a tenth of the smallest capital accepted", [(ABT, "req.starting_capital_cad < d(1_000)", "req.starting_capital_cad < d(100)")], ABT_TEST),
-        case("AB25 the list of strategies offers NO_TRADE", [(ABT, "        .into_iter()\n        .filter(|i| !i.envelope.is_empty())\n        .map(|i| StrategyChoice {", "        .into_iter()\n        .map(|i| StrategyChoice {")], ABT_TEST),
+        case("AB25 the list of strategies offers NO_TRADE", [(ABT, "        .into_iter()\n        .filter(can_run)\n        .map(|i| StrategyChoice {", "        .into_iter()\n        .map(|i| StrategyChoice {")], ABT_TEST),
         case("AB26 a trade's result in USD shown as CAD", [(ABT, "trading_pnl_cad: Some(c.trading_pnl_cad),", "trading_pnl_cad: Some(c.net_usd),")], ABT_TEST),
         case("AB27 the journals' trades of every strategy compared", [(ABT, "&& t.strategy.as_deref() == Some(code)", "&& t.strategy.is_some()")], ABT_TEST, same="the journal query itself asks for that strategy's trades, so the check after it only guards against a backend that ignores the filter"),
         case("AB28 the backtest's side counts every strategy's trades", [(ABT, "r.strategy.as_deref() == Some(code) && r.strategy_version == Some(version)", "r.strategy.is_some()")], ABT_TEST),
@@ -1890,7 +1900,7 @@ CASES = {
         case('E27 the last exit try one try later', [(EDESK, 'pub const EXIT_LAST_TRY: u32 = 4;', 'pub const EXIT_LAST_TRY: u32 = 5;')], ENGINE_TEST),
         case('E28 an entry works for two minutes', [(EDESK, 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(60);', 'pub const ENTRY_TIMEOUT: TimeDelta = TimeDelta::seconds(120);')], ENGINE_TEST),
         case('E29 a stop moved down', [(EDESK, '        if to <= leg.price {', '        if to == leg.price {')], ENGINE_TEST),
-        case('E30 a strategy panic takes the desk down', [(EDESK, '        let result = catch_unwind(AssertUnwindSafe(|| runner.step(bar, &f, view.as_ref())));', '        let result = catch_unwind(AssertUnwindSafe(|| ()))\n            .map(|()| runner.step(bar, &f, view.as_ref()));')], ENGINE_TEST),
+        case('E30 a strategy panic takes the desk down', [(EDESK, '        let result = catch_unwind(AssertUnwindSafe(|| {\n            runner.step(bar, &f, view.as_ref(), &backdrop)\n        }));', '        let result = catch_unwind(AssertUnwindSafe(|| ()))\n            .map(|()| runner.step(bar, &f, view.as_ref(), &backdrop));')], ENGINE_TEST),
         case('E31 a signal acts on a quote from before the bar', [(EDESK, '            .is_some_and(|q| t - q.at <= age && q.at - t <= age)', '            .is_some_and(|q| q.at - t <= age)')], ENGINE_TEST),
         case("E32 the morning check doesn't place missing stops", [(EDESK, '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none())', '            .filter(|(_, st)| st.stop.is_none() && st.exit.is_none() && false)')], ENGINE_TEST),
         case('E33 an entry sent with entries closed', [(EENTRY, '    if !cx.entries_open {\n        // The risk check saw', '    if false {\n        // The risk check saw')], ENGINE_TEST,
@@ -2719,7 +2729,7 @@ CASES = {
         case("CM14 a summary's rate used however wrong", [(CM_BALANCES, "                .filter(|r| (*r - near).abs() * Decimal::ONE_HUNDRED <= near * RATE_WITHIN_PCT)", "                .filter(|_| true)")], CM_BALANCES_TEST),
         case("CM15 the balances put right never saved", [(TDD, "                b.correct(corrected.into_iter().map(|(_, is)| is));", "                let _ = &b;")], DAY_TEST),
         case("CM16 the next day worked out from the wrong balance", [(TDD, "        kept[\"snapshot\"] = engine::snapshot::to_kept(now);\n", "")], CM_BALANCES_SQL_TEST),
-        case("CM17 earlier trades filed under no strategy", [(CM_STRATEGIES, "    for (reason, code) in reasons {", "    for (reason, code) in reasons.iter().take(0) {")], CM_BALANCES_SQL_TEST),
+        case("CM17 earlier trades filed under no strategy", [(CM_STRATEGIES, "    for (reason, code, version) in reasons {", "    for (reason, code, version) in reasons.iter().take(0) {")], CM_BALANCES_SQL_TEST),
         case("CM18 a wild market told before risk off", [(CM_REGIME, "    if falling_hard && few_up {\n        Regime::RiskOff\n    } else if at_least(spy.vol30_pct, 30) || at_least(spy.range_x, 2) {\n        Regime::HighVol\n", "    if at_least(spy.vol30_pct, 30) || at_least(spy.range_x, 2) {\n        Regime::HighVol\n    } else if falling_hard && few_up {\n        Regime::RiskOff\n")], CM_LIB_TEST),
         case("CM19 the label told from old prices", [(CM_REGIME, "            (open && !fresh(f)).then(|| match f.seen {", "            (open && f.seen.is_none()).then(|| match f.seen {")], CM_LIB_TEST),
         case("CM20 the label told from daily bars that end early", [(CM_REGIME, "                && have < want\n", "                && have < want\n                && false\n")], CM_LIB_TEST),
@@ -2736,6 +2746,100 @@ CASES = {
         case("HP1 a stock held without an approval isn't followed", [(TDD, "        .chain(held.iter().map(|(s, id)| (s.clone(), *id)))\n", "        .chain(held.iter().take(0).map(|(s, id)| (s.clone(), *id)))\n")], HP_TEST, expect="a_held_stock_is_followed_until_it_is_sold"),
         case("HP2 a stock sold keeps its line", [(TDD, "                if held.as_ref() != Some(&h) {\n                    changed = true;\n", "                if held.as_ref() != Some(&h) {\n")], HP_TEST, expect="a_held_stock_keeps_its_line_until_it_is_sold"),
         case("HP3 the stocks of any bot followed", [(SBOOK, "             WHERE p.AccountId = @P1 AND p.OwnerBotId = @P2 ORDER BY i.Symbol;", "             WHERE p.AccountId = @P1 AND @P2 IS NOT NULL ORDER BY i.Symbol;")], DAY_SQL_TEST),
+    ],
+    "longer-hold": [
+        # Trend Pullback version 2: what it does (the hash pin skipped), who is offered it, and the engine around it.
+        case("LH1 bought while the S&P 500 is under its average", [(ST2, "Some(false) => {\n                return Err(\"the S&P 500 last closed under its 200-day average\".into());\n            }", "Some(false) => {}")], STRAT_BEHAVIOUR),
+        case("LH2 bought when the average isn't known", [(ST2, "None => return Err(\"the S&P 500's 200-day average isn't known\".into()),", "None => {}")], STRAT_BEHAVIOUR),
+        case("LH3 a strength at the least one is enough", [(ST2, "Some(s) if s > p.strength_min => Ok(()),", "Some(s) if s >= p.strength_min => Ok(()),")], STRAT_BEHAVIOUR),
+        case("LH4 a stock whose strength isn't known is bought", [(ST2, "None => Err(\"its strength isn't known today\".into()),", "None => Ok(()),")], STRAT_BEHAVIOUR),
+        case("LH5 it enters at 10:00", [(ST2, "if s.entered || f.minute <= AFTER_MINUTE {", "if s.entered || f.minute < AFTER_MINUTE {")], STRAT_BEHAVIOUR),
+        case("LH6 it enters more than once a day", [(ST2, "            s.entered = true;\n", "")], STRAT_BEHAVIOUR),
+        case("LH7 it ignores yesterday's close against the 50-day average", [(ST2, "let uptrend = prev > sma50 &&", "let uptrend = (prev > sma50 || true) &&")], STRAT_BEHAVIOUR),
+        case("LH8 it ignores the 20-day average", [(ST2, "&& sma20 > sma50 &&", "&& (sma20 > sma50 || true) &&")], STRAT_BEHAVIOUR),
+        case("LH9 it takes an RSI at its maximum", [(ST2, "rsi2 < p.rsi2_max;", "rsi2 <= p.rsi2_max;")], STRAT_BEHAVIOUR),
+        case("LH10 it ignores VWAP", [(ST2, "            && bar.close > vwap\n", "            && (bar.close > vwap || true)\n")], STRAT_BEHAVIOUR),
+        case("LH11 its stop ignores the ATR multiple", [(ST2, "bar.close - p.atr_mult * atr,", "bar.close - atr,")], STRAT_BEHAVIOUR),
+        case("LH12 its last day a day late", [(ST2, "Decimal::from(pos.days_held) >= p.max_days", "Decimal::from(pos.days_held) > p.max_days")], STRAT_BEHAVIOUR),
+        case("LH13 its last day ends at any time of day", [(ST2, "if f.hold_or_exit_due && Decimal::from(pos.days_held)", "if Decimal::from(pos.days_held)")], STRAT_BEHAVIOUR),
+        case("LH14 its stop trails before 1R", [(ST2, "highest - pos.avg_cost >= pos.risk)", "highest - pos.avg_cost >= pos.risk / Decimal::TWO)")], STRAT_BEHAVIOUR),
+        case("LH15 its stop trails only past 1R", [(ST2, "highest - pos.avg_cost >= pos.risk)", "highest - pos.avg_cost > pos.risk)")], STRAT_BEHAVIOUR),
+        case("LH16 its trail moves the stop down", [(ST2, "if trail > stop =>", "if trail != stop =>")], STRAT_BEHAVIOUR),
+        case("LH17 it trails by the entry's ATR multiple", [(ST2, "floor_cent(highest - self.trail_atr * atr)", "floor_cent(highest - self.atr_mult * atr)")], STRAT_BEHAVIOUR),
+        case("LH18 a price at the trail isn't sold", [(ST2, "vec![if bar.close <= trail {", "vec![if bar.close < trail {")], STRAT_BEHAVIOUR),
+        case("LH19 a comment added to it", [(ST2, "pub struct TrendPullbackV2;", "// A comment, which changes the code all the same.\npub struct TrendPullbackV2;")], STRAT_PIN, PINNED),
+        case("LH20 Virtual offers the first version too", [(ST_LIB, "        (TrendPullback::CODE, TrendPullback::VERSION),\n        (BreakoutSwing::CODE", "        (BreakoutSwing::CODE")], LH_LISTS),
+        case("LH21 Paper and Live offer it", [(ST_LIB, "Env::Paper | Env::Live => &virtual_only,", "Env::Paper | Env::Live => &virtual_only[..0],")], LH_LISTS),
+        case("LH22 a version found by its code alone", [(ST_LIB, "        .find(|i| i.code == code && i.version == version)", "        .find(|i| i.code == code && version > 0)")], LH_LISTS),
+        case("LH23 the AI isn't told that code does the selling", [(ACAT, "            let exits = if st.own_exits {", "            let exits = if false && st.own_exits {")], LH_LISTS),
+        case("LH24 an entry held back uses up the day", [(ERUN, "        let entry = signals.iter().find(|g| matches!(g, Signal::Enter { .. }));", "        self.state = state.clone();\n        let entry = signals.iter().find(|g| matches!(g, Signal::Enter { .. }));")], LH_TEST),
+        case("LH25 an old day's ranking still counts", [(EDESK, ".filter(|_| *day == session)", ".filter(|_| *day <= session)")], LH_TEST),
+        case("LH26 the highest close from before the entry", [(EDESK, ".filter(|b| b.start.date_naive() >= h.entry_session)", ".filter(|b| b.start.date_naive() >= h.entry_session || true)")], LH_TEST),
+        case("LH27 what was risked taken from the stop as it stands", [(EDESK, "            risk: h.one_r,\n", "            risk: st.stop.map_or(h.one_r, |l| p.avg_cost - l.price),\n")], LH_TEST),
+        case("LH28 a position kept without a version is the second's", [(EDESK, "        None => 1,\n        Some(v) => v\n            .as_u64()", "        None => 2,\n        Some(v) => v\n            .as_u64()")], LH_TEST),
+        case("LH29 a kept position's version ignored", [(EDESK, "        .find(|i| i.code == code && i.version == version)", "        .find(|i| i.code == code && version > 0)")], LH_TEST),
+        case("LH30 an entry held back noted every minute", [(EDESK, "        st.held_back = true;\n", "")], LH_TEST),
+        case("LH31 an entry held back noted on its first day only", [(EDESK, "            st.held_back = false;\n", "")], LH_TEST),
+        case("LH32 the account's limit on days not noted", [(EDESK, "            self.notes.push(note);\n            return;\n        }\n        let stock = risk::Stock {", "            let _ = note;\n            return;\n        }\n        let stock = risk::Stock {")], LH_TEST),
+        case("LH33 the AI asked to decide on it", [(EENG, ".filter(|s| !own.contains(s.as_str()))", ".filter(|s| !own.contains(s.as_str()) || true)")], LH_TEST),
+        case("LH34 the AI asked at the hold-or-exit time", [(EENG, ".partition(|(_, h)| h.own_exits);", ".partition(|(_, h)| h.own_exits && false);")], LH_TEST),
+        case("LH35 it goes last under the overnight limit", [(EENG, "            ranks.insert(s.clone(), 0);\n", "            ranks.insert(s.clone(), u32::MAX);\n")], LH_TEST),
+        case("LH36 the hourly call made for it", [(EENG, "            .filter(|(_, h)| !h.own_exits)\n", "")], LH_TEST),
+        case("LH37 a limit too short for it never told", [(EENG, "            if least > Decimal::from(most) {", "            if false && least > Decimal::from(most) {")], LH_TEST),
+        case("LH38 the market's average over 50 days", [(CM_REGIME, "    sma(&closes, 200).map(|average| last.close > average)", "    sma(&closes, 50).map(|average| last.close > average)")], LH_TEST),
+        case("LH39 the market told from old prices", [(CM_REGIME, "    if last_session.is_some_and(|d| last.start.date_naive() < d) {", "    if last_session.is_some_and(|d| last.start.date_naive() < d) && false {")], LH_TEST),
+        case("LH40 the strength left out of the message", [(EPR, "                num(r.strength, 1),\n", "                String::new(),\n")], LH_TEST),
+        case("LH41 the message says that the AI sells it", [(EPR, "                if p.own_exits {\n", "                if p.own_exits && false {\n")], LH_TEST),
+        case("LH42 its results told as the first version's", [(EENG, "                let version = t.context.strategy_version.unwrap_or(1);", "                let version = t.context.strategy_version.map_or(1, |_| 1);")], LH_TEST),
+        case("LH43 the ledger forgets the version", [(EDESK, "                    strategy_version: h.map(|h| h.version),", "                    strategy_version: None,")], LH_TEST),
+        case("LH44 a trade written as the first version's", [(TBOOK, "                let version = t.context.strategy_version.unwrap_or(1);", "                let version = t.context.strategy_version.map_or(1, |_| 1);")], WS_DAY_TEST),
+        case("LH45 a trade read back without its version", [(TBOOK, "        strategy_version: strategy.as_ref().and_then(|(_, v)| u32::try_from(*v).ok()),", "        strategy_version: None,")], CM_BALANCES_SQL_TEST),
+        case("LH46 a trade filed under the latest version", [(SBOOK, "(SELECT StrategyId FROM ref.Strategy WHERE Code = @P5 AND Version = @P12)", "(SELECT TOP (1) StrategyId FROM ref.Strategy WHERE Code = @P5 AND @P12 IS NOT NULL ORDER BY Version DESC)")], CM_BALANCES_SQL_TEST),
+        case("LH47 an earlier trade filed under the latest version", [(CM_STRATEGIES, "\"SELECT StrategyId FROM ref.Strategy WHERE Code = @P1 AND Version = @P2;\"", "\"SELECT TOP (1) StrategyId FROM ref.Strategy WHERE Code = @P1 AND @P2 > 0 ORDER BY Version DESC;\"")], CM_BALANCES_SQL_TEST),
+        case("LH48 a backtest of it offered", [(ABT, "    !i.envelope.is_empty() && !i.needs_backdrop\n", "    !i.envelope.is_empty()\n")], ABT_TEST),
+        case("LH49 a new Virtual account may not hold that long", [(RL, "            max_holding_days: 60,\n", "            max_holding_days: 5,\n")], RISK_TEST),
+    ],
+    "wide-search": [
+        # The morning's search for the most traded stocks, their strength, and the strong ones in a pullback.
+        case("WS1 the top of a range never sent to IBKR", [(BI_SCAN, "        (\"avgUsdVolumeBelow\", r.below_usd_volume),\n", "        (\"avgUsdVolumeBelow\", r.below_usd_volume.filter(|_| false)),\n")], WS_WIRE_TEST),
+        case("WS2 a scan sent without its filters", [(BI_SCAN, ".scanner_subscription(&sub, &filters_for(request))", ".scanner_subscription(&sub, &filters_for(request)[..0])")], WS_WIRE_TEST),
+        case("WS3 a full range not split", [(MD_STRONG, "if rows.len() >= FULL && high - low > low / 50 {", "if rows.len() >= FULL && high - low > low / 50 && false {")], WS_TEST),
+        case("WS4 the lower half of a full range left out", [(MD_STRONG, "ranges.extend([(low, middle), (middle, high)]);", "ranges.extend([(middle, high)]);")], WS_TEST),
+        case("WS5 the scans go on past what is needed", [(MD_STRONG, "if self.hits.len() >= WANTED || self.scans >= MOST_SCANS {", "if self.scans >= MOST_SCANS {")], WS_TEST),
+        case("WS6 no scans by price where dollars find too few", [(MD_STRONG, "    if by_price {\n        found.by_price", "    if by_price && false {\n        found.by_price")], WS_TEST),
+        case("WS7 a scan that failed isn't tried again", [(MD_STRONG, "                tokio::time::sleep(SCAN_AGAIN).await;\n                source.scan(request).await\n", "                tokio::time::sleep(SCAN_AGAIN).await;\n                first\n")], WS_TEST),
+        case("WS8 IBKR asked on though it answers no scan", [(MD_STRONG, "if self.failed >= SCANS_GIVE_UP || Instant::now() >= until {", "if Instant::now() >= until {")], WS_TEST),
+        case("WS9 scans past the deadline", [(MD_STRONG, "if self.failed >= SCANS_GIVE_UP || Instant::now() >= until {", "if self.failed >= SCANS_GIVE_UP {")], WS_TEST),
+        case("WS10 bars asked for past the deadline", [(MD_STRONG, "            ready(Instant::now() < until && failed.load(Ordering::Relaxed) < BARS_GIVE_UP)", "            ready(failed.load(Ordering::Relaxed) < BARS_GIVE_UP)")], WS_TEST),
+        case("WS11 bars asked for though none come", [(MD_STRONG, "            ready(Instant::now() < until && failed.load(Ordering::Relaxed) < BARS_GIVE_UP)", "            ready(Instant::now() < until)")], WS_TEST),
+        case("WS12 stocks without bars counted though others had some between", [(MD_STRONG, "                Ok(_) => failed.store(0, Ordering::Relaxed),\n", "                Ok(_) => {}\n")], WS_TEST),
+        case("WS13 a stock found twice kept twice", [(MD_STRONG, "            if self.seen.insert(hit.symbol.clone()) {", "            if self.seen.insert(hit.symbol.clone()) || true {")], WS_TEST),
+        case("WS14 a place given among a few stocks", [(MD_STRONG, "    if stocks.len() >= LEAST_RANKED {", "    if !stocks.is_empty() {")], WS_TEST),
+        case("WS15 more than 500 ranked", [(MD_STRONG, "    stocks.truncate(RANKED);\n", "")], WS_TEST),
+        case("WS16 the gain over 125 sessions", [(MD_STRONG, ".checked_sub(GAIN_SESSIONS + 1)", ".checked_sub(GAIN_SESSIONS)")], WS_TEST),
+        case("WS17 a stock ranked by old bars", [(MD_STRONG, "    if metrics.last_session != last_session {", "    if metrics.last_session != last_session && false {")], WS_TEST),
+        case("WS18 a stock under USD 5 ranked", [(MD_STRONG, "    if metrics.last_close < Decimal::from(PRICES[0]) {", "    if metrics.last_close < Decimal::ONE {")], WS_TEST),
+        case("WS19 a stock that trades too little ranked", [(MD_STRONG, "    if metrics.avg_dollar_volume_usd < Decimal::from(USD_A_DAY.0) {", "    if metrics.avg_dollar_volume_usd < Decimal::ONE {")], WS_TEST),
+        case("WS20 a stock that hardly moves ranked", [(MD_STRONG, "    if metrics.atr_pct < Decimal::new(15, 1) || metrics.atr_pct > Decimal::TEN {", "    if metrics.atr_pct > Decimal::TEN {")], WS_TEST),
+        case("WS21 stocks that gained the same all share the best place", [(MD_STRONG, "let place = Decimal::from(first + last) / Decimal::TWO;", "let place = Decimal::from(first.max(last));")], WS_TEST),
+        case("WS22 the weakest first", [(MD_STRONG, "std::cmp::Reverse(r.strength)", "r.strength")], WS_TEST),
+        case("WS23 a stock suggested that the strategy may not buy", [(MD_STRONG, "TrendPullbackV2::may_enter(&params, &backdrop).is_ok()", "TrendPullbackV2::may_enter(&params, &backdrop).is_ok() || true")], WS_TEST),
+        case("WS24 a stock suggested out of a pullback", [(MD_STRONG, "    daily.rsi2.filter(|_| !signals.is_empty())", "    daily.rsi2.filter(|_| !signals.is_empty() || true)")], WS_TEST),
+        case("WS25 a stock approved already suggested again", [(MD_STRONG, "                .filter(|(c, ..)| !taken.contains(c.symbol.as_str()))\n", "                .filter(|(c, ..)| !taken.contains(c.symbol.as_str()) || true)\n")], WS_TEST),
+        case("WS26 more than twenty suggested", [(MD_STRONG, "                .take(MOST_SUGGESTED)\n", "")], WS_TEST),
+        case("WS27 a stock suggested days before its report", [(MD_STRONG, "l.settings.skip_earnings_within_days.max(REPORT_AWAY - 1)", "l.settings.skip_earnings_within_days")], WS_TEST),
+        case("WS28 the environment's own filters ignored", [(MD_STRONG, "            match scanner::dropped(c, &settings) {", "            match scanner::dropped(c, &settings).filter(|_| false) {")], WS_TEST),
+        case("WS29 a suggested stock's bars not kept", [(MD_STRONG, "store.keep_daily(id, &r.stock.bars).await", "store.keep_daily(id, &r.stock.bars[..0]).await")], WS_TEST),
+        case("WS30 a suggestion filed as one of IBKR's scans", [(MD_STRONG, "        scan_code: CODE.into(),", "        scan_code: \"MOST_ACTIVE\".into(),")], WS_TEST),
+        case("WS31 the strong stocks listed among the 8:30 list's", [(SSCAN, "THEN 0 ELSE 1 END, s.ScanRank", "THEN 0 ELSE 0 END, s.ScanRank")], STORE_SCAN_TEST),
+        case("WS32 the ranking never handed to the engine", [(TDD, "    let _ = engine.send(Input::Strengths(day, found.strengths())).await;\n", "    let _ = (engine, found.strengths());\n")], WS_DAY_TEST),
+        case("WS33 the loop drops the ranking", [(EDRV, "                    Input::Strengths(day, s) => engine.set_strengths(day, s),", "                    Input::Strengths(..) => {}")], WS_DAY_TEST),
+        case("WS34 a search begun as the list falls due", [(TDD, "            && (t + SEARCH_BEFORE_SCANNER <= p.scanner", "            && (t <= p.scanner")], WS_DAY_TEST),
+        case("WS35 a search that worked run again", [(TDD, "        self.next = (!worked && self.tries < SEARCH_TRIES).then(|| t + SEARCH_AGAIN);", "        self.next = (self.tries < SEARCH_TRIES).then(|| t + SEARCH_AGAIN);")], WS_DAY_TEST),
+        case("WS36 a search that fails tried all day", [(TDD, "        self.next = (!worked && self.tries < SEARCH_TRIES).then(|| t + SEARCH_AGAIN);", "        self.next = (!worked).then(|| t + SEARCH_AGAIN);")], WS_DAY_TEST),
+        case("WS37 told of each try that failed", [(TDD, "        !worked && self.next.is_none()\n", "        !worked\n")], WS_DAY_TEST),
+        case("WS38 no search the next day", [(TDD, "        if self.day != Some(day) {\n            *self = WideSearch {", "        if self.day.is_none() {\n            *self = WideSearch {")], WS_DAY_TEST),
+        case("WS39 the market's trend read the wrong way round", [(TDD, "    engine::regime::long_run_up(&daily, Some(last_session))\n", "    engine::regime::long_run_up(&daily, Some(last_session)).map(|up| !up)\n")], WS_DAY_TEST),
     ],
     "sim-settings": [
         case("SM1 every set of values is the built-in one", [(SIM_MODEL, "        if self.params == built_in.params && self.reg == built_in.reg {", "        if self.params == built_in.params || self.reg == built_in.reg {")], SIM_UNIT_TEST),
@@ -2837,7 +2941,7 @@ CASES = {
 }
 
 # Crates whose cases run tests against SQL Server, and the variable those tests need.
-NEEDS_ENV = {"costs-market": "TRADING_TEST_SQL_LOGIN", "sim-settings": "TRADING_TEST_SQL_LOGIN", "holds": "TRADING_TEST_SQL_LOGIN", "live-day": "TRADING_TEST_SQL_LOGIN", "recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
+NEEDS_ENV = {"longer-hold": "TRADING_TEST_SQL_LOGIN", "wide-search": "TRADING_TEST_SQL_LOGIN", "costs-market": "TRADING_TEST_SQL_LOGIN", "sim-settings": "TRADING_TEST_SQL_LOGIN", "holds": "TRADING_TEST_SQL_LOGIN", "live-day": "TRADING_TEST_SQL_LOGIN", "recon-screen": "TRADING_TEST_SQL_LOGIN", "marketdata": "TRADING_TEST_SQL_LOGIN", "api": "TRADING_TEST_SQL_LOGIN", "store": "TRADING_TEST_SQL_LOGIN", "audit": "TRADING_TEST_SQL_LOGIN", "tradingd": "TRADING_TEST_SQL_LOGIN", "tradingctl": "TRADING_TEST_SQL_LOGIN", "promotion": "TRADING_TEST_SQL_LOGIN"}
 
 
 # A planted bug fails proptest's checks on purpose; don't let proptest save those cases as regressions.

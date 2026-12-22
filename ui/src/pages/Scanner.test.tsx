@@ -233,6 +233,21 @@ test('the morning’s list waits for you, and each suggestion is approved for it
   expect(screen.queryAllByRole('button', { name: /Approve/ })).toEqual([])
 })
 
+test('only Virtual’s page tells of the strong stocks in a pullback, which only its Trend Pullback looks for', async () => {
+  const view = await open()
+  const text = () => document.querySelector('main')!.textContent
+  await screen.findByRole('form', { name: 'Scanner filters' })
+  expect(text()).toContain(
+    'at 8:30 the scanner suggests stocks for Virtual’s bots. The strong stocks in a pullback, which Trend Pullback looks for, come first and are usually here before that. Nothing is watched',
+  )
+  expect(text()).toContain('filters go for the strong stocks in a pullback too')
+  view.unmount()
+  renderAt('/paper/scanner')
+  await screen.findByRole('form', { name: 'Scanner filters' })
+  expect(text()).toContain('at 8:30 the scanner suggests stocks for Paper’s bots. Nothing is watched')
+  expect(text()).not.toContain('pullback')
+})
+
 test('turning Monitor off turns Trade off too, and a full universe is refused with the cap', async () => {
   state.count = 45
   await open()

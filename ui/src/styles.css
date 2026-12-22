@@ -697,6 +697,10 @@ button.link {
   gap: 6px;
   min-height: 2.2em;
 }
+/* On a phone the list scrolls sideways anyway, for its buttons: the reasons keep the room to be read. */
+.scanner .why {
+  min-width: 16em;
+}
 .scanner input[aria-invalid='true'],
 .scanner select[aria-invalid='true'] {
   border-color: var(--bad);

@@ -54,6 +54,12 @@ test('a refused entry reads as words, its rule with the number the docs give it'
   ])
 })
 
+test('an entry refused before its size and risk are worked out reads the same way', () => {
+  const rule = (code: string) => detailPairs(JSON.stringify({ rule: code }))![0]!.value
+  expect(rule('E01_NOT_ALLOWED_TODAY')).toBe('Not allowed today (E01)')
+  expect(rule('E02_HOLDS_TOO_LONG')).toBe('Holds too long (E02)')
+})
+
 test("corrected balances read as each day's figure before and after", () => {
   const details =
     '{"why":"saved again after the close","equity_cad":{"2026-12-08":{"from":"960.5100","to":"997.8792"},"2026-12-09":{"from":"901.2800","to":"1001.0109"}}}'

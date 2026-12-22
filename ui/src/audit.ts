@@ -42,7 +42,7 @@ export function keyWords(key: string): string {
 
 /** A trading rule's code, such as "S03_COSTS_TOO_HIGH", as "Costs too high (S03)", as the docs number it. */
 function ruleWords(v: string): string {
-  const rule = /^([RS]\d\d)_([A-Z0-9_]+)$/.exec(v)
+  const rule = /^([ERS]\d\d)_([A-Z0-9_]+)$/.exec(v)
   return rule === null ? v : `${codeWords(rule[2]!)} (${rule[1]})`
 }
 
