@@ -320,6 +320,11 @@ fn the_next_session_skips_weekends_and_holidays() {
     let cal = Calendar::nyse();
     let next = |s: &str| cal.next_session(d(s)).map(|s| s.date);
     assert_eq!(
+        next("2026-11-24"),
+        Ok(d("2026-11-25")),
+        "an open day's next session is never that day"
+    );
+    assert_eq!(
         next("2026-11-25"),
         Ok(d("2026-11-27")),
         "Thanksgiving skipped"

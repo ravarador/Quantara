@@ -339,6 +339,38 @@ async fn the_universe_is_followed_and_prices_reach_the_engines_and_bars_the_stor
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_feed_is_well_without_the_prices_of_one_followed_aside() {
+    let mut r = start(History::default(), Store::default());
+    r.handle
+        .universe_and(vec![sym("AAPL")], vec![sym("SPY")])
+        .await
+        .unwrap();
+    // AAPL's prices come every second and SPY's never do.
+    let aapl = r.feed.sender("AAPL");
+    let (mut events, mut health) = (Vec::new(), Vec::new());
+    for _ in 0..15 {
+        aapl.send(quote("AAPL")).await.unwrap();
+        let (e, h) = r.events_for(1).await;
+        events.extend(e);
+        health.extend(h);
+    }
+    assert!(events.contains(&HubEvent::Stale(sym("SPY"))), "{events:?}");
+    assert_eq!(health.last(), Some(&Status::Healthy), "{health:?}");
+
+    // As a stock you trade, it holds the feed.
+    r.handle
+        .universe(vec![sym("AAPL"), sym("SPY")])
+        .await
+        .unwrap();
+    aapl.send(quote("AAPL")).await.unwrap();
+    let (_, health) = r.events_for(1).await;
+    assert!(
+        matches!(health.last(), Some(Status::Degraded(m)) if m.contains("SPY")),
+        "{health:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_gap_is_stored_before_its_backfill_and_the_backfill_brings_the_stock_back() {
     let history = History {
         delay: std::time::Duration::from_secs(3),

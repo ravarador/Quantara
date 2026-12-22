@@ -913,6 +913,35 @@ async fn the_cost_check_counts_on_the_price_plan_in_settings() {
 }
 
 #[tokio::test]
+async fn a_fill_costs_what_the_price_plan_in_settings_says() {
+    // 14 shares at 10.02 again, with a target far enough for both plans. Fixed charges its minimum of a dollar.
+    for (plan, from, below) in [
+        (PricePlan::Tiered, "0.3948", "0.3960"),
+        (PricePlan::Fixed, "1.0000", "1.0010"),
+    ] {
+        let mut w = World::new(&["AAPL"]).await;
+        let mut limits = w.desk.limits().clone();
+        limits.max_order_value_cad = d("200");
+        w.desk.set_limits(limits);
+        w.desk.set_model(sim::model::Model {
+            plan,
+            ..Default::default()
+        });
+        w.desk.assign(
+            &sym("AAPL"),
+            Script::new(vec![(0, enter("9.70", Some("12")))]),
+            None,
+        );
+        w.minute("AAPL", "10").await;
+        w.quote("AAPL", d("9.99"), d("10.01"), d("500"), 1).await;
+        let notes = w.notes();
+        assert_eq!(w.qty("AAPL"), d("14"), "{plan:?}: {notes:?}");
+        let fees = w.desk.ledger().trades()[0].fees_usd;
+        assert!(fees >= d(from) && fees < d(below), "{plan:?}: {fees}");
+    }
+}
+
+#[tokio::test]
 async fn a_position_is_worth_its_last_regular_price_after_the_close() {
     let mut w = entered(&["AAPL"]).await;
     let qty = w.qty("AAPL");
