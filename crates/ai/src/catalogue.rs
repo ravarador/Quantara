@@ -397,28 +397,28 @@ mod tests {
     #[test]
     fn the_model_is_offered_what_its_environment_offers() {
         use domain::Env;
-        let virtual_list = Catalogue::offered(Env::Virtual);
-        assert_eq!(
-            virtual_list.codes(),
-            ["ORB_V1", "VWAP_RECLAIM_V1", "TREND_PULLBACK_V2", "NO_TRADE"]
-        );
-        // What isn't offered can't be named, and none of its parameters either.
-        assert!(virtual_list.find("TREND_PULLBACK_V1").is_none());
-        assert!(virtual_list.find("BREAKOUT_SWING_V1").is_none());
-        assert!(!virtual_list.param_names().contains(&"near_high_pct"));
-        assert!(!virtual_list.prompt_text().contains("BREAKOUT_SWING"));
-        for env in [Env::Paper, Env::Live] {
+        for env in [Env::Virtual, Env::Paper] {
+            let list = Catalogue::offered(env);
             assert_eq!(
-                Catalogue::offered(env).codes(),
-                [
-                    "ORB_V1",
-                    "VWAP_RECLAIM_V1",
-                    "TREND_PULLBACK_V1",
-                    "BREAKOUT_SWING_V1",
-                    "NO_TRADE"
-                ]
+                list.codes(),
+                ["ORB_V1", "VWAP_RECLAIM_V1", "TREND_PULLBACK_V2", "NO_TRADE"]
             );
+            // What isn't offered can't be named, and none of its parameters either.
+            assert!(list.find("TREND_PULLBACK_V1").is_none());
+            assert!(list.find("BREAKOUT_SWING_V1").is_none());
+            assert!(!list.param_names().contains(&"near_high_pct"));
+            assert!(!list.prompt_text().contains("BREAKOUT_SWING"));
         }
+        assert_eq!(
+            Catalogue::offered(Env::Live).codes(),
+            [
+                "ORB_V1",
+                "VWAP_RECLAIM_V1",
+                "TREND_PULLBACK_V1",
+                "BREAKOUT_SWING_V1",
+                "NO_TRADE"
+            ]
+        );
     }
 
     #[test]

@@ -52,8 +52,8 @@ fn the_catalogue_fits_ref_strategy() {
     );
 }
 
-/// Virtual tries the new version in the place of the two that didn't cover their fees in the history test. Paper and
-/// Live keep the list they had.
+/// Virtual and Paper have the new version in the place of the two that didn't cover their fees in the history test.
+/// Live keeps the list it had.
 #[test]
 fn each_environment_is_offered_its_own_list() {
     use domain::Env;
@@ -63,27 +63,27 @@ fn each_environment_is_offered_its_own_list() {
             .map(|i| format!("{} v{}", i.code, i.version))
             .collect()
     };
-    assert_eq!(
-        offered(Env::Virtual),
-        [
-            "ORB v1",
-            "VWAP_RECLAIM v1",
-            "TREND_PULLBACK v2",
-            "NO_TRADE v1"
-        ]
-    );
-    for env in [Env::Paper, Env::Live] {
+    for env in [Env::Virtual, Env::Paper] {
         assert_eq!(
             offered(env),
             [
                 "ORB v1",
                 "VWAP_RECLAIM v1",
-                "TREND_PULLBACK v1",
-                "BREAKOUT_SWING v1",
+                "TREND_PULLBACK v2",
                 "NO_TRADE v1"
             ]
         );
     }
+    assert_eq!(
+        offered(Env::Live),
+        [
+            "ORB v1",
+            "VWAP_RECLAIM v1",
+            "TREND_PULLBACK v1",
+            "BREAKOUT_SWING v1",
+            "NO_TRADE v1"
+        ]
+    );
     // Only the longer hold sells by its own rules alone.
     let own: Vec<(&str, u32)> = strategy::catalogue()
         .iter()

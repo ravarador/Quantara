@@ -2373,6 +2373,7 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
                     own: _own,
                     lines,
                     feed,
+                    ranking,
                     mut stop,
                 } = shared;
                 lines.send_replace(vec![sym("MSFT")]);
@@ -2401,6 +2402,10 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
                         }
                     }
                 }
+                if let Some((day, ranks)) = ranking.borrow().as_ref() {
+                    let mut got = got.lock().unwrap();
+                    got.push(format!("{} stocks ranked for {day}", ranks.len()));
+                }
                 // A stop takes the Paper day a moment, and the service waits for it.
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 ended.store(true, Ordering::SeqCst);
@@ -2428,6 +2433,8 @@ async fn a_paper_day_beside_it_shares_the_prices_and_the_health_of_the_one_sessi
         "skew",
         "disk",
         "feed",
+        // What the wide search found: the 210 stocks of the market.
+        "210 stocks ranked for 2026-12-01",
     ] {
         assert!(has(what), "{what} is missing from {got:?}");
     }

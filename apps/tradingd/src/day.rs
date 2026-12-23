@@ -770,6 +770,9 @@ impl Fan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Closed;
 
+/// The day of the last wide search, and where it ranked each stock's six-month gain among a hundred.
+pub type Ranking = Option<(NaiveDate, BTreeMap<Symbol, Decimal>)>;
+
 /// What the Virtual day shares with a Paper day beside it.
 pub struct Shared<F> {
     /// The inputs both engines get, as [`Fan`] copies them.
@@ -780,6 +783,8 @@ pub struct Shared<F> {
     pub lines: watch::Sender<Vec<Symbol>>,
     /// The market data session while it is connected, for daily bars the database lacks.
     pub feed: watch::Receiver<Option<Arc<F>>>,
+    /// What the morning's wide search found. It stays here for an engine that starts later in the day.
+    pub ranking: watch::Receiver<Ranking>,
     pub stop: watch::Receiver<bool>,
 }
 
@@ -1175,6 +1180,7 @@ where
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Output>();
     let (lines_tx, lines_rx) = watch::channel::<Vec<Symbol>>(fx_only());
     let (feed_tx, feed_rx) = watch::channel::<Option<Arc<G::Feed>>>(None);
+    let (ranking_tx, ranking) = watch::channel::<Ranking>(None);
     // Each broker day beside this one gets a copy of the shared inputs, and its lines are followed with
     // Virtual's.
     let mut lines_rx = lines_rx;
@@ -1191,6 +1197,7 @@ where
             own: p_tx.clone(),
             lines: p_lines_tx,
             feed: feed_rx.clone(),
+            ranking: ranking.clone(),
             stop: stop.clone(),
         }));
         senders.push(p_tx);
@@ -1332,6 +1339,7 @@ where
         deps.settings.times,
         now.clone(),
         in_tx.clone(),
+        ranking_tx,
         feed_rx,
         stop.clone(),
     ));
@@ -2578,6 +2586,7 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
     times: calendar::Schedule,
     now: Now,
     engine: mpsc::Sender<Input>,
+    ranking: watch::Sender<Ranking>,
     feed: watch::Receiver<Option<Arc<F>>>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -2682,7 +2691,9 @@ async fn morning_jobs<S: Store, E: Earnings, N: Notifier, F: ScannerSource + Dai
             if wide.due(t, day, &p, scanned == Some(day)) {
                 let current = feed.borrow().clone();
                 if let Some(f) = current {
-                    let found = search_market(store.as_ref(), f.as_ref(), &engine, &cal, day).await;
+                    let found =
+                        search_market(store.as_ref(), f.as_ref(), &engine, &ranking, &cal, day)
+                            .await;
                     let given_up = wide.tried(found.is_ok(), now());
                     if let Err(why) = found
                         && given_up
@@ -2743,15 +2754,13 @@ impl WideSearch {
     }
 }
 
-/// The day's wide search: what it ranked goes to the engine, and the strong stocks in a pullback to the day's
-/// suggestions. An error when it found too few stocks to rank, with what it did find.
-///
-/// The engine is Virtual's alone, as no other environment offers the strategy that asks for a strength
-/// ([`strength::envs`]). Offering it in Paper means giving Paper's engine the strengths as well.
+/// The day's wide search: what it ranked goes to Virtual's engine and to the days beside it, and the strong stocks in
+/// a pullback to the day's suggestions. An error when it found too few stocks to rank, with what it did find.
 async fn search_market<S: DayStore + ScanStore, F: ScannerSource + DailyHistory>(
     store: &S,
     feed: &F,
     engine: &mpsc::Sender<Input>,
+    ranking: &watch::Sender<Ranking>,
     cal: &Calendar,
     day: NaiveDate,
 ) -> Result<(), String> {
@@ -2762,6 +2771,7 @@ async fn search_market<S: DayStore + ScanStore, F: ScannerSource + DailyHistory>
         warn!(event = "WIDE_SEARCH_FAILED", %summary, failed, first = ?found.errors.first(), "too few stocks to rank by strength");
         return Err(summary);
     }
+    ranking.send_replace(Some((day, found.strengths())));
     let _ = engine.send(Input::Strengths(day, found.strengths())).await;
     let market_up = market_up(store, day, last).await;
     let s = strength::suggest(store, cal, day, &found.ranked, market_up).await;

@@ -68,12 +68,13 @@ fn et(h: u32, m: u32) -> DateTime<Utc> {
 }
 
 /// The AI of the engine's traded day: the morning call gives every stock the opening-range strategy.
-fn orb_every_morning() -> Ai {
+fn orb_every_morning<E: DayEnv>() -> Ai {
     use serde_json::{Value, json};
     Box::new(|call: &Call| {
-        // Paper keeps its list until the longer hold has earned its place in Virtual.
-        assert!(call.system.contains("BREAKOUT_SWING_V1"));
-        assert!(!call.system.contains("TREND_PULLBACK_V2"));
+        // Paper may choose the longer hold, as Virtual may. Live keeps the list it had.
+        let paper = E::ENV == domain::Env::Paper;
+        assert_eq!(call.system.contains("TREND_PULLBACK_V2"), paper);
+        assert_eq!(call.system.contains("BREAKOUT_SWING_V1"), !paper);
         let stocks = engine::prompt::symbols_in(&call.user, "stocks");
         let held = engine::prompt::symbols_in(&call.user, "positions");
         let mut answer = json!({ "summary": "Scripted answer." });
@@ -472,8 +473,13 @@ fn trend(sessions: u32) -> Vec<(NaiveDate, Bar)> {
         .collect()
 }
 
+/// A broker account's usual limits, with the longest hold raised as Trend Pullback's second version needs. Without
+/// that you are told each morning that it can't buy.
 fn limits() -> Limits {
-    Limits::broker_defaults(Decimal::from(140_000))
+    Limits {
+        max_holding_days: 60,
+        ..Limits::broker_defaults(Decimal::from(140_000))
+    }
 }
 
 impl Reads for Memory {
@@ -808,6 +814,8 @@ struct World {
     shared: Vec<tokio::task::JoinHandle<()>>,
     /// The reconciliation screen's link.
     desk: DeskLink,
+    /// What the Virtual day's wide search found.
+    ranking: watch::Sender<day::Ranking>,
 }
 
 /// One run of the Paper day, or of the Live one.
@@ -854,6 +862,7 @@ impl World {
             fills: Arc::default(),
             shared: Vec::new(),
             desk: DeskLink::default(),
+            ranking: watch::channel(None).0,
             now,
             ibkr,
             rows,
@@ -969,12 +978,13 @@ impl World {
             own: in_tx,
             lines: lines_tx,
             feed,
+            ranking: self.ranking.subscribe(),
             stop: stop_rx,
         };
         Run {
             task: tokio::spawn(paper::run::<E, _, _, _, _, _>(
                 deps,
-                orb_every_morning(),
+                orb_every_morning::<E>(),
                 shared,
             )),
             stop,
@@ -1559,12 +1569,13 @@ async fn a_login_that_isnt_the_paper_account_is_refused_and_nothing_trades() {
             own: in_tx,
             lines: lines_tx,
             feed,
+            ranking: w.ranking.subscribe(),
             stop: stop_rx,
         };
         Run {
             task: tokio::spawn(paper::run::<Paper, _, _, _, _, _>(
                 deps,
-                orb_every_morning(),
+                orb_every_morning::<Paper>(),
                 shared,
             )),
             stop,
@@ -1810,6 +1821,46 @@ async fn an_order_session_gone_for_good_is_opened_again_and_the_account_taken_ba
     let last = rows.events.last().unwrap();
     assert_eq!(last.0, "DAY_REVIEWED");
     assert!(last.1.contains("\"differences\":[]"), "{}", last.1);
+}
+
+/// Where the morning's search ranked each stock is there for the engine that runs then, and for the one made after an
+/// order session is lost, though the search doesn't run again.
+#[tokio::test(start_paused = true)]
+async fn papers_engine_has_the_mornings_ranking_even_after_its_order_session_was_lost() {
+    for lost in [false, true] {
+        let mut w = World::new();
+        let run = w.start();
+        w.until(et(8, 10)).await;
+        w.ranking
+            .send_replace(Some((date(), [(aapl(), d("93"))].into())));
+        w.until(et(10, 0)).await;
+        if lost {
+            w.orders.lose(et(10, 30));
+        }
+        w.until(et(10, 40)).await;
+        let starts = w.rows.lock().unwrap().events.len();
+        assert_eq!(starts, if lost { 2 } else { 1 });
+        let engine = w.stop(run).await.expect("the Paper day ran");
+        assert_eq!(
+            engine.desk().strength(&aapl(), date()),
+            Some(d("93")),
+            "lost: {lost}"
+        );
+    }
+}
+
+/// Live's AI isn't offered the strategy that asks for a strength, so its engine isn't given any.
+#[tokio::test(start_paused = true)]
+async fn lives_engine_is_given_no_ranking() {
+    let mut w = World::live();
+    let arming = arming();
+    let run = w.start_live(arming.subscribe());
+    w.until(et(8, 10)).await;
+    w.ranking
+        .send_replace(Some((date(), [(aapl(), d("93"))].into())));
+    w.until(et(8, 30)).await;
+    let engine = w.stop(run).await.expect("the Live day ran");
+    assert_eq!(engine.desk().strength(&aapl(), date()), None);
 }
 
 #[tokio::test(start_paused = true)]
