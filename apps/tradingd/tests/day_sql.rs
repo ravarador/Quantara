@@ -1029,6 +1029,40 @@ async fn the_virtual_day_reads_and_writes_sql_server_as_the_service() {
         .await,
         ["STOP -111.0360 -154.8952 37 148.968403"]
     );
+    // Its fees are what its fills were charged, in the table and in the journal. Each fill's is
+    // rounded to a hundredth of a cent, so the sum may be off by that much a fill.
+    let charged = text(
+        &mut admin,
+        "SELECT CONCAT(SUM(c.Amount), '') FROM trd.TradeExecution x JOIN trd.Commission c ON c.ExecutionId = x.ExecutionId",
+    )
+    .await;
+    let charged = d(&charged[0]);
+    assert!(charged > Decimal::ONE, "{charged}");
+    let paid = |fees: Decimal| (fees - charged).abs() <= d("0.0002");
+    let saved = text(&mut admin, "SELECT CONCAT(FeesNative, '') FROM trd.Trade").await;
+    assert!(paid(d(&saved[0])), "{saved:?}, charged {charged}");
+    assert_eq!(j.fees, d(&saved[0]));
+    // A trade closed before its fees were saved holds 0 there, and the journal still reads what it paid.
+    admin
+        .execute("UPDATE trd.Trade SET FeesNative = 0", &[])
+        .await
+        .unwrap();
+    let old = {
+        let mut c = store::connect(&settings(&name, admin_login()))
+            .await
+            .unwrap();
+        store::journal::trades(
+            &mut c,
+            "VIRTUAL",
+            &store::journal::TradeQuery {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
+    assert!(paid(old[0].fees), "{}, charged {charged}", old[0].fees);
     // What held at its entry is as the first save had it.
     assert_eq!(
         text(

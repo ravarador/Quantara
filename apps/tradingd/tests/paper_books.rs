@@ -534,6 +534,15 @@ async fn a_paper_accounts_books_are_saved_to_sql_server_and_made_again_from_it()
     assert_eq!(
         text(
             admin,
+            "SELECT CASE WHEN t.FeesNative > 0 AND t.FeesNative = (SELECT SUM(c.Amount) FROM trd.Commission c)
+                 THEN 'the late commission too' ELSE CONCAT('fees ', t.FeesNative) END FROM trd.Trade t"
+        )
+        .await,
+        ["the late commission too"]
+    );
+    assert_eq!(
+        text(
+            admin,
             "SELECT CONCAT(CAST(NetPnlNative AS VARCHAR(20)), ' ', CAST(TradingPnlCad AS VARCHAR(20)), ' ',
                  CONVERT(VARCHAR(23), ClosedUtc, 126)) FROM trd.Trade"
         )
