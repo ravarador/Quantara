@@ -100,6 +100,9 @@ pub(crate) fn int(r: &Row, i: usize, what: &'static str) -> Result<i32, StoreErr
 
 /// The closed trades of one environment (`env` as the database spells it) that match `q`, in no set order: the
 /// caller sorts them, so both backends order ties the same way.
+///
+/// Trades closed before 23 Dec 2026 were saved with fees of 0. Theirs are read as what the net result is below the
+/// gross one, which is what is saved now.
 pub async fn trades(c: &mut Client, env: &str, q: &TradeQuery) -> Result<Vec<Trade>, StoreError> {
     let from = q.closed_from.map(|t| t.naive_utc());
     let before = q.closed_before.map(|t| t.naive_utc());
@@ -108,7 +111,9 @@ pub async fn trades(c: &mut Client, env: &str, q: &TradeQuery) -> Result<Vec<Tra
         .query(
             "SELECT TOP (@P6) t.TradeId, t.AccountId, a.Name, t.Env, b.Name, i.Symbol, t.Currency, s.Code, s.Version,
                     t.RegimeAtEntry, t.OpenedUtc, t.ClosedUtc, t.MaxQty, t.AvgEntryPrice, t.AvgExitPrice,
-                    t.GrossPnlNative, t.FeesNative, t.NetPnlNative, t.TradingPnlCad, t.FxRateAtClose,
+                    t.GrossPnlNative,
+                    CASE WHEN t.FeesNative = 0 THEN ISNULL(t.GrossPnlNative - t.NetPnlNative, 0) ELSE t.FeesNative END,
+                    t.NetPnlNative, t.TradingPnlCad, t.FxRateAtClose,
                     t.HoldingMinutes, t.HeldOvernight, t.EntryReason, t.ExitReason, t.ExitNote, t.MaePct, t.MfePct
              FROM trd.Trade AS t
              JOIN trd.Account AS a ON a.AccountId = t.AccountId AND a.Env = t.Env

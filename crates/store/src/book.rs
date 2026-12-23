@@ -709,10 +709,10 @@ async fn trade(c: &mut Client, env: Env, a: Uuid, b: Uuid, t: &Trade) -> Result<
     }
     if let Some(k) = &t.closed {
         // Closed once. Only a commission that came after the close changes it again: the net result and what
-        // follows from it (Doc 8, 8.7).
+        // follows from it (Doc 8, 8.7). Its fees are what the net result is below the gross one.
         c.execute(
             "UPDATE trd.Trade SET ClosedUtc = ISNULL(ClosedUtc, @P2), AvgExitPrice = @P3, GrossPnlNative = @P4, NetPnlNative = @P5,
-                 TradingPnlCad = @P6, FxRateAtClose = @P7, HoldingMinutes = @P8, HeldOvernight = @P9, ExitReason = @P10,
+                 FeesNative = @P13, TradingPnlCad = @P6, FxRateAtClose = @P7, HoldingMinutes = @P8, HeldOvernight = @P9, ExitReason = @P10,
                  MaePct = @P11, MfePct = @P12
              WHERE TradeId = @P1 AND (ClosedUtc IS NULL OR NetPnlNative <> @P5);",
             &[
@@ -728,6 +728,7 @@ async fn trade(c: &mut Client, env: Env, a: Uuid, b: Uuid, t: &Trade) -> Result<
                 &k.exit_reason,
                 &k.mae_pct,
                 &k.mfe_pct,
+                &(k.gross - k.net),
             ],
         )
         .await?;
