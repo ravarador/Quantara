@@ -56,7 +56,7 @@ export function Scanner() {
       <h1>{ENV_NAME[env]} scanner</h1>
       <p className="quiet">
         Each trading morning at 8:30 the scanner suggests stocks for {ENV_NAME[env]}’s bots.{' '}
-        {env === 'virtual' && 'The strong stocks in a pullback, which Trend Pullback looks for, come first and are usually here before that. '}
+        {env !== 'live' && 'The strong stocks in a pullback, which Trend Pullback looks for, come first and are usually here before that. '}
         Nothing is watched or traded until it is approved here: by you, or by Claude where you switch that on below.
       </p>
       <Suggestions env={env} />
@@ -667,7 +667,7 @@ function Filters({ env }: { env: Env }) {
   return (
     <>
       <h2>The scanner’s filters</h2>
-      {env === 'virtual' && (
+      {env !== 'live' && (
         <p className="quiet">
           The price, dollar volume, ATR and earnings filters go for the strong stocks in a pullback too. The rest is for the 8:30 list.
         </p>

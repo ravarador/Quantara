@@ -911,11 +911,15 @@ async fn a_paper_day_is_traded_through_ibkr_and_every_check_agrees_with_the_book
             .map(|(s, _)| s),
         Some(Status::Healthy)
     );
-    // The day has no prices for the S&P 500's fund, which is the one thing you are told.
-    assert_eq!(e.alerts().len(), 1, "{:?}", e.alerts());
-    assert!(
-        e.alerts()[0].starts_with("Market: Claude is told that the market's direction is unknown")
+    // The day has no prices for the S&P 500's fund, and Paper's usual limit on days is too short for the longer hold.
+    // You are told those two things and nothing else.
+    let told = |start: &str| e.alerts().iter().filter(|a| a.starts_with(start)).count();
+    assert_eq!(e.alerts().len(), 2, "{:?}", e.alerts());
+    assert_eq!(
+        told("Market: Claude is told that the market's direction is unknown"),
+        1
     );
+    assert_eq!(told("TREND_PULLBACK_V2 can't buy"), 1);
     assert_eq!(e.bot().state(), State::Running);
 
     // The simulator followed all three orders: its rows are handed on once, with what IBKR did beside its own.

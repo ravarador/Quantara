@@ -115,18 +115,18 @@ pub fn catalogue() -> Vec<Info> {
     ]
 }
 
-/// The versions the AI may choose from in `env`. Virtual tries what is new. Paper and Live, which rehearse for real
-/// money and trade it, keep the list they had until Virtual's own results have earned a new version its place.
+/// The versions the AI may choose from in `env`. Paper's list is Virtual's, as Paper rehearses at IBKR what Virtual
+/// has tried. Live trades real money, so it keeps the list it had until a new version has earned its place there.
 pub fn offered(env: Env) -> Vec<Info> {
-    let virtual_only = [(TrendPullbackV2::CODE, TrendPullbackV2::VERSION)];
+    let not_in_live = [(TrendPullbackV2::CODE, TrendPullbackV2::VERSION)];
     // Neither covered its fees in the history test.
-    let not_in_virtual = [
+    let only_in_live = [
         (TrendPullback::CODE, TrendPullback::VERSION),
         (BreakoutSwing::CODE, BreakoutSwing::VERSION),
     ];
     let hidden: &[(&str, u32)] = match env {
-        Env::Virtual => &not_in_virtual,
-        Env::Paper | Env::Live => &virtual_only,
+        Env::Virtual | Env::Paper => &only_in_live,
+        Env::Live => &not_in_live,
     };
     catalogue()
         .into_iter()

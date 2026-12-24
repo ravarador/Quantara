@@ -534,20 +534,18 @@ async fn the_strongest_in_a_pullback_are_suggested_where_the_strategy_may_be_cho
     let out = strength::suggest(&store, &cal, today, &list, Some(true)).await;
     assert_eq!(out.errors, Vec::<String>::new());
     assert_eq!(out.in_pullback, 4, "not RISES, and not AT80");
+    let dropped = vec![
+        (sym("COSTLY"), "closed at USD 634.0, above USD 500".into()),
+        (sym("SOON"), "reports earnings in 4 trading days".into()),
+    ];
     assert_eq!(
         out.dropped,
-        BTreeMap::from([(
-            "VIRTUAL",
-            vec![
-                (sym("COSTLY"), "closed at USD 634.0, above USD 500".into()),
-                (sym("SOON"), "reports earnings in 4 trading days".into()),
-            ]
-        )])
+        BTreeMap::from([("VIRTUAL", dropped.clone()), ("PAPER", dropped)])
     );
     assert_eq!(
         out.written,
-        BTreeMap::from([(("VIRTUAL", 1), 2), (("VIRTUAL", 2), 1)]),
-        "nothing for Paper and Live, whose AI isn't offered the strategy"
+        BTreeMap::from([(("VIRTUAL", 1), 2), (("VIRTUAL", 2), 1), (("PAPER", 3), 2)]),
+        "nothing for Live, whose AI isn't offered the strategy"
     );
     let m = store.0.lock().unwrap();
     let of = |bot: u128, symbol: &str| {
@@ -610,9 +608,8 @@ async fn at_most_twenty_are_suggested_and_a_second_search_the_same_day_adds_none
     assert_eq!(places(&store), want);
 }
 
-/// Where this changes, that environment's engine has to be given the strengths too: `search_market` in tradingd's day
-/// gives them to Virtual's alone.
+/// The day's strengths go to the engines of these environments alone, and their bots get the suggestions.
 #[test]
-fn only_virtuals_ai_is_offered_a_strategy_that_asks_for_a_strength() {
-    assert_eq!(strength::envs(), ["VIRTUAL"]);
+fn virtuals_and_papers_ai_are_offered_a_strategy_that_asks_for_a_strength() {
+    assert_eq!(strength::envs(), ["VIRTUAL", "PAPER"]);
 }

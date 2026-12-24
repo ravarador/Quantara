@@ -336,6 +336,7 @@ where
         own,
         lines,
         feed,
+        ranking,
         mut stop,
     } = shared;
     let now = deps.now.clone();
@@ -383,6 +384,7 @@ where
             own: own.clone(),
             lines: lines.clone(),
             feed: feed.clone(),
+            ranking: ranking.clone(),
             stop: stop.clone(),
         };
         match session::<E, _, _, _, _, _>(&deps, &setup, advisor.clone(), shared).await {
@@ -413,6 +415,7 @@ where
         own,
         lines,
         feed,
+        ranking,
         mut stop,
     } = shared;
     let now = deps.now.clone();
@@ -721,11 +724,24 @@ where
     ));
     let forward = {
         let mut over = over.clone();
+        // Each session's copy hasn't seen the ranking yet, so an engine made after the search gets it as well.
+        let mut ranking = ranking;
+        let mut asks_strength = marketdata::strength::envs().contains(&E::DB);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
                     () = stopped(&mut over) => return inputs,
+                    r = ranking.changed(), if asks_strength => {
+                        asks_strength = r.is_ok();
+                        let found = ranking.borrow_and_update().clone();
+                        if let Some((day, strengths)) = found
+                            && r.is_ok()
+                            && in_tx.send(Input::Strengths(day, strengths)).await.is_err()
+                        {
+                            return inputs;
+                        }
+                    }
                     i = inputs.recv() => match i {
                         Some(i) => {
                             if in_tx.send(i).await.is_err() {

@@ -467,6 +467,8 @@ ST2 = "crates/strategy/src/strategies/trend_pullback_v2.rs"
 ERUN = "crates/engine/src/runner.rs"
 LH_TEST = ["cargo", "test", "-q", "-p", "engine", "--lib", "--test", "longer_hold"]
 LH_LISTS = ["cargo", "test", "-q", "-p", "strategy", "-p", "ai", "--lib", "--test", "catalogue"]
+# The same hold on a Paper account, through the stand-in IBKR.
+LH_PAPER_TEST = ["cargo", "test", "-q", "-p", "engine", "--test", "paper_longer_hold"]
 # The wide search for it: the most traded stocks, their strength, and the strong ones in a pullback.
 MD_STRONG = "crates/marketdata/src/strength.rs"
 WS_TEST = ["cargo", "test", "-q", "-p", "marketdata", "--test", "strength"]
@@ -2769,7 +2771,7 @@ CASES = {
         case("LH18 a price at the trail isn't sold", [(ST2, "vec![if bar.close <= trail {", "vec![if bar.close < trail {")], STRAT_BEHAVIOUR),
         case("LH19 a comment added to it", [(ST2, "pub struct TrendPullbackV2;", "// A comment, which changes the code all the same.\npub struct TrendPullbackV2;")], STRAT_PIN, PINNED),
         case("LH20 Virtual offers the first version too", [(ST_LIB, "        (TrendPullback::CODE, TrendPullback::VERSION),\n        (BreakoutSwing::CODE", "        (BreakoutSwing::CODE")], LH_LISTS),
-        case("LH21 Paper and Live offer it", [(ST_LIB, "Env::Paper | Env::Live => &virtual_only,", "Env::Paper | Env::Live => &virtual_only[..0],")], LH_LISTS),
+        case("LH21 Live offers it", [(ST_LIB, "Env::Live => &not_in_live,", "Env::Live => &not_in_live[..0],")], LH_LISTS),
         case("LH22 a version found by its code alone", [(ST_LIB, "        .find(|i| i.code == code && i.version == version)", "        .find(|i| i.code == code && version > 0)")], LH_LISTS),
         case("LH23 the AI isn't told that code does the selling", [(ACAT, "            let exits = if st.own_exits {", "            let exits = if false && st.own_exits {")], LH_LISTS),
         case("LH24 an entry held back uses up the day", [(ERUN, "        let entry = signals.iter().find(|g| matches!(g, Signal::Enter { .. }));", "        self.state = state.clone();\n        let entry = signals.iter().find(|g| matches!(g, Signal::Enter { .. }));")], LH_TEST),
@@ -2800,6 +2802,9 @@ CASES = {
         case("LH49 a new Virtual account may not hold that long", [(RL, "            max_holding_days: 60,\n", "            max_holding_days: 5,\n")], RISK_TEST),
         case("LH50 strengths that come in after the morning call never told", [(EENG, "                .retain(|s| strengths.contains_key(s));\n", "                .retain(|_| false);\n")], LH_TEST),
         case("LH51 asked about the same strengths again and again", [(EENG, "            self.ranked_since_last_call.clear();\n", "")], LH_TEST),
+        case("LH52 Paper doesn't offer it", [(ST_LIB, "        Env::Virtual | Env::Paper => &only_in_live,\n", "        Env::Virtual => &only_in_live,\n        Env::Paper => &not_in_live,\n")], LH_LISTS),
+        case("LH53 Paper's take-profit near enough to fill", [(EDESK, "cent_down(limit + FAR_TARGET_R * (limit - stop))", "cent_down(limit + Decimal::TWO * (limit - stop))")], LH_PAPER_TEST),
+        case("LH54 the raised stop told to the desk and not to IBKR", [(EDESK, "match self.venue.raise_stop(leg.intent, to).await {", "match self.venue.raise_stop(leg.intent, leg.price).await {")], LH_PAPER_TEST),
     ],
     "wide-search": [
         # The morning's search for the most traded stocks, their strength, and the strong ones in a pullback.
@@ -2843,6 +2848,9 @@ CASES = {
         case("WS38 no search the next day", [(TDD, "        if self.day != Some(day) {\n            *self = WideSearch {", "        if self.day.is_none() {\n            *self = WideSearch {")], WS_DAY_TEST),
         case("WS39 the market's trend read the wrong way round", [(TDD, "    engine::regime::long_run_up(&daily, Some(last_session))\n", "    engine::regime::long_run_up(&daily, Some(last_session)).map(|up| !up)\n")], WS_DAY_TEST),
         case("WS40 the list waits for the search on a late start", [(TDD, "            if scanned != Some(day) && t >= p.scanner && t < p.hold_or_exit {\n", "            if scanned != Some(day) && wide.tries > 0 && t >= p.scanner && t < p.hold_or_exit {\n")], WS_DAY_TEST),
+        case("WS41 the ranking never handed to Paper", [(TDD, "    ranking.send_replace(Some((day, found.strengths())));\n", "    let _ = ranking;\n")], HOLD_DAY_TEST),
+        case("WS42 an engine made after the search never told the ranking", [(TPAP, "            ranking: ranking.clone(),\n", "            ranking: {\n                let mut seen = ranking.clone();\n                seen.borrow_and_update();\n                seen\n            },\n")], PRUN_TEST),
+        case("WS43 Live given the ranking too", [(TPAP, "marketdata::strength::envs().contains(&E::DB)", "true")], PRUN_TEST),
     ],
     "sim-settings": [
         case("SM1 every set of values is the built-in one", [(SIM_MODEL, "        if self.params == built_in.params && self.reg == built_in.reg {", "        if self.params == built_in.params || self.reg == built_in.reg {")], SIM_UNIT_TEST),

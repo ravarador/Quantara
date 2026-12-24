@@ -233,7 +233,7 @@ test('the morning’s list waits for you, and each suggestion is approved for it
   expect(screen.queryAllByRole('button', { name: /Approve/ })).toEqual([])
 })
 
-test('only Virtual’s page tells of the strong stocks in a pullback, which only its Trend Pullback looks for', async () => {
+test('Virtual’s and Paper’s pages tell of the strong stocks in a pullback, and Live’s, whose Trend Pullback doesn’t look for them, doesn’t', async () => {
   const view = await open()
   const text = () => document.querySelector('main')!.textContent
   await screen.findByRole('form', { name: 'Scanner filters' })
@@ -242,9 +242,15 @@ test('only Virtual’s page tells of the strong stocks in a pullback, which only
   )
   expect(text()).toContain('filters go for the strong stocks in a pullback too')
   view.unmount()
-  renderAt('/paper/scanner')
+  const paper = renderAt('/paper/scanner')
   await screen.findByRole('form', { name: 'Scanner filters' })
-  expect(text()).toContain('at 8:30 the scanner suggests stocks for Paper’s bots. Nothing is watched')
+  expect(text()).toContain('at 8:30 the scanner suggests stocks for Paper’s bots. The strong stocks in a pullback')
+  expect(text()).toContain('filters go for the strong stocks in a pullback too')
+  paper.unmount()
+  signedIn(true)
+  renderAt('/live/scanner')
+  await screen.findByRole('form', { name: 'Scanner filters' })
+  expect(text()).toContain('at 8:30 the scanner suggests stocks for Live’s bots. Nothing is watched')
   expect(text()).not.toContain('pullback')
 })
 
