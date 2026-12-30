@@ -487,11 +487,12 @@ pub trait ScanStore: Send + Sync {
         env: &'static str,
         day: NaiveDate,
     ) -> impl Future<Output = Result<(Vec<u128>, Taken), String>> + Send;
-    /// The instrument id of each listing found, in order, adding the new ones.
+    /// The instrument id of each listing found, in order, adding the new ones. `None` for one that the database can't
+    /// tell apart from another stock with its symbol.
     fn instruments(
         &self,
         hits: &[ScanHit],
-    ) -> impl Future<Output = Result<Vec<u128>, String>> + Send;
+    ) -> impl Future<Output = Result<Vec<Option<u128>>, String>> + Send;
     /// Keeps a stock's daily bars.
     fn keep_daily(
         &self,
@@ -512,6 +513,33 @@ pub trait ScanStore: Send + Sync {
         day: NaiveDate,
         picks: &[Pick],
     ) -> impl Future<Output = Result<u64, String>> + Send;
+}
+
+/// The instrument id of each listing found, in order. One without an id is left out of the day's list, which `errors`
+/// says, and the others go on. `None` when the store couldn't be asked.
+pub(crate) async fn instrument_ids<S: ScanStore>(
+    store: &S,
+    hits: &[ScanHit],
+    errors: &mut Vec<String>,
+) -> Option<Vec<Option<u128>>> {
+    let ids = match store.instruments(hits).await {
+        Ok(ids) if ids.len() == hits.len() => ids,
+        Ok(_) => {
+            errors.push("instruments: the store answered for the wrong number of stocks".into());
+            return None;
+        }
+        Err(e) => {
+            errors.push(format!("instruments: {e}"));
+            return None;
+        }
+    };
+    for (h, _) in hits.iter().zip(&ids).filter(|(_, id)| id.is_none()) {
+        errors.push(format!(
+            "{} left out: IBKR's contract for it isn't the one stored under that symbol",
+            h.symbol
+        ));
+    }
+    Some(ids)
 }
 
 /// An environment with a bot, as a list for it needs it.
@@ -583,6 +611,8 @@ pub struct Report {
     pub failed_scans: Vec<(String, String)>,
     /// Distinct stocks the scans found.
     pub found: usize,
+    /// The database couldn't be asked about the stocks found, so none could be suggested.
+    pub unsaved: bool,
     /// Per environment and bot: suggestions written.
     pub written: BTreeMap<(&'static str, u128), u64>,
     /// Per environment: the stocks a filter left out, with why.
@@ -592,9 +622,10 @@ pub struct Report {
 }
 
 impl Report {
-    /// True when no scan ran at all, so there is no list today: the alert's case.
+    /// True when no scan ran at all, or the database didn't take what they found, so there is no list yet: it is
+    /// tried again, and the alert's case.
     pub fn no_list(&self) -> bool {
-        self.found == 0 && !self.failed_scans.is_empty()
+        self.unsaved || (self.found == 0 && !self.failed_scans.is_empty())
     }
 
     /// One line for the log and the alert.
@@ -609,6 +640,9 @@ impl Report {
         if !self.failed_scans.is_empty() {
             let codes: Vec<&str> = self.failed_scans.iter().map(|(c, _)| c.as_str()).collect();
             s.push_str(&format!("; scans failed: {}", codes.join(", ")));
+        }
+        if self.unsaved {
+            s.push_str("; the database didn't take them");
         }
         if !self.errors.is_empty() {
             s.push_str(&format!("; {} errors", self.errors.len()));
@@ -669,28 +703,21 @@ where
     if order.is_empty() {
         return report;
     }
-    let ids = match store.instruments(&order).await {
-        Ok(ids) if ids.len() == order.len() => ids,
-        Ok(_) => {
-            report
-                .errors
-                .push("instruments: the store answered for the wrong number of stocks".into());
-            return report;
-        }
-        Err(e) => {
-            report.errors.push(format!("instruments: {e}"));
-            return report;
-        }
+    let Some(ids) = instrument_ids(store, &order, &mut report.errors).await else {
+        report.unsaved = true;
+        return report;
     };
-    let releases = match store.releases(&ids, day).await {
+    let known: Vec<u128> = ids.iter().copied().flatten().collect();
+    let releases = match store.releases(&known, day).await {
         Ok(r) => r,
         Err(e) => {
             report.errors.push(format!("earnings dates: {e}"));
             HashMap::new()
         }
     };
-    let mut candidates = Vec::with_capacity(order.len());
+    let mut candidates = Vec::with_capacity(known.len());
     for (h, id) in order.iter().zip(ids) {
+        let Some(id) = id else { continue };
         let metrics = match history.daily_bars(&h.symbol, SESSIONS + 1).await {
             Ok(bars) => {
                 if let Err(e) = store.keep_daily(id, &bars).await {

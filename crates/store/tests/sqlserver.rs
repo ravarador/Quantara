@@ -1835,18 +1835,24 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
             con_id: Some(4815747),
         },
     ];
-    let got = scanner::ensure_instruments(&mut e, &found, "scanner")
+    let got: Vec<_> = scanner::ensure_instruments(&mut e, &found, "scanner")
         .await
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
     assert_eq!(got[0].instrument_id, aapl);
     assert_eq!(
         (got[1].symbol.as_str(), got[1].exchange.as_str()),
         ("NVDA", "SMART")
     );
     let nvda = got[1].instrument_id;
-    let again = scanner::ensure_instruments(&mut e, &found, "market")
+    let again: Vec<_> = scanner::ensure_instruments(&mut e, &found, "market")
         .await
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
     assert_eq!(
         (again[0].instrument_id, again[1].instrument_id),
         (aapl, nvda),
@@ -1866,6 +1872,37 @@ async fn the_scanner_earnings_and_corporate_actions_as_the_service() {
         count(
             &mut e,
             "SELECT COUNT(*) FROM ref.Instrument WHERE IbkrConId = 265598"
+        )
+        .await,
+        1
+    );
+
+    // IBKR gives NVDA another contract id on the same exchange. That one has no row and changes nothing, and the
+    // stocks beside it are found and added.
+    let renumbered = [
+        Found {
+            symbol: "NVDA",
+            primary_exchange: "SMART",
+            con_id: Some(999),
+        },
+        found[0].clone(),
+        Found {
+            symbol: "MSFT",
+            primary_exchange: "NASDAQ",
+            con_id: Some(272093),
+        },
+    ];
+    let mixed = scanner::ensure_instruments(&mut e, &renumbered, "scanner")
+        .await
+        .unwrap();
+    assert!(mixed[0].is_none(), "{:?}", mixed[0]);
+    assert_eq!(mixed[1].as_ref().unwrap().instrument_id, aapl);
+    assert_eq!(mixed[2].as_ref().unwrap().symbol, "MSFT");
+    assert_eq!(count(&mut e, &audit("INSTRUMENT_ADDED")).await, 2);
+    assert_eq!(
+        count(
+            &mut e,
+            "SELECT COUNT(*) FROM ref.Instrument WHERE Symbol = 'NVDA' AND IbkrConId = 4815747"
         )
         .await,
         1
@@ -3703,6 +3740,8 @@ async fn claudes_picks_as_the_service() {
     )
     .await
     .unwrap()[0]
+        .as_ref()
+        .unwrap()
         .instrument_id;
     let sug = |inst: u128, rank: i32| NewSuggestion {
         instrument_id: inst,

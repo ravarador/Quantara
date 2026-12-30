@@ -467,19 +467,11 @@ pub async fn suggest<S: ScanStore>(
         .iter()
         .map(|(r, _)| r.stock.listing.clone())
         .collect();
-    let ids = match store.instruments(&listed).await {
-        Ok(ids) if ids.len() == listed.len() => ids,
-        Ok(_) => {
-            out.errors
-                .push("instruments: the store answered for the wrong number of stocks".into());
-            return out;
-        }
-        Err(e) => {
-            out.errors.push(format!("instruments: {e}"));
-            return out;
-        }
+    let Some(ids) = scanner::instrument_ids(store, &listed, &mut out.errors).await else {
+        return out;
     };
-    let releases = match store.releases(&ids, day).await {
+    let known: Vec<u128> = ids.iter().copied().flatten().collect();
+    let releases = match store.releases(&known, day).await {
         Ok(r) => r,
         Err(e) => {
             out.errors.push(format!("earnings dates: {e}"));
@@ -488,6 +480,7 @@ pub async fn suggest<S: ScanStore>(
     };
     let mut candidates: Vec<(Candidate, &Ranked, Decimal)> = Vec::new();
     for ((r, rsi2), id) in wanted.into_iter().zip(ids) {
+        let Some(id) = id else { continue };
         // Before any suggestion is written, so that whoever reads one finds its bars.
         if let Err(e) = store.keep_daily(id, &r.stock.bars).await {
             out.errors

@@ -32,6 +32,10 @@ pub struct Memory {
     /// (env, bot, day, symbol id) -> pick
     pub suggestions: BTreeMap<(&'static str, u128, NaiveDate, u128), Pick>,
     pub expired: u64,
+    /// Symbols stored under another IBKR contract.
+    pub renumbered: Vec<String>,
+    /// The database answers nothing about instruments.
+    pub down: bool,
 }
 
 #[derive(Default)]
@@ -66,16 +70,21 @@ impl ScanStore for Store {
         }
         Ok((bots, taken))
     }
-    async fn instruments(&self, hits: &[ScanHit]) -> Result<Vec<u128>, String> {
+    async fn instruments(&self, hits: &[ScanHit]) -> Result<Vec<Option<u128>>, String> {
         let mut m = self.0.lock().unwrap();
+        if m.down {
+            return Err("the connection was lost".into());
+        }
         let next = m.instruments.len() as u128 + 1;
         Ok(hits
             .iter()
             .enumerate()
             .map(|(i, h)| {
-                *m.instruments
-                    .entry(h.symbol.as_str().to_string())
-                    .or_insert(next + i as u128)
+                let symbol = h.symbol.as_str().to_string();
+                if m.renumbered.contains(&symbol) {
+                    return None;
+                }
+                Some(*m.instruments.entry(symbol).or_insert(next + i as u128))
             })
             .collect())
     }

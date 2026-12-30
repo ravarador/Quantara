@@ -332,10 +332,18 @@ impl DayStore for SqlDayStore {
         let rows = store::scanner::ensure_instruments(&mut c, &found, "market")
             .await
             .map_err(text)?;
-        Ok(rows
+        found
             .iter()
-            .filter_map(|i| Some((Symbol::new(&i.symbol).ok()?, i.instrument_id)))
-            .collect())
+            .zip(rows)
+            .map(|(f, row)| {
+                let i = row.ok_or(format!(
+                    "{} is stored, but not as an active stock",
+                    f.symbol
+                ))?;
+                let symbol = Symbol::new(&i.symbol).map_err(|e| e.to_string())?;
+                Ok((symbol, i.instrument_id))
+            })
+            .collect()
     }
 
     async fn history(
@@ -580,7 +588,7 @@ impl ScanStore for SqlDayStore {
     fn instruments(
         &self,
         hits: &[ScanHit],
-    ) -> impl Future<Output = Result<Vec<u128>, String>> + Send {
+    ) -> impl Future<Output = Result<Vec<Option<u128>>, String>> + Send {
         self.scan.instruments(hits)
     }
     fn keep_daily(

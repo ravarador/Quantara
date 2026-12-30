@@ -198,7 +198,7 @@ impl crate::scanner::ScanStore for StoreScan {
         Ok((x.bots.into_iter().map(|(b, _)| b).collect(), x.taken))
     }
 
-    async fn instruments(&self, hits: &[ports::ScanHit]) -> Result<Vec<u128>, String> {
+    async fn instruments(&self, hits: &[ports::ScanHit]) -> Result<Vec<Option<u128>>, String> {
         let mut c = self.pooled().await?;
         let found: Vec<store::scanner::Found<'_>> = hits
             .iter()
@@ -211,7 +211,10 @@ impl crate::scanner::ScanStore for StoreScan {
         let rows = store::scanner::ensure_instruments(&mut c, &found, "scanner")
             .await
             .map_err(text_err)?;
-        Ok(rows.into_iter().map(|i| i.instrument_id).collect())
+        Ok(rows
+            .into_iter()
+            .map(|i| i.map(|i| i.instrument_id))
+            .collect())
     }
 
     async fn keep_daily(&self, instrument: u128, bars: &[ports::DailyBar]) -> Result<(), String> {

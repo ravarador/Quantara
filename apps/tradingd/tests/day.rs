@@ -938,9 +938,12 @@ impl ScanStore for Memory {
         Ok((bots, taken))
     }
 
-    async fn instruments(&self, hits: &[ScanHit]) -> Result<Vec<u128>, String> {
+    async fn instruments(&self, hits: &[ScanHit]) -> Result<Vec<Option<u128>>, String> {
         drop(self.up("instruments")?);
-        Ok(hits.iter().map(|h| id_of(h.symbol.as_str())).collect())
+        Ok(hits
+            .iter()
+            .map(|h| Some(id_of(h.symbol.as_str())))
+            .collect())
     }
 
     async fn keep_daily(&self, instrument: u128, bars: &[DailyBar]) -> Result<(), String> {
