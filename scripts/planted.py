@@ -2851,6 +2851,9 @@ CASES = {
         case("WS41 the ranking never handed to Paper", [(TDD, "    ranking.send_replace(Some((day, found.strengths())));\n", "    let _ = ranking;\n")], HOLD_DAY_TEST),
         case("WS42 an engine made after the search never told the ranking", [(TPAP, "            ranking: ranking.clone(),\n", "            ranking: {\n                let mut seen = ranking.clone();\n                seen.borrow_and_update();\n                seen\n            },\n")], PRUN_TEST),
         case("WS43 Live given the ranking too", [(TPAP, "marketdata::strength::envs().contains(&E::DB)", "true")], PRUN_TEST),
+        case("WS44 a stock IBKR renumbered loses the whole list", [(SSCAN, "         IF @id IS NULL AND NOT EXISTS (SELECT 1 FROM ref.Instrument WITH (UPDLOCK, HOLDLOCK)\n             WHERE Symbol = @P1 AND PrimaryExchange = @P2 AND Currency = 'USD' AND SecType = 'STK')\n", "         IF @id IS NULL\n")], STORE_SCAN_TEST),
+        case("WS45 a list the database didn't take never tried again", [(MD_SCAN, "        report.unsaved = true;\n", "")], MD_TEST),
+        case("WS46 a stock left out without a word", [(MD_SCAN, ".filter(|(_, id)| id.is_none()) {", ".filter(|_| false) {")], MD_TEST),
     ],
     "sim-settings": [
         case("SM1 every set of values is the built-in one", [(SIM_MODEL, "        if self.params == built_in.params && self.reg == built_in.reg {", "        if self.params == built_in.params || self.reg == built_in.reg {")], SIM_UNIT_TEST),

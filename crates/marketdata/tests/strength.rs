@@ -512,12 +512,14 @@ async fn the_strongest_in_a_pullback_are_suggested_where_the_strategy_may_be_cho
     }
     // Bot 2 already has AGED.
     store.0.lock().unwrap().approved.push((2, "AGED".into()));
+    store.0.lock().unwrap().renumbered.push("OTHER".into());
     let rising: Vec<Decimal> = (0..127).map(|i| Decimal::from(100 + i)).collect();
     let list = [
         ranked("COSTLY", "99", &pulled_back("4"), "4"),
         ranked("RISES", "97.4", &rising, "1"),
         ranked("SOON", "95", &pulled_back("1"), "1"),
         ranked("AGED", "93.2", &pulled_back("1"), "1"),
+        ranked("OTHER", "93", &pulled_back("1"), "1"),
         ranked("NEXT", "80.2", &pulled_back("1"), "1"),
         ranked("AT80", "80", &pulled_back("1"), "1"),
     ];
@@ -532,8 +534,11 @@ async fn the_strongest_in_a_pullback_are_suggested_where_the_strategy_may_be_cho
     assert_eq!(store.0.lock().unwrap().instruments.len(), 2);
 
     let out = strength::suggest(&store, &cal, today, &list, Some(true)).await;
-    assert_eq!(out.errors, Vec::<String>::new());
-    assert_eq!(out.in_pullback, 4, "not RISES, and not AT80");
+    assert_eq!(
+        out.errors,
+        ["OTHER left out: IBKR's contract for it isn't the one stored under that symbol"]
+    );
+    assert_eq!(out.in_pullback, 5, "not RISES, and not AT80");
     let dropped = vec![
         (sym("COSTLY"), "closed at USD 634.0, above USD 500".into()),
         (sym("SOON"), "reports earnings in 4 trading days".into()),

@@ -471,6 +471,75 @@ async fn a_morning_writes_each_bot_its_list_and_approves_nothing() {
     );
 }
 
+/// IBKR gave RETO a new contract, so its stored row is another stock's. That one is left out, and the rest of the
+/// morning's list is made as on any day.
+#[tokio::test]
+async fn a_stock_the_database_cant_place_is_left_out_and_the_others_are_listed() {
+    let today = date("2026-12-01");
+    let store = Store::default();
+    {
+        let mut m = store.0.lock().unwrap();
+        m.bots.insert("VIRTUAL", vec![1]);
+        m.renumbered.push("RETO".into());
+    }
+    let found = ["AAPL", "RETO", "MID"];
+    let scans = HashMap::from([("HOT_BY_VOLUME".to_string(), Ok(found.to_vec()))]);
+    let history = History(
+        found
+            .iter()
+            .map(|s| (s.to_string(), bars(21, "40", "1.2", "50000000")))
+            .collect(),
+    );
+    let r = scanner::run(
+        &store,
+        &Scans(scans, Mutex::new(Vec::new())),
+        &history,
+        &Calendar::nyse(),
+        today,
+    )
+    .await;
+    assert_eq!(r.found, 3);
+    assert_eq!(r.written[&("VIRTUAL", 1)], 2);
+    assert_eq!(
+        r.errors,
+        ["RETO left out: IBKR's contract for it isn't the one stored under that symbol"]
+    );
+    assert!(!r.no_list());
+    let m = store.0.lock().unwrap();
+    let listed: Vec<&str> = m.suggestions.values().map(|p| p.symbol.as_str()).collect();
+    assert_eq!(listed, ["AAPL", "MID"]);
+}
+
+/// Stocks found but not one of them saved is no list, so the day's loop tries again and tells you.
+#[tokio::test]
+async fn a_list_the_database_didnt_take_is_no_list() {
+    let store = Store::default();
+    {
+        let mut m = store.0.lock().unwrap();
+        m.bots.insert("VIRTUAL", vec![1]);
+        m.down = true;
+    }
+    let source = Scans(
+        HashMap::from([("HOT_BY_VOLUME".to_string(), Ok(vec!["AAPL"]))]),
+        Mutex::new(Vec::new()),
+    );
+    let history = History(HashMap::from([(
+        "AAPL".to_string(),
+        bars(21, "40", "1.2", "50000000"),
+    )]));
+    let (cal, today) = (Calendar::nyse(), date("2026-12-01"));
+    let r = scanner::run(&store, &source, &history, &cal, today).await;
+    assert!(r.no_list());
+    assert_eq!(
+        r.summary(),
+        "scanner 2026-12-01: 1 stocks found, 0 suggestions written; the database didn't take them; 1 errors"
+    );
+    store.0.lock().unwrap().down = false;
+    let r = scanner::run(&store, &source, &history, &cal, today).await;
+    assert!(!r.no_list());
+    assert_eq!(r.written[&("VIRTUAL", 1)], 1);
+}
+
 #[tokio::test]
 async fn no_scan_at_all_is_no_list_and_bad_settings_are_reported() {
     let store = Store::default();

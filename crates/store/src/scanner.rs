@@ -133,11 +133,15 @@ pub struct Found<'a> {
 /// `via` for what needed it, such as `scanner`). A listing is the same stock when it has the same IBKR contract id,
 /// or, with no contract id known, the one active US-dollar stock with that symbol. A listing IBKR names no exchange
 /// for goes in as `SMART`.
+///
+/// `None` for a listing that can't be told apart from another stock's row: the same symbol on the same exchange, kept
+/// under another contract id, or no longer active. IBKR gives a stock a new contract id after a reverse split, say, so
+/// the bars kept under the old one don't go with it. Nothing is written for that listing, and the others go on.
 pub async fn ensure_instruments(
     c: &mut Client,
     found: &[Found<'_>],
     via: &str,
-) -> Result<Vec<Instrument>, StoreError> {
+) -> Result<Vec<Option<Instrument>>, StoreError> {
     let sql = format!(
         "SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;
          DECLARE @id UNIQUEIDENTIFIER = (SELECT InstrumentId FROM ref.Instrument WITH (UPDLOCK, HOLDLOCK)
@@ -147,7 +151,8 @@ pub async fn ensure_instruments(
              WHERE Symbol = @P1 AND Currency = 'USD' AND SecType = 'STK' AND IsActive = 1
                AND (IbkrConId IS NULL OR @P3 IS NULL)
              HAVING COUNT(*) = 1;
-         IF @id IS NULL
+         IF @id IS NULL AND NOT EXISTS (SELECT 1 FROM ref.Instrument WITH (UPDLOCK, HOLDLOCK)
+             WHERE Symbol = @P1 AND PrimaryExchange = @P2 AND Currency = 'USD' AND SecType = 'STK')
          BEGIN
              SET @id = NEWID();
              INSERT ref.Instrument (InstrumentId, Symbol, PrimaryExchange, Currency, SecType, IbkrConId)
@@ -170,10 +175,8 @@ pub async fn ensure_instruments(
             f.primary_exchange
         };
         let p: [&dyn ToSql; 4] = [&f.symbol, &exchange, &f.con_id, &via];
-        let r = one(c, &sql, &p)
-            .await?
-            .ok_or(StoreError::Shape("the listing's instrument"))?;
-        out.push(stock(&r, 0)?);
+        let row = one(c, &sql, &p).await?;
+        out.push(row.map(|r| stock(&r, 0)).transpose()?);
     }
     Ok(out)
 }
